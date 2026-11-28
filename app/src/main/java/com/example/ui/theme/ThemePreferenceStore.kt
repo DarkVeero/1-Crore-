@@ -62,17 +62,20 @@ object ThemePreferenceStore {
     }
 
     fun setThemeMode(context: Context, mode: AppThemeMode) {
+        // D-P3-1: RED is retired for good — the app stays black & white.
+        // Never persist or apply it, even if a stray caller passes it.
+        val safeMode = if (mode == AppThemeMode.RED) AppThemeMode.BLACK_AND_WHITE else mode
         val appCtx = context.applicationContext
         loadedFromDisk = true
-        mutableThemeFlow.value = mode
+        mutableThemeFlow.value = safeMode
         appCtx.getSharedPreferences(FAST_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_THEME_MODE_STR, mode.storageKey)
+            .putString(KEY_THEME_MODE_STR, safeMode.storageKey)
             .apply()
         storeScope.launch {
             runCatching {
                 appCtx.themePreferencesDataStore.edit { prefs ->
-                    prefs[KEY_THEME_MODE] = mode.storageKey
+                    prefs[KEY_THEME_MODE] = safeMode.storageKey
                 }
             }
         }
