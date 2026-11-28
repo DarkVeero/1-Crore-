@@ -5,7 +5,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.TextFieldColors
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -70,33 +69,6 @@ val BlackAndWhiteAppPalette = AppColorPalette(
     onError = PureWhite
 )
 
-val RedAppPalette = AppColorPalette(
-    themeMode = AppThemeMode.RED,
-    canvasBackground = CharcoalBlack,
-    canvasGridHairline = CharcoalGridHairline,
-    onCanvas = BoneWhite,
-    onCanvasSubtext = CharcoalSubtext,
-    cardSurface = BoneWhite,
-    subtleSurface = BoneWhiteSubtle,
-    onCard = CharcoalBlack,
-    onCardSubtext = BoneWhiteMutedInk,
-    hairline = BoneWhiteHairline,
-    track = BoneWhiteTrack,
-    strongBorder = CharcoalBlack,
-    accent = BarberRed,
-    onAccent = BoneWhite,
-    navContainer = CharcoalBlack,
-    navDivider = CharcoalDivider,
-    navSelectedIcon = BarberRed,
-    navSelectedText = BoneWhite,
-    navIndicator = BarberRed.copy(alpha = 0.18f),
-    navUnselected = CharcoalSubtext,
-    splashWave = CharcoalBlack,
-    scrim = PureBlack.copy(alpha = 0.58f),
-    error = BarberRed,
-    onError = BoneWhite
-)
-
 val LocalAppPalette = staticCompositionLocalOf { BlackAndWhiteAppPalette }
 
 object AppThemeColors {
@@ -153,29 +125,6 @@ private val MonochromeLightColorScheme = lightColorScheme(
     onError = PureWhite
 )
 
-private val RedColorScheme = darkColorScheme(
-    primary = BarberRed,
-    onPrimary = BoneWhite,
-    primaryContainer = BarberRed,
-    onPrimaryContainer = BoneWhite,
-    secondary = BarberRed,
-    onSecondary = BoneWhite,
-    secondaryContainer = BoneWhiteSubtle,
-    onSecondaryContainer = CharcoalBlack,
-    tertiary = BoneWhiteMutedInk,
-    onTertiary = BoneWhite,
-    background = CharcoalBlack,
-    onBackground = BoneWhite,
-    surface = BoneWhite,
-    onSurface = CharcoalBlack,
-    surfaceVariant = BoneWhiteSubtle,
-    onSurfaceVariant = BoneWhiteMutedInk,
-    outline = BoneWhiteHairline,
-    outlineVariant = CharcoalDivider,
-    error = BarberRed,
-    onError = BoneWhite
-)
-
 private val AppShapes = Shapes(
     extraSmall = RoundedCornerShape(4.dp),
     small = RoundedCornerShape(8.dp),
@@ -189,13 +138,13 @@ fun OneCroreTheme(
     themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE,
     content: @Composable () -> Unit
 ) {
+    // B&W is the only theme (user order 28 Nov 2026); themeMode is kept
+    // only so existing call sites keep compiling.
     val palette = when (themeMode) {
         AppThemeMode.BLACK_AND_WHITE -> BlackAndWhiteAppPalette
-        AppThemeMode.RED -> RedAppPalette
     }
     val colorScheme = when (themeMode) {
         AppThemeMode.BLACK_AND_WHITE -> MonochromeLightColorScheme
-        AppThemeMode.RED -> RedColorScheme
     }
     CompositionLocalProvider(LocalAppPalette provides palette) {
         MaterialTheme(

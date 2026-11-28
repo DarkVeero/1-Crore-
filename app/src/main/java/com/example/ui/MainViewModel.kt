@@ -1068,18 +1068,6 @@ class MainViewModel(
         }
     }
 
-    fun onUpdateThemeMode(mode: AppThemeMode) {
-        ThemePreferenceStore.setThemeMode(appContext, mode)
-        launchSafe {
-            repository.updateThemeMode(currentUserId, mode, fallbackDisplayName)
-            statusMessageFlow.value = "Theme: ${mode.displayLabel}"
-            SyncWorker.enqueueWhenOnline(appContext)
-            if (NetworkMonitor.isCurrentlyOnline(appContext)) {
-                triggerSync(silent = true)
-            }
-        }
-    }
-
     private fun launchSafe(block: suspend () -> Unit) {
         viewModelScope.launch {
             runCatching { block() }.onFailure { statusMessageFlow.value = it.message ?: "Something went wrong." }

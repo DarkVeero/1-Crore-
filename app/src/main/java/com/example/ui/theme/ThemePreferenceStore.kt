@@ -14,19 +14,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+// The theme option was removed by the user's order (28 Nov 2026): the
+// app is black & white only, no theme choice anywhere. This enum stays
+// as a single value so the profile/backup/sync fields that carry "bw"
+// keep working, and any old stored "red" heals to B&W on read.
 enum class AppThemeMode(
     val storageKey: String,
     val displayLabel: String
 ) {
-    BLACK_AND_WHITE(storageKey = "bw", displayLabel = "Black & White"),
-    RED(storageKey = "red", displayLabel = "Red");
+    BLACK_AND_WHITE(storageKey = "bw", displayLabel = "Black & White");
 
     companion object {
         fun fromStorageKey(raw: String?): AppThemeMode {
-            val normalized = raw?.trim().orEmpty()
-            return entries.firstOrNull {
-                it != AppThemeMode.RED && it.storageKey.equals(normalized, ignoreCase = true)
-            } ?: BLACK_AND_WHITE
+            // Any stored value (including an old "red") resolves to B&W.
+            return BLACK_AND_WHITE
         }
     }
 }
@@ -62,20 +63,17 @@ object ThemePreferenceStore {
     }
 
     fun setThemeMode(context: Context, mode: AppThemeMode) {
-        // D-P3-1: RED is retired for good — the app stays black & white.
-        // Never persist or apply it, even if a stray caller passes it.
-        val safeMode = if (mode == AppThemeMode.RED) AppThemeMode.BLACK_AND_WHITE else mode
         val appCtx = context.applicationContext
         loadedFromDisk = true
-        mutableThemeFlow.value = safeMode
+        mutableThemeFlow.value = mode
         appCtx.getSharedPreferences(FAST_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_THEME_MODE_STR, safeMode.storageKey)
+            .putString(KEY_THEME_MODE_STR, mode.storageKey)
             .apply()
         storeScope.launch {
             runCatching {
                 appCtx.themePreferencesDataStore.edit { prefs ->
-                    prefs[KEY_THEME_MODE] = safeMode.storageKey
+                    prefs[KEY_THEME_MODE] = mode.storageKey
                 }
             }
         }

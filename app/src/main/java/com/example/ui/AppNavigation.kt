@@ -855,7 +855,6 @@ internal fun MainTabScaffold(
                             onUpdateDisplayName = viewModel::onUpdateDisplayName,
                             onUpdatePlan = viewModel::onUpdatePlan,
                             onUpdateReminders = viewModel::onUpdateReminders,
-                            onUpdateThemeMode = viewModel::onUpdateThemeMode,
                             onSyncNow = { viewModel.triggerSync(silent = false) },
                             onClearStatusMessage = viewModel::clearStatusMessage,
                             onExportBackupJson = viewModel::exportBackupJson,

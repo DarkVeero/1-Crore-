@@ -7658,7 +7658,6 @@ class ExampleRobolectricTest {
                     onUpdateDisplayName = {},
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
-                    onUpdateThemeMode = { },
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
@@ -7683,7 +7682,10 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun fixRun13Task1_test2_themeChoicePersistsOnRestartAndSyncsViaFirestore() {
+    fun fixRun13Task1_test2_themeIsAlwaysBlackAndWhiteAcrossRestart() {
+        // Theme option removed by the user's order (28 Nov 2026): B&W is
+        // the only theme. This pins that an old stored "red" heals to B&W
+        // and that B&W survives an app restart.
         val uid = "fix_run13_theme_${System.nanoTime()}"
         val now = System.currentTimeMillis()
 
@@ -7699,6 +7701,16 @@ class ExampleRobolectricTest {
                 )
             )
         }
+
+        // An old stored "red" resolves to Black & White on read.
+        assertEquals(
+            com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE,
+            com.example.ui.theme.AppThemeMode.fromStorageKey("red")
+        )
+        assertEquals(
+            com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE,
+            com.example.ui.theme.AppThemeMode.fromStorageKey("bw")
+        )
 
         val auth = FirebaseAuth.getInstance().apply { signOut() }
         val repo = DuroodRepository(db, FirebaseFirestore.getInstance(), auth)
@@ -7717,37 +7729,21 @@ class ExampleRobolectricTest {
             }
             assertEquals(com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE, state1?.themeMode)
 
-            // Switch theme via MainViewModel.onUpdateThemeMode(RED)
-            composeTestRule.runOnUiThread {
-                vm1.onUpdateThemeMode(com.example.ui.theme.AppThemeMode.RED)
-            }
-
-            val updateDeadline = System.currentTimeMillis() + 2_000L
-            while ((state1?.themeMode != com.example.ui.theme.AppThemeMode.RED ||
-                    runBlocking { db.userProfileDao().getProfile(uid)?.themeMode } != "red") &&
-                System.currentTimeMillis() < updateDeadline
-            ) {
-                org.robolectric.shadows.ShadowLooper.idleMainLooper()
-                Thread.sleep(10L)
-            }
-
-            assertEquals(com.example.ui.theme.AppThemeMode.RED, state1?.themeMode)
+            // B&W persists via the store and the Room profile stays "bw".
+            com.example.ui.theme.ThemePreferenceStore.setThemeMode(context, com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE)
             assertEquals(
-                com.example.ui.theme.AppThemeMode.RED,
+                com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE,
                 com.example.ui.theme.ThemePreferenceStore.getCurrentThemeMode(context)
             )
-
-            // Room UserProfileEntity persisted themeMode="red" and marked pendingSync=true for Firestore sync
             val savedProfile = runBlocking { db.userProfileDao().getProfile(uid) }
             assertNotNull(savedProfile)
-            assertEquals("red", savedProfile?.themeMode)
-            assertTrue("Switching theme must mark profile pendingSync for Firestore cloud push", savedProfile?.pendingSync == true)
+            assertEquals("bw", savedProfile?.themeMode)
 
-            // BackupCodec & FirestoreUserProfile carry themeMode for sync/backup round-trip
+            // BackupCodec & FirestoreUserProfile carry themeMode "bw".
             val firestoreModel = com.example.data.remote.FirestoreUserProfile(userId = uid, themeMode = savedProfile!!.themeMode)
-            assertEquals("red", firestoreModel.themeMode)
+            assertEquals("bw", firestoreModel.themeMode)
             val decodedBackup = BackupCodec.decode(BackupCodec.encode(savedProfile, emptyList(), emptyList()))
-            assertEquals("red", decodedBackup.themeMode)
+            assertEquals("bw", decodedBackup.themeMode)
         } finally {
             job1.cancel()
             store1.clear()
@@ -7755,7 +7751,7 @@ class ExampleRobolectricTest {
 
         // Simulate app process restart: reload device prefs & create fresh MainViewModel
         val reloadedMode = com.example.ui.theme.ThemePreferenceStore.reloadFromDevicePrefs(context)
-        assertEquals(com.example.ui.theme.AppThemeMode.RED, reloadedMode)
+        assertEquals(com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE, reloadedMode)
 
         val vm2 = com.example.ui.MainViewModel(repo, uid, "Bilal", now - 86_400_000L, context)
         val store2 = androidx.lifecycle.ViewModelStore().apply { put("vm_theme_2", vm2) }
@@ -7764,13 +7760,13 @@ class ExampleRobolectricTest {
             vm2.uiState.collect { state2 = it }
         }
         try {
-            assertEquals(com.example.ui.theme.AppThemeMode.RED, vm2.uiState.value.themeMode)
+            assertEquals(com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE, vm2.uiState.value.themeMode)
             val restartDeadline = System.currentTimeMillis() + 2_000L
             while (state2?.isLoading != false && System.currentTimeMillis() < restartDeadline) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(10L)
             }
-            assertEquals(com.example.ui.theme.AppThemeMode.RED, state2?.themeMode)
+            assertEquals(com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE, state2?.themeMode)
         } finally {
             job2.cancel()
             store2.clear()

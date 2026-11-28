@@ -96,10 +96,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.ui.components.formatNumber
-import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.BlackAndWhiteAppPalette
-import com.example.ui.theme.RedAppPalette
-import com.example.ui.theme.ThemePreferenceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -912,8 +909,7 @@ fun FloatingCounterBubbleComposable(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by FloatingCounterManager.state.collectAsState()
-    val themeMode by ThemePreferenceStore.themeModeFlow(context).collectAsState()
-    val palette = if (themeMode == AppThemeMode.RED) RedAppPalette else BlackAndWhiteAppPalette
+    val palette = BlackAndWhiteAppPalette
 
     if (!state.isRunning) return
 

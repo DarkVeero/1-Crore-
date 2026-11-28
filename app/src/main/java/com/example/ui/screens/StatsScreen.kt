@@ -37,7 +37,6 @@ import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.StatsMilestoneBadgesSection
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
-import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.FaintGridGrey
 import java.time.LocalDate
 import java.time.format.TextStyle
@@ -174,11 +173,7 @@ fun StatsScreen(uiState: MainUiState) {
                         last14Days.maxOfOrNull { it.second } ?: 0L,
                         1L
                     )
-                    val chartGridLineColor = if (palette.themeMode == AppThemeMode.BLACK_AND_WHITE) {
-                        FaintGridGrey
-                    } else {
-                        palette.hairline.copy(alpha = 0.7f)
-                    }
+                    val chartGridLineColor = FaintGridGrey
                     val targetLineColor = palette.onCardSubtext
                     val barFillColor = palette.accent
                     val emptyBarColor = palette.hairline

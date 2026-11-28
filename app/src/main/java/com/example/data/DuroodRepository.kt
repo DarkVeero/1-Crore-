@@ -235,36 +235,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         )
     }
 
-    suspend fun updateThemeMode(
-        userId: String,
-        themeMode: com.example.ui.theme.AppThemeMode,
-        fallbackDisplayName: String = "Friend"
-    ) {
-        val now = System.currentTimeMillis()
-        val existing = profileDao.getProfile(userId)
-        if (existing != null) {
-            profileDao.upsertProfile(
-                existing.copy(
-                    themeMode = themeMode.storageKey,
-                    pendingSync = true,
-                    updatedAtMillis = now
-                )
-            )
-        } else {
-            profileDao.upsertProfile(
-                UserProfileEntity(
-                    userId = userId,
-                    displayName = fallbackDisplayName.trim().ifBlank { "Friend" }.take(80),
-                    dailyTarget = DEFAULT_DAILY_TARGET,
-                    setupCompleted = false,
-                    pendingSync = true,
-                    updatedAtMillis = now,
-                    themeMode = themeMode.storageKey
-                )
-            )
-        }
-    }
-
     suspend fun incrementCount(userId: String, dateKey: String = LocalDate.now().toString(), delta: Long) {
         if (delta <= 0L) return
         // R4-C9: stamp the day with the target in force now, so History judges

@@ -82,7 +82,6 @@ import com.example.ui.components.formatSyncTime
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.AppThemeColors
-import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.appOutlinedTextFieldColors
 import com.example.update.AppUpdateManager
 import com.google.firebase.Firebase
@@ -102,7 +101,6 @@ fun SettingsScreen(
     onUpdateDisplayName: (String) -> Unit,
     onUpdatePlan: (Int) -> Unit,
     onUpdateReminders: (Boolean, Int, Int, Int, Int) -> Unit,
-    onUpdateThemeMode: (AppThemeMode) -> Unit = {},
     onSyncNow: () -> Unit,
     onClearStatusMessage: () -> Unit,
     onExportBackupJson: suspend () -> String,

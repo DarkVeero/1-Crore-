@@ -70,7 +70,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.AppThemeColors
-import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.CharcoalDivider
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
@@ -565,7 +564,7 @@ fun DailyProgressRing(
     )
 
     val palette = AppThemeColors.palette
-    val ringTrackColor = if (palette.themeMode == AppThemeMode.RED) CharcoalDivider else palette.track
+    val ringTrackColor = palette.track
     val ringProgressColor = palette.accent
 
     Box(
