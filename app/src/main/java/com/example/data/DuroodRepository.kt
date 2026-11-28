@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.util.Log
+import androidx.room.withTransaction
 import com.example.R
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
@@ -454,6 +455,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     com.example.ui.theme.AppThemeMode.fromStorageKey(it).storageKey
                 } ?: existingProfile?.themeMode ?: com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE.storageKey
             )
+            // Restore atomicity: profile + all days + all counters land in ONE
+            // Room transaction. Before, a kill or a DAO failure mid-restore
+            // left the DB half-restored (profile merged, only some days).
+            // The verification gate below still runs after the commit, against
+            // what was actually persisted.
+            localDb.withTransaction {
             profileDao.upsertProfile(mergedProfile)
 
             var restoredItems = 0
@@ -516,6 +523,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
                 restoredItems++
             }
+            } // withTransaction
 
             // 2. Post-restore verification gate: confirm Room state matches expected restored records and Started date
             val verifiedProfile = profileDao.getProfile(userId)
