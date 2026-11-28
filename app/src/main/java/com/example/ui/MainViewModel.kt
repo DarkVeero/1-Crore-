@@ -320,10 +320,18 @@ class MainViewModel(
     }
 
     private val optimisticTapDeltaFlow = MutableStateFlow(0L)
+    // S-P2-3 (SM-C1): Eagerly, not WhileSubscribed(5000L). With WhileSubscribed
+    // the first History/Stats open rendered the initial emptyList() — Stats
+    // showed 0 streak/best/average and History showed "No counts saved yet"
+    // until Room emitted, and the flash repeated on every revisit after 5s
+    // away. Eagerly starts the Room observation when the ViewModel is created
+    // (at Home), so the real list is already cached by the time the user
+    // opens either tab; the empty state now only shows when there really are
+    // no counts yet.
     val historyAllDaysFlow: StateFlow<List<DailyCountEntity>> = repository.observeAllDays(currentUserId)
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
+            started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
     private val countMetricsFlow = combine(
