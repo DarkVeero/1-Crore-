@@ -1060,9 +1060,13 @@ private fun EditPlanDialog(
     var dailyInput by remember { mutableStateOf(initialDailyTarget.toString()) }
     var yearsInput by remember {
         val yrs = DuroodRepository.ONE_CRORE.toDouble() / (initialDailyTarget.coerceAtLeast(1) * 365.0)
-        mutableStateOf(String.format(Locale.US, "%.1f", yrs))
+        // C-P3-2: 2 decimals so the years -> daily round-trip is exact
+        // (2600/day shows 10.54, typing 10.54 back gives 2600 again).
+        mutableStateOf(String.format(Locale.US, "%.2f", yrs))
     }
-    val parsedDaily = dailyInput.toIntOrNull()?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
+    // C-P3-2: typed 0 must stay 0 (Save disabled) — the old coerceIn
+    // turned 0 into 1 and enabled Save with a 1/day plan.
+    val parsedDaily = dailyInput.toIntOrNull()?.takeIf { it > 0 }?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1100,7 +1104,7 @@ private fun EditPlanDialog(
                         val daily = filtered.toLongOrNull()
                         if (daily != null && daily > 0L) {
                             val computedYears = DuroodRepository.ONE_CRORE.toDouble() / (daily * 365.0)
-                            yearsInput = String.format(Locale.US, "%.1f", computedYears)
+                            yearsInput = String.format(Locale.US, "%.2f", computedYears)
                         }
                     },
                     label = { Text("Daily Target") },
