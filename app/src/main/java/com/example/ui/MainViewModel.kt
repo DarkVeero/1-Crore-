@@ -761,8 +761,17 @@ class MainViewModel(
                     triggerSync(silent = true)
                     SyncWorker.enqueueWhenOnline(appContext)
                 } else if (syncResult.isFailure) {
-                    // Cloud fetch failed and there is no local data: do NOT show Setup!
-                    initialLoadOfflineErrorFlow.value = true
+                    if (syncResult.exceptionOrNull() is TimeoutException) {
+                        // S-P2-2: the cloud sync timed out, or another sync was
+                        // already in flight — the data is still arriving, so
+                        // retry in the background instead of showing the
+                        // offline error.
+                        triggerSync(silent = true)
+                        SyncWorker.enqueueWhenOnline(appContext)
+                    } else {
+                        // Cloud fetch failed and there is no local data: do NOT show Setup!
+                        initialLoadOfflineErrorFlow.value = true
+                    }
                 } else if (isEmailSignInSession()) {
                     // Email + password SIGN-IN: account already exists by definition; never show Setup
                     repository.ensureExistingAccountSetupCompleted(

@@ -551,12 +551,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * - Pulls larger cloud counts down to Room.
      */
     suspend fun syncWithCloud(timeoutMs: Long = CLOUD_SYNC_TIMEOUT_MS): Result<Unit> {
-        val result = withTimeoutOrNull(timeoutMs) {
-            syncMutex.withLock {
+        // S-P2-2 (SM-A2): the mutex used to be held for the whole network sync,
+        // so a second caller queued behind it for up to 10s and then timed out
+        // — a manual Sync Now looked dead, and the timeout could cancel a
+        // nearly-finished sync. Now a caller that finds a sync already running
+        // returns at once with a TimeoutException (the in-flight sync covers
+        // the same data; the caller's retry path picks up anything left), and
+        // the 10s timeout bounds only the work itself, inside the lock.
+        if (!syncMutex.tryLock()) {
+            return Result.failure(
+                TimeoutException("Sync already in progress — an earlier sync is still running")
+            )
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) {
                 performSyncWithCloud()
-            }
-        } ?: return Result.failure(TimeoutException("syncWithCloud timed out after ${timeoutMs}ms"))
-        return result
+            } ?: Result.failure(TimeoutException("syncWithCloud timed out after ${timeoutMs}ms"))
+        } finally {
+            syncMutex.unlock()
+        }
     }
 
     private suspend fun performSyncWithCloud(): Result<Unit> {
