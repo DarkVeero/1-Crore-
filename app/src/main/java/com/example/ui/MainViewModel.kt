@@ -2440,7 +2440,6 @@ class MainViewModel(
                 }
             }
         }
-        }
     }
 
     // Round 1 U-P2-5: the user killed the app mid-download, the download kept
