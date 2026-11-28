@@ -373,6 +373,18 @@ object AppUpdateManager {
 
     suspend fun resolveShareDownloadTarget(context: Context): ShareDownloadTarget = withContext(Dispatchers.IO) {
         shareTargetOverrideForTest?.let { return@withContext it }
+        // S-P3-4: warm in-memory link first — sharing must not wait up to
+        // 2.5s on a live version.json fetch when we already know the URL.
+        // Home-open checks refresh this cache, so it is at most one
+        // session stale; the live fetch below still runs when it is empty.
+        val warmUrl = latestApkUrlMemory?.trim().orEmpty()
+        val warmVersion = latestApkVersionNameMemory?.trim()?.takeIf { it.isNotEmpty() }
+        if (warmUrl.startsWith("https://")) {
+            return@withContext ShareDownloadTarget(
+                downloadUrl = warmUrl,
+                versionName = warmVersion ?: BuildConfig.VERSION_NAME
+            )
+        }
         val remote = withTimeoutOrNull(2_500L) { source.fetchLatestRelease() }
         if (remote != null && remote.downloadUrl.startsWith("https://")) {
             val remoteVersion = remote.versionName.trim().takeIf { it.isNotEmpty() }
