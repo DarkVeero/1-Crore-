@@ -72,6 +72,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
+import kotlin.math.maxOf
 
 enum class PostLoginDestination {
     LOGO_LOADING,
@@ -322,6 +323,19 @@ class MainViewModel(
     }
 
     private val optimisticTapDeltaFlow = MutableStateFlow(0L)
+    // C-P3-1: the +1 delta used to be added to whatever Room last emitted.
+    // When the Room write landed BEFORE the finally-block decremented the
+    // delta, the UI showed persisted(+1) + delta(+1) = +2 for a frame. The
+    // base flows snapshot the persisted total/today when the first
+    // still-pending tap starts, so the shown value is
+    // max(persisted, base + delta): once Room has the tap, persisted ==
+    // base + delta and the delta adds nothing.
+    private val optimisticBaseTotalFlow = MutableStateFlow<Long?>(null)
+    private val optimisticBaseTodayFlow = MutableStateFlow<Long?>(null)
+    // Latest persisted values the combine has seen; read on the Main thread
+    // when a tap snapshots its base (combine + tap both run on Main).
+    private var latestPersistedTotal = 0L
+    private var latestPersistedToday = 0L
     // S-P2-3 (SM-C1): Eagerly, not WhileSubscribed(5000L). With WhileSubscribed
     // the first History/Stats open rendered the initial emptyList() — Stats
     // showed 0 streak/best/average and History showed "No counts saved yet"
@@ -342,7 +356,9 @@ class MainViewModel(
         repository.observeTotalCount(currentUserId),
         todayStateFlow,
         pendingSummaryFlow,
-        optimisticTapDeltaFlow
+        optimisticTapDeltaFlow,
+        optimisticBaseTotalFlow,
+        optimisticBaseTodayFlow
     ) { args ->
         val profile = args[0] as UserProfileEntity?
         val days = args[1] as List<DailyCountEntity>
@@ -350,11 +366,27 @@ class MainViewModel(
         val todayPair = args[3] as Pair<LocalDate, Long>
         val pendingTriple = args[4] as Triple<Boolean, Int, Long>
         val optimisticDelta = args[5] as Long
+        val optimisticBaseTotal = args[6] as Long?
+        val optimisticBaseToday = args[7] as Long?
+        latestPersistedTotal = total
+        latestPersistedToday = todayPair.second
+        // C-P3-1: never add the delta on top of a persisted value that
+        // already contains the tap (see the base flows above).
+        val shownTotal = if (optimisticDelta > 0 && optimisticBaseTotal != null) {
+            maxOf(total, optimisticBaseTotal + optimisticDelta)
+        } else {
+            total
+        }
+        val shownToday = if (optimisticDelta > 0 && optimisticBaseToday != null) {
+            maxOf(todayPair.second, optimisticBaseToday + optimisticDelta)
+        } else {
+            todayPair.second
+        }
         CountMetrics(
             profile = profile,
             days = days,
-            total = total + optimisticDelta,
-            today = todayPair.second + optimisticDelta,
+            total = shownTotal,
+            today = shownToday,
             pending = pendingTriple.first,
             pendingDaysCount = pendingTriple.second,
             pendingDuroodTotal = pendingTriple.third,
@@ -857,6 +889,12 @@ class MainViewModel(
     fun getUnsyncedTapCountForTest(): Int = unsyncedTapCount
 
     fun onTapPlusOne() {
+        // C-P3-1: snapshot the persisted base only when no tap is pending;
+        // later taps in the same burst share the same base.
+        if (optimisticTapDeltaFlow.value == 0L) {
+            optimisticBaseTotalFlow.value = latestPersistedTotal
+            optimisticBaseTodayFlow.value = latestPersistedToday
+        }
         optimisticTapDeltaFlow.value += 1L
         launchSafe {
             val activeDateKey = refreshCurrentDate().toString()
@@ -864,6 +902,10 @@ class MainViewModel(
             repository.incrementCount(currentUserId, activeDateKey, 1L)
         } finally {
             optimisticTapDeltaFlow.value -= 1L
+            if (optimisticTapDeltaFlow.value == 0L) {
+                optimisticBaseTotalFlow.value = null
+                optimisticBaseTodayFlow.value = null
+            }
         }
              
             SyncWorker.enqueueWhenOnline(appContext)
