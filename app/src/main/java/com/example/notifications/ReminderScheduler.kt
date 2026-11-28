@@ -492,7 +492,6 @@ object ReminderScheduler {
 
         // Correct condition: NO reminder if today's daily target is already complete
         if (!isTargetIncomplete(todayCount, dailyTarget)) {
-            markDueSlotConsumedForToday(appContext, slot, now)
             return@withLock false
         }
 
@@ -501,7 +500,6 @@ object ReminderScheduler {
 
         // Atomic per-slot + max-2-per-day check before notifying
         if (!canSendSlotTodayAndIncrement(appContext, todayKey, slot)) {
-            markDueSlotConsumedForToday(appContext, slot, now)
             return@withLock false
         }
 
@@ -533,7 +531,6 @@ object ReminderScheduler {
 
         return@withLock try {
             NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
-            markDueSlotConsumedForToday(appContext, slot, now)
             true
         } catch (_: SecurityException) {
             false
@@ -561,15 +558,14 @@ object ReminderScheduler {
         return null
     }
 
-    private fun markDueSlotConsumedForToday(context: Context, slot: Int, now: ZonedDateTime) {
-        val tomorrowMillis = now.plusDays(1).toInstant().toEpochMilli()
-        val key = if (slot == 1) KEY_DUE_SLOT_1_MILLIS else KEY_DUE_SLOT_2_MILLIS
-        context.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(key, tomorrowMillis)
-            .apply()
-    }
-
+    // C-P3-3: the old markDueSlotConsumedForToday wrote now.plusDays(1) into
+    // the due marker — the firing moment + 24h, NOT tomorrow's scheduled slot
+    // time. A slot that fired late (catch-up at 22:30) pushed next day's
+    // catch-up to 22:30, and the lateness perpetuated day after day. It is
+    // deleted: scheduleReminders already runs first in every evaluate path
+    // and writes tomorrow's scheduled trigger into the marker, and the
+    // same-day re-fire guard is canSendSlotTodayAndIncrement's per-slot
+    // last-sent date, not the due marker.
     suspend fun canSendSlotTodayAndIncrement(
         context: Context,
         todayKey: String = LocalDate.now().toString(),
