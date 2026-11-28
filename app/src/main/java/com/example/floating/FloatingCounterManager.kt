@@ -21,6 +21,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
@@ -565,18 +567,22 @@ object FloatingCounterManager {
             }
 
             val updatedTotal = updatedGroup.effectiveGroupTotal
-            _state.value = _state.value.copy(
-                isRunning = true,
-                mode = FloatingTargetMode.GROUP,
-                activeGroupId = updatedGroup.id,
-                activeGroupName = updatedGroup.name,
-                activeGroupTotal = updatedTotal,
-                sessionCount = _state.value.sessionCount + 1L,
-                flashingNumber = null,
-                tapPulseTick = _state.value.tapPulseTick + 1L,
-                isDragging = false,
-                isOverCloseTarget = false
-            )
+            // S-P3-3: atomic increment — the old read-modify-write could
+            // lose a tap when two taps landed at the same time.
+            _state.update {
+                it.copy(
+                    isRunning = true,
+                    mode = FloatingTargetMode.GROUP,
+                    activeGroupId = updatedGroup.id,
+                    activeGroupName = updatedGroup.name,
+                    activeGroupTotal = updatedTotal,
+                    sessionCount = it.sessionCount + 1L,
+                    flashingNumber = null,
+                    tapPulseTick = it.tapPulseTick + 1L,
+                    isDragging = false,
+                    isOverCloseTarget = false
+                )
+            }
             runCatching {
                 FloatingOverlayController.syncOverlayPresentation(appContext)
             }
@@ -596,15 +602,20 @@ object FloatingCounterManager {
             userIdOverride = userIdOverride,
             todayKey = todayKey
         )
-        val nextSessionCount = _state.value.sessionCount + 1L
-        _state.value = _state.value.copy(
-            isRunning = true,
-            mode = FloatingTargetMode.MAIN,
-            sessionCount = nextSessionCount,
-            flashingNumber = nextSessionCount,
-            isDragging = false,
-            isOverCloseTarget = false
-        )
+        // S-P3-3: atomic increment via updateAndGet — the returned count
+        // is the one actually committed, so rapid taps can no longer
+        // compute the same nextSessionCount twice.
+        val updatedState = _state.updateAndGet {
+            it.copy(
+                isRunning = true,
+                mode = FloatingTargetMode.MAIN,
+                sessionCount = it.sessionCount + 1L,
+                flashingNumber = it.sessionCount + 1L,
+                isDragging = false,
+                isOverCloseTarget = false
+            )
+        }
+        val nextSessionCount = updatedState.sessionCount
         return nextSessionCount to snapshot
     }
 
