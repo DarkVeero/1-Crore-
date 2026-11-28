@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -59,22 +60,19 @@ internal const val GOOGLE_INTERACTIVE_CREDENTIAL_TIMEOUT_MS = 120_000L
  * user staring at a spinner. Returns Result.failure with a
  * TimeoutCancellationException on expiry, so the caller's normal error
  * mapping shows a timeout message instead of hanging. A genuine external
- * cancellation still propagates (never swallowed into a Result).
+ * cancellation still propagates (never swallowed into a Result) — only the
+ * timeout thrown by withTimeout itself is caught. (The String constructor
+ * of TimeoutCancellationException is internal in this coroutines version,
+ * so the exception is the one withTimeout throws, message included.)
  */
 suspend fun <T> runAuthWithTimeout(
     timeoutMillis: Long = EMAIL_AUTH_TIMEOUT_MS,
     block: suspend () -> T
 ): Result<T> {
-    val value = withTimeoutOrNull(timeoutMillis) { block() }
-    return if (value != null) {
-        Result.success(value)
-    } else {
-        Result.failure(
-            TimeoutCancellationException(
-                "Request timed out after ${timeoutMillis / 1000} seconds. " +
-                    "Please check your internet connection and try again."
-            )
-        )
+    return try {
+        Result.success(withTimeout(timeoutMillis) { block() })
+    } catch (e: TimeoutCancellationException) {
+        Result.failure(e)
     }
 }
 
