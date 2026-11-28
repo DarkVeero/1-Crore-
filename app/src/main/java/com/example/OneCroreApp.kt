@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.util.Log
 import androidx.work.Configuration
 import com.example.announcements.AnnouncementNotificationHelper
 import com.example.notifications.ReminderScheduler
@@ -21,14 +22,31 @@ class OneCroreApp : Application(), Configuration.Provider {
         ReminderScheduler.ensureNotificationChannel(this)
         AnnouncementNotificationHelper.ensureNotificationChannel(this)
         appScope.launch {
-            AnnouncementNotificationHelper.ensureSubscribedToAnnouncementsTopic(this@OneCroreApp)
-            UpdateCheckWorker.scheduleDailyCheck(this@OneCroreApp)
-            com.example.sync.SyncWorker.enqueuePeriodicSync(this@OneCroreApp)
-            ReminderScheduler.rescheduleFromSavedStateIfPossible(this@OneCroreApp)
+            // S-P2-7 (SM-D5): each startup step is guarded on its own. Before,
+            // one failure in this sequential block killed every later step —
+            // e.g. an FCM subscribe failure meant no update check, no periodic
+            // sync, no reminders and no pending-announcement reschedule. A
+            // failure is now logged and the rest still run. Order is unchanged.
+            runCatching {
+                AnnouncementNotificationHelper.ensureSubscribedToAnnouncementsTopic(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: announcements topic subscribe failed", it) }
+            runCatching {
+                UpdateCheckWorker.scheduleDailyCheck(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: daily update check schedule failed", it) }
+            runCatching {
+                com.example.sync.SyncWorker.enqueuePeriodicSync(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: periodic sync enqueue failed", it) }
+            runCatching {
+                ReminderScheduler.rescheduleFromSavedStateIfPossible(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: reminder reschedule failed", it) }
             // R4-D9: load the owner's saved daily announcement cap before any
             // dispatch decision runs.
-            com.example.announcements.AnnouncementFrequencyStore.loadPersistedDailyCap(this@OneCroreApp)
-            com.example.announcements.AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(this@OneCroreApp)
+            runCatching {
+                com.example.announcements.AnnouncementFrequencyStore.loadPersistedDailyCap(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: daily cap load failed", it) }
+            runCatching {
+                com.example.announcements.AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: pending-announcement reschedule failed", it) }
             runCatching {
                 val repo = com.example.data.DuroodRepository(
                     localDb = com.example.data.local.AppDatabase.getInstance(this@OneCroreApp),
@@ -38,5 +56,9 @@ class OneCroreApp : Application(), Configuration.Provider {
                 repo.retryPendingAnnouncementCloudWrites(this@OneCroreApp)
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "OneCroreApp"
     }
 }
