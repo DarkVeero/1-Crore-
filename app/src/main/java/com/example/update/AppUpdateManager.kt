@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -40,6 +41,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.time.LocalDate
 import java.util.Locale
 
@@ -81,7 +83,12 @@ data class AppUpdateInfo(
     val versionName: String,
     val downloadUrl: String,
     val changelog: String,
-    val isForced: Boolean = false
+    val isForced: Boolean = false,
+    // Round 1 U-P2-3: expected release fingerprint, published in version.json
+    // by the release flow. Null on older version.json files — validation then
+    // falls back to package-name + signature only, never fails closed.
+    val sha256: String? = null,
+    val sizeBytes: Long? = null
 )
 
 sealed class ApkDownloadState {
@@ -188,6 +195,20 @@ class DriveVersionJsonUpdateSource(
                     obj.optBoolean("forced", false) ||
                     obj.optBoolean("critical", false) ||
                     obj.optBoolean("isDataSafetyOrCritical", false)
+                // Round 1 U-P2-3: expected release fingerprint. A malformed
+                // value is ignored (null) instead of failing the whole check,
+                // so an older or hand-written version.json still works.
+                val sha256 = obj.optString("sha256", "").ifBlank {
+                    obj.optString("apkSha256", "")
+                }.trim().lowercase(Locale.US)
+                    .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+                val sizeBytes = when (val raw = obj.opt("sizeBytes").let {
+                    if (it == null || it == JSONObject.NULL) obj.opt("apkSizeBytes") else it
+                }) {
+                    is Number -> raw.toLong()
+                    is String -> raw.toLongOrNull()
+                    else -> null
+                }?.takeIf { it > 0L }
 
                 if (versionCode <= 0 || versionName.isEmpty() || !downloadUrl.startsWith("https://")) {
                     null
@@ -197,7 +218,9 @@ class DriveVersionJsonUpdateSource(
                         versionName = versionName,
                         downloadUrl = downloadUrl,
                         changelog = changelog,
-                        isForced = isForced
+                        isForced = isForced,
+                        sha256 = sha256,
+                        sizeBytes = sizeBytes
                     )
                 }
             } catch (_: Exception) {
@@ -212,6 +235,8 @@ class DriveVersionJsonUpdateSource(
                 put("apkUrl", info.downloadUrl)
                 put("changelog", info.changelog)
                 put("isForced", info.isForced)
+                info.sha256?.let { put("sha256", it) }
+                info.sizeBytes?.let { put("sizeBytes", it) }
             }.toString()
         }
     }
@@ -1071,7 +1096,10 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                 when (status) {
                     DownloadManager.STATUS_SUCCESSFUL -> {
                         finishedNormally = true
-                        if (!destFile.exists() || destFile.length() == 0L || !isValidApkFile(appContext, destFile)) {
+                        // Round 1 U-P2-3: a fresh download is also checked
+                        // against the release fingerprint from version.json
+                        // (size + SHA-256) before the install is offered.
+                        if (!destFile.exists() || destFile.length() == 0L || !isValidApkFile(appContext, destFile) || !matchesExpectedRelease(destFile, update)) {
                             runCatching { destFile.delete() }
                             runCatching { dm.remove(downloadId) }
                             appContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
@@ -1214,6 +1242,74 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
         }
     }
 
+    internal fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    // Round 1 U-P2-3: the SHA-256 digests of the APK's signing certificates.
+    // API 28+ reads apkContentsSigners; older APIs fall back to signatures.
+    // Null when the certificates cannot be read at all.
+    private fun signingDigests(packageInfo: PackageInfo?): Set<String>? {
+        if (packageInfo == null) return null
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.signatures
+        } ?: return null
+        if (signatures.isEmpty()) return null
+        return signatures.map { sha256Hex(it.toByteArray()) }.toSet()
+    }
+
+    // Round 1 U-P2-3: the downloaded APK must be signed with the SAME key as
+    // the installed app. A same-package APK signed by anyone else can never
+    // install as an update anyway — Android rejects it — so failing here
+    // turns a confusing installer failure into a clean "not valid" message.
+    internal fun hasMatchingSignature(context: Context, archiveInfo: PackageInfo?): Boolean {
+        return try {
+            val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.GET_SIGNING_CERTIFICATES
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.GET_SIGNATURES
+                )
+            }
+            val installedDigests = signingDigests(installed) ?: return false
+            val archiveDigests = signingDigests(archiveInfo) ?: return false
+            installedDigests == archiveDigests
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // Round 1 U-P2-3: size + SHA-256 against the release fingerprint from
+    // version.json. Null expectations are skipped, so older version.json
+    // files (no sha256/sizeBytes) still validate by package + signature.
+    internal fun matchesExpectedRelease(file: File, expected: AppUpdateInfo?): Boolean {
+        if (expected == null) return true
+        if (expected.sizeBytes != null && file.length() != expected.sizeBytes) return false
+        if (expected.sha256 != null) {
+            val actual = runCatching {
+                FileInputStream(file).use { input ->
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(8192)
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        digest.update(buffer, 0, read)
+                    }
+                    digest.digest().joinToString("") { "%02x".format(it) }
+                }
+            }.getOrNull() ?: return false
+            if (actual != expected.sha256) return false
+        }
+        return true
+    }
+
     internal fun isValidApkFile(context: Context, file: File): Boolean {
         return try {
             if (!file.exists() || file.length() < 4L) return false
@@ -1225,19 +1321,28 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
                     java.util.zip.ZipFile(file).use { it.getEntry("AndroidManifest.xml") != null }
             }
             if (!hasValidManifestZip) return false
+            val signingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
             val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.packageManager.getPackageArchiveInfo(
                     file.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0L)
+                    PackageManager.PackageInfoFlags.of(signingFlags.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                context.packageManager.getPackageArchiveInfo(file.absolutePath, signingFlags)
             }
-            // R4-D-U1 (full): a parseable APK is not enough — the file must be
-            // OUR app's APK. Without the package-name match, any valid APK
-            // (wrong app, tampered file) passed validation.
-            packageInfo != null && packageInfo.packageName == context.packageName
+            // R4-D-U1 (full) + Round 1 U-P2-3: a parseable APK is not enough —
+            // the file must be OUR app's APK, signed with OUR key. Without the
+            // package-name and signature match, any valid APK (wrong app,
+            // tampered or re-signed file) passed validation.
+            packageInfo != null &&
+                packageInfo.packageName == context.packageName &&
+                hasMatchingSignature(context, packageInfo)
         } catch (_: Exception) {
             false
         }
