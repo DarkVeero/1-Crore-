@@ -141,7 +141,59 @@ data class MainUiState(
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
-    val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE
+    val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE,
+    // S2(c): these five used to be getters that re-scanned the whole unbounded
+    // allDays list on EVERY read — every recomposition re-ran the scans and
+    // rebuilt the date map on the main thread. They are now constructor
+    // values, computed ONCE per state (each combine emission) and read as
+    // plain fields afterwards. Logic is unchanged; the state is only ever
+    // built fresh (no copy(allDays = ...) exists anywhere), so the values
+    // can never go stale.
+    val activeDaysCount: Int = allDays.count { it.count > 0L },
+    val bestDay: DailyCountEntity? = allDays.filter { it.count > 0L }.maxByOrNull { it.count },
+    val averagePerActiveDay: Long =
+        if (activeDaysCount == 0) 0L else allDays.sumOf { it.count } / activeDaysCount,
+    val currentStreak: Int = run {
+        val target = (profile?.dailyTarget?.coerceAtLeast(1)
+            ?: DuroodRepository.DEFAULT_DAILY_TARGET).toLong()
+        val byDate = allDays.associateBy { it.dateKey }
+        var cursor = currentDate
+        val todayDone = (byDate[cursor.toString()]?.count ?: 0L) >= target
+        if (!todayDone) {
+            cursor = cursor.minusDays(1)
+        }
+        var streak = 0
+        while (true) {
+            val entry = byDate[cursor.toString()]
+            if (entry != null && entry.count >= target) {
+                streak++
+                cursor = cursor.minusDays(1)
+            } else {
+                break
+            }
+        }
+        streak
+    },
+    val startDateFormatted: String? = run {
+        val earliestDayMillis = allDays.minOfOrNull { it.dateKey }?.let { key ->
+            try {
+                LocalDate.parse(key)
+                    .atStartOfDay(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val millis = profile?.startedAtMillis?.takeIf { it > 0L }
+            ?: accountCreatedAtMillis.takeIf { it > 0L }
+            ?: earliestDayMillis
+            ?: profile?.updatedAtMillis?.takeIf { it > 0L }
+        if (millis == null) null else Instant.ofEpochMilli(millis)
+            .atZone(ZoneId.systemDefault())
+            .toLocalDate()
+            .format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US))
+    }
 ) {
     val displayName: String
         get() = profile?.displayName?.ifBlank { "Friend" } ?: "Friend"
@@ -172,63 +224,6 @@ data class MainUiState(
 
     val todayRemaining: Long
         get() = (dailyTarget.toLong() - todayCount).coerceAtLeast(0L)
-
-    val activeDaysCount: Int
-        get() = allDays.count { it.count > 0L }
-
-    val bestDay: DailyCountEntity?
-        get() = allDays.filter { it.count > 0L }.maxByOrNull { it.count }
-
-    val averagePerActiveDay: Long
-        get() {
-            val active = activeDaysCount
-            return if (active == 0) 0L else allDays.sumOf { it.count } / active
-        }
-
-    val currentStreak: Int
-        get() {
-            val target = dailyTarget.toLong()
-            val byDate = allDays.associateBy { it.dateKey }
-            var cursor = currentDate
-            val todayDone = (byDate[cursor.toString()]?.count ?: 0L) >= target
-            if (!todayDone) {
-                cursor = cursor.minusDays(1)
-            }
-            var streak = 0
-            while (true) {
-                val entry = byDate[cursor.toString()]
-                if (entry != null && entry.count >= target) {
-                    streak++
-                    cursor = cursor.minusDays(1)
-                } else {
-                    break
-                }
-            }
-            return streak
-        }
-
-    val startDateFormatted: String?
-        get() {
-            val earliestDayMillis = allDays.minOfOrNull { it.dateKey }?.let { key ->
-                try {
-                    LocalDate.parse(key)
-                        .atStartOfDay(ZoneId.systemDefault())
-                        .toInstant()
-                        .toEpochMilli()
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            val millis = profile?.startedAtMillis?.takeIf { it > 0L }
-                ?: accountCreatedAtMillis.takeIf { it > 0L }
-                ?: earliestDayMillis
-                ?: profile?.updatedAtMillis?.takeIf { it > 0L }
-                ?: return null
-            return Instant.ofEpochMilli(millis)
-                .atZone(ZoneId.systemDefault())
-                .toLocalDate()
-                .format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US))
-        }
 }
 
 class MainViewModel(
