@@ -37,10 +37,21 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val GOOGLE_CREDENTIAL_TIMEOUT_MS = 15_000L
-internal const val GOOGLE_FIREBASE_SIGN_IN_TIMEOUT_MS = 10_000L
+internal const val GOOGLE_FIREBASE_SIGN_IN_TIMEOUT_MS = 30_000L
 internal const val EMAIL_AUTH_TIMEOUT_MS = 15_000L
+
+// Interactive sign-in: the Google account sheet is USER-paced — the user may
+// take a while to pick an account, and on a slow phone/network the sheet +
+// token round-trip routinely exceeds 15s. The old 15s guillotine cancelled
+// the request while the sheet was still open, so the sheet vanished mid-pick
+// and the user saw "sign in canceled" — retrying only worked because Play
+// Services was warm by then. 120s bounds a true hang without cutting off a
+// real user. The 15s constant above stays for the NON-interactive flows
+// (auto sign-in, re-auth), where no user is waiting on a sheet.
+internal const val GOOGLE_INTERACTIVE_CREDENTIAL_TIMEOUT_MS = 120_000L
 
 /**
  * Runs a Firebase Auth call with a timeout. Round 1 A-P2-3: bare .await()
@@ -251,7 +262,7 @@ internal suspend fun executeInteractiveGoogleCredentialFlow(
         }
     },
     signInWithIdToken: suspend (String) -> Unit,
-    credentialTimeoutMillis: Long = GOOGLE_CREDENTIAL_TIMEOUT_MS,
+    credentialTimeoutMillis: Long = GOOGLE_INTERACTIVE_CREDENTIAL_TIMEOUT_MS,
     firebaseSignInTimeoutMillis: Long = GOOGLE_FIREBASE_SIGN_IN_TIMEOUT_MS
 ): GoogleSignInAttemptResult {
     if (serverClientId.isBlank()) {
@@ -454,6 +465,9 @@ private suspend fun tryReauthenticateWithGoogle(
     }
 }
 
+// Single-flight guard for the interactive Google sign-in (see onGoogleSignInClicked).
+private val googleSignInInFlight = AtomicBoolean(false)
+
 fun onGoogleSignInClicked(
     context: Context,
     credentialManager: CredentialManager,
@@ -470,6 +484,13 @@ fun onGoogleSignInClicked(
     }
 
     val hostContext = findHostActivity(context) ?: context
+
+    // Single-flight: Credential Manager allows only one pending getCredential
+    // request per activity — a second launch (double-tap slipping past the
+    // button guard, a recomposition, the override path) cancels the first
+    // one, and the user sees "sign in canceled" even though they did nothing.
+    // Ignore the later tap; the first attempt owns the sheet.
+    if (!googleSignInInFlight.compareAndSet(false, true)) return
 
     scope.launch {
         try {
@@ -505,6 +526,8 @@ fun onGoogleSignInClicked(
             onAuthError(classifyGoogleSignInException(e).message.ifBlank {
                 "Google Sign-In failed. Please check your internet connection."
             })
+        } finally {
+            googleSignInInFlight.set(false)
         }
     }
 }
