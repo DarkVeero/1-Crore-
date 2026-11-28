@@ -429,12 +429,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // Room transaction. Before, a kill or a DAO failure mid-restore
             // left the DB half-restored (profile merged, only some days).
             // The verification gate below still runs after the commit, against
-            // what was actually persisted.
-            localDb.withTransaction {
-            profileDao.upsertProfile(mergedProfile)
-
+            // what was actually persisted — so these two stay declared OUTSIDE
+            // the transaction, where the gate can read them.
             var restoredItems = 0
             val expectedDayCounts = mutableMapOf<String, Long>()
+            localDb.withTransaction {
+            profileDao.upsertProfile(mergedProfile)
             for ((dateKey, backupCount) in payload.days) {
                 val localExisting = dailyDao.getDay(userId, dateKey)
                 val backupUpdatedAtMillis = payload.dayUpdatedAtMillis[dateKey]?.takeIf { it > 0L }
