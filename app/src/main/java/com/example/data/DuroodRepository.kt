@@ -734,11 +734,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }.toMap()
 
-            // 3. Push explicit manual edits first so intentional reductions stay authoritative
+            // 3. Push explicit manual edits first so intentional reductions stay authoritative.
+            // S-P2-1: one WriteBatch commit for all of them instead of one network call per day.
             val pushedManualDateKeys = mutableSetOf<String>()
             val localDaysBeforeMerge = dailyDao.getAllDays(uid)
-            for (local in localDaysBeforeMerge.filter { it.isManualEdit && it.pendingSync }) {
-                pushDayToCloud(uid, local, cloudByDate.containsKey(local.dateKey), countsCollection.path)
+            val manualEditDays = localDaysBeforeMerge.filter { it.isManualEdit && it.pendingSync }
+            pushManualDaysToCloudBatch(uid, manualEditDays, { cloudByDate.containsKey(it) }, countsCollection.path)
+            for (local in manualEditDays) {
                 dailyDao.markDaySynced(uid, local.dateKey)
                 pushedManualDateKeys.add(local.dateKey)
             }
@@ -748,12 +750,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             //    - Past days: the larger count wins; cloud NEVER overwrites local with a smaller number.
             val todayDateKey = LocalDate.now().toString()
             val localMapAfterEdits = dailyDao.getAllDays(uid).associateBy { it.dateKey }.toMutableMap()
+            val manualDaysFromMerge = mutableListOf<DailyCountEntity>()
             for ((dateKey, cloudDay) in cloudByDate) {
                 if (dateKey in pushedManualDateKeys) continue
                 val local = localMapAfterEdits[dateKey]
         if (local != null && local.isManualEdit && local.pendingSync) {
-            pushDayToCloud(uid, local, cloudByDate.containsKey(local.dateKey), countsCollection.path)
-            dailyDao.markDaySynced(uid, local.dateKey)
+            // Collect for the batch push after the merge loop (S-P2-1) — same
+            // authoritative write as before, just not one network call per day.
+            manualDaysFromMerge.add(local)
             continue
         }
                 val resolved = resolveDailyCountConflict(
@@ -769,6 +773,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     dailyDao.upsertDay(resolved)
                     localMapAfterEdits[dateKey] = resolved
                 }
+            }
+
+            // Manual edits that turned pending mid-sync go out in one batch too (S-P2-1).
+            pushManualDaysToCloudBatch(uid, manualDaysFromMerge, { cloudByDate.containsKey(it) }, countsCollection.path)
+            for (local in manualDaysFromMerge) {
+                dailyDao.markDaySynced(uid, local.dateKey)
+                pushedManualDateKeys.add(local.dateKey)
             }
 
             // 5. Push all remaining pending local days to cloud
@@ -986,48 +997,57 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
     }
 
-    private suspend fun pushDayToCloud(
+    /**
+     * S-P2-1 (SM-A1): push authoritative manual-edit days in ONE WriteBatch
+     * commit instead of one network call per day. Manual edits are
+     * authoritative by design (an intentional reduction stays authoritative),
+     * so batching changes nothing semantically — same writes, one round trip.
+     * Days are marked synced only after the batch commits; a failed commit
+     * throws, the sync aborts, and the next sync retries — same as before.
+     * Chunked at 500 ops (Firestore WriteBatch limit). The race-safe
+     * per-day transactions in pushPendingDayRaceSafe (step 5) are untouched.
+     */
+    private suspend fun pushManualDaysToCloudBatch(
         uid: String,
-        day: DailyCountEntity,
-        existsInCloud: Boolean,
+        days: List<DailyCountEntity>,
+        existsInCloud: (String) -> Boolean,
         collectionPath: String
     ) {
-        val docRef = firestore.collection("users").document(uid)
-            .collection("daily_counts").document(day.dateKey)
-
-        if (existsInCloud) {
-            val updatePayload = mutableMapOf<String, Any>(
-                "count" to day.count,
-                "clientUpdatedAt" to day.updatedAtMillis,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            // R4-C9: sync the day's own target; never overwrite a recorded target with 0.
-            if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
-            try {
-                docRef.update(updatePayload).await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.UPDATE, "$collectionPath/${day.dateKey}", auth)
-                throw e
+        if (days.isEmpty()) return
+        for (chunk in days.chunked(500)) {
+            val batch = firestore.batch()
+            for (day in chunk) {
+                val docRef = firestore.collection("users").document(uid)
+                    .collection("daily_counts").document(day.dateKey)
+                if (existsInCloud(day.dateKey)) {
+                    val updatePayload = mutableMapOf<String, Any>(
+                        "count" to day.count,
+                        "clientUpdatedAt" to day.updatedAtMillis,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    // R4-C9: sync the day's own target; never overwrite a recorded target with 0.
+                    if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
+                    batch.update(docRef, updatePayload)
+                } else {
+                    val createPayload = mutableMapOf<String, Any>(
+                        "userId" to uid,
+                        "dateKey" to day.dateKey,
+                        "count" to day.count,
+                        "clientUpdatedAt" to day.updatedAtMillis,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    // R4-C9: a new cloud day carries the target recorded on the device.
+                    if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
+                    batch.set(docRef, createPayload)
+                }
             }
-        } else {
-            val createPayload = mutableMapOf<String, Any>(
-                "userId" to uid,
-                "dateKey" to day.dateKey,
-                "count" to day.count,
-                "clientUpdatedAt" to day.updatedAtMillis,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            // R4-C9: a new cloud day carries the target recorded on the device.
-            if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
             try {
-                docRef.set(createPayload).await()
+                batch.commit().await()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.CREATE, "$collectionPath/${day.dateKey}", auth)
+                handleFirestoreError(e, OperationType.WRITE, collectionPath, auth)
                 throw e
             }
         }
