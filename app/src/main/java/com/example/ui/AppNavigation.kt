@@ -541,6 +541,8 @@ private fun AuthenticatedAppRoot(
                             onConsumeWidgetAction = onConsumeWidgetAction,
                             pendingAnnouncementRequest = pendingAnnouncementRequest,
                             onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,
+                            pendingOpenUpdateInstall = pendingOpenUpdateInstall,
+                            onConsumeOpenUpdateInstall = onConsumeOpenUpdateInstall,
                             externalStatusMessage = externalStatusMessage,
                             onClearExternalStatusMessage = onClearExternalStatusMessage
                         )
@@ -571,6 +573,8 @@ internal fun MainTabScaffold(
     onConsumeWidgetAction: () -> Unit = {},
     pendingAnnouncementRequest: AnnouncementLaunchRequest? = null,
     onConsumeAnnouncementRequest: () -> Unit = {},
+    pendingOpenUpdateInstall: Boolean = false,
+    onConsumeOpenUpdateInstall: () -> Unit = {},
     externalStatusMessage: String? = null,
     onClearExternalStatusMessage: () -> Unit = {}
 ) {
