@@ -337,6 +337,20 @@ object AppUpdateManager {
         installedVersionCode: Int = BuildConfig.VERSION_CODE
     ): AppUpdateInfo? {
         val remote = source.fetchLatestRelease()
+        return applyFetchedRelease(context, installedVersionCode, remote)
+    }
+
+    /** S-P3-5: exposes the raw version.json fetch so the daily worker can
+     * tell "could not check" apart from "no update available". */
+    suspend fun fetchLatestReleaseInfo(): AppUpdateInfo? = source.fetchLatestRelease()
+
+    /** Applies an already-fetched release: refreshes the cached APK link
+     * and returns the update when the fetched version is newer. */
+    suspend fun applyFetchedRelease(
+        context: Context,
+        installedVersionCode: Int = BuildConfig.VERSION_CODE,
+        remote: AppUpdateInfo?
+    ): AppUpdateInfo? {
         if (remote == null) {
             return getCachedAvailableUpdate(context, installedVersionCode)
         }

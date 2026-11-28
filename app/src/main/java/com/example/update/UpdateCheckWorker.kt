@@ -16,8 +16,20 @@ class UpdateCheckWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        AppUpdateManager.checkForUpdate(applicationContext)
-        return Result.success()
+        return try {
+            val remote = AppUpdateManager.fetchLatestReleaseInfo()
+            if (remote == null) {
+                // S-P3-5: neither version.json host answered — retry with
+                // WorkManager backoff instead of waiting a full day for
+                // the next periodic run.
+                Result.retry()
+            } else {
+                AppUpdateManager.applyFetchedRelease(applicationContext, remote = remote)
+                Result.success()
+            }
+        } catch (_: Exception) {
+            Result.retry()
+        }
     }
 
     companion object {
