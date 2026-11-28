@@ -352,6 +352,8 @@ fun AppNavigation(
                     onConsumeWidgetAction = onConsumeWidgetAction,
                     pendingAnnouncementRequest = pendingAnnouncementRequest,
                     onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,
+                    pendingOpenUpdateInstall = pendingOpenUpdateInstall,
+                    onConsumeOpenUpdateInstall = onConsumeOpenUpdateInstall,
                     externalStatusMessage = verificationErrorMessage,
                     onClearExternalStatusMessage = { verificationErrorMessage = null },
                     onPasswordLinked = {
@@ -403,6 +405,8 @@ private fun AuthenticatedAppRoot(
     onConsumeWidgetAction: () -> Unit,
     pendingAnnouncementRequest: AnnouncementLaunchRequest?,
     onConsumeAnnouncementRequest: () -> Unit,
+    pendingOpenUpdateInstall: Boolean = false,
+    onConsumeOpenUpdateInstall: () -> Unit = {},
     externalStatusMessage: String? = null,
     onClearExternalStatusMessage: () -> Unit = {},
     onPasswordLinked: () -> Unit,
