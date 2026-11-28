@@ -285,6 +285,13 @@ class MainViewModel(
     private var announcementHistoryRefreshJob: Job? = null
     private var latestCloudAnnouncementsForHistory: List<AnnouncementItem>? = null
     private var lastHistoryCloudFetchMillis: Long = 0L
+    // S-P2-5 (SM-C3): recency throttles for the two entry refreshes — Home
+    // entry fires them from several triggers at once (ON_RESUME, Home
+    // LaunchedEffect, isOnline flip, canPresentPopups), and the in-flight
+    // guard alone only collapses overlapping calls, not the sequential
+    // duplicates a beat later.
+    private var lastGlobalStatsRefreshMillis: Long = 0L
+    private var lastAnnouncementRefreshMillis: Long = 0L
     private val announcementRefreshToken = AtomicLong(0L)
     private var activeDownloadJob: Job? = null
     private var activeDownloadId: Long? = null
@@ -1241,7 +1248,12 @@ class MainViewModel(
         if (globalStatsFlow.value == null) {
             attachGlobalStatsListenerIfNeeded()
         }
-        if (globalStatsRefreshJob?.isActive == true) return
+        // S-P2-5 (SM-C3): skip a refresh started less than 2s ago, mirroring
+        // refreshAnnouncementHistory's existing 2s window. The cache read and
+        // listener attach above still run every time.
+        val refreshNow = System.currentTimeMillis()
+        if (globalStatsRefreshJob?.isActive == true || refreshNow - lastGlobalStatsRefreshMillis < 2_000L) return
+        lastGlobalStatsRefreshMillis = refreshNow
         globalStatsRefreshJob = viewModelScope.launch {
             val currentCached = GlobalStatsCache.getCached(appContext)
             if (globalStatsFlow.value == null && currentCached != null) {
@@ -1498,7 +1510,14 @@ class MainViewModel(
     ): AnnouncementAudienceContext {
         val todayKey = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
         val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
-        val allDays = runCatching { repository.observeAllDays(currentUserId).first() }.getOrDefault(emptyList())
+        // S-P2-5 (SM-C3): reuse the already-warm historyAllDaysFlow (Eagerly,
+        // fix 31) instead of re-reading the whole unbounded day list from
+        // Room on every announcement refresh. Fall back to the query only
+        // while the flow has not emitted yet (value still empty but the DB
+        // may hold rows).
+        val cachedDays = historyAllDaysFlow.value
+        val allDays = if (cachedDays.isNotEmpty()) cachedDays
+            else runCatching { repository.observeAllDays(currentUserId).first() }.getOrDefault(emptyList())
         val todayCount = allDays.firstOrNull { it.dateKey == todayKey }?.count
             ?: runCatching { repository.getDayCountOnce(currentUserId, todayKey) }.getOrDefault(0L)
         val dailyTarget = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
@@ -1551,7 +1570,13 @@ class MainViewModel(
 
     fun refreshAnnouncements() {
         if (isDirectAnnouncementFlow.value) return
-        if (announcementRefreshJob?.isActive == true) return
+        // S-P2-5 (SM-C3): same 2s recency throttle as refreshGlobalStats —
+        // the entry triggers (ON_RESUME, Home Unit effect, isOnline,
+        // canPresentPopups) each call this, and without it announcements
+        // were re-fetched 3–4x per Home entry.
+        val refreshNow = System.currentTimeMillis()
+        if (announcementRefreshJob?.isActive == true || refreshNow - lastAnnouncementRefreshMillis < 2_000L) return
+        lastAnnouncementRefreshMillis = refreshNow
         announcementRefreshJob = viewModelScope.launch {
             performAnnouncementRefresh()
         }
