@@ -73,7 +73,10 @@ fun HistoryScreen(
     var showAddDateDialog by remember { mutableStateOf(false) }
     var pendingReduction by remember { mutableStateOf<PendingReduction?>(null) }
 
-    val sortedDays = historyDays.sortedByDescending { it.dateKey }
+    // S-P2-4 (SM-C2): remember the sort — the full unbounded list used to be
+    // re-sorted on every recomposition, including each keystroke in the edit
+    // dialogs. Now it re-sorts only when the list itself changes.
+    val sortedDays = remember(historyDays) { historyDays.sortedByDescending { it.dateKey } }
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
