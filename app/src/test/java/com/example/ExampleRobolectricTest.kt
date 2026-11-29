@@ -8609,89 +8609,68 @@ class ExampleRobolectricTest {
             return refs
         }
 
-        // 1. bg_launch_logo_tile must NOT be an empty solid-black <shape>; it must stack tile + dot + '1' + body/tasbeeh + ring
-        // (75e2f69: the launch tile gained the ring layer so every frame shows the same 144dp ring logo)
-        val tileDrawable = androidx.core.content.ContextCompat.getDrawable(context, R.drawable.bg_launch_logo_tile)
-        assertTrue(
-            "bg_launch_logo_tile must be a LayerDrawable containing full logo layers (was ${tileDrawable?.javaClass?.simpleName})",
-            tileDrawable is android.graphics.drawable.LayerDrawable
-        )
-        val tileLayers = tileDrawable as android.graphics.drawable.LayerDrawable
-        assertEquals("bg_launch_logo_tile must stack all 5 base logo layers", 5, tileLayers.numberOfLayers)
-        val tileRefs = collectDrawableRefIds(R.drawable.bg_launch_logo_tile)
-        assertEquals(
-            listOf(
-                R.drawable.ic_logo_v11_tile,
-                R.drawable.ic_logo_v11_dot,
-                R.drawable.ic_logo_v11_one,
-                R.drawable.ic_logo_v11_body_tasbeeh,
-                R.drawable.ic_logo_v11_ring
-            ),
-            tileRefs
-        )
+        // 1. (Fix 108, 29 Nov 2026) bg_launch_logo_tile is RETIRED — the launch
+        // window no longer shows the logo tile. The Compose splash's five
+        // logo layers (tile + dot + '1' + body/tasbeeh + ring) are asserted
+        // in the splash-layer tests, not here.
 
-        // 2. windowBackground (bg_launch_splash_window) renders opaque white + full logo tile at Frame 0
-        // (75e2f69: launch window base is white instead of grid, so the logo shows once on white)
+        // 2. windowBackground (bg_launch_splash_window) is PLAIN opaque white
+        // at Frame 0 — no logo tile (fix 108, owner order 29 Nov 2026:
+        // "start wala logo + white background wala remove krro"). The logo
+        // appears exactly once, in the Compose splash on the faint grid.
         val windowSplashDrawable = androidx.core.content.ContextCompat.getDrawable(context, R.drawable.bg_launch_splash_window)
         assertTrue(windowSplashDrawable is android.graphics.drawable.LayerDrawable)
         val windowRefs = collectDrawableRefIds(R.drawable.bg_launch_splash_window)
-        assertEquals(listOf(android.R.color.white, R.drawable.bg_launch_logo_tile), windowRefs)
+        assertEquals(listOf(android.R.color.white), windowRefs)
 
-        // 3. Android 12+ system splash icon is the FITTED logo badge (ic_splash_logo) —
-        // the logo from the very first frame, no blank white start (fix 107, user
-        // order 29 Nov 2026: "start sy white hota ha app wo hta do"). The old blank
-        // icon (ic_splash_blank) was retired because the owner saw a blank white
-        // screen before the logo. The fit is what makes a logo safe here: Android
-        // circle-masks the splash icon (mask radius 2/3 of the icon) and the v11
-        // ring sits at 88% of the logo's half-width — a full-size logo rendered
-        // as a big black circle with no ring (phone-verified 27 Nov 2026). At
-        // 72dp inside a 108dp canvas the ring lands at 88% x 36dp = 31.7dp from
-        // the centre, inside the 36dp mask radius, so the badge shows the whole
-        // ring; the tile's corners clip into a circle. The Compose splash then
-        // continues with the full 144dp square tile — one logo growing, never two.
-        val systemSplashIcon = androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_splash_logo)
-        assertNotNull("ic_splash_logo must resolve", systemSplashIcon)
+        // 3. Android 12+ system splash icon is the BLANK opaque-white icon
+        // (ic_splash_blank) again — the fitted logo badge (ic_splash_logo,
+        // fix 107) is REMOVED (fix 108, owner order 29 Nov 2026). The badge
+        // made the logo appear twice on white (badge, then tile) and the
+        // owner wants NO logo on white at the start. A fully opaque white
+        // icon is invisible on the white splash background and keeps
+        // nonTransparentRatio == 1.0 (no launcher-icon fallback), so the
+        // start is a plain white frame that blends into the Compose
+        // splash's white base, where the logo appears exactly once.
+        val systemSplashIcon = androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_splash_blank)
+        assertNotNull("ic_splash_blank must resolve", systemSplashIcon)
         assertTrue(
-            "ic_splash_logo must be a layer-list with the fitted logo (was ${systemSplashIcon?.javaClass?.simpleName})",
-            systemSplashIcon is android.graphics.drawable.LayerDrawable
+            "ic_splash_blank must be a VectorDrawable (was ${systemSplashIcon?.javaClass?.simpleName})",
+            systemSplashIcon is android.graphics.drawable.VectorDrawable
         )
-        val splashIconRefs = collectDrawableRefIds(R.drawable.ic_splash_logo)
-        assertEquals(
-            "ic_splash_logo must reference only the white canvas + full logo",
-            listOf(android.R.color.white, R.drawable.ic_logo_v11_full),
-            splashIconRefs
-        )
-        // The fit itself: canvas 108dp, logo 72dp — the ring stays inside the mask.
-        val logoParser = context.resources.getXml(R.drawable.ic_splash_logo)
-        val itemWidths = mutableListOf<String>()
+        // The blank icon must be only opaque white — no nested drawables,
+        // no other colours.
+        val blankParser = context.resources.getXml(R.drawable.ic_splash_blank)
+        val blankFillColors = mutableListOf<Int>()
         try {
-            var ev = logoParser.eventType
+            var ev = blankParser.eventType
             while (ev != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
-                if (ev == org.xmlpull.v1.XmlPullParser.START_TAG && logoParser.name == "item") {
-                    val width = logoParser.getAttributeValue(
+                if (ev == org.xmlpull.v1.XmlPullParser.START_TAG && blankParser.name == "path") {
+                    val color = blankParser.getAttributeIntValue(
                         "http://schemas.android.com/apk/res/android",
-                        "width"
+                        "fillColor",
+                        0
                     )
-                    if (width != null) itemWidths.add(width)
+                    if (color != 0) blankFillColors.add(color)
                 }
-                ev = logoParser.next()
+                ev = blankParser.next()
             }
         } finally {
-            logoParser.close()
+            blankParser.close()
         }
         assertEquals(
-            "ic_splash_logo must be a 108dp canvas with the logo fitted at 72dp",
-            listOf("108dp", "72dp"),
-            itemWidths
+            "ic_splash_blank must be only opaque white",
+            listOf(android.graphics.Color.WHITE),
+            blankFillColors
         )
-        // The app theme must actually point at the fitted logo icon (values + values-v31).
+        // The app theme must actually point at the blank icon (values + values-v31).
         val themeAttrs = context.theme.obtainStyledAttributes(
             intArrayOf(android.R.attr.windowSplashScreenAnimatedIcon)
         )
         try {
             assertEquals(
-                "windowSplashScreenAnimatedIcon must be ic_splash_logo (fitted logo badge)",
-                R.drawable.ic_splash_logo,
+                "windowSplashScreenAnimatedIcon must be ic_splash_blank",
+                R.drawable.ic_splash_blank,
                 themeAttrs.getResourceId(0, 0)
             )
         } finally {

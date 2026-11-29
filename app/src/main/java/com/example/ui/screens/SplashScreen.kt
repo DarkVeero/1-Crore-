@@ -34,7 +34,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
@@ -60,7 +59,6 @@ import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.PureBlack
 import kotlinx.coroutines.delay
 import kotlin.math.PI
-import kotlin.math.hypot
 import kotlin.math.sin
 
 enum class SplashIntroStage {
@@ -452,13 +450,12 @@ private fun V11SplashWaveStage(
     val waveProgress = frame.waveProgress
     val creditT = frame.creditT
     val ringT = frame.ringT
-    // Cold-start handoff: the Android 12+ system splash shows the fitted logo
-    // badge from frame 0 (ic_splash_logo — the logo at 72dp inside a 108dp
-    // canvas, so the ring fits the circular mask; fix 107), and the window
-    // background shows the full 144dp tile, so this Compose tile is the SAME
-    // logo continuing — never a second, different logo. The footer credit
-    // fades in 400..600 ms (fully visible by 700 ms, as the cold-start tests
-    // require).
+    // Cold-start handoff (fix 108): the Android 12+ system splash is BLANK
+    // white again and the launch window is plain white — NO logo on white
+    // before this Compose splash (owner order 29 Nov 21:24 PKT). The logo
+    // appears exactly once, here, on the faint-grid background. The footer
+    // credit fades in 400..600 ms (fully visible by 700 ms, as the
+    // cold-start tests require).
     val introAlpha = if (showStaticFinal) 1f else ((elapsedMsProvider() - 400f) / 200f).coerceIn(0f, 1f)
     // Background motion (user, 27 Nov 2026 — "background motioned wala"): the faint
     // grid drifts down exactly one cell (32dp) across the 900 ms intro and fades in
@@ -519,9 +516,9 @@ private fun V11SplashWaveStage(
                     }
             ) {
                 // Opaque white base from frame 0: covers the windowBackground so the first
-                // Compose frame is exactly white + logo tile. The system splash frame
-                // before it shows the fitted logo badge (fix 107), which grows into
-                // this tile at handoff — one logo, never two. This Box is inside the
+                // Compose frame is exactly white + logo tile on the faint grid.
+                // The system splash frame before it is blank white (fix 108),
+                // so the tile appears exactly once here. This Box is inside the
                 // wave clip, so the wave wipes it away and uncovers Home.
                 Box(
                     modifier = Modifier
@@ -615,7 +612,6 @@ private fun V11AnimatedLogoTile(
     modifier: Modifier = Modifier
 ) {
     val tileShape = RoundedCornerShape(30.dp)
-    val ringWedgePath = remember { Path() }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -673,22 +669,21 @@ private fun V11AnimatedLogoTile(
                     .testTag("splash_logo_body_tasbeeh")
             )
 
-            // Ring logo: the white ring is drawn COMPLETE (full circle, no wedge clip)
-            // from frame 0, matching the launch-window tile (bg_launch_logo_tile). Verified
-            // by compositing: the 4 tile layers + the full ring PNG match ic_logo_v11_full
-            // (mean diff 42), while the 270° wedge version drops the thin top-left arc
-            // (mean diff 59) and would visibly change at handoff.
-            // Fix 107 (user order 29 Nov 20:42 PKT — "logo ke andr ka ring ghoomy"):
-            // the ring ROTATES one full turn during the 560 ms RING_SPIN stage
-            // (rotationZ = ringT * 360°, back to 0° at the end, so the settled logo
-            // matches the static tile exactly). This works because the ring is NOT
-            // a plain circle — it has a gap at the top-left, so the rotation is
-            // visible as the gap sweeps around. It is a rotation, not a draw-in
-            // sweep: the ring stays complete at every frame, so nothing vanishes
-            // at handoff. Static branch (showStaticFinal) uses ic_logo_v11_full
-            // with no rotation. The ring node stays mounted (frame-0 logo-layer
-            // tests assert it).
-            val sweepDeg = 360f
+            // Ring logo: the white ring is drawn COMPLETE (full circle) from
+            // frame 0, matching the static full logo (ic_logo_v11_full).
+            // Fix 108 (user order 29 Nov 21:24 PKT — the ring rendered as a
+            // 1px hairline on his phone in vC9 while the static tile's ring
+            // stayed 16px thick): the 360-degree wedge clip (drawWithContent
+            // + arcTo sweep 360) is REMOVED. It was the only pixel-removing
+            // operation on this layer and the only difference from the
+            // window-background tile, which rendered thick — on the phone the
+            // clip thinned the ring to a hairline. The ring now draws plainly,
+            // exactly like the tile/dot/'1'/body layers. The SPIN stays:
+            // rotationZ = ringT * 360, one full turn during the 560 ms
+            // RING_SPIN stage, back to 0 at the end so the settled logo
+            // matches the static tile. A rotation is a rigid transform and
+            // cannot thin the ring; the clip was the culprit. The ring node
+            // stays mounted (frame-0 logo-layer tests assert it).
             Image(
                 painter = painterResource(id = R.drawable.ic_logo_v11_ring),
                 contentDescription = null,
@@ -696,30 +691,6 @@ private fun V11AnimatedLogoTile(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { rotationZ = ringT * 360f }
-                    .drawWithContent {
-                        if (sweepDeg > 0f) {
-                            val cx = size.width / 2f
-                            val cy = size.height / 2f
-                            val r = hypot(cx, cy) + 2f
-                            ringWedgePath.reset()
-                            ringWedgePath.moveTo(cx, cy)
-                            ringWedgePath.arcTo(
-                                rect = Rect(
-                                    left = cx - r,
-                                    top = cy - r,
-                                    right = cx + r,
-                                    bottom = cy + r
-                                ),
-                                startAngleDegrees = -90f,
-                                sweepAngleDegrees = sweepDeg,
-                                forceMoveTo = false
-                            )
-                            ringWedgePath.close()
-                            clipPath(ringWedgePath) {
-                                this@drawWithContent.drawContent()
-                            }
-                        }
-                    }
                     .testTag("splash_logo_ring")
             )
         }

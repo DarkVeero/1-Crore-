@@ -156,15 +156,22 @@ internal fun resolveRootTabNavigationSpec(targetRoute: String): TabNavigationSpe
 // because its outline was thick and its hollow interior + bar vanished at small
 // sizes. The outline is thin (2u) in the Noto ⌬ glyph itself, and at the
 // 24.dp tab size that reads as a plain paper plane — the bar disappears.
-// The Settings tab icon is the ⌬ (U+2332 TAPER) — drawn as a THIN frame
-// with BIG holes and a thin 2u bar, traced from the real Noto Sans
-// Symbols glyph. The thin outline is what makes it read as ⌬: the
-// earlier BOLD version (fix 96, 5u bar, near-solid) read as a paper
-// plane on the user's phone — his screenshot of 29 Nov 20:25 PKT proved
-// it, and side-by-side renders at 48px confirmed the bold bar is what
-// made it look solid. Thin frame + big holes = taper; thick bar =
-// paper plane. A font glyph is NOT used: the app font (Inter) does not
-// contain U+2332, so a text glyph depends on device font fallback.
+// Settings tab icon is the REAL ⌬ glyph (U+2332), traced contour-for-contour
+// from Noto Sans Symbols (fontTools, 29 Nov 21:29 PKT) — NOT an approximation.
+// Fix 108: the previous design F (fix 106, thin frame + sharp tip) rendered
+// correctly as drawn but still read as a paper plane on the user's phone
+// (screenshot 29 Nov 21:22 PKT) — its sharp tip and steep slopes made a
+// dart. The real glyph is different in exactly the ways that matter: a
+// BLUNT tip (flat vertical edge, not a point), a WIDE flat triangle
+// (gentle slopes), a thin 69-unit bar that stops short of the tip, and big
+// holes. Side-by-side renders at 24px confirmed the real glyph reads as a
+// taper while design F reads as a dart. Contours below are the glyph's own
+// (UPM 1000, y flipped, scaled to the 24 viewport with a 0.5 inset):
+// outer (51,-44)->(51,640)->(821,314)->(821,282); top hole
+// (122,333)->(608,333)->(122,541); bottom hole (122,55)->(610,264)->
+// (122,264). The holes wind opposite to the outer contour, so NonZero fill
+// cuts them correctly. A font glyph is NOT used: the app font (Inter)
+// does not contain U+2332, so a text glyph depends on device font fallback.
 // Default size 24.dp, same as the other tabs.
 private val TaperIcon: ImageVector = ImageVector.Builder(
     name = "Taper",
@@ -174,26 +181,25 @@ private val TaperIcon: ImageVector = ImageVector.Builder(
     viewportHeight = 24f
 ).addPath(
     pathData = listOf(
-        // Outer triangle (right-pointing).
-        PathNode.MoveTo(2f, 3f),
-        PathNode.LineTo(2f, 21f),
-        PathNode.LineTo(22f, 12f),
+        // Outer triangle with a BLUNT tip (flat edge 11.52..12.48) — the
+        // real Noto U+2332 outline.
+        PathNode.MoveTo(0.5f, 22.22f),
+        PathNode.LineTo(0.5f, 1.78f),
+        PathNode.LineTo(23.5f, 11.52f),
+        PathNode.LineTo(23.5f, 12.48f),
         PathNode.Close,
-        // Inner hollow triangle — the big white holes above and below
-        // the bar. EvenOdd makes this a hole.
-        PathNode.MoveTo(4.5f, 6.5f),
-        PathNode.LineTo(4.5f, 17.5f),
-        PathNode.LineTo(17.5f, 12f),
+        // Top hole — big white triangle above the bar.
+        PathNode.MoveTo(2.62f, 10.95f),
+        PathNode.LineTo(17.14f, 10.95f),
+        PathNode.LineTo(2.62f, 4.74f),
         PathNode.Close,
-        // Thin horizontal bar (2u) — the third contour, overlapping the
-        // hole's middle, so EvenOdd fills it back in.
-        PathNode.MoveTo(4.5f, 11f),
-        PathNode.LineTo(18f, 11f),
-        PathNode.LineTo(18f, 13f),
-        PathNode.LineTo(4.5f, 13f),
+        // Bottom hole — big white triangle below the bar.
+        PathNode.MoveTo(2.62f, 19.26f),
+        PathNode.LineTo(17.2f, 13.02f),
+        PathNode.LineTo(2.62f, 13.02f),
         PathNode.Close
     ),
-    pathFillType = PathFillType.EvenOdd,
+    pathFillType = PathFillType.NonZero,
     fill = SolidColor(Color.Black)
 ).build()
 

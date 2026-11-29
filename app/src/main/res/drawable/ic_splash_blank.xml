@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fix 108 (29 Nov 21:24 PKT): the system splash icon is BLANK opaque white
+     again — the fitted logo badge (fix 107) is REMOVED on the owner's order
+     ("start wala logo + white background wala remove krro"). The badge made
+     the logo appear twice on white (badge, then tile) and the owner wants NO
+     logo on white at the start: the logo appears exactly once, in the
+     Compose splash, on the faint-grid background. A fully opaque white icon
+     keeps nonTransparentRatio == 1.0 (no launcher-icon fallback) and is
+     invisible on the white splash background, so the start is a plain white
+     frame (Android 12+ always shows a system splash; it cannot be skipped)
+     that blends into the Compose splash's white base. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M0,0h108v108H0z" />
+</vector>

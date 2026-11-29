@@ -1665,8 +1665,9 @@ class ExampleUnitTest {
         assertEquals(R.drawable.ic_one_crore_foreground, com.example.floating.resolveFloatingLogoDrawableResId())
         assertNotEquals(0, R.drawable.bg_launch_splash_window)
         assertNotEquals(0, R.drawable.bg_launch_faint_grid)
-        assertNotEquals(0, R.drawable.bg_launch_logo_tile)
-        assertNotEquals(0, R.drawable.ic_splash_logo)
+        // Fix 108: bg_launch_logo_tile and ic_splash_logo are retired (launch
+        // window + system splash are plain white again); the blank icon is back.
+        assertNotEquals(0, R.drawable.ic_splash_blank)
         assertNotEquals(0, R.drawable.ic_logo_v11_tile)
         assertNotEquals(0, R.drawable.ic_logo_v11_dot)
         assertNotEquals(0, R.drawable.ic_logo_v11_one)

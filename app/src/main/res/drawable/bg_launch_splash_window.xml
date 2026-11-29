@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Fix 108 (29 Nov 21:24 PKT): plain white only — the 144dp logo tile is
+     REMOVED from the launch window on the owner's order ("start wala logo +
+     white background wala remove krro"). The logo must not appear on white
+     before the Compose splash: it appears exactly once, in the Compose
+     splash, on the faint-grid background. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@android:color/white" />
-    <item
-        android:width="144dp"
-        android:height="144dp"
-        android:drawable="@drawable/bg_launch_logo_tile"
-        android:gravity="center" />
-    </layer-list>
+</layer-list>
