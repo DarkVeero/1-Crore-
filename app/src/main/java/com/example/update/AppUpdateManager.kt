@@ -369,9 +369,11 @@ object AppUpdateManager {
         }
         return if (remote.versionCode > installedVersionCode) {
             saveCachedUpdate(context, remote)
+            cleanupStaleUpdateDownloads(context, remote.versionCode)
             remote
         } else {
             clearCachedUpdate(context)
+            cleanupStaleUpdateDownloads(context, null)
             null
         }
     }
@@ -1196,6 +1198,44 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
             throw e
         }
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * U-P3-4: a superseded or rolled-back release left its ~27 MB APK and its
+     * persisted DownloadManager id behind — orphans that piled up in
+     * storage. Whenever a fresh version.json is read, forget the persisted
+     * download unless its row still points at the kept version's file, and
+     * delete every 1crore-update-*.apk except the kept one. The DM row is
+     * removed BEFORE the files, so a superseded in-flight download is
+     * stopped before its partial file is deleted. An in-flight download
+     * for the kept version is never touched.
+     */
+    suspend fun cleanupStaleUpdateDownloads(context: Context, keepVersionCode: Int?) = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        val keepName = keepVersionCode?.let { "1crore-update-$it.apk" }
+        val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+        val persistedId = appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+        if (dm != null && persistedId != null && persistedId > 0L) {
+            var keepRow = false
+            dm.query(DownloadManager.Query().setFilterById(persistedId))?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val uriIndex = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                    val localUri = if (uriIndex >= 0) cursor.getString(uriIndex) else null
+                    val fileName = localUri?.substringAfterLast('/')
+                    keepRow = keepName != null && fileName == keepName
+                }
+            }
+            if (!keepRow) {
+                runCatching { dm.remove(persistedId) }
+                appContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+            }
+        }
+        val downloadsDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return@withContext
+        downloadsDir.listFiles()?.forEach { file ->
+            if (file.name.startsWith("1crore-update-") && file.name.endsWith(".apk") && file.name != keepName) {
+                runCatching { file.delete() }
+            }
+        }
+    }
 
     /** U-P3-3: forget a persisted download id (damaged file, superseded version) so the next attempt re-downloads fresh. */
     suspend fun clearPendingDownload(context: Context) {
