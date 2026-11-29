@@ -444,10 +444,17 @@ class ExampleRobolectricTest {
     fun `reminderScheduler enforces max 2 notifications per day and resets next day`() = runBlocking {
         val day1 = "2026-11-15"
         val day2 = "2026-11-16"
-        assertTrue(ReminderScheduler.canSendTodayAndIncrement(context, day1))
-        assertTrue(ReminderScheduler.canSendTodayAndIncrement(context, day1))
-        assertFalse(ReminderScheduler.canSendTodayAndIncrement(context, day1))
-        assertTrue(ReminderScheduler.canSendTodayAndIncrement(context, day2))
+        // Fix R5-U-P3-3 (Round 5): the legacy check-and-consume
+        // canSendTodayAndIncrement is deleted — the split API
+        // (canSendSlotToday + markSlotSentToday, fix 51) is the only
+        // quota path now.
+        assertTrue(ReminderScheduler.canSendSlotToday(context, day1, 1))
+        ReminderScheduler.markSlotSentToday(context, day1, 1)
+        assertTrue(ReminderScheduler.canSendSlotToday(context, day1, 2))
+        ReminderScheduler.markSlotSentToday(context, day1, 2)
+        assertFalse(ReminderScheduler.canSendSlotToday(context, day1, 1))
+        assertFalse(ReminderScheduler.canSendSlotToday(context, day1, 2))
+        assertTrue(ReminderScheduler.canSendSlotToday(context, day2, 1))
     }
 
     @Test

@@ -1183,6 +1183,10 @@ object GroupRepository {
      */
     suspend fun refreshSingleGroupFromServer(context: Context, groupId: String): GroupItem? {
         if (groupId.isBlank()) return getGroupById(context, groupId)
+        // Fix R5-S-P3-5 (Round 5): groups cloud sync is off (no groups
+        // rule, 0 group docs) — skip the doomed Firestore read and serve
+        // the local copy, as every failure path below already does.
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return getGroupById(context, groupId)
         singleGroupRefreshesForTest.incrementAndGet()
         val db = firestoreOrNull(context) ?: return getGroupById(context, groupId)
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return getGroupById(context, groupId)
@@ -1216,6 +1220,10 @@ object GroupRepository {
         onDeleted: (() -> Unit)? = null
     ): (() -> Unit)? {
         if (groupId.isBlank()) return null
+        // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — there is no
+        // groups rule, so attaching a listener only fails
+        // PERMISSION_DENIED. No listener, nothing to detach.
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return null
         val db = firestoreOrNull(context) ?: return null
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
         if (authUser.uid.isBlank()) return null
@@ -1278,6 +1286,11 @@ object GroupRepository {
 
     suspend fun refreshGroupsFromServer(context: Context, userId: String) {
         if (userId.isBlank()) return
+        // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — every
+        // Firestore call below only fails PERMISSION_DENIED, and the
+        // pending-create/join flags can never clear while the rule is
+        // absent. Skip the whole cloud attempt until groups sync is built.
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return
         val db = firestoreOrNull(context) ?: return
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
         if (authUser.uid != userId) return
@@ -1569,6 +1582,10 @@ object GroupRepository {
         context: Context,
         group: GroupItem
     ): Boolean {
+        // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — skip the
+        // doomed write; callers already treat false as "saved locally,
+        // cloud sync deferred".
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
         val db = firestoreOrNull(context) ?: return false
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
         if (authUser.uid.isBlank()) return false
@@ -1654,6 +1671,9 @@ object GroupRepository {
         groupId: String,
         member: GroupMemberProgress
     ): Boolean {
+        // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — skip the
+        // doomed transaction (it only fails PERMISSION_DENIED).
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
         val db = firestoreOrNull(context) ?: return false
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
         if (authUser.uid.isBlank()) return false

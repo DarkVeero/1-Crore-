@@ -18,8 +18,8 @@ android {
     // Fix: minSdk 24 -> 23 (Android 6.0+) so the app installs on every
     // Android phone in use. 21 was tried first, but firebase-auth 24.2.0
     // (Firebase BOM 34.17.0) declares minSdk 23, so 23 is the floor.
-    // java.time (used in 17 files) needs core library desugaring below
-    // API 26 — enabled in compileOptions below.
+    // java.time (used in 21 files — count verified 29 Nov 2026) needs core
+    // library desugaring below API 26 — enabled in compileOptions below.
     minSdk = 23
     targetSdk = 36
     versionCode = 7

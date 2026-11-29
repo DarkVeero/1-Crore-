@@ -889,6 +889,9 @@ internal fun MainTabScaffold(
                                 viewModel.refreshScheduledAnnouncements()
                                 navController.navigate(ROUTE_SCHEDULED_ANNOUNCEMENTS)
                             },
+                            // Fix R5-U-P3-4 (Round 5): hoist the parent's
+                            // per-recomposition value into Settings.
+                            hasPasswordLinkedOverride = hasPasswordLinked,
             onVerifyPasswordForDelete = if (hasPasswordLinked) null else { _ -> reauthenticateWithGoogle(context, credentialManager) },
                         )
                     }

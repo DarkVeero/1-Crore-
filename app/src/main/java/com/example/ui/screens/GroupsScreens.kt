@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -224,15 +226,20 @@ fun GroupsHubScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
 
-        Column(
+        // Fix R5-U-P3-5 (Round 5): the hub composed every group row eagerly
+        // in a scrolling Column — every other list in the app is a keyed
+        // lazy list. The static sections are items; the group cards are
+        // keyed items, so a long group list only composes what is on screen.
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 600.dp)
                 .align(Alignment.TopCenter)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp)
+                .testTag("groups_list"),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
+            item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -271,8 +278,10 @@ fun GroupsHubScreen(
                     )
                 }
             }
+            }
 
             if (!statusMessage.isNullOrBlank()) {
+                item {
                 Surface(
                     color = palette.subtleSurface,
                     shape = RoundedCornerShape(12.dp),
@@ -289,9 +298,11 @@ fun GroupsHubScreen(
                         modifier = Modifier.padding(14.dp)
                     )
                 }
+                }
             }
 
             // Join with invite code card
+            item {
             Surface(
                 color = palette.cardSurface,
                 shape = RoundedCornerShape(16.dp),
@@ -347,7 +358,9 @@ fun GroupsHubScreen(
                     }
                 }
             }
+            }
 
+            item {
             BlackPillButton(
                 text = "Create Group",
                 enabled = !atGroupLimit,
@@ -356,8 +369,10 @@ fun GroupsHubScreen(
                     .fillMaxWidth()
                     .testTag("groups_create_button")
             )
+            }
 
             if (groups.isEmpty()) {
+                item {
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -393,24 +408,23 @@ fun GroupsHubScreen(
                         )
                     }
                 }
+                }
             } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("groups_list"),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+                item {
                     Text(
                         text = "YOUR GROUPS",
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCanvasSubtext
                     )
-                    groups.forEach { group ->
-                        GroupSummaryCard(
-                            group = group,
-                            onClick = { onOpenGroup(group.id) }
-                        )
-                    }
+                }
+                items(
+                    items = groups,
+                    key = { it.id }
+                ) { group ->
+                    GroupSummaryCard(
+                        group = group,
+                        onClick = { onOpenGroup(group.id) }
+                    )
                 }
             }
         }

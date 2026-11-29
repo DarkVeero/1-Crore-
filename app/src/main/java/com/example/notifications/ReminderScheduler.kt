@@ -227,7 +227,12 @@ object ReminderScheduler {
             minAdvanceSeconds = minAdvanceSecondsSlot1,
             now = now
         )
-        val trigger2Millis = scheduleSlot(
+        // Fix R5-U-P3-6 (Round 5): when both slots share a time, arming
+        // slot 2 as well only wastes an alarm + a WorkManager backup —
+        // slot 1 already rings at that time (and the evaluate-time
+        // stand-down used to be the only guard). Skip it entirely.
+        val sameSlotTime = r1Hour == r2Hour && r1Minute == r2Minute
+        val trigger2Millis = if (sameSlotTime) 0L else scheduleSlot(
             context = appContext,
             alarmManager = alarmManager,
             slot = 2,
@@ -248,11 +253,13 @@ object ReminderScheduler {
 
         schedPrefs.edit()
             .putLong(KEY_DUE_SLOT_1_MILLIS, if (keepPrev1 && minAdvanceSecondsSlot1 == 0L) prevDue1 else trigger1Millis)
-            .putLong(KEY_DUE_SLOT_2_MILLIS, if (keepPrev2 && minAdvanceSecondsSlot2 == 0L) prevDue2 else trigger2Millis)
+            .putLong(KEY_DUE_SLOT_2_MILLIS, if (sameSlotTime) 0L else if (keepPrev2 && minAdvanceSecondsSlot2 == 0L) prevDue2 else trigger2Millis)
             .apply()
 
         scheduleWorkManagerBackup(appContext, slot = 1, triggerMillis = trigger1Millis, nowMillis = nowMillis)
-        scheduleWorkManagerBackup(appContext, slot = 2, triggerMillis = trigger2Millis, nowMillis = nowMillis)
+        if (!sameSlotTime) {
+            scheduleWorkManagerBackup(appContext, slot = 2, triggerMillis = trigger2Millis, nowMillis = nowMillis)
+        }
         ensurePeriodicSafeguardWork(appContext)
     }
 
@@ -619,19 +626,6 @@ object ReminderScheduler {
             mutable[KEY_SENT_COUNT] = currentCount + 1
             mutable[slotKey] = todayKey
         }
-    }
-
-    suspend fun canSendTodayAndIncrement(context: Context, todayKey: String = LocalDate.now().toString()): Boolean {
-        val prefs = context.reminderPrefs.data.first()
-        val storedDate = prefs[KEY_SENT_DATE] ?: ""
-        val currentCount = if (storedDate == todayKey) prefs[KEY_SENT_COUNT] ?: 0 else 0
-        if (currentCount >= MAX_NOTIFICATIONS_PER_DAY) return false
-
-        context.reminderPrefs.edit { mutable ->
-            mutable[KEY_SENT_DATE] = todayKey
-            mutable[KEY_SENT_COUNT] = currentCount + 1
-        }
-        return true
     }
 
     suspend fun resetForTest(context: Context) {

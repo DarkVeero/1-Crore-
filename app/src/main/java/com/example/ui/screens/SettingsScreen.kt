@@ -117,7 +117,12 @@ fun SettingsScreen(
     pendingAnnouncementCount: Int = 0,
     // Fix R5-A-P2-1 (Round 5): open the list of scheduled-future
     // announcements, where the owner can edit or cancel before firing.
-    onOpenScheduledAnnouncements: () -> Unit = {}
+    onOpenScheduledAnnouncements: () -> Unit = {},
+    // Fix R5-U-P3-4 (Round 5): the parent (AppNavigation) already
+    // computes this per recomposition — hoist it in instead of a second
+    // remember-once copy here, so the two can never disagree while
+    // Settings is composed. Null keeps the local computation (tests).
+    hasPasswordLinkedOverride: Boolean? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -138,12 +143,13 @@ fun SettingsScreen(
     val isOwnerToolsVisible = remember(context, effectiveEmail) {
         AnnouncementOwnerConfig.isOwnerUnlocked(context, effectiveEmail)
     }
-    var hasPasswordLinked by remember {
-        mutableStateOf(
-            Firebase.auth.currentUser?.providerData?.any {
-                it.providerId == EmailAuthProvider.PROVIDER_ID
-            } == true
-        )
+    // Fix R5-U-P3-4 (Round 5): use the parent's value when given —
+    // the remember-once copy used to disagree with the parent's
+    // per-recomposition value while Settings was composed.
+    val hasPasswordLinked = hasPasswordLinkedOverride ?: remember {
+        Firebase.auth.currentUser?.providerData?.any {
+            it.providerId == EmailAuthProvider.PROVIDER_ID
+        } == true
     }
 
     val profile = uiState.profile

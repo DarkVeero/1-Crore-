@@ -117,6 +117,17 @@ object AnnouncementScheduledDispatcher {
         }
     }
 
+    // Fix R5-U-P3-2 (Round 5): the request code used to mask the id hash
+    // to 28 bits, so two announcements could collide and one alarm
+    // silently overwrote the other's. The full 32-bit hash is used now.
+    private fun announcementRequestCode(announcementId: String): Int =
+        announcementId.hashCode() + 7000
+
+    // The pre-fix 28-bit code — cancel still tries it, so alarms armed by
+    // an older build are cancelled after the update.
+    private fun legacyAnnouncementRequestCode(announcementId: String): Int =
+        ((announcementId.hashCode() and 0x0FFFFFFF) + 7000)
+
     /**
      * Round 1 P2-3: cancel a scheduled announcement completely — remove it from
      * the schedule store AND cancel its AlarmManager alarm. Deleting only the
@@ -134,15 +145,22 @@ object AnnouncementScheduledDispatcher {
             action = ACTION_DISPATCH_SCHEDULED_ANNOUNCEMENT
             putExtra(EXTRA_SCHEDULED_ANNOUNCEMENT_ID, announcementId)
         }
-        val requestCode = ((announcementId.hashCode() and 0x0FFFFFFF) + 7000)
-        val pendingIntent = PendingIntent.getBroadcast(
-            appContext,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        runCatching { alarmManager.cancel(pendingIntent) }
-        runCatching { pendingIntent.cancel() }
+        // Fix R5-U-P3-2: cancel both the current code and the legacy
+        // 28-bit code, so an alarm armed by an older build is still
+        // cancelled after the update.
+        for (requestCode in listOf(
+            announcementRequestCode(announcementId),
+            legacyAnnouncementRequestCode(announcementId)
+        )) {
+            val pendingIntent = PendingIntent.getBroadcast(
+                appContext,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            runCatching { alarmManager.cancel(pendingIntent) }
+            runCatching { pendingIntent.cancel() }
+        }
     }
 
     private fun scheduleAlarmManagerTrigger(
@@ -155,7 +173,7 @@ object AnnouncementScheduledDispatcher {
             action = ACTION_DISPATCH_SCHEDULED_ANNOUNCEMENT
             putExtra(EXTRA_SCHEDULED_ANNOUNCEMENT_ID, announcementId)
         }
-        val requestCode = ((announcementId.hashCode() and 0x0FFFFFFF) + 7000)
+        val requestCode = announcementRequestCode(announcementId)
         val pendingIntent = PendingIntent.getBroadcast(
             context,
             requestCode,

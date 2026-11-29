@@ -1253,9 +1253,11 @@ class MainViewModel(
                 }
                 val hadPendingSyncBefore = repository.getProfileOnce(currentUserId)?.pendingSync == true
                 isSyncingFlow.value = true
-                val result = withTimeoutOrNull(DuroodRepository.CLOUD_SYNC_TIMEOUT_MS) {
-                    repository.syncWithCloud()
-                } ?: Result.failure(TimeoutException("Sync timed out"))
+                // Fix R5-S-P3-4 (Round 5): syncWithCloud already applies
+                // the same 10s timeout internally — the outer wrapper
+                // always fired first, so the inner timeout path (and its
+                // error) never ran from here. Let the repo own the timeout.
+                val result = repository.syncWithCloud()
 
                 if (result.isSuccess) {
                     // R3-P2-33: reset the batch counters only on a successful
@@ -2440,7 +2442,12 @@ class MainViewModel(
     private fun restoreDownloadedApkIfReady(update: AppUpdateInfo, autoShow: Boolean) {
         val downloadsDir = appContext.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: return
         val file = java.io.File(downloadsDir, "1crore-update-${update.versionCode}.apk")
-        if (!file.exists() || file.length() == 0L || !AppUpdateManager.isValidApkFile(appContext, file)) return
+        // Fix R5-U-P3-1 (Round 5): a remembered APK is only "ready" if it
+        // still matches the expected release (size + SHA-256) — a stale or
+        // swapped file used to pass the structure check alone.
+        if (!file.exists() || file.length() == 0L || !AppUpdateManager.isValidApkFile(appContext, file) ||
+            !AppUpdateManager.matchesExpectedRelease(file, update)
+        ) return
         downloadedApkFile = file
         updateStateFlow.value = updateStateFlow.value.copy(
             isDownloading = false,
@@ -2614,7 +2621,11 @@ class MainViewModel(
                 errorMessage = null
             )
             viewModelScope.launch {
-                if (!AppUpdateManager.isValidApkFile(appContext, apkFile)) {
+                // Fix R5-U-P3-1 (Round 5): same fingerprint check as the
+                // restore path — a swapped file must not reach the installer.
+                if (!AppUpdateManager.isValidApkFile(appContext, apkFile) ||
+                    !AppUpdateManager.matchesExpectedRelease(apkFile, state.availableUpdate)
+                ) {
                     handleDamagedDownloadedApk(state.availableUpdate?.versionCode)
                     return@launch
                 }

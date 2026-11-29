@@ -1238,9 +1238,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val countsRef = userDocRef.collection("daily_counts")
             val customRef = userDocRef.collection("custom_counters")
 
-            // Mark every local day and custom counter as pending sync first: if the
-            // cloud deletion below fails partway, the next sync re-pushes the
-            // surviving local rows instead of losing them.
+            // Fix R5-S-P3-8 (Round 5): the old comment said the next sync
+            // re-pushes the surviving local rows if the cloud deletion
+            // fails partway — but after a successful Auth delete there IS
+            // no next sync for this UID (the user is signed out, and the
+            // local wipe runs regardless per fix R2-S-P3-2). The marks are
+            // best-effort ordering only, not a recovery path.
             dailyDao.markAllDaysPendingSync(uid)
             customDao.markAllCountersPendingSync(uid)
 
