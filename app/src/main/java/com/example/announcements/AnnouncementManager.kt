@@ -163,7 +163,7 @@ data class AnnouncementItem(
             // (pushSentVersion), and the app's marker clear compares it —
             // so a marker for an older version is cleared (re-push) while
             // a marker for the current version is left alone (no duplicate).
-            "updatedAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
             "title" to title,
             "body" to body,
             "startAt" to com.google.firebase.Timestamp(Date(effectiveStart)),
