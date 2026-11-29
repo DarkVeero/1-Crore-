@@ -1,6 +1,8 @@
 package com.example.announcements
 
 import com.example.widget.WidgetAndFloatingBridge
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -32,7 +34,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // the old UID as active (resolveUserId falls back to the latest
         // Room UID and stores it). The unsubscribe in signOutUser stops
         // delivery; this guard covers the pushes that slip through.
-        if (com.google.firebase.Firebase.auth.currentUser == null) return
+        if (Firebase.auth.currentUser == null) return
         // Fix 71: a delete push carries no notification — it tells this phone
         // to drop the owner's deleted announcement at once, even with the app
         // closed. Handle it before the announcement parse (a tombstoned doc

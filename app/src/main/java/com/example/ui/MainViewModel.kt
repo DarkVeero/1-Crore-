@@ -215,8 +215,8 @@ data class MainUiState(
     val averagePerActiveDay: Long =
         if (activeDaysCount == 0) 0L else allDays.sumOf { it.count } / activeDaysCount,
     val currentStreak: Int = computeCurrentStreak(allDays, profile, currentDate),
-    val startDateFormatted: String? = computeStartDateFormatted(allDays, profile, accountCreatedAtMillis),
-
+    val startDateFormatted: String? = computeStartDateFormatted(allDays, profile, accountCreatedAtMillis)
+) {
     // Fix R5-U-P2-1 (Round 5): recompute the five derived values for a
     // replaced day list. Stats passes the FULL history here; the
     // constructor defaults cover only the 366-day window the ViewModel
@@ -233,8 +233,7 @@ data class MainUiState(
             startDateFormatted = computeStartDateFormatted(days, profile, accountCreatedAtMillis)
         )
     }
-}
-) {
+
     val displayName: String
         get() = profile?.displayName?.ifBlank { "Friend" } ?: "Friend"
 
@@ -293,6 +292,11 @@ class MainViewModel(
     private val globalStatsFlow = MutableStateFlow(GlobalStatsCache.getCached(appContext))
     private val activeAnnouncementFlow = MutableStateFlow<AnnouncementItem?>(null)
     private val isDirectAnnouncementFlow = MutableStateFlow(false)
+    // Fix R5-A-P2-1 (Round 5): announcements scheduled for the future,
+    // fed by performAnnouncementRefresh from the same cloud fetch as the
+    // active list. Powers the owner "Scheduled" screen, where a future
+    // announcement can be edited or cancelled before it fires.
+    val scheduledAnnouncementsFlow = MutableStateFlow<List<AnnouncementItem>>(emptyList())
     private val announcementHistoryFlow = MutableStateFlow(
         AnnouncementHistoryStore.getHistoryNewestFirst(appContext, currentUserId)
     )
@@ -1566,6 +1570,10 @@ class MainViewModel(
                     }
                     statusMessageFlow.value = message
                     refreshPendingAnnouncementCount()
+                    // Fix R5-A-P2-1 (Round 5): an edit can move an item
+                    // into or out of the future window — refresh the
+                    // Scheduled list so it never shows a stale entry.
+                    refreshScheduledAnnouncements()
                     if (!isFuture && saved.cloudPublished) {
                         refreshAnnouncements()
                     }
@@ -1612,6 +1620,10 @@ class MainViewModel(
                     )
                     latestCloudAnnouncementsForHistory = latestCloudAnnouncementsForHistory
                         ?.filterNot { it.id == item.id }
+                    // Fix R5-A-P2-1 (Round 5): a cancelled future
+                    // announcement leaves the Scheduled list at once.
+                    scheduledAnnouncementsFlow.value = scheduledAnnouncementsFlow.value
+                        .filterNot { it.id == item.id }
                     lastHistoryCloudFetchMillis = 0L
                     if (activeAnnouncementFlow.value?.id == item.id) {
                         isCurrentAnnouncementShownRecorded = false
@@ -1772,11 +1784,27 @@ class MainViewModel(
                     }
                 }
                 latestCloudAnnouncementsForHistory = fetchResult.items
+                scheduledAnnouncementsFlow.value = fetchResult.futureItems
                 lastHistoryCloudFetchMillis = System.currentTimeMillis()
                 applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
             } else {
                 latestCloudAnnouncementsForHistory = null
+                scheduledAnnouncementsFlow.value = emptyList()
                 applyMergedAnnouncementHistory(cloudAnnouncements = null)
+            }
+        }
+    }
+
+    // Fix R5-A-P2-1 (Round 5): fresh fetch for the owner "Scheduled"
+    // screen — the Home/history refresh may be stale by the time the
+    // owner opens it. A transient error leaves the last list in place.
+    fun refreshScheduledAnnouncements() {
+        viewModelScope.launch {
+            val fetchResult = runCatching {
+                repository.fetchActiveAnnouncementsDetailed(nowMillis = System.currentTimeMillis())
+            }.getOrNull() ?: return@launch
+            if (!fetchResult.hadTransientError) {
+                scheduledAnnouncementsFlow.value = fetchResult.futureItems
             }
         }
     }
@@ -1815,6 +1843,7 @@ class MainViewModel(
 
         if (fetchResult.hadTransientError) {
             latestCloudAnnouncementsForHistory = null
+            scheduledAnnouncementsFlow.value = emptyList()
             lastHistoryCloudFetchMillis = System.currentTimeMillis()
             applyMergedAnnouncementHistory(cloudAnnouncements = null)
             val fallbackCandidates = buildList {
@@ -1856,6 +1885,7 @@ class MainViewModel(
         }
 
         latestCloudAnnouncementsForHistory = fetchResult.items
+        scheduledAnnouncementsFlow.value = fetchResult.futureItems
         lastHistoryCloudFetchMillis = System.currentTimeMillis()
         applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
 
