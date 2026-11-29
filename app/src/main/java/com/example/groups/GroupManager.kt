@@ -731,7 +731,8 @@ object GroupRepository {
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found."))
-        if (group.creatorUserId.isBlank() || group.creatorUserId != userId) {
+        // C-P3-6: blank-creator groups are owned by their earliest member.
+        if (group.effectiveCreatorUserId() != userId) {
             return Result.failure(IllegalStateException("Only the group creator can rename this group."))
         }
 
@@ -783,25 +784,39 @@ object GroupRepository {
         val allGroups = readAllGroups(context)
         val existing = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found"))
-        if (existing.creatorUserId.isBlank() || existing.creatorUserId != userId) {
+        // C-P3-6: blank-creator groups are owned by their earliest member.
+        if (existing.effectiveCreatorUserId() != userId) {
             return Result.failure(IllegalStateException("Only the group creator can delete this group."))
         }
+        deleteGroupNowLocked(context, groupId)
+        return Result.success(Unit)
+    }
+
+    /**
+     * Deletes the group locally without a permission check. Used by
+     * deleteGroupLocked (which checks first) and by leaveGroupLocked when
+     * the last member leaves, so a group never strands with no members.
+     */
+    private suspend fun deleteGroupNowLocked(context: Context, groupId: String) {
         markGroupDeletedLocally(context, groupId)
         markPendingDeleteSync(context, groupId, pending = true)
         clearGroupDirtyForSync(context, groupId)
+        val allGroups = readAllGroups(context)
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
         deleteGroupInFirestoreBestEffort(context, groupId)
-        return Result.success(Unit)
     }
 
+    // C-P3-6: returns the group as it stands after the leave, or null when
+    // the group was deleted because its last member left. The caller uses
+    // this to tell the leaver who the new owner is when ownership moved.
     suspend fun leaveGroup(
         context: Context,
         userId: String,
         groupId: String,
         nowMillis: Long = System.currentTimeMillis()
-    ): Result<Unit> {
+    ): Result<GroupItem?> {
         return groupWriteMutex.withLock {
             leaveGroupLocked(
                 context = context,
@@ -817,14 +832,19 @@ object GroupRepository {
         userId: String,
         groupId: String,
         nowMillis: Long = System.currentTimeMillis()
-    ): Result<Unit> {
+    ): Result<GroupItem?> {
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
         val remainingMembers = group.members.filterNot { it.userId == userId }
+        if (remainingMembers.isEmpty()) {
+            // Last member out — the group ends instead of stranding empty.
+            deleteGroupNowLocked(context, groupId)
+            return Result.success(null)
+        }
         if (group.creatorUserId == userId) {
-            if (remainingMembers.isEmpty()) {
-                return deleteGroupLocked(context, userId, groupId).map {}
-            }
+            // C-P3-6: ownership passes to the earliest-joined remaining
+            // member (members are stored in join order). It used to move
+            // silently; the returned group lets the UI name the new owner.
             val updatedGroup = group.copy(
                 members = remainingMembers,
                 creatorUserId = remainingMembers.first().userId,
@@ -837,10 +857,14 @@ object GroupRepository {
             markPendingLeaveSync(context, groupId, pending = true)
             com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
             removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
-            return Result.success(Unit)
+            return Result.success(updatedGroup)
         }
+        // C-P3-6: heal a blank creator — the earliest remaining member
+        // becomes the owner, so the group is never ownerless again.
+        val healedCreator = group.creatorUserId.ifBlank { remainingMembers.first().userId }
         val updatedGroup = group.copy(
             members = remainingMembers,
+            creatorUserId = healedCreator,
             serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
             updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
         )
@@ -850,7 +874,7 @@ object GroupRepository {
         markPendingLeaveSync(context, groupId, pending = true)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
         removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
-        return Result.success(Unit)
+        return Result.success(updatedGroup)
     }
 
     /**

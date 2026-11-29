@@ -80,6 +80,12 @@ data class GroupItem(
     val memberCount: Int
         get() = members.size
 
+    // C-P3-6: a group whose creatorUserId is blank (legacy/corrupt data) had
+    // NO owner at all — nobody could delete or rename it, and the UI showed
+    // the buttons to nobody. The earliest member is the effective owner.
+    fun effectiveCreatorUserId(): String =
+        creatorUserId.ifBlank { members.firstOrNull()?.userId ?: "" }
+
     val effectiveZikrName: String
         get() = if (type == GroupType.CUSTOM_ZIKR && !zikrName.isNullOrBlank()) {
             zikrName.trim()

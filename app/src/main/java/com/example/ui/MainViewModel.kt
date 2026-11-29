@@ -2803,13 +2803,21 @@ class MainViewModel(
 
     fun onLeaveGroup(groupId: String, onLeft: () -> Unit = {}) {
         viewModelScope.launch {
+            val before = GroupRepository.getGroupById(appContext, groupId)
             val result = GroupRepository.leaveGroup(appContext, currentUserId, groupId)
             result.fold(
-                onSuccess = {
+                onSuccess = { leftGroup ->
                     closeGroupDetail(groupId)
                     dirtyGroupSyncIds.remove(groupId)
                     reloadUserGroupsAndCelebrations()
-                    statusMessageFlow.value = "Left group"
+                    // C-P3-6: if ownership moved, name the new owner instead
+                    // of leaving silently.
+                    statusMessageFlow.value = if (leftGroup != null && before?.creatorUserId != leftGroup.creatorUserId) {
+                        val newOwner = leftGroup.members.firstOrNull { it.userId == leftGroup.creatorUserId }
+                        "Left group — ${newOwner?.displayName?.takeIf { it.isNotBlank() } ?: "a member"} is now the group owner"
+                    } else {
+                        "Left group"
+                    }
                     onLeft()
                 },
                 onFailure = { err ->

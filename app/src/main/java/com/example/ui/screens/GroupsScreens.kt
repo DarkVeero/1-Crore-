@@ -614,7 +614,7 @@ fun GroupDetailScreen(
         }
 
         val todayKey = currentDate.toString()
-        val isCreator = currentUserId.isNotBlank() && group.creatorUserId == currentUserId
+        val isCreator = currentUserId.isNotBlank() && group.effectiveCreatorUserId() == currentUserId
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
         val celebrations = remember(group, currentUserId, currentDate) {
             GroupLogic.computeCelebrations(group, currentUserId, currentDate)
