@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -224,13 +223,11 @@ internal enum class AppTab(
 private fun TabIcon(tab: AppTab, selected: Boolean) {
     Icon(
         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-        contentDescription = tab.label,
-        // Fix 110: the ⌬ reads as a paper plane at 24dp — the blunt tip and
-        // the two hollow triangles are invisible at that size
-        // (render-verified: 24dp = plane, 30dp = ⌬, 36dp = ⌬ but oversized
-        // next to the other 24dp tabs). The Settings tab alone draws at
-        // 30dp; the other tabs stay 24dp.
-        modifier = if (tab == AppTab.SETTINGS) Modifier.size(30.dp) else Modifier
+        contentDescription = tab.label
+        // Fix 111: user order 01:08 PKT 30 Nov — leave the ⌬ shape as it
+        // is, just make the Settings icon SMALLER again (back to the
+        // default 24dp, same as the other tabs). The 30dp version from fix
+        // 110 looked worse because it was bigger than the rest.
     )
 }
 
