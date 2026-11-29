@@ -6,6 +6,9 @@ import java.time.LocalDate
 import java.time.temporal.WeekFields
 import java.util.Locale
 
+/** A group can have at most this many owners. The creator is owner #1. */
+const val MAX_GROUP_OWNERS = 5
+
 enum class GroupType(val wireValue: String, val displayLabel: String) {
     MAIN_DUROOD("main_durood", "For Durood"),
     CUSTOM_ZIKR("custom_zikr", "Other Zikr");
@@ -72,6 +75,8 @@ data class GroupItem(
     val zikrName: String? = null,
     val targetCount: Long = DuroodRepository.ONE_CRORE,
     val creatorUserId: String,
+    /** Owner user ids (max MAX_GROUP_OWNERS). Empty on old data: see effectiveOwnerUserIds. */
+    val ownerUserIds: List<String> = emptyList(),
     val members: List<GroupMemberProgress>,
     val serverTotalCount: Long? = null,
     val createdAtMillis: Long = 0L,
@@ -85,6 +90,19 @@ data class GroupItem(
     // the buttons to nobody. The earliest member is the effective owner.
     fun effectiveCreatorUserId(): String =
         creatorUserId.ifBlank { members.firstOrNull()?.userId ?: "" }
+
+    // Multi-owner groups (max MAX_GROUP_OWNERS): the stored list wins; old
+    // groups without it fall back to the single creator (or the earliest
+    // member when even that is blank).
+    fun effectiveOwnerUserIds(): List<String> {
+        val stored = ownerUserIds.filter { it.isNotBlank() }.distinct()
+        if (stored.isNotEmpty()) return stored.take(MAX_GROUP_OWNERS)
+        val fallback = effectiveCreatorUserId()
+        return if (fallback.isNotBlank()) listOf(fallback) else emptyList()
+    }
+
+    fun isOwner(userId: String): Boolean =
+        userId.isNotBlank() && effectiveOwnerUserIds().contains(userId)
 
     val effectiveZikrName: String
         get() = if (type == GroupType.CUSTOM_ZIKR && !zikrName.isNullOrBlank()) {

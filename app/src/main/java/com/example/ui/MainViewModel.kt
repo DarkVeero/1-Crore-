@@ -2845,6 +2845,38 @@ class MainViewModel(
         }
     }
 
+    fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
+        viewModelScope.launch {
+            val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                    statusMessageFlow.value = "$name is now a group owner"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
+                }
+            )
+        }
+    }
+
+    fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
+        viewModelScope.launch {
+            val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                    statusMessageFlow.value = "$name is no longer a group owner"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
+                }
+            )
+        }
+    }
+
     fun onInviteGroupWhatsApp(group: GroupItem) {
         viewModelScope.launch {
             GroupRepository.launchMergedWhatsAppInvite(appContext, group)

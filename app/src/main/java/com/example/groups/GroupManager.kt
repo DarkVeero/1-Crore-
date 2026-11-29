@@ -550,6 +550,7 @@ object GroupRepository {
             zikrName = cleanZikr,
             targetCount = resolvedTarget,
             creatorUserId = creatorUserId,
+            ownerUserIds = listOf(creatorUserId),
             members = listOf(initialMember),
             serverTotalCount = initialMember.lifetimeTotalCount,
             createdAtMillis = nowMillis,
@@ -731,9 +732,9 @@ object GroupRepository {
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found."))
-        // C-P3-6: blank-creator groups are owned by their earliest member.
-        if (group.effectiveCreatorUserId() != userId) {
-            return Result.failure(IllegalStateException("Only the group creator can rename this group."))
+        // Multi-owner: any owner can rename (was creator-only).
+        if (!group.isOwner(userId)) {
+            return Result.failure(IllegalStateException("Only a group owner can rename this group."))
         }
 
         val nextUpdatedAt = maxOf(nowMillis, group.updatedAtMillis + 1L)
@@ -784,9 +785,9 @@ object GroupRepository {
         val allGroups = readAllGroups(context)
         val existing = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found"))
-        // C-P3-6: blank-creator groups are owned by their earliest member.
-        if (existing.effectiveCreatorUserId() != userId) {
-            return Result.failure(IllegalStateException("Only the group creator can delete this group."))
+        // Multi-owner: any owner can delete (was creator-only).
+        if (!existing.isOwner(userId)) {
+            return Result.failure(IllegalStateException("Only a group owner can delete this group."))
         }
         deleteGroupNowLocked(context, groupId)
         return Result.success(Unit)
@@ -841,30 +842,24 @@ object GroupRepository {
             deleteGroupNowLocked(context, groupId)
             return Result.success(null)
         }
-        if (group.creatorUserId == userId) {
-            // C-P3-6: ownership passes to the earliest-joined remaining
-            // member (members are stored in join order). It used to move
-            // silently; the returned group lets the UI name the new owner.
-            val updatedGroup = group.copy(
-                members = remainingMembers,
-                creatorUserId = remainingMembers.first().userId,
-                serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
-                updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
-            )
-            allGroups[groupId] = updatedGroup
-            clearGroupDirtyForSync(context, groupId)
-            writeAllGroups(context, allGroups)
-            markPendingLeaveSync(context, groupId, pending = true)
-            com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
-            removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
-            return Result.success(updatedGroup)
+        val owners = group.effectiveOwnerUserIds()
+        val remainingOwners = owners.filterNot { it == userId }
+        // Multi-owner: the leaver gives up ownership. If other owners
+        // remain, nothing else changes. If they were the LAST owner, the
+        // earliest-joined remaining member becomes the sole owner (fix 53:
+        // it used to move silently; the returned group lets the UI name the
+        // new owner). A group with no owners at all heals the same way.
+        val firstRemaining = remainingMembers.first().userId
+        val (nextOwners, nextCreator) = when {
+            userId !in owners && owners.isNotEmpty() -> owners to group.creatorUserId
+            userId !in owners -> listOf(firstRemaining) to firstRemaining
+            remainingOwners.isNotEmpty() -> remainingOwners to group.creatorUserId
+            else -> listOf(firstRemaining) to firstRemaining
         }
-        // C-P3-6: heal a blank creator — the earliest remaining member
-        // becomes the owner, so the group is never ownerless again.
-        val healedCreator = group.creatorUserId.ifBlank { remainingMembers.first().userId }
         val updatedGroup = group.copy(
             members = remainingMembers,
-            creatorUserId = healedCreator,
+            creatorUserId = nextCreator,
+            ownerUserIds = nextOwners,
             serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
             updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
         )
@@ -875,6 +870,84 @@ object GroupRepository {
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
         removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
         return Result.success(updatedGroup)
+    }
+
+    /**
+     * Makes a member an owner. Only an existing owner can do this, and a
+     * group can have at most MAX_GROUP_OWNERS owners.
+     */
+    suspend fun addGroupOwner(
+        context: Context,
+        userId: String,
+        groupId: String,
+        memberUserId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<GroupItem> {
+        return groupWriteMutex.withLock {
+            val allGroups = readAllGroups(context)
+            val group = allGroups[groupId]
+                ?: return@withLock Result.failure(IllegalStateException("Group not found."))
+            if (!group.isOwner(userId)) {
+                return@withLock Result.failure(IllegalStateException("Only a group owner can add owners."))
+            }
+            val owners = group.effectiveOwnerUserIds()
+            if (memberUserId in owners) {
+                return@withLock Result.failure(IllegalStateException("Already an owner."))
+            }
+            if (owners.size >= MAX_GROUP_OWNERS) {
+                return@withLock Result.failure(IllegalStateException("A group can have at most $MAX_GROUP_OWNERS owners."))
+            }
+            if (group.members.none { it.userId == memberUserId }) {
+                return@withLock Result.failure(IllegalStateException("Only a group member can become an owner."))
+            }
+            val updatedGroup = group.copy(
+                ownerUserIds = owners + memberUserId,
+                updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
+            )
+            allGroups[groupId] = updatedGroup
+            writeAllGroups(context, allGroups)
+            markGroupDirtyForSync(context, groupId)
+            pushGroupToFirestoreBestEffort(context, updatedGroup)
+            Result.success(updatedGroup)
+        }
+    }
+
+    /**
+     * Removes an owner (demotes to plain member). Only an existing owner can
+     * do this, and at least one owner must remain — the last owner can leave
+     * the group instead, which passes ownership on.
+     */
+    suspend fun removeGroupOwner(
+        context: Context,
+        userId: String,
+        groupId: String,
+        memberUserId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<GroupItem> {
+        return groupWriteMutex.withLock {
+            val allGroups = readAllGroups(context)
+            val group = allGroups[groupId]
+                ?: return@withLock Result.failure(IllegalStateException("Group not found."))
+            if (!group.isOwner(userId)) {
+                return@withLock Result.failure(IllegalStateException("Only a group owner can remove owners."))
+            }
+            val owners = group.effectiveOwnerUserIds()
+            if (memberUserId !in owners) {
+                return@withLock Result.failure(IllegalStateException("Not an owner."))
+            }
+            if (owners.size <= 1) {
+                return@withLock Result.failure(IllegalStateException("At least one owner must remain."))
+            }
+            val updatedGroup = group.copy(
+                ownerUserIds = owners.filterNot { it == memberUserId },
+                updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
+            )
+            allGroups[groupId] = updatedGroup
+            writeAllGroups(context, allGroups)
+            markGroupDirtyForSync(context, groupId)
+            pushGroupToFirestoreBestEffort(context, updatedGroup)
+            Result.success(updatedGroup)
+        }
     }
 
     /**
@@ -1272,7 +1345,7 @@ object GroupRepository {
             val pendingGroup = allLocal[pendingId]
             val pendingName = readPendingRenameName(context, pendingId)?.takeIf { it.isNotBlank() }
                 ?: pendingGroup?.name
-            if (pendingGroup != null && pendingGroup.creatorUserId != userId) { markPendingRenameSync(context, pendingId, null, pending = false); return@forEach }
+            if (pendingGroup != null && !pendingGroup.isOwner(userId)) { markPendingRenameSync(context, pendingId, null, pending = false); return@forEach }
             if (pendingGroup == null || pendingName.isNullOrBlank()) {
                 markPendingRenameSync(context, pendingId, null, pending = false)
             } else {
@@ -1715,10 +1788,16 @@ object GroupRepository {
         val isRemoteNewer = remote.updatedAtMillis >= local.updatedAtMillis
         val resolvedName = if (isRemoteNewer) remote.name else local.name
         val resolvedUpdatedAt = maxOf(remote.updatedAtMillis, local.updatedAtMillis)
+        // Multi-owner: keep the newer side's owners; if it has none (old
+        // data), keep the other side's instead of dropping them.
+        val resolvedOwners = (if (isRemoteNewer) remote else local)
+            .effectiveOwnerUserIds()
+            .ifEmpty { (if (isRemoteNewer) local else remote).effectiveOwnerUserIds() }
         return if (isRemoteNewer) {
             remote.copy(
                 name = resolvedName,
                 members = mergedMembers,
+                ownerUserIds = resolvedOwners,
                 serverTotalCount = resolvedServerTotal,
                 updatedAtMillis = resolvedUpdatedAt
             )
@@ -1726,6 +1805,7 @@ object GroupRepository {
             local.copy(
                 name = resolvedName,
                 members = mergedMembers,
+                ownerUserIds = resolvedOwners,
                 serverTotalCount = resolvedServerTotal,
                 updatedAtMillis = resolvedUpdatedAt
             )
@@ -1741,6 +1821,7 @@ object GroupRepository {
             "zikrName" to group.zikrName,
             "targetCount" to group.targetCount,
             "creatorUserId" to group.creatorUserId,
+            "ownerUserIds" to group.effectiveOwnerUserIds(),
             "memberIds" to group.members.map { it.userId },
             "serverTotalCount" to group.effectiveGroupTotal,
             "createdAtMillis" to group.createdAtMillis,
@@ -1770,6 +1851,7 @@ object GroupRepository {
         val zikrName = (data["zikrName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val targetCount = (data["targetCount"] as? Number)?.toLong() ?: DuroodRepository.ONE_CRORE
         val creatorUserId = (data["creatorUserId"] as? String).orEmpty()
+        val ownerUserIds = (data["ownerUserIds"] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } } ?: emptyList()
         val serverTotalCount = (data["serverTotalCount"] as? Number)?.toLong()
         val createdAt = (data["createdAtMillis"] as? Number)?.toLong() ?: 0L
         val updatedAt = (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
@@ -1796,6 +1878,7 @@ object GroupRepository {
             zikrName = zikrName,
             targetCount = targetCount,
             creatorUserId = creatorUserId,
+            ownerUserIds = ownerUserIds,
             members = members,
             serverTotalCount = serverTotalCount,
             createdAtMillis = createdAt,
@@ -1827,6 +1910,9 @@ object GroupRepository {
             if (group.zikrName != null) put("zikrName", group.zikrName)
             put("targetCount", group.targetCount)
             put("creatorUserId", group.creatorUserId)
+            val ownersArr = JSONArray()
+            group.effectiveOwnerUserIds().forEach { ownersArr.put(it) }
+            put("ownerUserIds", ownersArr)
             if (group.serverTotalCount != null) put("serverTotalCount", group.serverTotalCount)
             put("createdAtMillis", group.createdAtMillis)
             put("updatedAtMillis", group.updatedAtMillis)
@@ -1861,6 +1947,13 @@ object GroupRepository {
         }
         val zikrRaw = obj.optString("zikrName", "").trim().takeIf { it.isNotEmpty() }
         val serverTotal = if (obj.has("serverTotalCount")) obj.optLong("serverTotalCount", 0L) else null
+        val ownersArr = obj.optJSONArray("ownerUserIds") ?: JSONArray()
+        val ownerUserIds = buildList {
+            for (i in 0 until ownersArr.length()) {
+                val uid = ownersArr.optString(i, "").trim()
+                if (uid.isNotEmpty()) add(uid)
+            }
+        }
         return GroupItem(
             id = id,
             name = name,
@@ -1869,6 +1962,7 @@ object GroupRepository {
             zikrName = zikrRaw,
             targetCount = obj.optLong("targetCount", DuroodRepository.ONE_CRORE),
             creatorUserId = obj.optString("creatorUserId", ""),
+            ownerUserIds = ownerUserIds,
             members = members,
             serverTotalCount = serverTotal,
             createdAtMillis = obj.optLong("createdAtMillis", 0L),

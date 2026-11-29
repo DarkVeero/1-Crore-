@@ -91,6 +91,7 @@ import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupMemberProgress
 import com.example.groups.GroupType
+import com.example.groups.MAX_GROUP_OWNERS
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.WhiteBorderPillButton
@@ -546,6 +547,8 @@ fun GroupDetailScreen(
     onBack: () -> Unit,
     onInviteWhatsApp: (GroupItem) -> Unit,
     onRenameGroup: (groupId: String, newName: String) -> Unit = { _, _ -> },
+    onAddGroupOwner: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
+    onRemoveGroupOwner: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
     onLeaveGroup: (String) -> Unit,
     onDeleteGroup: (String) -> Unit = {},
     onAdjustMainGroupCount: (groupId: String, delta: Long) -> Unit = { _, _ -> },
@@ -614,8 +617,10 @@ fun GroupDetailScreen(
         }
 
         val todayKey = currentDate.toString()
-        val isCreator = currentUserId.isNotBlank() && group.effectiveCreatorUserId() == currentUserId
+        val isOwner = group.isOwner(currentUserId)
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
+        val ownerIds = remember(group) { group.effectiveOwnerUserIds() }
+        val ownersFull = ownerIds.size >= MAX_GROUP_OWNERS
         val celebrations = remember(group, currentUserId, currentDate) {
             GroupLogic.computeCelebrations(group, currentUserId, currentDate)
         }
@@ -662,7 +667,7 @@ fun GroupDetailScreen(
                         modifier = Modifier.testTag("group_detail_zikr_label")
                     )
                 }
-                if (isCreator) {
+                if (isOwner) {
                     IconButton(
                         onClick = {
                             renameInput = group.name
@@ -896,6 +901,11 @@ fun GroupDetailScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.onCanvasSubtext
                 )
+                Text(
+                    text = "Owners: ${ownerIds.size}/$MAX_GROUP_OWNERS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.onCanvasSubtext
+                )
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -905,12 +915,42 @@ fun GroupDetailScreen(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         rankedMembers.forEachIndexed { index, member ->
+                            val memberIsOwner = member.userId in ownerIds
                             GroupMemberLeaderboardRow(
                                 rank = index + 1,
                                 member = member,
                                 todayKey = todayKey,
-                                isSelf = member.userId == currentUserId
+                                isSelf = member.userId == currentUserId,
+                                isOwner = memberIsOwner
                             )
+                            // Multi-owner: owners manage owners from the
+                            // member list. Kept outside the merged-semantics
+                            // leaderboard row so the action stays its own tap
+                            // target instead of making the whole row tappable.
+                            if (isOwner && (memberIsOwner || !ownersFull)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = 16.dp, bottom = 8.dp),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Text(
+                                        text = if (memberIsOwner) "Remove owner" else "Make owner",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.accent,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .clickable {
+                                                if (memberIsOwner) {
+                                                    onRemoveGroupOwner(group.id, member.userId, member.displayName)
+                                                } else {
+                                                    onAddGroupOwner(group.id, member.userId, member.displayName)
+                                                }
+                                            }
+                                            .testTag(if (memberIsOwner) "group_remove_owner_${member.userId}" else "group_make_owner_${member.userId}")
+                                    )
+                                }
+                            }
                             if (index < rankedMembers.lastIndex) {
                                 HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                             }
@@ -927,7 +967,7 @@ fun GroupDetailScreen(
                     .testTag("group_leave_button")
             )
 
-            if (isCreator) {
+            if (isOwner) {
                 BlackPillButton(
                     text = "Delete Group",
                     onClick = { showDeleteConfirm = true },
@@ -1339,7 +1379,8 @@ private fun GroupMemberLeaderboardRow(
     rank: Int,
     member: GroupMemberProgress,
     todayKey: String,
-    isSelf: Boolean
+    isSelf: Boolean,
+    isOwner: Boolean = false
 ) {
     val palette = AppThemeColors.palette
     val todayVal = member.effectiveTodayCount(todayKey)
@@ -1381,6 +1422,14 @@ private fun GroupMemberLeaderboardRow(
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.onCardSubtext
             )
+            if (isOwner) {
+                Text(
+                    text = "Owner",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         Column(horizontalAlignment = Alignment.End) {

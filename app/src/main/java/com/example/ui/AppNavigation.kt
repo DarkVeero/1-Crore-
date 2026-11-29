@@ -974,6 +974,8 @@ internal fun MainTabScaffold(
                             },
                             onInviteWhatsApp = viewModel::onInviteGroupWhatsApp,
                             onRenameGroup = viewModel::onRenameGroup,
+                            onAddGroupOwner = viewModel::onAddGroupOwner,
+                            onRemoveGroupOwner = viewModel::onRemoveGroupOwner,
                             onLeaveGroup = { id ->
                                 viewModel.onLeaveGroup(id) {
                                     if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_DETAIL) {
