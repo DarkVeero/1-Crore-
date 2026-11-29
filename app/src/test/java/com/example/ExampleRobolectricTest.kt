@@ -883,6 +883,47 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `parseAnnouncementDocument returns null for a tombstoned doc`() {
+        val live = mapOf<String, Any?>(
+            "title" to "Live", "body" to "Hi", "active" to true,
+            "startAtMillis" to 1_000L, "endAtMillis" to Long.MAX_VALUE,
+            "targetAudience" to "all", "inactiveDays" to 3,
+            "maxShowsPerDay" to 3, "maxShowsPerWeek" to 21,
+            "priority" to 0, "isUrgent" to false
+        )
+        assertNotNull(
+            com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
+                id = "ann_live", data = live, allowInactiveOrExpired = true
+            )
+        )
+        val gone = live + mapOf<String, Any?>("deleted" to true)
+        assertNull(
+            com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
+                id = "ann_gone", data = gone, allowInactiveOrExpired = true
+            )
+        )
+    }
+
+    @Test
+    fun `collectDeletedAnnouncementIds picks tombstoned ids out of a batch`() {
+        val repo = DuroodRepository(
+            localDb = db,
+            firestore = FirebaseFirestore.getInstance(),
+            auth = FirebaseAuth.getInstance()
+        )
+        val batch = listOf(
+            "ann_live" to mapOf<String, Any?>("title" to "Live", "body" to "Hi"),
+            "ann_gone" to mapOf<String, Any?>("title" to "Gone", "body" to "Bye", "deleted" to true),
+            "ann_gone_str" to mapOf<String, Any?>("title" to "Gone", "body" to "Bye", "deleted" to "true"),
+            "ann_empty" to null
+        )
+        assertEquals(
+            listOf("ann_gone", "ann_gone_str"),
+            repo.collectDeletedAnnouncementIds(batch)
+        )
+    }
+
+    @Test
     fun `homeScreen shows update dialog before announcement and announcement dismisses on card scrim or X tap`() {
         Settings.Global.putFloat(
             context.contentResolver,

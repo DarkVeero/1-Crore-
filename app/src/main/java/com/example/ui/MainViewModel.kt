@@ -1693,6 +1693,28 @@ class MainViewModel(
                 null
             }
             if (fetchResult != null && !fetchResult.hadTransientError) {
+                // Fix 71: purge tombstoned announcements from this phone's
+                // local stores (history + schedule/alarm) BEFORE merging, so
+                // an owner delete actually removes them here — not just from
+                // the merged view. Only ids the server explicitly marked
+                // deleted are purged; a merely absent id is never enough.
+                if (fetchResult.deletedIds.isNotEmpty()) {
+                    for (deletedId in fetchResult.deletedIds) {
+                        AnnouncementHistoryStore.removeAnnouncementById(
+                            context = appContext,
+                            userId = currentUserId,
+                            announcementId = deletedId
+                        )
+                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                            appContext, deletedId
+                        )
+                    }
+                    if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
+                        isCurrentAnnouncementShownRecorded = false
+                        isDirectAnnouncementFlow.value = false
+                        activeAnnouncementFlow.value = null
+                    }
+                }
                 latestCloudAnnouncementsForHistory = fetchResult.items
                 lastHistoryCloudFetchMillis = System.currentTimeMillis()
                 applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)

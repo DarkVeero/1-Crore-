@@ -22,6 +22,7 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1585,7 +1586,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     data class AnnouncementFetchResult(
         val items: List<AnnouncementItem>,
-        val hadTransientError: Boolean
+        val hadTransientError: Boolean,
+        // Fix 71: ids of tombstoned docs in this batch — the caller purges
+        // them from the phone's local stores, not just from the merged view.
+        val deletedIds: List<String> = emptyList()
     )
 
     suspend fun fetchActiveAnnouncements(
@@ -1701,7 +1705,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         ANNOUNCEMENT_LOG_TAG,
                         "list($dbLabel) Loaded count=${parsed.size} ids=${parsed.map { it.id }}"
                     )
-                    return AnnouncementFetchResult(items = parsed, hadTransientError = false)
+                    return AnnouncementFetchResult(
+                        items = parsed,
+                        hadTransientError = false,
+                        deletedIds = collectDeletedAnnouncementIds(batch.docs)
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1748,7 +1756,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         ANNOUNCEMENT_LOG_TAG,
                         "list($dbLabel) Loaded via default server source count=${parsed.size} ids=${parsed.map { it.id }}"
                     )
-                    AnnouncementFetchResult(items = parsed, hadTransientError = false)
+                    AnnouncementFetchResult(
+                        items = parsed,
+                        hadTransientError = false,
+                        deletedIds = collectDeletedAnnouncementIds(fallbackBatch.docs)
+                    )
                 }
             }
         } catch (e: CancellationException) {
@@ -1760,6 +1772,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
             onFinalFailure(lastServerError ?: e)
             AnnouncementFetchResult(items = emptyList(), hadTransientError = true)
+        }
+    }
+
+    // Fix 71: ids of tombstoned docs in a raw batch — the merge needs them
+    // to purge local copies, not just hide them from the merged view.
+    internal fun collectDeletedAnnouncementIds(
+        entries: List<Pair<String, Map<String, Any?>?>>
+    ): List<String> {
+        return entries.mapNotNull { (docId, data) ->
+            if (com.example.announcements.AnnouncementParser.isDeletedDocument(data)) docId else null
         }
     }
 
@@ -1909,23 +1931,35 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (cleanId.isEmpty() || MilestoneAnnouncementManager.isMilestoneAnnouncementId(cleanId)) {
             return Result.failure(IllegalArgumentException("Invalid announcement id for cloud delete"))
         }
-        val cloudDelete = runCatching {
+        // Fix 71: do NOT hard-delete the doc. Write a tombstone in the same
+        // doc instead — other devices need the explicit "deleted" marker to
+        // purge their local copies (a missing doc is indistinguishable from
+        // a failed fetch while offline). Owner update is allowed by the
+        // deployed rules (no field restriction on announcements create/update).
+        val cloudTombstone = runCatching {
             withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
                     .document(cleanId)
-                    .delete()
+                    .set(
+                        mapOf(
+                            "id" to cleanId,
+                            "deleted" to true,
+                            "deletedAtMillis" to System.currentTimeMillis()
+                        ),
+                        SetOptions.merge()
+                    )
                     .await()
                 Unit
             }
         }.onFailure { err ->
             Log.i(
                 ANNOUNCEMENT_LOG_TAG,
-                "cloud delete failed: ${err.message}"
+                "cloud tombstone failed: ${err.message}"
             )
         }
-        val deleteError = cloudDelete.exceptionOrNull()
-        if (deleteError != null) return Result.failure(deleteError)
-        if (cloudDelete.getOrNull() == null) {
+        val tombstoneError = cloudTombstone.exceptionOrNull()
+        if (tombstoneError != null) return Result.failure(tombstoneError)
+        if (cloudTombstone.getOrNull() == null) {
             return Result.failure(TimeoutException("Announcement cloud delete timed out"))
         }
         return Result.success(Unit)

@@ -252,12 +252,25 @@ data class AnnouncementItem(
 
 object AnnouncementParser {
 
+    // Fix 71: central tombstone check — a doc the owner deleted.
+    fun isDeletedDocument(data: Map<String, Any?>?): Boolean {
+        val deletedFlag = data?.get("deleted") ?: return false
+        return deletedFlag == true ||
+            (deletedFlag as? String)?.trim()?.lowercase(Locale.US) == "true"
+    }
+
     fun parseAnnouncementDocument(
         id: String,
         data: Map<String, Any?>?,
         allowInactiveOrExpired: Boolean = false
     ): AnnouncementItem? {
         if (id.isBlank() || data == null || data.isEmpty()) return null
+
+        // Fix 71: a tombstoned announcement (owner deleted) is never a live
+        // announcement, whatever the caller asked for — not even for the
+        // direct-by-id fetch or the FCM parse. Every reader then treats it
+        // as absent, exactly like a hard-deleted doc.
+        if (isDeletedDocument(data)) return null
 
         val activeFlag = data["active"] ?: data["isActive"] ?: data["enabled"]
         val isExplicitlyInactive = when (activeFlag) {

@@ -1,5 +1,6 @@
 package com.example.announcements
 
+import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +26,30 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        // Fix 71: a delete push carries no notification — it tells this phone
+        // to drop the owner's deleted announcement at once, even with the app
+        // closed. Handle it before the announcement parse (a tombstoned doc
+        // parses to nothing, so the parse path would just drop it silently).
+        if (message.data["type"] == "announcement_deleted") {
+            val deletedId = (message.data["announcementId"] ?: message.data["id"])
+                ?.trim().orEmpty()
+            if (deletedId.isNotBlank()) {
+                serviceScope.launch {
+                    runCatching {
+                        val userId = WidgetAndFloatingBridge.resolveUserId(applicationContext)
+                        AnnouncementHistoryStore.removeAnnouncementById(
+                            context = applicationContext,
+                            userId = userId,
+                            announcementId = deletedId
+                        )
+                    }
+                    AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                        applicationContext, deletedId
+                    )
+                }
+            }
+            return
+        }
         val parsedItem = AnnouncementParser.parseFromFcmData(
             messageId = message.messageId,
             notificationTitle = message.notification?.title,
