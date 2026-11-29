@@ -834,6 +834,99 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix109 edited announcement reaches everyone — actedOn and caps stop suppressing a new version`() {
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        store.resetForTest(context)
+        val zone = ZoneId.of("UTC")
+        val day1Noon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val day1Evening = day1Noon + 4 * 3_600_000L
+        val day2Noon = day1Noon + 24 * 3_600_000L
+        val v1 = day1Noon - 3_600_000L
+        val v2 = day1Noon + 3_600_000L
+
+        // Parser reads the version stamp from every shape the cloud/FCM can carry.
+        val parsedTs = com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
+            id = "ann_parse_v",
+            data = mapOf(
+                "title" to "T", "body" to "B",
+                "updatedAt" to com.google.firebase.Timestamp(Date(v1))
+            )
+        )
+        assertEquals(v1, parsedTs?.updatedAtMillis)
+        val parsedNum = com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
+            id = "ann_parse_v",
+            data = mapOf("title" to "T", "body" to "B", "updatedAtMillis" to v1)
+        )
+        assertEquals(v1, parsedNum?.updatedAtMillis)
+        val parsedStr = com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
+            id = "ann_parse_v",
+            data = mapOf("title" to "T", "body" to "B", "updatedAtMillis" to v1.toString())
+        )
+        assertEquals(v1, parsedStr?.updatedAtMillis)
+        val parsedNone = com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
+            id = "ann_parse_v",
+            data = mapOf("title" to "T", "body" to "B")
+        )
+        assertEquals(0L, parsedNone?.updatedAtMillis)
+
+        val base = com.example.announcements.AnnouncementItem(
+            id = "ann_fix109",
+            title = "Correction test",
+            body = "Version one.",
+            buttonText = "Join",
+            buttonAction = com.example.announcements.AnnouncementAction.LINK,
+            buttonUrl = "https://example.com/join",
+            startAtMillis = day1Noon - 3_600_000L,
+            endAtMillis = day2Noon + 3_600_000L,
+            maxShowsPerDay = 1,
+            maxShowsPerWeek = 3,
+            priority = 10,
+            updatedAtMillis = v1
+        )
+        val edited = base.copy(body = "Version two — corrected.", updatedAtMillis = v2)
+
+        // User sees v1 at noon and taps Join -> actedOn for v1.
+        assertTrue(store.isEligibleToShow(context, "u1", base, nowMillis = day1Noon, zoneId = zone))
+        store.recordShown(context, "u1", base, nowMillis = day1Noon)
+        store.markActedOn(context, "u1", base.id, actedOnVersionMillis = v1, nowMillis = day1Noon + 5 * 60_000L)
+
+        // Same version next day -> still suppressed (actedOn holds).
+        assertFalse(store.isEligibleToShow(context, "u1", base, nowMillis = day2Noon, zoneId = zone))
+        assertFalse(store.isEligibleForPush(context, "u1", base, nowMillis = day2Noon, zoneId = zone))
+
+        // The EDITED version (v2) is eligible again the same evening — even
+        // though the user already acted on v1 AND the 1/day per-announcement
+        // cap is already used up today (the noon show). The correction
+        // bypasses actedOn and the caps once.
+        assertTrue(store.isEligibleToShow(context, "u1", edited, nowMillis = day1Evening, zoneId = zone))
+        assertTrue(store.isEligibleForPush(context, "u1", edited, nowMillis = day1Evening, zoneId = zone))
+
+        // Once the correction has been shown, the caps apply again: a second
+        // check the same evening (past the 10-min cooldown) is blocked by
+        // the 1/day cap — the bypass is once per version, not forever.
+        store.recordShown(context, "u1", edited, nowMillis = day1Evening)
+        assertFalse(
+            store.isEligibleToShow(
+                context, "u1", edited, nowMillis = day1Evening + 20 * 60_000L, zoneId = zone
+            )
+        )
+
+        // Push path, at the push daily cap (3 pushes today): the same version
+        // is blocked, the edited version still goes through. Checked 20 min
+        // past the evening show so the global 10-min cooldown (from the
+        // recordShown above) does not mask the cap result.
+        val pushBase = base.copy(id = "ann_fix109_push")
+        val pushEdited = pushBase.copy(body = "Corrected.", updatedAtMillis = v2)
+        store.recordPushSent(context, "u1", nowMillis = day1Noon)
+        store.recordPushSent(context, "u1", nowMillis = day1Noon + 15 * 60_000L)
+        store.recordPushSent(context, "u1", nowMillis = day1Noon + 30 * 60_000L)
+        store.markActedOn(context, "u1", pushBase.id, actedOnVersionMillis = v1, nowMillis = day1Noon + 35 * 60_000L)
+        val pushCheckAt = day1Evening + 20 * 60_000L
+        assertFalse(store.isEligibleForPush(context, "u1", pushBase, nowMillis = pushCheckAt, zoneId = zone))
+        assertTrue(store.isEligibleForPush(context, "u1", pushEdited, nowMillis = pushCheckAt, zoneId = zone))
+    }
+
+    @Test
     fun `inactiveDays counts only durood days — daily app opens without counting stay inactive`() = runBlocking {
         com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
         val zone = ZoneId.of("UTC")

@@ -2289,6 +2289,9 @@ class MainViewModel(
                     context = appContext,
                     userId = currentUserId,
                     announcementId = current.id,
+                    // Fix 109: record the version acted on, so a later edit
+                    // (newer updatedAt) can show the correction again.
+                    actedOnVersionMillis = current.updatedAtMillis,
                     nowMillis = nowMillis
                 )
             } else {
@@ -2336,6 +2339,9 @@ class MainViewModel(
             context = appContext,
             userId = currentUserId,
             announcementId = announcement.id,
+            // Fix 109: record the version acted on, so a later edit
+            // (newer updatedAt) can show the correction again.
+            actedOnVersionMillis = announcement.updatedAtMillis,
             nowMillis = nowMillis
         )
         AnnouncementHistoryStore.recordAnnouncement(

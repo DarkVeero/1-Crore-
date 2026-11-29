@@ -127,6 +127,15 @@ data class AnnouncementItem(
     // without deleting it. The parser sets this from the doc's active
     // flag; toFirestoreMap writes it; the dialog exposes it on edit.
     val active: Boolean = true,
+    // Fix 109 (29 Nov 2026, owner order: a correction must reach
+    // EVERYONE): the cloud doc's updatedAt (server time, stamped by
+    // toFirestoreMap on every write). The parser reads it; the
+    // eligibility checks compare it with the version the user has
+    // already seen (StoredRecord.lastSeenVersionMillis) — an edit is a
+    // NEW version, so actedOn and the daily/weekly caps stop suppressing
+    // it until the new version has been shown once. 0 = no version
+    // stamped (docs written before fix 105) → old behaviour.
+    val updatedAtMillis: Long = 0L,
     val cloudPublished: Boolean = true,
     // Fix R4-A-P2-1 (Round 4): local-only flag — this item is an EDIT of an
     // announcement that may already have been pushed. The publish/retry
@@ -434,6 +443,15 @@ object AnnouncementParser {
             defaultVal = false
         )
 
+        // Fix 109: the doc's version stamp — written as a server timestamp
+        // by toFirestoreMap on every create/edit, and carried by the
+        // poller's FCM data as updatedAtMillis. parseTimestampMillis
+        // handles Timestamp, millis, seconds and numeric strings.
+        val updatedAtMillis = parseTimestampMillis(
+            data["updatedAt"] ?: data["updatedAtMillis"] ?: data["updated_at"],
+            defaultMillis = 0L
+        )
+
         return AnnouncementItem(
             id = id,
             title = title,
@@ -454,7 +472,9 @@ object AnnouncementParser {
             // Fix R5-S-P3-3 (Round 5): carry the doc's active flag so a
             // paused announcement can be listed (and unpaused) instead of
             // vanishing everywhere.
-            active = !isExplicitlyInactive
+            active = !isExplicitlyInactive,
+            // Fix 109: carry the doc's version stamp (see the field comment).
+            updatedAtMillis = updatedAtMillis
         )
     }
 
@@ -888,7 +908,19 @@ object AnnouncementFrequencyStore {
         }
 
         val record = readRecord(context, userId, announcement.id)
-        if (record.actedOn) {
+        // Fix 109 (owner order 29 Nov 2026: a correction must reach
+        // EVERYONE): an edit is a NEW version. actedOn suppresses only the
+        // version the user acted on — if the announcement was edited after
+        // they saw it (updatedAt newer than the highest version they have
+        // seen), the correction is eligible again. The same "new version"
+        // bypasses the daily/weekly caps below ONCE: the first show of the
+        // new version records lastSeenVersion, so later checks use the
+        // normal caps. The 10-min cooldowns are NOT bypassed, so a push +
+        // popup of the same correction cannot double-fire within minutes.
+        // updatedAt 0 (unstamped doc) never counts as new — old behaviour.
+        val isNewVersion = announcement.updatedAtMillis > 0L &&
+            announcement.updatedAtMillis > record.lastSeenVersionMillis
+        if (record.actedOn && !isNewVersion) {
             return false
         }
 
@@ -931,19 +963,25 @@ object AnnouncementFrequencyStore {
         if (pushLastShown > 0L && (nowMillis - pushLastShown) in 0L until minIntervalMillis) {
             return false
         }
-        val globalImpressionsInLastWeek = globalRecord.impressionTimestamps.count { it >= weekStartMillis }
-        val pushImpressionsInLastWeek = pushRecord.impressionTimestamps.count { it >= weekStartMillis }
-        if (globalImpressionsInLastWeek + pushImpressionsInLastWeek >= globalWeeklyCap) {
-            return false
-        }
-        val globalImpressionsToday = globalRecord.impressionTimestamps.count { ts ->
-            Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
-        }
-        val pushImpressionsToday = pushRecord.impressionTimestamps.count { ts ->
-            Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
-        }
-        if (globalImpressionsToday + pushImpressionsToday >= effectiveGlobalDailyCap) {
-            return false
+        // Fix 109: a version the user has never seen bypasses the
+        // daily/weekly ceilings (global + per-announcement) once — the
+        // correction must reach everyone, including users at the cap. The
+        // 10-min cooldowns above still apply.
+        if (!isNewVersion) {
+            val globalImpressionsInLastWeek = globalRecord.impressionTimestamps.count { it >= weekStartMillis }
+            val pushImpressionsInLastWeek = pushRecord.impressionTimestamps.count { it >= weekStartMillis }
+            if (globalImpressionsInLastWeek + pushImpressionsInLastWeek >= globalWeeklyCap) {
+                return false
+            }
+            val globalImpressionsToday = globalRecord.impressionTimestamps.count { ts ->
+                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+            }
+            val pushImpressionsToday = pushRecord.impressionTimestamps.count { ts ->
+                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+            }
+            if (globalImpressionsToday + pushImpressionsToday >= effectiveGlobalDailyCap) {
+                return false
+            }
         }
 
         // 2. Per-announcement cooldown & daily/weekly ceilings
@@ -952,19 +990,21 @@ object AnnouncementFrequencyStore {
             return false
         }
 
-        val docDailyCap = announcement.maxShowsPerDay.coerceAtLeast(1)
-        val docWeeklyCap = announcement.maxShowsPerWeek.coerceAtLeast(1)
+        if (!isNewVersion) {
+            val docDailyCap = announcement.maxShowsPerDay.coerceAtLeast(1)
+            val docWeeklyCap = announcement.maxShowsPerWeek.coerceAtLeast(1)
 
-        val docImpressionsInLastWeek = record.impressionTimestamps.count { it >= weekStartMillis }
-        if (docImpressionsInLastWeek >= docWeeklyCap) {
-            return false
-        }
+            val docImpressionsInLastWeek = record.impressionTimestamps.count { it >= weekStartMillis }
+            if (docImpressionsInLastWeek >= docWeeklyCap) {
+                return false
+            }
 
-        val docImpressionsToday = record.impressionTimestamps.count { ts ->
-            Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
-        }
-        if (docImpressionsToday >= docDailyCap) {
-            return false
+            val docImpressionsToday = record.impressionTimestamps.count { ts ->
+                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+            }
+            if (docImpressionsToday >= docDailyCap) {
+                return false
+            }
         }
 
         return true
@@ -1006,19 +1046,31 @@ object AnnouncementFrequencyStore {
         ) {
             return false
         }
-        val weekStartMillis = nowMillis - SEVEN_DAYS_MILLIS
-        if (pushRecord.impressionTimestamps.count { it >= weekStartMillis } >= DEFAULT_WEEKLY_CAP) {
-            return false
+        // Fix 109: a version the user has never seen bypasses the push
+        // weekly/daily caps once — otherwise the correction's push would be
+        // blocked for capped users even though the popup is allowed. The
+        // 10-min push cooldown above still applies, and the first show of
+        // the new version records it (recordPushShown), so later checks use
+        // the normal caps.
+        val pushRecordForVersion = readRecord(context, userId, announcement.id)
+        val isNewVersionForPush = announcement.updatedAtMillis > 0L &&
+            announcement.updatedAtMillis > pushRecordForVersion.lastSeenVersionMillis
+        if (!isNewVersionForPush) {
+            val weekStartMillis = nowMillis - SEVEN_DAYS_MILLIS
+            if (pushRecord.impressionTimestamps.count { it >= weekStartMillis } >= DEFAULT_WEEKLY_CAP) {
+                return false
+            }
+            val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
+            val effectiveDailyCap = configuredMaxShowsPerDay.coerceIn(
+                MIN_CONFIGURABLE_DAILY_CAP,
+                MAX_CONFIGURABLE_DAILY_CAP
+            )
+            val pushesToday = pushRecord.impressionTimestamps.count { ts ->
+                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+            }
+            return pushesToday < effectiveDailyCap
         }
-        val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-        val effectiveDailyCap = configuredMaxShowsPerDay.coerceIn(
-            MIN_CONFIGURABLE_DAILY_CAP,
-            MAX_CONFIGURABLE_DAILY_CAP
-        )
-        val pushesToday = pushRecord.impressionTimestamps.count { ts ->
-            Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
-        }
-        return pushesToday < effectiveDailyCap
+        return true
     }
 
     fun recordPushSent(
@@ -1062,7 +1114,9 @@ object AnnouncementFrequencyStore {
             announcementId = announcement.id,
             record = currentDoc.copy(
                 impressionTimestamps = updatedDocTimestamps,
-                lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis)
+                lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis),
+                // Fix 109: this version has now been seen (see recordShown).
+                lastSeenVersionMillis = maxOf(currentDoc.lastSeenVersionMillis, announcement.updatedAtMillis)
             )
         )
         if (announcement.isUrgent) {
@@ -1117,10 +1171,13 @@ object AnnouncementFrequencyStore {
             announcementId = announcement.id,
             record = currentDoc.copy(
                 impressionTimestamps = updatedDocTimestamps,
-                lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis)
+                lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis),
+                // Fix 109: this version has now been seen — later checks
+                // treat it as the current version (caps + actedOn apply
+                // again until the next edit stamps a newer one).
+                lastSeenVersionMillis = maxOf(currentDoc.lastSeenVersionMillis, announcement.updatedAtMillis)
             )
         )
-
         if (announcement.isUrgent) {
             return
         }
@@ -1142,6 +1199,13 @@ object AnnouncementFrequencyStore {
         context: Context,
         userId: String,
         announcementId: String,
+        // Fix 109: the version the user acted on (the item's
+        // updatedAtMillis). Acting suppresses only THAT version — an edit
+        // stamps a newer one, so the correction shows again. Callers must
+        // pass the item's version; 0 means "unknown" and leaves the seen
+        // version untouched (old records stay suppressible only until a
+        // stamped version arrives).
+        actedOnVersionMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis()
     ) {
         if (announcementId.isBlank()) return
@@ -1158,7 +1222,8 @@ object AnnouncementFrequencyStore {
             record = current.copy(
                 impressionTimestamps = updatedTimestamps,
                 actedOn = true,
-                lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis)
+                lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis),
+                lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, actedOnVersionMillis)
             )
         )
     }
@@ -1239,7 +1304,14 @@ object AnnouncementFrequencyStore {
         // Round 1 P2: when the user dismissed this announcement. A dismiss
         // suppresses it for one interval (10 min), then it is eligible again
         // — unlike actedOn, which suppresses forever.
-        val dismissedAtMillis: Long = 0L
+        val dismissedAtMillis: Long = 0L,
+        // Fix 109: the highest updatedAt version of this announcement the
+        // user has SEEN (shown or acted on). An edit stamps a newer
+        // updatedAt, so the correction counts as a version never seen —
+        // actedOn and the caps stop suppressing it until this version has
+        // been shown once. 0 = never seen a stamped version (old records
+        // and pre-fix-105 docs) → any stamped version counts as new.
+        val lastSeenVersionMillis: Long = 0L
     )
 
     private data class GlobalStoredRecord(
@@ -1265,7 +1337,8 @@ object AnnouncementFrequencyStore {
                 impressionTimestamps = timestamps,
                 actedOn = obj.optBoolean("actedOn", false),
                 lastShownAtMillis = effectiveLastShown,
-                dismissedAtMillis = obj.optLong("dismissedAtMillis", 0L)
+                dismissedAtMillis = obj.optLong("dismissedAtMillis", 0L),
+                lastSeenVersionMillis = obj.optLong("lastSeenVersionMillis", 0L)
             )
         } catch (_: Exception) {
             StoredRecord()
@@ -1286,6 +1359,7 @@ object AnnouncementFrequencyStore {
             put("actedOn", record.actedOn)
             put("lastShownAtMillis", record.lastShownAtMillis)
             put("dismissedAtMillis", record.dismissedAtMillis)
+            put("lastSeenVersionMillis", record.lastSeenVersionMillis)
         }
         prefs.edit()
             .putString(stateKey(userId, announcementId), obj.toString())
