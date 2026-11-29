@@ -197,8 +197,17 @@ object AnnouncementScheduledDispatcher {
         val latestActiveDateKey = runCatching { db.dailyCountDao().getLatestActiveDateKey(userId) }.getOrNull()
         val latestPastDateKey = runCatching { db.dailyCountDao().getLatestPastActiveDateKey(userId, todayKey) }.getOrNull()
         val maxPastUpdatedAtMillis = runCatching { db.dailyCountDao().getMaxPastActiveUpdatedAtMillis(userId, todayKey) }.getOrNull() ?: 0L
+        // Fix R2-S-P3-1 (Round 2): cap the updatedAt contribution at the
+        // latest counted day's end. A History edit of an old day stamps
+        // updatedAtMillis = now on that row, and without the cap the edit
+        // makes the user look active today even with zero counts for days.
+        // A legit same-day count is always inside its own day, so the cap
+        // never moves a real count.
+        val latestPastDayEndMillis = latestPastDateKey?.let { key ->
+            runCatching { LocalDate.parse(key).plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli() - 1L }.getOrDefault(0L)
+        } ?: 0L
         val latestPastDayMillis = maxOf(
-            maxPastUpdatedAtMillis,
+            minOf(maxPastUpdatedAtMillis, latestPastDayEndMillis),
             latestPastDateKey?.let { key ->
                 runCatching { LocalDate.parse(key).atStartOfDay(zoneId).toInstant().toEpochMilli() }.getOrDefault(0L)
             } ?: 0L

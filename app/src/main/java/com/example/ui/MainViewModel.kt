@@ -1610,7 +1610,16 @@ class MainViewModel(
             val dateStartMillis = runCatching {
                 LocalDate.parse(day.dateKey).atStartOfDay(zoneId).toInstant().toEpochMilli()
             }.getOrDefault(0L)
-            maxOf(day.updatedAtMillis, dateStartMillis)
+            // Fix R2-S-P3-1 (Round 2): cap the updatedAt contribution at
+            // this day's end. A History edit of an old day stamps
+            // updatedAtMillis = now on that row; without the cap the edit
+            // makes the user look active today even with zero counts for
+            // days. A legit same-day count is always inside its own day,
+            // so the cap never moves a real count.
+            val dayEndMillis = runCatching {
+                LocalDate.parse(day.dateKey).plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli() - 1L
+            }.getOrDefault(Long.MAX_VALUE)
+            maxOf(minOf(day.updatedAtMillis, dayEndMillis), dateStartMillis)
         } ?: 0L
 
         val cachedAudience = AnnouncementFrequencyStore.readCachedAudienceContext(appContext, currentUserId)

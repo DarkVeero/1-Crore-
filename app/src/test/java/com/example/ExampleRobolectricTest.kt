@@ -883,6 +883,45 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `editing an old history day does not refresh inactivity`() = runBlocking {
+        com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
+        val zone = ZoneId.of("UTC")
+        val todayNoon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val sixDaysAgo = LocalDate.of(2026, 11, 10)
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        db.userProfileDao().upsertProfile(
+            com.example.data.local.UserProfileEntity(
+                userId = "u1", displayName = "Test", dailyTarget = 2600, setupCompleted = true
+            )
+        )
+        // Counted 6 days ago, then the old day is EDITED today (updatedAt = now).
+        db.dailyCountDao().upsertDay(
+            com.example.data.local.DailyCountEntity(
+                userId = "u1",
+                dateKey = sixDaysAgo.toString(),
+                count = 100L,
+                updatedAtMillis = todayNoon
+            )
+        )
+        val (_, audience) = com.example.announcements.AnnouncementScheduledDispatcher
+            .resolveAudienceContextFromDatabase(
+                context = context, db = db, userIdOverride = "u1", nowMillis = todayNoon
+            )
+        // Last active is capped at the counted day's end (Nov 10), not the edit time.
+        assertTrue(audience.lastActiveAtMillis <= todayNoon - 3 * 24 * 3_600_000L)
+        val announcement = com.example.announcements.AnnouncementItem(
+            id = "ann_inactive_edit",
+            title = "We miss you",
+            body = "Come back and count.",
+            startAtMillis = todayNoon - 3_600_000L,
+            endAtMillis = todayNoon + 24 * 3_600_000L,
+            targetAudience = com.example.announcements.AnnouncementAudience.INACTIVE_DAYS,
+            inactiveDaysThreshold = 3
+        )
+        assertTrue(store.isAudienceEligible(announcement, audience, nowMillis = todayNoon, zoneId = zone))
+    }
+
+    @Test
     fun `parseAnnouncementDocument returns null for a tombstoned doc`() {
         val live = mapOf<String, Any?>(
             "title" to "Live", "body" to "Hi", "active" to true,

@@ -889,6 +889,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
 
+            // Fix R2-S-P2-1 (Round 2): a counter deleted on another device
+            // is absent from this server list. A locally-active, non-pending
+            // counter missing from cloud was deleted elsewhere — drop it, or
+            // it lingers forever and one tap on it resurrects it in the
+            // cloud. Pending rows are skipped: a counter created on this
+            // phone and not yet pushed is also absent from cloud,
+            // legitimately. Runs only on a server-confirmed list — a cached
+            // snapshot must never delete local counters.
+            if (!cloudCustomSnap.metadata.isFromCache) {
+                val cloudIds = cloudCustomById.keys
+                for (local in customDao.getActiveCounters(uid)) {
+                    if (!local.pendingSync && local.id !in cloudIds) {
+                        customDao.hardDeleteCounter(local.id)
+                    }
+                }
+            }
+
             // If existing counts or custom counters were found in Firestore (or locally), ensure setupCompleted is true
             val hasAnyCountsOrCounters = cloudByDate.isNotEmpty() ||
                 cloudCustomById.isNotEmpty() ||
@@ -1183,30 +1200,50 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             dailyDao.markAllDaysPendingSync(uid)
             customDao.markAllCountersPendingSync(uid)
 
-            try {
-                val docsToDelete = mutableListOf<DocumentReference>()
-                val snapshot = countsRef.get().await()
-                for (doc in snapshot.documents) {
-                    docsToDelete.add(doc.reference)
-                }
-                val customSnap = customRef.get().await()
-                for (doc in customSnap.documents) {
-                    docsToDelete.add(doc.reference)
-                }
-                docsToDelete.add(userDocRef)
-
-                for (chunk in docsToDelete.chunked(500)) {
-                    val batch = firestore.batch()
-                    for (ref in chunk) {
-                        batch.delete(ref)
+            // Fix R2-S-P3-2 (Round 2): if the cloud wipe fails AFTER the
+            // Auth delete already succeeded, the account is already gone
+            // and retry is impossible (signed out) — so the local wipe
+            // must still run and the call must NOT report failure. The
+            // user asked for deletion; stranding their counts under a dead
+            // UID plus a "Delete failed, try again" message is worse than
+            // the residue (orphaned cloud docs under a UID nobody can sign
+            // into). Retry the wipe once for a transient network drop,
+            // then proceed regardless and log the residue.
+            var cloudWipeError: Exception? = null
+            for (attempt in 0..1) {
+                try {
+                    val docsToDelete = mutableListOf<DocumentReference>()
+                    val snapshot = countsRef.get().await()
+                    for (doc in snapshot.documents) {
+                        docsToDelete.add(doc.reference)
                     }
-                    batch.commit().await()
+                    val customSnap = customRef.get().await()
+                    for (doc in customSnap.documents) {
+                        docsToDelete.add(doc.reference)
+                    }
+                    docsToDelete.add(userDocRef)
+
+                    for (chunk in docsToDelete.chunked(500)) {
+                        val batch = firestore.batch()
+                        for (ref in chunk) {
+                            batch.delete(ref)
+                        }
+                        batch.commit().await()
+                    }
+                    cloudWipeError = null
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    handleFirestoreError(e, OperationType.DELETE, userDocRef.path, auth)
+                    cloudWipeError = e
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.DELETE, userDocRef.path, auth)
-                throw e
+            }
+            if (cloudWipeError != null) {
+                Log.w(
+                    "DuroodRepository",
+                    "deleteAllUserData: cloud wipe failed after Auth delete for $uid; local wipe proceeds, orphaned cloud docs remain"
+                )
             }
 
             dailyDao.deleteAllForUser(uid)
