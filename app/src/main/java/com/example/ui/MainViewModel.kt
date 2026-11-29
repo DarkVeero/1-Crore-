@@ -2470,7 +2470,13 @@ class MainViewModel(
                     is ApkDownloadState.Failed -> {
                         activeDownloadId = null
                         downloadedApkFile = null
-                        AppUpdateManager.cleanupPartialApkFiles(appContext, current.versionCode)
+                        // U-P3-1: a paused (resumable) failure keeps its
+                        // partial file — the retry re-attaches to the same
+                        // DownloadManager download. Only a dead download
+                        // gets its partial file cleaned up.
+                        if (!downloadState.resumable) {
+                            AppUpdateManager.cleanupPartialApkFiles(appContext, current.versionCode)
+                        }
                         updateStateFlow.value = updateStateFlow.value.copy(
                             isPreparingUpdate = false,
                             isDownloading = false,

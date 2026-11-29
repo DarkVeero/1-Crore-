@@ -107,7 +107,15 @@ sealed class ApkDownloadState {
 
     data class ReadyToInstall(val apkFile: File) : ApkDownloadState()
     data class NeedsInstallPermission(val apkFile: File) : ApkDownloadState()
-    data class Failed(val message: String) : ApkDownloadState()
+    data class Failed(
+        val message: String,
+        // U-P3-1: true only when the download is paused, not dead — the
+        // DownloadManager row and partial file are still alive, so a retry
+        // re-attaches and continues from the bytes already fetched instead
+        // of starting from zero. Callers must NOT clean up the partial file
+        // when this is true.
+        val resumable: Boolean = false
+    ) : ApkDownloadState()
 }
 
 /**
@@ -1160,10 +1168,17 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                     // no progress and no error. No bytes for 60s in ANY
                     // non-terminal state now fails with a clear message.
                     } else if (System.currentTimeMillis() - lastProgressAtMillis > 60_000L) {
-                        runCatching { dm.remove(downloadId) }
-                        runCatching { if (destFile.exists()) destFile.delete() }
-                        appContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
-                        emit(ApkDownloadState.Failed("Download stalled. Please check your connection and try again."))
+                        // U-P3-1: a stalled download used to be destroyed here
+                        // (DM row removed, partial file deleted, persisted id
+                        // cleared) — so retrying re-downloaded the full ~27 MB
+                        // from zero. DownloadManager keeps a stalled download
+                        // alive and resumes it on its own when the network
+                        // returns, so leave the row, the partial file and the
+                        // persisted id in place: the next downloadApk call
+                        // re-attaches to this same id via
+                        // findResumableDownloadId and continues from the bytes
+                        // already fetched. Only the observation ends here.
+                        emit(ApkDownloadState.Failed("Download paused — check your connection and tap to resume.", resumable = true))
                         finishedNormally = true
                         break
                     }
