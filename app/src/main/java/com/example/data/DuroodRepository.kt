@@ -1816,6 +1816,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         .document(item.id)
                         .set(item.toFirestoreMap(nowMillis))
                         .await()
+                    Unit
                 }
             }.onFailure { err ->
                 Log.i(
@@ -1834,6 +1835,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             item = finalItem,
             nowMillis = nowMillis
         )
+        // A-P3-3: the old code always returned Result.success, so a failed
+        // cloud write was invisible to callers. Online + write failed is now
+        // a real failure (timeout = null result, like the delete path). The
+        // item is still saved locally with cloudPublished=false and the
+        // 5-minute retry loop picks it up. Offline stays success: no write
+        // was attempted.
+        // NOTE: the Unit above matters — Task<Void>.await() returns null, so
+        // without it getOrNull() is null even on success and cloudPublished
+        // was ALWAYS false (owner always saw "Saved on this phone", the
+        // pending count never cleared, and every announcement was re-written
+        // every 5 minutes forever). The delete path already knew this.
+        if (isOnline && !success) {
+            val err = cloudWrite.exceptionOrNull()
+                ?: TimeoutException("Cloud write timed out after 4000ms")
+            return Result.failure(err)
+        }
         return Result.success(finalItem)
     }
 
@@ -1859,6 +1876,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         .document(item.id)
                         .set(item.toFirestoreMap(nowMillis))
                         .await()
+                    // A-P3-3: Task<Void>.await() returns null — without this
+                    // Unit the check below was always false, so retries never
+                    // marked items published and re-wrote them every 5 min.
+                    Unit
                 }
             }
             val success = cloudWrite.isSuccess && cloudWrite.getOrNull() != null

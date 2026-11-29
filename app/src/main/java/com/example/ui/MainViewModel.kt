@@ -1485,7 +1485,14 @@ class MainViewModel(
                     onComplete?.invoke(true, message)
                 },
                 onFailure = { err ->
-                    val msg = err.localizedMessage ?: "Failed to schedule announcement."
+                    // A-P3-3: the write failed but the item is saved locally
+                    // and the 5-minute retry loop will publish it — say that,
+                    // not just the raw error, or the owner thinks it is lost.
+                    Log.i(
+                        DuroodRepository.ANNOUNCEMENT_LOG_TAG,
+                        "schedule failed (saved locally, will retry): ${err.message}"
+                    )
+                    val msg = "Saved on this phone — cloud send failed, will retry when online"
                     statusMessageFlow.value = msg
                     onComplete?.invoke(false, msg)
                 }
