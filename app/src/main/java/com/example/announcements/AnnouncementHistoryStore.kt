@@ -21,6 +21,9 @@ object AnnouncementHistoryStore {
     const val STATUS_DISMISSED = "dismissed"
     const val STATUS_ACTED = "acted"
     const val STATUS_PUSHED = "pushed"
+    // A-P3-4: cloud-only entries the user has never seen on this phone are
+    // "received", not "shown" — nothing renders status text today, but the
+    // data must not claim a show that never happened.
 
     private val _historyUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val historyUpdates: SharedFlow<String> = _historyUpdates.asSharedFlow()
@@ -196,8 +199,14 @@ object AnnouncementHistoryStore {
             .map { item ->
                 AnnouncementHistoryEntry(
                     announcement = item,
+                    // A-P3-4: this phone has never shown this announcement —
+                    // mark it received, not shown. recordedAtMillis stays the
+                    // announcement's start date on purpose: the merge is
+                    // in-memory only, so stamping "now" would re-stamp on
+                    // every refresh and the entry would never age. The status
+                    // now carries the unseen distinction.
                     recordedAtMillis = item.startAtMillis,
-                    status = STATUS_SHOWN
+                    status = STATUS_RECEIVED
                 )
             }
 
