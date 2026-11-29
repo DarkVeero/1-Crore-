@@ -612,6 +612,7 @@ fun HomeScreen(
             needsInstallPermission = uiState.needsInstallUnknownAppsPermission,
             pendingInstallReady = uiState.pendingApkInstallReady,
             errorMessage = uiState.updateErrorMessage,
+            forcedEscapeAvailable = uiState.forcedUpdateEscapeAvailable,
             onUpdateNow = onUpdateNow,
             onDismiss = onDismissUpdateDialog,
             onMinimiseDownload = onMinimiseUpdateDownload,
@@ -864,6 +865,7 @@ internal fun AppUpdateDialog(
     needsInstallPermission: Boolean,
     pendingInstallReady: Boolean,
     errorMessage: String?,
+    forcedEscapeAvailable: Boolean = false,
     onUpdateNow: () -> Unit,
     onDismiss: () -> Unit,
     onMinimiseDownload: () -> Unit = {},
@@ -871,7 +873,10 @@ internal fun AppUpdateDialog(
 ) {
     val palette = AppThemeColors.palette
     val busy = isPreparing || isDownloading
-    val canDismiss = !update.isForced
+    // U-P3-2: a forced dialog is normally non-dismissible — unless its
+    // escape hatch opened after repeated download failures, in which case
+    // the user may dismiss it and keep using the app for this session.
+    val canDismiss = !update.isForced || forcedEscapeAvailable
     Dialog(
         onDismissRequest = {
             if (canDismiss) {
@@ -1005,7 +1010,7 @@ internal fun AppUpdateDialog(
                     // progress, and the install popup comes back to the front by
                     // itself when the download finishes. Full-width row so the
                     // label never overflows on narrow phones.
-                    if (isDownloading && !update.isForced) {
+                    if (isDownloading) {
                         TextButton(
                             onClick = onMinimiseDownload,
                             modifier = Modifier
@@ -1020,7 +1025,7 @@ internal fun AppUpdateDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (!update.isForced) {
+                        if (!update.isForced || forcedEscapeAvailable) {
                             if (isDownloading) {
                                 TextButton(
                                     onClick = onCancelDownload,

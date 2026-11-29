@@ -131,6 +131,7 @@ data class MainUiState(
     val needsInstallUnknownAppsPermission: Boolean = false,
     val pendingApkInstallReady: Boolean = false,
     val updateErrorMessage: String? = null,
+    val forcedUpdateEscapeAvailable: Boolean = false,
     val globalStats: GlobalCounterStats? = null,
     val activeAnnouncement: AnnouncementItem? = null,
     val isDirectAnnouncement: Boolean = false,
@@ -294,6 +295,12 @@ class MainViewModel(
     private var activeDownloadJob: Job? = null
     private var activeDownloadId: Long? = null
     private var downloadedApkFile: File? = null
+    // U-P3-2: consecutive failed download attempts for the CURRENT forced
+    // update. At 2, the forced dialog gets an escape hatch (see the Failed
+    // branch) — a forced update with a broken apkUrl must never brick the
+    // app. In-memory only: a cold start re-arms the forced dialog.
+    private var forcedDownloadFailures = 0
+    private var forcedFailureVersionCode: Int? = null
 
     internal var groupFlushDebounceMillis: Long = GROUP_FLUSH_DEBOUNCE_MILLIS
     internal var groupListenerAttachHook: ((String, (GroupItem) -> Unit) -> (() -> Unit)?)? = null
@@ -527,6 +534,7 @@ class MainViewModel(
             needsInstallUnknownAppsPermission = base.updateState.needsInstallPermission,
             pendingApkInstallReady = base.updateState.pendingInstallReady,
             updateErrorMessage = base.updateState.errorMessage,
+            forcedUpdateEscapeAvailable = base.updateState.forcedEscapeAvailable,
             globalStats = base.globalStats,
             activeAnnouncement = base.activeAnnouncement,
             isDirectAnnouncement = base.isDirectAnnouncement,
@@ -2264,7 +2272,11 @@ class MainViewModel(
     // comes back to the front on its own.
     fun hideUpdateDialogTemporarily() {
         val current = updateStateFlow.value.availableUpdate ?: return
-        if (current.isForced) return
+        // U-P3-2: hiding while a download runs is safe even for forced
+        // updates (nothing is cancelled; the install popup returns on its
+        // own) — but a forced dialog may only be hidden once its escape
+        // hatch is open after repeated download failures.
+        if (current.isForced && !updateStateFlow.value.forcedEscapeAvailable) return
         updateStateFlow.value = updateStateFlow.value.copy(
             showDialog = false,
             isCheckSettled = true
@@ -2274,12 +2286,17 @@ class MainViewModel(
     fun dismissUpdateDialogForToday() {
         val current = updateStateFlow.value.availableUpdate ?: return
         val state = updateStateFlow.value
-        if (current.isForced || state.isPreparingUpdate) return
+        if (state.isPreparingUpdate) return
+        // U-P3-2: a forced dialog only becomes dismissible once its escape
+        // hatch is open — and even then it is hidden for this session only,
+        // never marked dismissed-for-today, so the next cold start re-arms it.
+        if (current.isForced && !state.forcedEscapeAvailable) return
         updateStateFlow.value = state.copy(
             showDialog = false,
             isCheckSettled = true,
             errorMessage = null
         )
+        if (current.isForced) return
         viewModelScope.launch {
             AppUpdateManager.markDismissedForToday(appContext, current.versionCode)
         }
@@ -2288,7 +2305,9 @@ class MainViewModel(
     fun cancelUpdateDownload() {
         val state = updateStateFlow.value
         val current = state.availableUpdate
-        if (current?.isForced == true) return
+        // U-P3-2: a forced download can only be cancelled once its escape
+        // hatch is open after repeated failures.
+        if (current?.isForced == true && !state.forcedEscapeAvailable) return
         activeDownloadJob?.cancel()
         activeDownloadJob = null
         AppUpdateManager.cancelDownload(appContext, activeDownloadId, current?.versionCode)
@@ -2421,6 +2440,9 @@ class MainViewModel(
                 when (downloadState) {
                     is ApkDownloadState.Downloading -> {
                         activeDownloadId = downloadState.downloadId
+                        // U-P3-2: bytes are flowing, so the download works —
+                        // any earlier consecutive-failure count is wiped.
+                        forcedDownloadFailures = 0
                         updateStateFlow.value = updateStateFlow.value.copy(
                             isDownloading = true,
                             downloadProgress = downloadState.progress,
@@ -2434,6 +2456,7 @@ class MainViewModel(
                     is ApkDownloadState.ReadyToInstall -> {
                         activeDownloadId = null
                         downloadedApkFile = downloadState.apkFile
+                        forcedDownloadFailures = 0
                         updateStateFlow.value = updateStateFlow.value.copy(
                             isDownloading = false,
                             downloadProgress = 1f,
@@ -2477,12 +2500,33 @@ class MainViewModel(
                         if (!downloadState.resumable) {
                             AppUpdateManager.cleanupPartialApkFiles(appContext, current.versionCode)
                         }
+                        // U-P3-2: a forced update whose download keeps
+                        // failing (bad apkUrl, dead server) used to trap the
+                        // user on a dialog with no Later, no Cancel and no
+                        // minimise — the app was unusable until the owner
+                        // fixed version.json. After 2 consecutive failures
+                        // for the same forced version, the dialog gets an
+                        // escape hatch for this session: the user can dismiss
+                        // it and keep counting. The next cold start re-arms
+                        // the forced dialog, so a fixed release still lands.
+                        var escapeAvailable = updateStateFlow.value.forcedEscapeAvailable
+                        if (current.isForced) {
+                            if (forcedFailureVersionCode != current.versionCode) {
+                                forcedFailureVersionCode = current.versionCode
+                                forcedDownloadFailures = 0
+                            }
+                            forcedDownloadFailures++
+                            if (forcedDownloadFailures >= 2) {
+                                escapeAvailable = true
+                            }
+                        }
                         updateStateFlow.value = updateStateFlow.value.copy(
                             isPreparingUpdate = false,
                             isDownloading = false,
                             downloadProgress = null,
                             downloadStatusText = null,
                             needsInstallPermission = false,
+                            forcedEscapeAvailable = escapeAvailable,
                             pendingInstallReady = false,
                             errorMessage = downloadState.message
                         )
@@ -3001,7 +3045,8 @@ class MainViewModel(
         val downloadStatusText: String? = null,
         val needsInstallPermission: Boolean = false,
         val pendingInstallReady: Boolean = false,
-        val errorMessage: String? = null
+        val errorMessage: String? = null,
+        val forcedEscapeAvailable: Boolean = false
     )
 
     private data class CountMetrics(
