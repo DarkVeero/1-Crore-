@@ -24,11 +24,13 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.time.LocalDate
@@ -528,7 +530,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * - Pushes pending local counts, custom counters, & manual edits up to Firestore.
      * - Pulls larger cloud counts down to Room.
      */
-    suspend fun syncWithCloud(timeoutMs: Long = CLOUD_SYNC_TIMEOUT_MS): Result<Unit> {
+    suspend fun syncWithCloud(timeoutMs: Long = CLOUD_SYNC_TIMEOUT_MS): Result<Unit> = withContext(Dispatchers.IO) {
         // S-P2-2 (SM-A2): the mutex used to be held for the whole network sync,
         // so a second caller queued behind it for up to 10s and then timed out
         // — a manual Sync Now looked dead, and the timeout could cancel a
@@ -536,12 +538,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // returns at once with a TimeoutException (the in-flight sync covers
         // the same data; the caller's retry path picks up anything left), and
         // the 10s timeout bounds only the work itself, inside the lock.
+        // S-P3-1: the whole sync used to run on the caller's dispatcher —
+        // triggerSync calls it from viewModelScope (Main), so the merge maths
+        // over years of daily rows ran on the UI thread. Room suspend calls
+        // and Firestore awaits already suspend off-thread, but the CPU work
+        // between them did not. Enforce IO here, at the one public entry
+        // point, so every caller (Settings Sync Now, auto-sync, the
+        // pre-install sync, the widget bridge) gets it for free.
         if (!syncMutex.tryLock()) {
-            return Result.failure(
+            return@withContext Result.failure(
                 TimeoutException("Sync already in progress — an earlier sync is still running")
             )
         }
-        return try {
+        try {
             withTimeoutOrNull(timeoutMs) {
                 performSyncWithCloud()
             } ?: Result.failure(TimeoutException("syncWithCloud timed out after ${timeoutMs}ms"))
