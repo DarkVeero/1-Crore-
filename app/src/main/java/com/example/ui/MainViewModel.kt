@@ -1891,6 +1891,11 @@ class MainViewModel(
             announcementRefreshJob?.cancel()
             announcementRefreshJob = null
 
+            // A-P3: a fresh tap is a new show cycle — reset the once-per-show
+            // guard so this tap records exactly once (see
+            // recordDisplayedDirectAnnouncement).
+            isCurrentAnnouncementShownRecorded = false
+
             val localSaved = AnnouncementScheduleStore.getAnnouncementById(appContext, request.announcementId)
             val hasFallbackContent = !request.fallbackTitle.isNullOrBlank() || !request.fallbackBody.isNullOrBlank()
             if (localSaved != null) {
@@ -1961,6 +1966,19 @@ class MainViewModel(
     }
 
     private fun recordDisplayedDirectAnnouncement(announcement: AnnouncementItem) {
+        // A-P3: one notification tap used to record the same announcement up
+        // to 3x — local copy, then the live fetch upgrade, then the popup's
+        // LaunchedEffect via onAnnouncementShown — each call rewrote the
+        // Messages History row and refreshed history. (Verified: the history
+        // row itself is deduped by id, and direct shows never touch the
+        // FrequencyStore daily cap — recordShown runs only for non-direct
+        // shows — so the harm was redundant history rewrites, not cap burn.)
+        // Share the popup path's once-per-show guard, keyed to the
+        // announcement on screen; a fresh tap resets it (above).
+        if (isCurrentAnnouncementShownRecorded && activeAnnouncementFlow.value?.id == announcement.id) {
+            return
+        }
+        isCurrentAnnouncementShownRecorded = true
         if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(announcement.id)) {
             MilestoneAnnouncementManager.markMilestoneCompletedForUser(appContext, currentUserId, announcement.id)
         }
