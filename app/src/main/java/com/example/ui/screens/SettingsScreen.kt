@@ -145,11 +145,14 @@ fun SettingsScreen(
     }
     // Fix R5-U-P3-4 (Round 5): use the parent's value when given —
     // the remember-once copy used to disagree with the parent's
-    // per-recomposition value while Settings was composed.
-    val hasPasswordLinked = hasPasswordLinkedOverride ?: remember {
-        Firebase.auth.currentUser?.providerData?.any {
-            it.providerId == EmailAuthProvider.PROVIDER_ID
-        } == true
+    // per-recomposition value while Settings was composed. It stays a
+    // var: the change-password dialog sets it true on success.
+    var hasPasswordLinked by remember(hasPasswordLinkedOverride) {
+        mutableStateOf(
+            hasPasswordLinkedOverride ?: (Firebase.auth.currentUser?.providerData?.any {
+                it.providerId == EmailAuthProvider.PROVIDER_ID
+            } == true)
+        )
     }
 
     val profile = uiState.profile
