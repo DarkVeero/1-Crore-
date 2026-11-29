@@ -452,11 +452,13 @@ private fun V11SplashWaveStage(
     val waveProgress = frame.waveProgress
     val creditT = frame.creditT
     val ringT = frame.ringT
-    // Cold-start handoff: the Android 12+ system splash is BLANK white by design
-    // (ic_splash_blank — any logo there is circle-masked into a black circle with no
-    // ring, phone-verified 27 Nov 2026), so this Compose tile is the SINGLE logo
-    // appearance. The footer credit fades in 400..600 ms (fully visible by 700 ms,
-    // as the cold-start tests require).
+    // Cold-start handoff: the Android 12+ system splash shows the fitted logo
+    // badge from frame 0 (ic_splash_logo — the logo at 72dp inside a 108dp
+    // canvas, so the ring fits the circular mask; fix 107), and the window
+    // background shows the full 144dp tile, so this Compose tile is the SAME
+    // logo continuing — never a second, different logo. The footer credit
+    // fades in 400..600 ms (fully visible by 700 ms, as the cold-start tests
+    // require).
     val introAlpha = if (showStaticFinal) 1f else ((elapsedMsProvider() - 400f) / 200f).coerceIn(0f, 1f)
     // Background motion (user, 27 Nov 2026 — "background motioned wala"): the faint
     // grid drifts down exactly one cell (32dp) across the 900 ms intro and fades in
@@ -518,8 +520,9 @@ private fun V11SplashWaveStage(
             ) {
                 // Opaque white base from frame 0: covers the windowBackground so the first
                 // Compose frame is exactly white + logo tile. The system splash frame
-                // before it is blank white, so the tile appears exactly once at handoff.
-                // This Box is inside the wave clip, so the wave wipes it away and uncovers Home.
+                // before it shows the fitted logo badge (fix 107), which grows into
+                // this tile at handoff — one logo, never two. This Box is inside the
+                // wave clip, so the wave wipes it away and uncovers Home.
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -674,10 +677,17 @@ private fun V11AnimatedLogoTile(
             // from frame 0, matching the launch-window tile (bg_launch_logo_tile). Verified
             // by compositing: the 4 tile layers + the full ring PNG match ic_logo_v11_full
             // (mean diff 42), while the 270° wedge version drops the thin top-left arc
-            // (mean diff 59) and would visibly change at handoff. The ring does NOT
-            // animate in: the system splash is a static image, so a sweeping ring would
-            // vanish at handoff and reappear — the owner would see the logo twice. The
-            // ring node stays mounted (frame-0 logo-layer tests assert it).
+            // (mean diff 59) and would visibly change at handoff.
+            // Fix 107 (user order 29 Nov 20:42 PKT — "logo ke andr ka ring ghoomy"):
+            // the ring ROTATES one full turn during the 560 ms RING_SPIN stage
+            // (rotationZ = ringT * 360°, back to 0° at the end, so the settled logo
+            // matches the static tile exactly). This works because the ring is NOT
+            // a plain circle — it has a gap at the top-left, so the rotation is
+            // visible as the gap sweeps around. It is a rotation, not a draw-in
+            // sweep: the ring stays complete at every frame, so nothing vanishes
+            // at handoff. Static branch (showStaticFinal) uses ic_logo_v11_full
+            // with no rotation. The ring node stays mounted (frame-0 logo-layer
+            // tests assert it).
             val sweepDeg = 360f
             Image(
                 painter = painterResource(id = R.drawable.ic_logo_v11_ring),
@@ -685,6 +695,7 @@ private fun V11AnimatedLogoTile(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
+                    .graphicsLayer { rotationZ = ringT * 360f }
                     .drawWithContent {
                         if (sweepDeg > 0f) {
                             val cx = size.width / 2f

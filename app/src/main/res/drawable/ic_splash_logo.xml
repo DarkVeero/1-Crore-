@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fix 107 (user order 29 Nov 20:42 PKT — "start sy white hota ha app wo hta do"):
+     the Android 12+ system splash shows the logo from the very first frame —
+     no more blank white start. The logo is FITTED to the system's circular
+     mask: the v11 ring sits at 88% of the logo's half-width and the mask
+     radius is 2/3 of the icon, so the logo is drawn at 72dp inside a 108dp
+     canvas — the ring lands at 88% x 36dp = 31.7dp from the centre, inside
+     the 36dp mask radius. The tile's corners are clipped by the mask into a
+     circular badge; the Compose splash then continues with the full 144dp
+     square tile (the badge "grows" into the tile at handoff — one logo,
+     never two). -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:width="108dp"
+        android:height="108dp"
+        android:drawable="@android:color/white" />
+    <item
+        android:width="72dp"
+        android:height="72dp"
+        android:drawable="@drawable/ic_logo_v11_full"
+        android:gravity="center" />
+</layer-list>
