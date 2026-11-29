@@ -32,6 +32,7 @@ import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -86,7 +87,7 @@ internal const val GOOGLE_CONFIG_ERROR_MESSAGE =
     "Google Sign-In could not verify this build with Google Play / Firebase (this build's signing SHA-1 fingerprint may not be registered in Firebase Console). Please use the verified build or sign in with email and password."
 
 internal const val GOOGLE_NO_CREDENTIAL_MESSAGE =
-    "No Google account is available for sign-in on this device, or this build's SHA-1 certificate is not registered in Firebase Console. Add a Google account in device Settings or sign in with email and password."
+    "Google couldn't reach your account just now. Please tap again — or add a Google account in device Settings."
 
 internal sealed interface GoogleSignInAttemptResult {
     data class Success(val idToken: String) : GoogleSignInAttemptResult
@@ -320,6 +321,36 @@ internal suspend fun executeInteractiveGoogleCredentialFlow(
         val secondaryFailure = classifyGoogleSignInException(fallbackError)
         if (secondaryFailure.isCancelled) {
             GoogleSignInAttemptResult.Cancelled
+        } else if (
+            // Fix 110 (29 Nov 2026, owner report: the red "No Google account"
+            // box appears SOMETIMES, then the next tap logs in): a plain
+            // NoCredentialException from BOTH attempts is usually transient
+            // — Credential Manager / Play Services still warming up right
+            // after install or on a slow phone — not a missing account and
+            // NOT a SHA-1 problem (the old message blamed SHA-1, which was
+            // wrong and scared the user). Retry the primary request ONCE
+            // after a short pause before surfacing any error, so one tap
+            // usually just works. Never retries a config issue (a real
+            // SHA-1/config failure must surface at once) or a cancellation.
+            !primaryFailure.isConfigurationIssue &&
+            !secondaryFailure.isConfigurationIssue &&
+            secondaryFailure.message == GOOGLE_NO_CREDENTIAL_MESSAGE
+        ) {
+            delay(1_500L)
+            try {
+                completeWithRequest(buildSignInWithGoogleRequest(serverClientId))
+            } catch (retryError: Throwable) {
+                if (retryError is CancellationException) throw retryError
+                val retryFailure = classifyGoogleSignInException(retryError)
+                if (retryFailure.isCancelled) {
+                    GoogleSignInAttemptResult.Cancelled
+                } else {
+                    GoogleSignInAttemptResult.Error(
+                        message = retryFailure.message,
+                        isConfigurationIssue = retryFailure.isConfigurationIssue
+                    )
+                }
+            }
         } else if (primaryFailure.isConfigurationIssue && !secondaryFailure.isConfigurationIssue) {
             GoogleSignInAttemptResult.Error(
                 message = primaryFailure.message,
