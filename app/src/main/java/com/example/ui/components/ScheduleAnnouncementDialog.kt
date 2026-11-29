@@ -639,7 +639,8 @@ fun ScheduleAnnouncementDialog(
                                 existingId = existingItem?.id,
                                 existingStartAtMillis = existingItem?.effectiveStartAtMillis ?: 0L,
                                 existingEndAtMillis = existingItem?.endAtMillis ?: 0L,
-                                existingScheduledAtMillis = existingItem?.scheduledAtMillis ?: 0L
+                                existingScheduledAtMillis = existingItem?.scheduledAtMillis ?: 0L,
+                                existingMaxShowsPerDay = existingItem?.maxShowsPerDay
                             )
                             onSchedule(item)
                         },
@@ -818,7 +819,12 @@ internal fun buildAnnouncementItemFromForm(
     existingId: String? = null,
     existingStartAtMillis: Long = 0L,
     existingEndAtMillis: Long = 0L,
-    existingScheduledAtMillis: Long = 0L
+    existingScheduledAtMillis: Long = 0L,
+    // Fix R4-A-P3-8 (Round 4): editing keeps the original per-announcement
+    // daily cap too — the dialog never exposes a cap, so taking the current
+    // global cap on every edit silently rewrote it when the owner had
+    // changed the global cap since creation.
+    existingMaxShowsPerDay: Int? = null
 ): AnnouncementItem {
     val cleanTitle = title.trim()
     val cleanBody = body.trim()
@@ -849,13 +855,19 @@ internal fun buildAnnouncementItemFromForm(
         buttonUrl = if (isLinkType && isValidHttpUrl(cleanLink)) cleanLink else null,
         startAtMillis = effectiveStart,
         endAtMillis = effectiveEnd,
-        maxShowsPerDay = AnnouncementFrequencyStore.configuredMaxShowsPerDay,
+        maxShowsPerDay = existingMaxShowsPerDay ?: AnnouncementFrequencyStore.configuredMaxShowsPerDay,
         maxShowsPerWeek = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK,
         priority = if (isUrgent) 100 else 10,
         scheduledAtMillis = if (existingId != null) existingScheduledAtMillis else scheduledAtMillis,
         targetAudience = targetAudience,
         inactiveDaysThreshold = inactiveDaysThreshold.coerceAtLeast(1),
-        isUrgent = isUrgent
+        isUrgent = isUrgent,
+        // Fix R4-A-P2-1 (Round 4): every edit is flagged. The repo clears
+        // the push marker (and the flag) only when the cloud doc actually
+        // carries one, so an edit of a never-pushed announcement costs one
+        // extra server read and nothing else — while an offline edit of a
+        // pushed announcement now re-pushes once via the retry loop.
+        needsRepush = existingId != null
     )
 }
 

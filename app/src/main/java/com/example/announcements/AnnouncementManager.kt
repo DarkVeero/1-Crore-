@@ -124,7 +124,12 @@ data class AnnouncementItem(
     val targetAudience: AnnouncementAudience = AnnouncementAudience.ALL,
     val inactiveDaysThreshold: Int = DEFAULT_INACTIVE_DAYS_THRESHOLD,
     val isUrgent: Boolean = false,
-    val cloudPublished: Boolean = true
+    val cloudPublished: Boolean = true,
+    // Fix R4-A-P2-1 (Round 4): local-only flag — this item is an EDIT of an
+    // announcement that may already have been pushed. The publish/retry
+    // paths read the cloud marker when this is true and clear it so the
+    // correction re-pushes once. NOT a cloud field (never in toFirestoreMap).
+    val needsRepush: Boolean = false
 ) {
     val hasActionButton: Boolean
         get() = !buttonText.isNullOrBlank() &&
@@ -217,6 +222,7 @@ data class AnnouncementItem(
             put("inactiveDaysThreshold", inactiveDaysThreshold.coerceAtLeast(1))
             put("isUrgent", isUrgent)
             put("cloudPublished", cloudPublished)
+            put("needsRepush", needsRepush)
         }
     }
 
@@ -255,7 +261,10 @@ data class AnnouncementItem(
                 data = dataMap,
                 allowInactiveOrExpired = true
             ) ?: return null
-            return item.copy(cloudPublished = cloudPublished)
+            return item.copy(
+                cloudPublished = cloudPublished,
+                needsRepush = obj.optBoolean("needsRepush", false)
+            )
         }
     }
 }

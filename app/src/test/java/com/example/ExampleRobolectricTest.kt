@@ -3943,6 +3943,36 @@ class ExampleRobolectricTest {
         assertEquals(now + 6 * 24 * 3_600_000L, edited.endAtMillis)
         assertEquals("Fixed title", edited.title)
 
+        // Fix R4-A-P2-1 (Round 4): an edit is flagged needsRepush (the repo
+        // clears the push marker for it, so the correction re-pushes once);
+        // a fresh create is not flagged. Fix R4-A-P3-8: an edit keeps its
+        // own per-announcement daily cap instead of taking the current
+        // global cap.
+        assertTrue("an edit must carry needsRepush", edited.needsRepush)
+        assertFalse("a fresh create must not carry needsRepush", builtNormal.needsRepush)
+        val editedWithCap = com.example.ui.components.buildAnnouncementItemFromForm(
+            title = "Fixed title",
+            body = "Fixed body",
+            isLinkType = false,
+            linkUrl = "",
+            buttonText = "Join",
+            imageUrl = null,
+            targetAudience = com.example.announcements.AnnouncementAudience.ALL,
+            inactiveDaysThreshold = 3,
+            scheduledAtMillis = 0L,
+            nowMillis = now,
+            existingId = "ann_original",
+            existingStartAtMillis = now - 3_600_000L,
+            existingEndAtMillis = now + 6 * 24 * 3_600_000L,
+            existingScheduledAtMillis = now - 3_600_000L,
+            existingMaxShowsPerDay = 5
+        )
+        assertEquals(5, editedWithCap.maxShowsPerDay)
+        assertFalse(
+            "needsRepush is local-only and must never reach the cloud map",
+            editedWithCap.toFirestoreMap(now).containsKey("needsRepush")
+        )
+
         // Exhaust ALL limits (21/week, 3/day, and 10-min gap) for BOTH pop-ups and pushes
         val oneDayMs = 24L * 60L * 60L * 1000L
         for (dayOffset in 6 downTo 0) {

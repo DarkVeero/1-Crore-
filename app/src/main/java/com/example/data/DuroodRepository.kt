@@ -1848,6 +1848,38 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
     }
 
+    // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
+    // cache — a stale cached doc must never decide a re-push) and delete
+    // its pushSentAtMillis marker if one is set, so the poller sends the
+    // corrected version once. Returns true when nothing is left to re-push
+    // (no marker found, or the marker was cleared). Returns false when the
+    // read or the clear failed/timed out, so the caller keeps
+    // needsRepush=true and the next retry tries again.
+    private suspend fun clearPushMarkerIfPresent(announcementId: String): Boolean {
+        val markerPresent = runCatching {
+            withTimeoutOrNull(4_000L) {
+                val snap = firestore.collection("announcements")
+                    .document(announcementId)
+                    .get(Source.SERVER).await()
+                snap.exists() && snap.getLong("pushSentAtMillis") != null
+            }
+        }.getOrNull() ?: return false
+        if (!markerPresent) return true
+        val cleared = runCatching {
+            withTimeoutOrNull(4_000L) {
+                firestore.collection("announcements")
+                    .document(announcementId)
+                    .set(mapOf("pushSentAtMillis" to FieldValue.delete()), SetOptions.merge())
+                    .await()
+                Unit
+            }
+        }.getOrNull() != null
+        if (!cleared) {
+            Log.i(ANNOUNCEMENT_LOG_TAG, "edit re-push marker clear failed for $announcementId, will retry")
+        }
+        return cleared
+    }
+
     suspend fun scheduleOrPublishAnnouncement(
         context: Context,
         item: AnnouncementItem,
@@ -1855,22 +1887,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     ): Result<AnnouncementItem> {
         val appContext = context.applicationContext
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
-        // Fix R3-A-P3-3 (Round 3): an edit of an already-pushed announcement
-        // must re-push once, or the correction only reaches users who never
-        // saw version 1. A doc that already exists in the cloud WITH a
-        // pushSentAtMillis marker is an edit of a pushed announcement (a
-        // fresh create has no doc / no marker). Best-effort read — if it
-        // fails we keep the old behaviour (no re-push) rather than failing
-        // the save.
-        val wasAlreadyPushed = if (isOnline) {
-            runCatching {
-                withTimeoutOrNull(4_000L) {
-                    val existing = firestore.collection("announcements")
-                        .document(item.id).get().await()
-                    existing.exists() && existing.getLong("pushSentAtMillis") != null
-                } ?: false
-            }.getOrNull() ?: false
-        } else false
         val cloudWrite = if (isOnline) {
             runCatching {
                 withTimeoutOrNull(4_000L) {
@@ -1895,26 +1911,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             Result.success(null)
         }
         val success = isOnline && cloudWrite.isSuccess && cloudWrite.getOrNull() != null
-        if (success && wasAlreadyPushed) {
-            // Clear the marker so the poller sends the corrected version
-            // once. Best-effort: if this fails the edit is still published
-            // (users see it on their next refresh) — only the re-push is
-            // missed. The retry loop deliberately does NOT do this: it
-            // cannot tell an edit from a first publish, and an offline
-            // edit's correction still reaches users via refresh.
-            runCatching {
-                withTimeoutOrNull(4_000L) {
-                    firestore.collection("announcements")
-                        .document(item.id)
-                        .set(mapOf("pushSentAtMillis" to FieldValue.delete()), SetOptions.merge())
-                        .await()
-                    Unit
-                }
-            }.onFailure { err ->
-                Log.i(ANNOUNCEMENT_LOG_TAG, "edit re-push marker clear failed: ${err.message}")
-            }
+        // Fix R4-A-P2-1 (Round 4): the re-push decision is made AFTER the
+        // write, from a server-source read — never before it. The old
+        // pre-read had three holes: it never ran offline (so an offline
+        // edit of a pushed announcement never re-pushed — the retry loop
+        // preserves the marker), it used a default-source get that could
+        // return a stale cached doc, and a poller push landing between the
+        // pre-read and the write defeated it. The post-write read sees the
+        // marker in all three cases. needsRepush is set by the edit dialog
+        // (existingItem != null); a fresh create never carries it, so a
+        // timed-out first create can never be wrongly re-pushed. If the
+        // read/clear fails the flag stays on the saved item and the retry
+        // loop tries again — the failure is no longer silent (R4-A-P3-3).
+        var resolvedNeedsRepush = item.needsRepush
+        if (success && item.needsRepush) {
+            resolvedNeedsRepush = !clearPushMarkerIfPresent(item.id)
         }
-        val finalItem = item.copy(cloudPublished = success)
+        val finalItem = item.copy(cloudPublished = success, needsRepush = resolvedNeedsRepush)
         com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, finalItem)
         com.example.announcements.AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
             context = appContext,
@@ -1953,32 +1966,49 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
         if (!isOnline) return expiredUnpublished
-        val pending = all.filter { !it.cloudPublished && nowMillis <= it.endAtMillis }
+        // Fix R4-A-P2-1 (Round 4): items flagged needsRepush are retried
+        // too, even when already published — that is how an offline edit's
+        // marker clear gets its second chance (the publish path could not
+        // read the marker while offline, and a failed clear leaves the
+        // flag on the saved item).
+        val pending = all.filter { (!it.cloudPublished || it.needsRepush) && nowMillis <= it.endAtMillis }
         if (pending.isEmpty()) return expiredUnpublished
         for (item in pending) {
-            val cloudWrite = runCatching {
-                withTimeoutOrNull(4_000L) {
-                    // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
-                    // publish path (Fix 81) uses merge precisely so a write
-                    // cannot wipe server-side markers. A plain set here
-                    // deleted pushSentAtMillis (timed-out first write that
-                    // had actually landed) so the poller re-pushed, and
-                    // could delete a tombstone the same way.
-                    firestore.collection("announcements")
-                        .document(item.id)
-                        .set(item.toFirestoreMap(nowMillis), SetOptions.merge())
-                        .await()
-                    // A-P3-3: Task<Void>.await() returns null — without this
-                    // Unit the check below was always false, so retries never
-                    // marked items published and re-wrote them every 5 min.
-                    Unit
+            var published = item.cloudPublished
+            if (!published) {
+                val cloudWrite = runCatching {
+                    withTimeoutOrNull(4_000L) {
+                        // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
+                        // publish path (Fix 81) uses merge precisely so a write
+                        // cannot wipe server-side markers. A plain set here
+                        // deleted pushSentAtMillis (timed-out first write that
+                        // had actually landed) so the poller re-pushed, and
+                        // could delete a tombstone the same way.
+                        firestore.collection("announcements")
+                            .document(item.id)
+                            .set(item.toFirestoreMap(nowMillis), SetOptions.merge())
+                            .await()
+                        // A-P3-3: Task<Void>.await() returns null — without this
+                        // Unit the check below was always false, so retries never
+                        // marked items published and re-wrote them every 5 min.
+                        Unit
+                    }
+                }
+                published = cloudWrite.isSuccess && cloudWrite.getOrNull() != null
+                if (published) {
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
                 }
             }
-            val success = cloudWrite.isSuccess && cloudWrite.getOrNull() != null
-            if (success) {
-                val updatedItem = item.copy(cloudPublished = true)
+            var stillNeedsRepush = item.needsRepush
+            if (published && stillNeedsRepush) {
+                stillNeedsRepush = !clearPushMarkerIfPresent(item.id)
+                if (!stillNeedsRepush) {
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit re-push marker cleared on retry: ${item.id}")
+                }
+            }
+            if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
+                val updatedItem = item.copy(cloudPublished = published, needsRepush = stillNeedsRepush)
                 com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, updatedItem)
-                Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
             }
         }
         return expiredUnpublished
