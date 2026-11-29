@@ -924,6 +924,63 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `shared daily cap counts popups plus pushes together`() {
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        store.resetForTest(context)
+        val zone = ZoneId.of("UTC")
+        val noon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val ctx = com.example.announcements.AnnouncementAudienceContext(
+            todayCount = 2600L, dailyTarget = 2600, lastActiveAtMillis = noon
+        )
+        fun ann(id: String) = com.example.announcements.AnnouncementItem(
+            id = id,
+            title = "Cap", body = "Test",
+            startAtMillis = noon - 3_600_000L,
+            endAtMillis = noon + 24 * 3_600_000L,
+            targetAudience = com.example.announcements.AnnouncementAudience.ALL,
+            maxShowsPerDay = 5, maxShowsPerWeek = 21
+        )
+        // 2 popups + 1 push = 3 shows against the default daily cap of 3.
+        store.recordShown(context, "u1", ann("ann_cap_a"), noon)
+        store.recordShown(context, "u1", ann("ann_cap_b"), noon)
+        store.recordPushShown(context, "u1", ann("ann_cap_c"), noon)
+        val later = noon + 20 * 60_000L
+        assertFalse(store.isEligibleToShow(context, "u1", ann("ann_cap_d"), nowMillis = later, zoneId = zone, audienceContext = ctx))
+        assertFalse(store.isEligibleForPush(context, "u1", ann("ann_cap_d"), nowMillis = later, zoneId = zone, audienceContext = ctx))
+    }
+
+    @Test
+    fun `push shows count toward the announcement maxShowsPerDay`() {
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        store.resetForTest(context)
+        val zone = ZoneId.of("UTC")
+        val noon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val ctx = com.example.announcements.AnnouncementAudienceContext(
+            todayCount = 2600L, dailyTarget = 2600, lastActiveAtMillis = noon
+        )
+        val ann = com.example.announcements.AnnouncementItem(
+            id = "ann_cap_doc",
+            title = "Cap", body = "Test",
+            startAtMillis = noon - 3_600_000L,
+            endAtMillis = noon + 24 * 3_600_000L,
+            targetAudience = com.example.announcements.AnnouncementAudience.ALL,
+            maxShowsPerDay = 3, maxShowsPerWeek = 21
+        )
+        // 3 pushes of the same announcement. The global cap is raised for
+        // this check so only the per-announcement cap can block it.
+        store.recordPushShown(context, "u1", ann, noon)
+        store.recordPushShown(context, "u1", ann, noon + 20 * 60_000L)
+        store.recordPushShown(context, "u1", ann, noon + 40 * 60_000L)
+        assertFalse(
+            store.isEligibleToShow(
+                context, "u1", ann,
+                nowMillis = noon + 60 * 60_000L, zoneId = zone,
+                globalDailyCap = 5, audienceContext = ctx
+            )
+        )
+    }
+
+    @Test
     fun `homeScreen shows update dialog before announcement and announcement dismisses on card scrim or X tap`() {
         Settings.Global.putFloat(
             context.contentResolver,

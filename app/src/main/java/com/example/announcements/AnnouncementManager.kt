@@ -840,42 +840,34 @@ object AnnouncementFrequencyStore {
             MAX_CONFIGURABLE_DAILY_CAP
         )
 
-        // 1. Cross-announcement (global) cooldown & daily/weekly ceilings
+        // 1. Cross-announcement (global) cooldown & daily/weekly ceilings —
+        // ONE shared budget across both channels (Fix 73, Round 2): the
+        // popup and push impressions are SUMMED against the same cap, so
+        // cap-many pushes + cap-many popups can no longer total 2x the cap.
+        // (The old code checked each channel against the full cap
+        // separately while the comment claimed a shared budget.)
         val globalRecord = readGlobalRecord(context, userId)
+        val pushRecord = readPushGlobalRecord(context, userId)
         val globalLastShown = globalRecord.lastShownAtMillis
         if (globalLastShown > 0L && (nowMillis - globalLastShown) in 0L until minIntervalMillis) {
             return false
         }
+        val pushLastShown = pushRecord.lastShownAtMillis
+        if (pushLastShown > 0L && (nowMillis - pushLastShown) in 0L until minIntervalMillis) {
+            return false
+        }
         val globalImpressionsInLastWeek = globalRecord.impressionTimestamps.count { it >= weekStartMillis }
-        if (globalImpressionsInLastWeek >= globalWeeklyCap) {
+        val pushImpressionsInLastWeek = pushRecord.impressionTimestamps.count { it >= weekStartMillis }
+        if (globalImpressionsInLastWeek + pushImpressionsInLastWeek >= globalWeeklyCap) {
             return false
         }
         val globalImpressionsToday = globalRecord.impressionTimestamps.count { ts ->
             Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
         }
-        if (globalImpressionsToday >= effectiveGlobalDailyCap) {
-            return false
-        }
-
-        // 1b. Same ceilings across the push channel. Pushes keep their own
-        // global record (ann_push_global_) — a push 2 minutes ago must also
-        // block a popup, or the day's total could reach 2x the configured
-        // cap (cap-many pushes + cap-many popups). The push path already
-        // consults this record via isEligibleToShow, so the cap is now one
-        // shared budget across both channels. (Round 1 P2.)
-        val pushRecord = readPushGlobalRecord(context, userId)
-        val pushLastShown = pushRecord.lastShownAtMillis
-        if (pushLastShown > 0L && (nowMillis - pushLastShown) in 0L until minIntervalMillis) {
-            return false
-        }
-        val pushImpressionsInLastWeek = pushRecord.impressionTimestamps.count { it >= weekStartMillis }
-        if (pushImpressionsInLastWeek >= globalWeeklyCap) {
-            return false
-        }
         val pushImpressionsToday = pushRecord.impressionTimestamps.count { ts ->
             Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
         }
-        if (pushImpressionsToday >= effectiveGlobalDailyCap) {
+        if (globalImpressionsToday + pushImpressionsToday >= effectiveGlobalDailyCap) {
             return false
         }
 
@@ -967,6 +959,38 @@ object AnnouncementFrequencyStore {
                 lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis)
             )
         )
+    }
+
+    // Fix 73 (Round 2): a push show must count toward the announcement's
+    // own maxShowsPerDay exactly like a popup show does — otherwise one
+    // announcement could show 1x by push + 3x by popup despite a cap of 3.
+    // Writes the per-announcement record (like recordShown's doc part,
+    // urgent included) plus the push global record (urgent excluded, like
+    // recordPushSent's callers did). Does NOT touch the popup global record,
+    // so one push still consumes exactly one slot of the shared budget.
+    fun recordPushShown(
+        context: Context,
+        userId: String,
+        announcement: AnnouncementItem,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val cutoffMillis = nowMillis - SEVEN_DAYS_MILLIS
+        val currentDoc = readRecord(context, userId, announcement.id)
+        val updatedDocTimestamps = (currentDoc.impressionTimestamps + nowMillis)
+            .filter { it >= cutoffMillis }
+        writeRecord(
+            context = context,
+            userId = userId,
+            announcementId = announcement.id,
+            record = currentDoc.copy(
+                impressionTimestamps = updatedDocTimestamps,
+                lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis)
+            )
+        )
+        if (announcement.isUrgent) {
+            return
+        }
+        recordPushSent(context, userId, nowMillis)
     }
 
     fun selectNextEligibleAnnouncement(

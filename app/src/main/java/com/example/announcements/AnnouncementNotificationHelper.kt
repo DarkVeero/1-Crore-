@@ -355,9 +355,9 @@ object AnnouncementNotificationHelper {
             // posted — a failed post (e.g. permission denied) must not
             // consume the announcement.
             AnnouncementScheduleStore.markPushDispatched(appContext, item.id)
-            if (!item.isUrgent) {
-                AnnouncementFrequencyStore.recordPushSent(appContext, resolvedUserId, nowMillis)
-            }
+            // Fix 73: record the push as a show of THIS announcement too,
+            // so maxShowsPerDay counts pushes (not just popups).
+            AnnouncementFrequencyStore.recordPushShown(appContext, resolvedUserId, item, nowMillis)
             AnnouncementHistoryStore.recordAnnouncement(
                 context = appContext,
                 userId = resolvedUserId,
