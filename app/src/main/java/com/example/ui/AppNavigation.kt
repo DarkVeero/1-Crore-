@@ -888,7 +888,8 @@ internal fun MainTabScaffold(
                             onBack = { navController.popBackStack() },
                             onActionClick = viewModel::onHistoryAnnouncementActionClicked,
                             isOwner = AnnouncementOwnerConfig.isOwnerAccount(effectiveEmail),
-                            onDeleteAnnouncement = viewModel::deleteAnnouncement
+                            onDeleteAnnouncement = viewModel::deleteAnnouncement,
+                            onScheduleAnnouncement = viewModel::scheduleOrPublishAnnouncement
                         )
                     }
                     composable(ROUTE_CUSTOM_COUNTERS) {

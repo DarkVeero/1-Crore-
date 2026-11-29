@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +45,7 @@ import com.example.announcements.AnnouncementItem
 import com.example.announcements.MilestoneAnnouncementManager
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
+import com.example.ui.components.ScheduleAnnouncementDialog
 import com.example.ui.components.buildLinkifiedAnnouncementBody
 import com.example.ui.theme.AppThemeColors
 import java.text.SimpleDateFormat
@@ -56,11 +58,15 @@ fun MessagesHistoryScreen(
     onBack: () -> Unit,
     onActionClick: (AnnouncementItem) -> Unit,
     isOwner: Boolean = false,
-    onDeleteAnnouncement: (AnnouncementItem) -> Unit = {}
+    onDeleteAnnouncement: (AnnouncementItem) -> Unit = {},
+    onScheduleAnnouncement: (AnnouncementItem) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val palette = AppThemeColors.palette
     var pendingDeleteAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
+    // Fix R2-A-P3-2 (Round 2): owner edit flow — the dialog opens
+    // pre-filled and saves under the same id.
+    var editingAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
@@ -151,7 +157,8 @@ fun MessagesHistoryScreen(
                             entry = entry,
                             onActionClick = onActionClick,
                             isOwner = isOwner,
-                            onDeleteClick = { pendingDeleteAnnouncement = entry.announcement }
+                            onDeleteClick = { pendingDeleteAnnouncement = entry.announcement },
+                            onEditClick = { editingAnnouncement = entry.announcement }
                         )
                     }
                 }
@@ -206,6 +213,17 @@ fun MessagesHistoryScreen(
             }
         )
     }
+
+    editingAnnouncement?.let { target ->
+        ScheduleAnnouncementDialog(
+            onDismiss = { editingAnnouncement = null },
+            onSchedule = { item ->
+                editingAnnouncement = null
+                onScheduleAnnouncement(item)
+            },
+            existingItem = target
+        )
+    }
 }
 
 @Composable
@@ -213,11 +231,14 @@ private fun AnnouncementHistoryCard(
     entry: AnnouncementHistoryEntry,
     onActionClick: (AnnouncementItem) -> Unit,
     isOwner: Boolean = false,
-    onDeleteClick: () -> Unit = {}
+    onDeleteClick: () -> Unit = {},
+    onEditClick: () -> Unit = {}
 ) {
     val palette = AppThemeColors.palette
     val item = entry.announcement
     val canDelete = isOwner && !MilestoneAnnouncementManager.isMilestoneAnnouncementId(item.id)
+    // Fix R2-A-P3-2: same owner + non-milestone rule as delete.
+    val canEdit = canDelete
     val formattedDate = remember(entry.recordedAtMillis) {
         formatHistoryTimestamp(entry.recordedAtMillis)
     }
@@ -274,6 +295,20 @@ private fun AnnouncementHistoryCard(
                     }
                     if (canDelete) {
                         Spacer(modifier = Modifier.weight(1f))
+                        if (canEdit) {
+                            IconButton(
+                                onClick = onEditClick,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("messages_history_edit_${item.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "Edit announcement",
+                                    tint = palette.onCardSubtext
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = onDeleteClick,
                             modifier = Modifier

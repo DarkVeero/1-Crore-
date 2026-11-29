@@ -170,6 +170,10 @@ data class AnnouncementItem(
         }
         if (!imageUrl.isNullOrBlank()) {
             map["imageUrl"] = imageUrl
+        } else {
+            // Fix R2-A-P3-2: a merge write must clear a removed image, or
+            // an edit that drops the banner keeps showing the old one.
+            map["imageUrl"] = com.google.firebase.firestore.FieldValue.delete()
         }
         if (hasActionButton) {
             map["buttonText"] = buttonText
@@ -184,6 +188,12 @@ data class AnnouncementItem(
                     put("url", buttonUrl)
                 }
             }
+        } else {
+            // Fix R2-A-P3-2: same for a removed action button.
+            map["buttonText"] = com.google.firebase.firestore.FieldValue.delete()
+            map["buttonAction"] = com.google.firebase.firestore.FieldValue.delete()
+            map["buttonUrl"] = com.google.firebase.firestore.FieldValue.delete()
+            map["button"] = com.google.firebase.firestore.FieldValue.delete()
         }
         return map
     }

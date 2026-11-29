@@ -3921,6 +3921,28 @@ class ExampleRobolectricTest {
         )
         assertFalse(builtNormal.isUrgent)
 
+        // Fix R2-A-P3-2: an edit keeps the original id and window.
+        val edited = com.example.ui.components.buildAnnouncementItemFromForm(
+            title = "Fixed title",
+            body = "Fixed body",
+            isLinkType = false,
+            linkUrl = "",
+            buttonText = "Join",
+            imageUrl = null,
+            targetAudience = com.example.announcements.AnnouncementAudience.ALL,
+            inactiveDaysThreshold = 3,
+            scheduledAtMillis = 0L,
+            nowMillis = now,
+            existingId = "ann_original",
+            existingStartAtMillis = now - 3_600_000L,
+            existingEndAtMillis = now + 6 * 24 * 3_600_000L,
+            existingScheduledAtMillis = now - 3_600_000L
+        )
+        assertEquals("ann_original", edited.id)
+        assertEquals(now - 3_600_000L, edited.startAtMillis)
+        assertEquals(now + 6 * 24 * 3_600_000L, edited.endAtMillis)
+        assertEquals("Fixed title", edited.title)
+
         // Exhaust ALL limits (21/week, 3/day, and 10-min gap) for BOTH pop-ups and pushes
         val oneDayMs = 24L * 60L * 60L * 1000L
         for (dayOffset in 6 downTo 0) {

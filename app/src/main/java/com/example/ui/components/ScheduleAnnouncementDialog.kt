@@ -74,36 +74,48 @@ import kotlin.random.Random
 fun ScheduleAnnouncementDialog(
     onDismiss: () -> Unit,
     onSchedule: (AnnouncementItem) -> Unit,
-    nowProvider: () -> Long = { System.currentTimeMillis() }
+    nowProvider: () -> Long = { System.currentTimeMillis() },
+    // Fix R2-A-P3-2 (Round 2): editing opens the dialog pre-filled for an
+    // existing announcement and keeps its id on save, so every user's
+    // per-announcement state (shown/dismissed/acted) survives the edit
+    // instead of resetting as it did with delete + recreate.
+    existingItem: AnnouncementItem? = null
 ) {
     val palette = AppThemeColors.palette
     // Round 1 A-P3: the daily cap is configurable (3..5, R4-D9) — the hint
     // used to hardcode "3/day" even when the owner had set 4 or 5.
     val dailyCap = AnnouncementFrequencyStore.configuredMaxShowsPerDay
     val zoneId = remember { ZoneId.systemDefault() }
-    val initialNow = remember {
-        Instant.ofEpochMilli(nowProvider()).atZone(zoneId).toLocalDateTime().plusMinutes(2)
+    val initialNow = remember(existingItem) {
+        existingItem?.let {
+            Instant.ofEpochMilli(it.effectiveStartAtMillis).atZone(zoneId).toLocalDateTime()
+        } ?: Instant.ofEpochMilli(nowProvider()).atZone(zoneId).toLocalDateTime().plusMinutes(2)
     }
 
-    var title by remember { mutableStateOf("") }
-    var body by remember { mutableStateOf("") }
-    var isLinkType by remember { mutableStateOf(false) }
-    var linkUrl by remember { mutableStateOf("") }
-    var buttonText by remember { mutableStateOf("Join") }
-    var imageUrl by remember { mutableStateOf("") }
+    var title by remember(existingItem) { mutableStateOf(existingItem?.title ?: "") }
+    var body by remember(existingItem) { mutableStateOf(existingItem?.body ?: "") }
+    var isLinkType by remember(existingItem) { mutableStateOf(existingItem?.buttonAction == AnnouncementAction.LINK) }
+    var linkUrl by remember(existingItem) { mutableStateOf(existingItem?.buttonUrl ?: "") }
+    var buttonText by remember(existingItem) { mutableStateOf(existingItem?.buttonText ?: "Join") }
+    var imageUrl by remember(existingItem) { mutableStateOf(existingItem?.imageUrl ?: "") }
 
-    var selectedAudience by remember { mutableStateOf(AnnouncementAudience.ALL) }
-    var inactiveDaysInput by remember {
-        mutableStateOf(AnnouncementItem.DEFAULT_INACTIVE_DAYS_THRESHOLD.toString())
+    var selectedAudience by remember(existingItem) { mutableStateOf(existingItem?.targetAudience ?: AnnouncementAudience.ALL) }
+    var inactiveDaysInput by remember(existingItem) {
+        mutableStateOf(existingItem?.inactiveDaysThreshold?.toString() ?: AnnouncementItem.DEFAULT_INACTIVE_DAYS_THRESHOLD.toString())
     }
 
-    var isScheduledForLater by remember { mutableStateOf(true) }
-    var selectedDate by remember { mutableStateOf(initialNow.toLocalDate()) }
-    var selectedHour by remember { mutableIntStateOf(initialNow.hour) }
-    var selectedMinute by remember { mutableIntStateOf(initialNow.minute) }
-    var durationDaysInput by remember { mutableStateOf("") }
+    var isScheduledForLater by remember(existingItem) { mutableStateOf(existingItem == null) }
+    var selectedDate by remember(existingItem) { mutableStateOf(initialNow.toLocalDate()) }
+    var selectedHour by remember(existingItem) { mutableIntStateOf(initialNow.hour) }
+    var selectedMinute by remember(existingItem) { mutableIntStateOf(initialNow.minute) }
+    var durationDaysInput by remember(existingItem) {
+        mutableStateOf(existingItem?.let {
+            val span = it.endAtMillis - it.effectiveStartAtMillis
+            if (it.endAtMillis == Long.MAX_VALUE || span <= 0L) "" else (span / AnnouncementItem.ONE_DAY_MILLIS).toString()
+        } ?: "")
+    }
 
-    var isUrgent by remember { mutableStateOf(false) }
+    var isUrgent by remember(existingItem) { mutableStateOf(existingItem?.isUrgent ?: false) }
 
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
@@ -137,7 +149,7 @@ fun ScheduleAnnouncementDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Schedule / Send Announcement",
+                    text = if (existingItem != null) "Edit Announcement" else "Schedule / Send Announcement",
                     style = MaterialTheme.typography.titleLarge,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold
@@ -401,6 +413,10 @@ fun ScheduleAnnouncementDialog(
 
                 HorizontalDivider(color = palette.hairline)
 
+                // Fix R2-A-P3-2: an edit keeps the original schedule — the
+                // date/time pickers would be ignored, so they are hidden
+                // and the owner is told the window stays unchanged.
+                if (existingItem == null) {
                 Text(
                     text = "SEND TIME",
                     style = MaterialTheme.typography.labelSmall,
@@ -525,6 +541,14 @@ fun ScheduleAnnouncementDialog(
                         .fillMaxWidth()
                         .testTag("schedule_announcement_duration_days_input")
                 )
+                } else {
+                    Text(
+                        text = "Schedule stays the same — only the message changes.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext,
+                        modifier = Modifier.testTag("schedule_announcement_edit_schedule_note")
+                    )
+                }
 
                 if (validationError != null) {
                     Text(
@@ -552,7 +576,7 @@ fun ScheduleAnnouncementDialog(
                         Text("Cancel", color = palette.onCardSubtext)
                     }
                     BlackPillButton(
-                        text = if (isScheduledForLater) "Schedule" else "Send Now",
+                        text = if (existingItem != null) "Save Changes" else if (isScheduledForLater) "Schedule" else "Send Now",
                         onClick = {
                             val cleanTitle = title.trim()
                             val cleanBody = body.trim()
@@ -611,7 +635,11 @@ fun ScheduleAnnouncementDialog(
                                 scheduledAtMillis = scheduledMillis,
                                 isUrgent = isUrgent,
                                 nowMillis = nowMillis,
-                                durationDays = durationDays
+                                durationDays = durationDays,
+                                existingId = existingItem?.id,
+                                existingStartAtMillis = existingItem?.effectiveStartAtMillis ?: 0L,
+                                existingEndAtMillis = existingItem?.endAtMillis ?: 0L,
+                                existingScheduledAtMillis = existingItem?.scheduledAtMillis ?: 0L
                             )
                             onSchedule(item)
                         },
@@ -784,15 +812,32 @@ internal fun buildAnnouncementItemFromForm(
     scheduledAtMillis: Long,
     isUrgent: Boolean = false,
     nowMillis: Long = System.currentTimeMillis(),
-    durationDays: Int = 7
+    durationDays: Int = 7,
+    // Fix R2-A-P3-2: editing keeps the original id and window, so every
+    // user's per-announcement state (shown/dismissed/acted) survives.
+    existingId: String? = null,
+    existingStartAtMillis: Long = 0L,
+    existingEndAtMillis: Long = 0L,
+    existingScheduledAtMillis: Long = 0L
 ): AnnouncementItem {
     val cleanTitle = title.trim()
     val cleanBody = body.trim()
     val cleanLink = linkUrl.trim()
     val cleanButtonText = buttonText.trim().ifBlank { "Join" }
     val cleanImage = imageUrl?.trim()?.takeIf { isValidHttpUrl(it) }
-    val effectiveStart = if (scheduledAtMillis > 0L) scheduledAtMillis else nowMillis
-    val id = "ann_${UUID.randomUUID()}"
+    val id = existingId?.takeIf { it.isNotBlank() } ?: "ann_${UUID.randomUUID()}"
+    val effectiveStart = if (existingId != null && existingStartAtMillis > 0L) {
+        existingStartAtMillis
+    } else if (scheduledAtMillis > 0L) {
+        scheduledAtMillis
+    } else {
+        nowMillis
+    }
+    val effectiveEnd = if (existingId != null && existingEndAtMillis > 0L) {
+        existingEndAtMillis
+    } else {
+        effectiveStart + durationDays.toLong().coerceAtLeast(1) * AnnouncementItem.ONE_DAY_MILLIS
+    }
 
     return AnnouncementItem(
         id = id,
@@ -803,11 +848,11 @@ internal fun buildAnnouncementItemFromForm(
         buttonAction = if (isLinkType && isValidHttpUrl(cleanLink)) AnnouncementAction.LINK else AnnouncementAction.NONE,
         buttonUrl = if (isLinkType && isValidHttpUrl(cleanLink)) cleanLink else null,
         startAtMillis = effectiveStart,
-        endAtMillis = effectiveStart + durationDays.toLong().coerceAtLeast(1) * AnnouncementItem.ONE_DAY_MILLIS,
+        endAtMillis = effectiveEnd,
         maxShowsPerDay = AnnouncementFrequencyStore.configuredMaxShowsPerDay,
         maxShowsPerWeek = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK,
         priority = if (isUrgent) 100 else 10,
-        scheduledAtMillis = scheduledAtMillis,
+        scheduledAtMillis = if (existingId != null) existingScheduledAtMillis else scheduledAtMillis,
         targetAudience = targetAudience,
         inactiveDaysThreshold = inactiveDaysThreshold.coerceAtLeast(1),
         isUrgent = isUrgent

@@ -1848,9 +1848,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val cloudWrite = if (isOnline) {
             runCatching {
                 withTimeoutOrNull(4_000L) {
+                    // Fix R2-A-P3-2: merge, not a full set — an edit of an
+                    // existing announcement must NOT wipe the server-side
+                    // markers (pushSentAtMillis, pushDeleteSentAtMillis),
+                    // or the poller would re-push it to everyone as if new.
+                    // For a fresh doc merge == set.
                     firestore.collection("announcements")
                         .document(item.id)
-                        .set(item.toFirestoreMap(nowMillis))
+                        .set(item.toFirestoreMap(nowMillis), SetOptions.merge())
                         .await()
                     Unit
                 }
