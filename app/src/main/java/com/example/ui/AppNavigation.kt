@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -40,6 +41,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.composed
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +59,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathNode
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
@@ -152,13 +156,16 @@ internal fun resolveRootTabNavigationSpec(targetRoute: String): TabNavigationSpe
 // because its outline was thick and its hollow interior + bar vanished at small
 // sizes. The outline is thin (2u) in the Noto ⌬ glyph itself, and at the
 // 24.dp tab size that reads as a plain paper plane — the bar disappears.
-// This is a BOLD clarified ⌬ for tab size: frame 3u, horizontal bar 5u
-// (was 3u), holes ending at x=15 so the tip stays solid. Verified by
-// rendering at 24/48/72px against the real Noto Sans Symbols U+2332 glyph:
-// at 24.dp the real glyph and the old trace both read as a paper plane,
-// the bold bar is what makes it read as ⌬. A font glyph is NOT used: the
-// app font (Inter) does not contain U+2332, so a text glyph depends on
-// device font fallback. Default size 24.dp, same as the other tabs.
+// The Settings tab icon is the ⌬ (U+2332 TAPER) — drawn as a THIN frame
+// with BIG holes and a thin 2u bar, traced from the real Noto Sans
+// Symbols glyph. The thin outline is what makes it read as ⌬: the
+// earlier BOLD version (fix 96, 5u bar, near-solid) read as a paper
+// plane on the user's phone — his screenshot of 29 Nov 20:25 PKT proved
+// it, and side-by-side renders at 48px confirmed the bold bar is what
+// made it look solid. Thin frame + big holes = taper; thick bar =
+// paper plane. A font glyph is NOT used: the app font (Inter) does not
+// contain U+2332, so a text glyph depends on device font fallback.
+// Default size 24.dp, same as the other tabs.
 private val TaperIcon: ImageVector = ImageVector.Builder(
     name = "Taper",
     defaultWidth = 24.dp,
@@ -168,19 +175,22 @@ private val TaperIcon: ImageVector = ImageVector.Builder(
 ).addPath(
     pathData = listOf(
         // Outer triangle (right-pointing).
-        PathNode.MoveTo(1.5f, 2.5f),
-        PathNode.LineTo(1.5f, 21.5f),
-        PathNode.LineTo(21.5f, 12f),
+        PathNode.MoveTo(2f, 3f),
+        PathNode.LineTo(2f, 21f),
+        PathNode.LineTo(22f, 12f),
         PathNode.Close,
-        // Upper hollow region.
-        PathNode.MoveTo(4.5f, 6f),
-        PathNode.LineTo(15f, 9.5f),
-        PathNode.LineTo(4.5f, 9.5f),
+        // Inner hollow triangle — the big white holes above and below
+        // the bar. EvenOdd makes this a hole.
+        PathNode.MoveTo(4.5f, 6.5f),
+        PathNode.LineTo(4.5f, 17.5f),
+        PathNode.LineTo(17.5f, 12f),
         PathNode.Close,
-        // Lower hollow region (leaves the 5u horizontal bar between the two holes).
-        PathNode.MoveTo(4.5f, 18f),
-        PathNode.LineTo(15f, 14.5f),
-        PathNode.LineTo(4.5f, 14.5f),
+        // Thin horizontal bar (2u) — the third contour, overlapping the
+        // hole's middle, so EvenOdd fills it back in.
+        PathNode.MoveTo(4.5f, 11f),
+        PathNode.LineTo(18f, 11f),
+        PathNode.LineTo(18f, 13f),
+        PathNode.LineTo(4.5f, 13f),
         PathNode.Close
     ),
     pathFillType = PathFillType.EvenOdd,
@@ -574,6 +584,44 @@ private fun AuthenticatedAppRoot(
     }
 }
 
+// Fix 106 (user order 29 Nov 20:25 PKT): swipe left/right anywhere on a
+// root tab to move to the next/previous tab — Home ↔ Counter ↔ History ↔
+// Stats ↔ Settings, forward and backward. Only on the 5 root tabs:
+// nested screens (groups, counter detail, messages history, scheduled
+// announcements) never swipe. No wrap-around at the ends — swiping left
+// on Settings or right on Home does nothing. Threshold 64.dp so a small
+// accidental drag does nothing. No horizontal scrolling exists inside
+// any tab screen (verified by grep), so this cannot fight an inner
+// horizontal gesture, and vertical scrolling is untouched — the detector
+// only consumes horizontal drags.
+private fun Modifier.tabSwipeToNavigate(
+    currentRoute: String,
+    navigateToTab: (String) -> Unit
+): Modifier = composed {
+    val density = LocalDensity.current
+    val thresholdPx = with(density) { 64.dp.toPx() }
+    val tabs = AppTab.entries
+    val currentIndex = tabs.indexOfFirst { it.route == currentRoute }
+    pointerInput(currentRoute) {
+        if (currentIndex < 0) return@pointerInput
+        var totalDrag = 0f
+        detectHorizontalDragGestures(
+            onDragStart = { totalDrag = 0f },
+            onDragEnd = {
+                when {
+                    totalDrag < -thresholdPx && currentIndex < tabs.lastIndex ->
+                        navigateToTab(tabs[currentIndex + 1].route)
+                    totalDrag > thresholdPx && currentIndex > 0 ->
+                        navigateToTab(tabs[currentIndex - 1].route)
+                }
+                totalDrag = 0f
+            },
+            onDragCancel = { totalDrag = 0f },
+            onHorizontalDrag = { _, dragAmount -> totalDrag += dragAmount }
+        )
+    }
+}
+
 @Composable
 internal fun MainTabScaffold(
     viewModel: MainViewModel,
@@ -798,7 +846,9 @@ internal fun MainTabScaffold(
                     exitTransition = { fadeOut(tween(animDuration, easing = FastOutSlowInEasing)) },
                     popEnterTransition = { fadeIn(tween(animDuration, easing = FastOutSlowInEasing)) },
                     popExitTransition = { fadeOut(tween(animDuration, easing = FastOutSlowInEasing)) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .tabSwipeToNavigate(currentRoute, ::navigateToTab)
                 ) {
                     composable(AppTab.HOME.route) {
                         HomeScreen(
