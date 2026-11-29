@@ -849,7 +849,7 @@ class ExampleRobolectricTest {
             id = "ann_parse_v",
             data = mapOf(
                 "title" to "T", "body" to "B",
-                "updatedAt" to com.google.firebase.Timestamp(Date(v1))
+                "updatedAt" to com.google.firebase.Timestamp(java.util.Date(v1))
             )
         )
         assertEquals(v1, parsedTs?.updatedAtMillis)
