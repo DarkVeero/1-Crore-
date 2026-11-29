@@ -115,6 +115,13 @@ object AnnouncementHistoryStore {
 
     fun removeAnnouncementById(context: Context, userId: String, announcementId: String) {
         if (announcementId.isBlank()) return
+        // Fix R4-A-P3-5 (Round 4): emit the deleted id unconditionally.
+        // The old code emitted only when a history entry was actually
+        // removed, so a delete push arriving in the gap between a popup
+        // going on screen and its history record being written never
+        // dismissed the popup. The ViewModel collector only clears the
+        // on-screen item on an id match, so an extra emit is harmless.
+        _deletedAnnouncementIds.tryEmit(announcementId)
         val current = getHistoryNewestFirst(context, userId)
         val kept = current.filterNot { it.announcement.id == announcementId }
         if (kept.size == current.size) return
@@ -130,10 +137,6 @@ object AnnouncementHistoryStore {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(historyKey(userId), arr.toString()).apply()
         _historyUpdates.tryEmit(userId)
-        // Fix R3-A-P3-2 (Round 3): tell the ViewModel this id was deleted,
-        // so an on-screen popup for it can be dismissed at once. Emitted
-        // only when an entry was actually removed.
-        _deletedAnnouncementIds.tryEmit(announcementId)
     }
 
     fun getHistoryNewestFirst(

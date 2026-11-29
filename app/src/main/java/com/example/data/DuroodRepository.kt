@@ -767,9 +767,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             // Ensure all daily counts matching or behind cloud are marked synced
+            // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a History edit
+            // or count reduction landing after its row's push pass but before
+            // this loop was marked synced without ever being uploaded, and
+            // the next sync then reverted it (cloud wins). Manual edits
+            // have their own push path and stay pending until it uploads them.
             for ((dateKey, cloudDay) in cloudByDate) {
                 val currentLocal = dailyDao.getDay(uid, dateKey)
-                if (currentLocal != null && currentLocal.pendingSync && currentLocal.count <= cloudDay.count.coerceAtLeast(0L)) {
+                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.count <= cloudDay.count.coerceAtLeast(0L)) {
                     dailyDao.markDaySynced(uid, dateKey)
                 }
             }
@@ -888,9 +893,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             // Ensure all custom counters matching or behind cloud are marked synced
+            // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a rename or
+            // count reduction landing mid-sync was marked synced without
+            // being uploaded, and the next sync reverted it. Manual edits
+            // have their own push path and stay pending until it uploads them.
             for ((counterId, cloudCounter) in cloudCustomById) {
                 val currentLocal = customDao.getCounter(counterId)
-                if (currentLocal != null && currentLocal.pendingSync && currentLocal.currentCount <= cloudCounter.currentCount.coerceAtLeast(0L)) {
+                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.currentCount <= cloudCounter.currentCount.coerceAtLeast(0L)) {
                     customDao.markCounterSynced(counterId)
                 }
             }

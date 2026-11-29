@@ -160,16 +160,11 @@ object AnnouncementScheduledDispatcher {
                     triggerAtMillis,
                     pendingIntent
                 )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                // setExactAndAllowWhileIdle exists only from API 23. On
-                // API 21-22 there is no Doze, so setExact is equivalent.
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
-                    pendingIntent
-                )
             } else {
-                alarmManager.setExact(
+                // minSdk 23: setExactAndAllowWhileIdle exists on every
+                // device the app can install on; no pre-M path (the old
+                // API 21-22 setExact branch was dead code — R4-A-P3-7).
+                alarmManager.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     triggerAtMillis,
                     pendingIntent

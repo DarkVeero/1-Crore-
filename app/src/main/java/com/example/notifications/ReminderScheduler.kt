@@ -295,35 +295,20 @@ object ReminderScheduler {
             val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
             if (canExact) {
                 try {
-                    // setExactAndAllowWhileIdle exists only from API 23. On
-                    // API 21-22 there is no Doze, so setExact is equivalent.
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setExactAndAllowWhileIdle(
-                            AlarmManager.RTC_WAKEUP,
-                            triggerMillis,
-                            pendingIntent
-                        )
-                    } else {
-                        alarmManager.setExact(
-                            AlarmManager.RTC_WAKEUP,
-                            triggerMillis,
-                            pendingIntent
-                        )
-                    }
+                    // minSdk 23: setExactAndAllowWhileIdle exists on every
+                    // device the app can install on; no pre-M path (the old
+                    // API 21-22 setExact branch was dead code — R4-U-P3-2).
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerMillis,
+                        pendingIntent
+                    )
                 } catch (_: SecurityException) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        alarmManager.setAndAllowWhileIdle(
-                            AlarmManager.RTC_WAKEUP,
-                            triggerMillis,
-                            pendingIntent
-                        )
-                    } else {
-                        alarmManager.set(
-                            AlarmManager.RTC_WAKEUP,
-                            triggerMillis,
-                            pendingIntent
-                        )
-                    }
+                    alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerMillis,
+                        pendingIntent
+                    )
                 }
             } else {
                 alarmManager.setAndAllowWhileIdle(
