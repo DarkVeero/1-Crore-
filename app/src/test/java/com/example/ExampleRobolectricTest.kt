@@ -827,58 +827,59 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `inactiveDays uses prior-session snapshot in foreground and latest in background`() {
+    fun `inactiveDays counts only durood days — daily app opens without counting stay inactive`() = runBlocking {
         com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
         val zone = ZoneId.of("UTC")
-        val returnNoon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
-        val sixDaysEarlier = returnNoon - 6 * 24 * 3_600_000L
+        val todayNoon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val sixDaysAgo = LocalDate.of(2026, 11, 10)
         val store = com.example.announcements.AnnouncementFrequencyStore
-        // First open 6 days ago, then the return open now: recordUserAppOpen
-        // preserves the prior session because the gap exceeds 30 minutes.
-        store.recordUserAppOpen(context, "u1", nowMillis = sixDaysEarlier)
-        store.recordUserAppOpen(context, "u1", nowMillis = returnNoon)
-
-        // Foreground (return session): prior-session value — 6 days ago.
-        assertEquals(
-            sixDaysEarlier,
-            store.getEffectiveLastActiveAtMillis(context, "u1", isAppInForegroundSession = true)
+        // Profile + one counted day 6 days ago, stamped at that day.
+        // NO app-open record is ever written: the user may open the app
+        // daily, but opens must NOT refresh inactivity (owner definition).
+        db.userProfileDao().upsertProfile(
+            com.example.data.local.UserProfileEntity(
+                userId = "u1", displayName = "Test", dailyTarget = 2600, setupCompleted = true
+            )
         )
-        // Background: latest value — just now.
-        assertEquals(
-            returnNoon,
-            store.getEffectiveLastActiveAtMillis(context, "u1", isAppInForegroundSession = false)
+        db.dailyCountDao().upsertDay(
+            com.example.data.local.DailyCountEntity(
+                userId = "u1",
+                dateKey = sixDaysAgo.toString(),
+                count = 100L,
+                updatedAtMillis = sixDaysAgo.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+            )
         )
-
-        // Eligibility agrees with the snapshot: an INACTIVE_DAYS(3)
-        // announcement matches the foreground snapshot but not the
-        // background one at this same moment.
+        val (_, audience) = com.example.announcements.AnnouncementScheduledDispatcher
+            .resolveAudienceContextFromDatabase(
+                context = context, db = db, userIdOverride = "u1", nowMillis = todayNoon
+            )
+        // Last active = the last COUNTED day (6 days ago), not today.
+        assertTrue(audience.lastActiveAtMillis <= todayNoon - 3 * 24 * 3_600_000L)
         val announcement = com.example.announcements.AnnouncementItem(
-            id = "ann_inactive_test",
+            id = "ann_inactive_v2",
             title = "We miss you",
             body = "Come back and count.",
-            startAtMillis = returnNoon - 3_600_000L,
-            endAtMillis = returnNoon + 24 * 3_600_000L,
+            startAtMillis = todayNoon - 3_600_000L,
+            endAtMillis = todayNoon + 24 * 3_600_000L,
             targetAudience = com.example.announcements.AnnouncementAudience.INACTIVE_DAYS,
             inactiveDaysThreshold = 3
         )
-        val foregroundCtx = com.example.announcements.AnnouncementAudienceContext(
-            todayCount = 0L,
-            dailyTarget = 2600,
-            lastActiveAtMillis = store.getEffectiveLastActiveAtMillis(
-                context, "u1", isAppInForegroundSession = true
-            )
-        )
-        val backgroundCtx = foregroundCtx.copy(
-            lastActiveAtMillis = store.getEffectiveLastActiveAtMillis(
-                context, "u1", isAppInForegroundSession = false
-            )
-        )
-        assertTrue(store.isAudienceEligible(announcement, foregroundCtx, nowMillis = returnNoon, zoneId = zone))
-        assertFalse(store.isAudienceEligible(announcement, backgroundCtx, nowMillis = returnNoon, zoneId = zone))
+        assertTrue(store.isAudienceEligible(announcement, audience, nowMillis = todayNoon, zoneId = zone))
 
-        // Fix 70: the live foreground check never crashes headless and
-        // returns false under Robolectric (no foreground process).
-        assertFalse(store.isAppInForegroundNow(context))
+        // Counting today makes the same user active again.
+        db.dailyCountDao().upsertDay(
+            com.example.data.local.DailyCountEntity(
+                userId = "u1",
+                dateKey = LocalDate.of(2026, 11, 16).toString(),
+                count = 10L,
+                updatedAtMillis = todayNoon
+            )
+        )
+        val (_, audience2) = com.example.announcements.AnnouncementScheduledDispatcher
+            .resolveAudienceContextFromDatabase(
+                context = context, db = db, userIdOverride = "u1", nowMillis = todayNoon
+            )
+        assertFalse(store.isAudienceEligible(announcement, audience2, nowMillis = todayNoon, zoneId = zone))
     }
 
     @Test

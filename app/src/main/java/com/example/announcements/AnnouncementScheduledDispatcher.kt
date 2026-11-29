@@ -179,7 +179,6 @@ object AnnouncementScheduledDispatcher {
         db: AppDatabase = AppDatabase.getInstance(context),
         userIdOverride: String? = null,
         nowMillis: Long = System.currentTimeMillis(),
-        isAppInForegroundSession: Boolean = false,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Pair<String, AnnouncementAudienceContext> {
         val appContext = context.applicationContext
@@ -205,17 +204,12 @@ object AnnouncementScheduledDispatcher {
             } ?: 0L
         )
 
-        val storedAppOpenMillis = AnnouncementFrequencyStore.getEffectiveLastActiveAtMillis(
-            context = appContext,
-            userId = userId,
-            isAppInForegroundSession = isAppInForegroundSession
-        )
         val cachedAudience = AnnouncementFrequencyStore.readCachedAudienceContext(appContext, userId)
 
+        // Fix 70: last-active comes ONLY from counted days. App opens do not
+        // refresh it (owner definition: 3+ days without counting = inactive).
         val resolvedLastActiveMillis = when {
             todayCount > 0L -> nowMillis
-            storedAppOpenMillis > 0L && latestPastDayMillis > 0L -> maxOf(storedAppOpenMillis, latestPastDayMillis)
-            storedAppOpenMillis > 0L -> storedAppOpenMillis
             latestPastDayMillis > 0L -> latestPastDayMillis
             cachedAudience != null && cachedAudience.lastActiveAtMillis > 0L -> cachedAudience.lastActiveAtMillis
             else -> 0L
@@ -251,11 +245,7 @@ object AnnouncementScheduledDispatcher {
             context = appContext,
             db = db,
             userIdOverride = userIdOverride,
-            nowMillis = nowMillis,
-            // Fix 70: same live foreground check as the FCM path — an alarm
-            // dispatch firing while the app is open in a return session must
-            // agree with the popup path (prior-session snapshot).
-            isAppInForegroundSession = AnnouncementFrequencyStore.isAppInForegroundNow(appContext)
+            nowMillis = nowMillis
         )
 
         var dispatchedCount = 0

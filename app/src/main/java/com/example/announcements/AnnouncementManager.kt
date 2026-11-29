@@ -1,6 +1,5 @@
 package com.example.announcements
 
-import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
@@ -655,7 +654,6 @@ object AnnouncementFrequencyStore {
     const val MAX_CONFIGURABLE_DAILY_CAP = AnnouncementItem.MAX_CONFIGURABLE_DAILY_CAP
     const val DEFAULT_DAILY_CAP = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_DAY
     const val DEFAULT_WEEKLY_CAP = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK
-    private const val SESSION_GAP_FOR_PRIOR_ACTIVITY_MILLIS = 30L * 60L * 1000L
 
     @Volatile
     var configuredMaxShowsPerDay: Int = DEFAULT_DAILY_CAP
@@ -690,11 +688,6 @@ object AnnouncementFrequencyStore {
     private fun audienceContextKey(userId: String): String {
         val safeUser = userId.trim().ifBlank { "default" }
         return "ann_audience_ctx_$safeUser"
-    }
-
-    private fun activityKey(userId: String): String {
-        val safeUser = userId.trim().ifBlank { "default" }
-        return "ann_activity_$safeUser"
     }
 
     private fun pushGlobalStateKey(userId: String): String {
@@ -775,96 +768,14 @@ object AnnouncementFrequencyStore {
         }
     }
 
-    /**
-     * Records an app open for the user while preserving the prior session's lastActive timestamp
-     * so that a user opening the app after >= X days of inactivity still matches INACTIVE_DAYS
-     * announcements during that session before reverting to active.
-     */
-    fun recordUserAppOpen(
-        context: Context,
-        userId: String,
-        nowMillis: Long = System.currentTimeMillis()
-    ) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(activityKey(userId), null)
-        var previousLastActive = 0L
-        var currentLastActive = 0L
-        if (raw != null) {
-            runCatching {
-                val obj = JSONObject(raw)
-                previousLastActive = obj.optLong("priorSessionActiveMillis", 0L)
-                currentLastActive = obj.optLong("lastActiveMillis", 0L)
-            }
-        }
-        val effectivePrior = if (currentLastActive > 0L &&
-            (nowMillis - currentLastActive) >= SESSION_GAP_FOR_PRIOR_ACTIVITY_MILLIS
-        ) {
-            currentLastActive
-        } else {
-            previousLastActive
-        }
-        val out = JSONObject().apply {
-            put("priorSessionActiveMillis", effectivePrior)
-            put("lastActiveMillis", nowMillis)
-        }
-        prefs.edit().putString(activityKey(userId), out.toString()).apply()
-    }
-
-    fun setLastActiveForTest(
-        context: Context,
-        userId: String,
-        lastActiveMillis: Long
-    ) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val out = JSONObject().apply {
-            put("priorSessionActiveMillis", lastActiveMillis)
-            put("lastActiveMillis", lastActiveMillis)
-        }
-        prefs.edit().putString(activityKey(userId), out.toString()).apply()
-    }
-
-    fun getEffectiveLastActiveAtMillis(
-        context: Context,
-        userId: String,
-        isAppInForegroundSession: Boolean = false
-    ): Long {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(activityKey(userId), null) ?: return 0L
-        return try {
-            val obj = JSONObject(raw)
-            val prior = obj.optLong("priorSessionActiveMillis", 0L)
-            val latest = obj.optLong("lastActiveMillis", 0L)
-            if (isAppInForegroundSession && prior > 0L) prior else latest
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
-    // Fix 70 (Round 1) — ONE definition of "inactive", ONE snapshot for every
-    // path. Inactive means: no app open AND no count for X days (either
-    // activity refreshes last-active; both resolvers already apply the
-    // todayCount > 0 -> now override, so opening daily without counting
-    // correctly keeps the user active). The bug was the SNAPSHOT: the
-    // foreground popup used the prior-session value (a user returning after
-    // >= X days still matches during that session) while the push/dispatch
-    // paths hardcoded isAppInForegroundSession = false, so the same user at
-    // the same moment was popup-eligible but push-ineligible. The push paths
-    // must ask the LIVE question instead of assuming background. No new
-    // dependency (ActivityManager is framework API); headless/test
-    // environments return false, which is the safe default (latest value).
-    fun isAppInForegroundNow(context: Context): Boolean {
-        return runCatching {
-            val am = context.applicationContext
-                .getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                ?: return false
-            val pid = android.os.Process.myPid()
-            am.runningAppProcesses?.any {
-                it.pid == pid &&
-                    it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
-            } ?: false
-        }.getOrDefault(false)
-    }
-
+    // Fix 70 (Round 1, owner definition): "inactive" means the user has not
+    // COUNTED durood for X days. Opening the app does NOT refresh it — only
+    // a counted day does. The old app-open tracking (recordUserAppOpen +
+    // prior-session snapshot) made daily openers look active forever, so it
+    // is deleted outright; last-active now comes only from counted days
+    // (latestPastDayMillis in the two resolvers) plus the todayCount > 0
+    // override. With opens out of the value entirely, the popup and push
+    // paths can no longer disagree about the same user.
     fun isEligibleToShow(
         context: Context,
         userId: String,

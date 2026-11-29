@@ -601,7 +601,6 @@ class MainViewModel(
         ThemePreferenceStore.reloadFromDevicePrefs(appContext)
         AuthFlowStore.consumeFreshLoginFlag(currentUserId)
         WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId)
-        AnnouncementFrequencyStore.recordUserAppOpen(appContext, currentUserId)
         AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(appContext)
         viewModelScope.launch {
             AnnouncementScheduledDispatcher.dueAnnouncementEvents.collect {
@@ -1614,17 +1613,12 @@ class MainViewModel(
             maxOf(day.updatedAtMillis, dateStartMillis)
         } ?: 0L
 
-        val storedAppOpenMillis = AnnouncementFrequencyStore.getEffectiveLastActiveAtMillis(
-            context = appContext,
-            userId = currentUserId,
-            isAppInForegroundSession = true
-        )
         val cachedAudience = AnnouncementFrequencyStore.readCachedAudienceContext(appContext, currentUserId)
 
+        // Fix 70: last-active comes ONLY from counted days (same as the
+        // dispatcher resolver) — app opens do not refresh it.
         val resolvedLastActiveMillis = when {
             todayCount > 0L -> nowMillis
-            storedAppOpenMillis > 0L && latestPastDayMillis > 0L -> maxOf(storedAppOpenMillis, latestPastDayMillis)
-            storedAppOpenMillis > 0L -> storedAppOpenMillis
             latestPastDayMillis > 0L -> latestPastDayMillis
             cachedAudience != null && cachedAudience.lastActiveAtMillis > 0L -> cachedAudience.lastActiveAtMillis
             else -> 0L
