@@ -1855,6 +1855,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     ): Result<AnnouncementItem> {
         val appContext = context.applicationContext
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
+        // Fix R3-A-P3-3 (Round 3): an edit of an already-pushed announcement
+        // must re-push once, or the correction only reaches users who never
+        // saw version 1. A doc that already exists in the cloud WITH a
+        // pushSentAtMillis marker is an edit of a pushed announcement (a
+        // fresh create has no doc / no marker). Best-effort read — if it
+        // fails we keep the old behaviour (no re-push) rather than failing
+        // the save.
+        val wasAlreadyPushed = if (isOnline) {
+            runCatching {
+                withTimeoutOrNull(4_000L) {
+                    val existing = firestore.collection("announcements")
+                        .document(item.id).get().await()
+                    existing.exists() && existing.getLong("pushSentAtMillis") != null
+                } ?: false
+            }.getOrNull() ?: false
+        } else false
         val cloudWrite = if (isOnline) {
             runCatching {
                 withTimeoutOrNull(4_000L) {
@@ -1879,6 +1895,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             Result.success(null)
         }
         val success = isOnline && cloudWrite.isSuccess && cloudWrite.getOrNull() != null
+        if (success && wasAlreadyPushed) {
+            // Clear the marker so the poller sends the corrected version
+            // once. Best-effort: if this fails the edit is still published
+            // (users see it on their next refresh) — only the re-push is
+            // missed. The retry loop deliberately does NOT do this: it
+            // cannot tell an edit from a first publish, and an offline
+            // edit's correction still reaches users via refresh.
+            runCatching {
+                withTimeoutOrNull(4_000L) {
+                    firestore.collection("announcements")
+                        .document(item.id)
+                        .set(mapOf("pushSentAtMillis" to FieldValue.delete()), SetOptions.merge())
+                        .await()
+                    Unit
+                }
+            }.onFailure { err ->
+                Log.i(ANNOUNCEMENT_LOG_TAG, "edit re-push marker clear failed: ${err.message}")
+            }
+        }
         val finalItem = item.copy(cloudPublished = success)
         com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, finalItem)
         com.example.announcements.AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
