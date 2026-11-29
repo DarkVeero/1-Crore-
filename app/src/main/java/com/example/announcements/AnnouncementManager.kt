@@ -1,5 +1,6 @@
 package com.example.announcements
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
@@ -837,6 +838,31 @@ object AnnouncementFrequencyStore {
         } catch (_: Exception) {
             0L
         }
+    }
+
+    // Fix 70 (Round 1) — ONE definition of "inactive", ONE snapshot for every
+    // path. Inactive means: no app open AND no count for X days (either
+    // activity refreshes last-active; both resolvers already apply the
+    // todayCount > 0 -> now override, so opening daily without counting
+    // correctly keeps the user active). The bug was the SNAPSHOT: the
+    // foreground popup used the prior-session value (a user returning after
+    // >= X days still matches during that session) while the push/dispatch
+    // paths hardcoded isAppInForegroundSession = false, so the same user at
+    // the same moment was popup-eligible but push-ineligible. The push paths
+    // must ask the LIVE question instead of assuming background. No new
+    // dependency (ActivityManager is framework API); headless/test
+    // environments return false, which is the safe default (latest value).
+    fun isAppInForegroundNow(context: Context): Boolean {
+        return runCatching {
+            val am = context.applicationContext
+                .getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return false
+            val pid = android.os.Process.myPid()
+            am.runningAppProcesses?.any {
+                it.pid == pid &&
+                    it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            } ?: false
+        }.getOrDefault(false)
     }
 
     fun isEligibleToShow(

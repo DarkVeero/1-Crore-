@@ -252,7 +252,10 @@ object AnnouncementScheduledDispatcher {
             db = db,
             userIdOverride = userIdOverride,
             nowMillis = nowMillis,
-            isAppInForegroundSession = false
+            // Fix 70: same live foreground check as the FCM path — an alarm
+            // dispatch firing while the app is open in a return session must
+            // agree with the popup path (prior-session snapshot).
+            isAppInForegroundSession = AnnouncementFrequencyStore.isAppInForegroundNow(appContext)
         )
 
         var dispatchedCount = 0

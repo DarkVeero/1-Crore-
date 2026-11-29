@@ -827,6 +827,61 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `inactiveDays uses prior-session snapshot in foreground and latest in background`() {
+        com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
+        val zone = ZoneId.of("UTC")
+        val returnNoon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val sixDaysEarlier = returnNoon - 6 * 24 * 3_600_000L
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        // First open 6 days ago, then the return open now: recordUserAppOpen
+        // preserves the prior session because the gap exceeds 30 minutes.
+        store.recordUserAppOpen(context, "u1", nowMillis = sixDaysEarlier)
+        store.recordUserAppOpen(context, "u1", nowMillis = returnNoon)
+
+        // Foreground (return session): prior-session value — 6 days ago.
+        assertEquals(
+            sixDaysEarlier,
+            store.getEffectiveLastActiveAtMillis(context, "u1", isAppInForegroundSession = true)
+        )
+        // Background: latest value — just now.
+        assertEquals(
+            returnNoon,
+            store.getEffectiveLastActiveAtMillis(context, "u1", isAppInForegroundSession = false)
+        )
+
+        // Eligibility agrees with the snapshot: an INACTIVE_DAYS(3)
+        // announcement matches the foreground snapshot but not the
+        // background one at this same moment.
+        val announcement = com.example.announcements.AnnouncementItem(
+            id = "ann_inactive_test",
+            title = "We miss you",
+            body = "Come back and count.",
+            startAtMillis = returnNoon - 3_600_000L,
+            endAtMillis = returnNoon + 24 * 3_600_000L,
+            targetAudience = com.example.announcements.AnnouncementAudience.INACTIVE_DAYS,
+            inactiveDaysThreshold = 3
+        )
+        val foregroundCtx = com.example.announcements.AnnouncementAudienceContext(
+            todayCount = 0L,
+            dailyTarget = 2600,
+            lastActiveAtMillis = store.getEffectiveLastActiveAtMillis(
+                context, "u1", isAppInForegroundSession = true
+            )
+        )
+        val backgroundCtx = foregroundCtx.copy(
+            lastActiveAtMillis = store.getEffectiveLastActiveAtMillis(
+                context, "u1", isAppInForegroundSession = false
+            )
+        )
+        assertTrue(store.isAudienceEligible(announcement, foregroundCtx, nowMillis = returnNoon, zoneId = zone))
+        assertFalse(store.isAudienceEligible(announcement, backgroundCtx, nowMillis = returnNoon, zoneId = zone))
+
+        // Fix 70: the live foreground check never crashes headless and
+        // returns false under Robolectric (no foreground process).
+        assertFalse(store.isAppInForegroundNow(context))
+    }
+
+    @Test
     fun `homeScreen shows update dialog before announcement and announcement dismisses on card scrim or X tap`() {
         Settings.Global.putFloat(
             context.contentResolver,

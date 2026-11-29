@@ -312,7 +312,10 @@ object AnnouncementNotificationHelper {
                 context = appContext,
                 userIdOverride = userIdOverride,
                 nowMillis = nowMillis,
-                isAppInForegroundSession = false
+                // Fix 70: ask the LIVE question — an FCM can arrive while the
+                // app is open in a return session, and then the push path
+                // must use the same prior-session snapshot as the popup path.
+                isAppInForegroundSession = AnnouncementFrequencyStore.isAppInForegroundNow(appContext)
             )
             dbUserId to (audienceContextOverride ?: dbAudience)
         }
