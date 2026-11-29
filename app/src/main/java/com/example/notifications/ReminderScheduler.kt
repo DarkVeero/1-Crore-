@@ -487,6 +487,14 @@ object ReminderScheduler {
         val slot = activeSlot ?: return@withLock false
         if (slotOverride == null && !allowCatchUp) return@withLock false
 
+        // C-P3-5: both slots set to the same time used to fire two identical
+        // notifications at once. Slot 1 owns that time; slot 2 stands down.
+        // The guard lives here, not only in Settings, so equal times arriving
+        // via backup restore or cloud sync are covered too.
+        if (slot == 2 && r1H == r2H && r1M == r2M) {
+            return@withLock false
+        }
+
         val todayKey = now.toLocalDate().toString()
         val todayCount = db.dailyCountDao().getDay(uid, todayKey)?.count ?: 0L
 
