@@ -119,6 +119,7 @@ data class MainUiState(
     val isOnline: Boolean = true,
     val isSyncing: Boolean = false,
     val statusMessage: String? = null,
+    val lastSyncErrorMessage: String? = null,
     val accountCreatedAtMillis: Long = 0L,
     val currentDate: LocalDate = LocalDate.now(),
     val availableUpdate: AppUpdateInfo? = null,
@@ -488,12 +489,14 @@ class MainViewModel(
     private val statusAndThemeFlow = combine(
         isSyncingFlow,
         statusMessageFlow,
+        lastSyncErrorFlow,
         initializedFlow,
         ThemePreferenceStore.themeModeFlow(appContext)
-    ) { isSyncing, statusMsg, initialized, themeMode ->
+    ) { isSyncing, statusMsg, lastSyncError, initialized, themeMode ->
         StatusAndThemeUi(
             isSyncing = isSyncing,
             statusMessage = statusMsg,
+            lastSyncErrorMessage = lastSyncError,
             initialized = initialized,
             themeMode = themeMode
         )
@@ -522,6 +525,7 @@ class MainViewModel(
             isOnline = isOnline,
             isSyncing = statusAndTheme.isSyncing,
             statusMessage = statusAndTheme.statusMessage,
+            lastSyncErrorMessage = statusAndTheme.lastSyncErrorMessage,
             accountCreatedAtMillis = accountCreatedAtMillis,
             currentDate = base.currentDate,
             availableUpdate = base.updateState.availableUpdate,
@@ -1126,6 +1130,25 @@ class MainViewModel(
         }
     }
 
+    // R1 sync-error surfacing: turn a sync exception into one short,
+    // human-readable line for Settings DATA & BACKUP. Raw Firestore text
+    // ("PERMISSION_DENIED: Missing or insufficient permissions.") means
+    // nothing on the phone.
+    internal fun mapSyncErrorMessage(error: Throwable?): String {
+        val raw = error?.message.orEmpty()
+        return when {
+            raw.contains("PERMISSION_DENIED", ignoreCase = true) ||
+                raw.contains("permission", ignoreCase = true) ->
+                "Sync failed: server refused the write (permissions)"
+            error is TimeoutException || raw.contains("timed out", ignoreCase = true) ->
+                "Sync failed: timed out"
+            raw.contains("UNAVAILABLE", ignoreCase = true) ->
+                "Sync failed: server unavailable"
+            raw.isNotBlank() -> "Sync failed: ${raw.take(80)}"
+            else -> "Sync failed — will retry automatically"
+        }
+    }
+
     fun triggerSync(silent: Boolean = false) {
         val now = System.currentTimeMillis()
         val currentJob = syncJob
@@ -1205,6 +1228,19 @@ class MainViewModel(
                         )
                     }
                     pushDirtyGroupStatsDuringBatchSync()
+                }
+                // R1 sync-error surfacing: record the failure persistently
+                // (silent or not). Cleared on the next success. A sync that
+                // failed only because another sync is already running is not
+                // an error — the in-flight sync covers the same data and its
+                // own result sets/clears this line.
+                if (result.isSuccess) {
+                    lastSyncErrorFlow.value = null
+                } else {
+                    val errMsg = result.exceptionOrNull()?.message.orEmpty()
+                    if (!errMsg.contains("already in progress", ignoreCase = true)) {
+                        lastSyncErrorFlow.value = mapSyncErrorMessage(result.exceptionOrNull())
+                    }
                 }
                 if (!silent) {
                     statusMessageFlow.value = if (result.isSuccess) {
@@ -3163,6 +3199,7 @@ class MainViewModel(
     private data class StatusAndThemeUi(
         val isSyncing: Boolean,
         val statusMessage: String?,
+        val lastSyncErrorMessage: String?,
         val initialized: Boolean,
         val themeMode: AppThemeMode
     )

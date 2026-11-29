@@ -425,6 +425,17 @@ fun SettingsScreen(
                                 color = palette.onCardSubtext,
                                 modifier = Modifier.testTag("settings_cloud_sync_status")
                             )
+                            // R1 sync-error surfacing: the last sync failure
+                            // stays visible here until the next successful
+                            // sync — silent auto-syncs used to swallow it.
+                            if (uiState.lastSyncErrorMessage != null) {
+                                Text(
+                                    text = uiState.lastSyncErrorMessage,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.error,
+                                    modifier = Modifier.testTag("settings_cloud_sync_error")
+                                )
+                            }
                         }
                         BlackPillButton(
                             text = if (uiState.isSyncing) "Syncing..." else "Sync Now",
