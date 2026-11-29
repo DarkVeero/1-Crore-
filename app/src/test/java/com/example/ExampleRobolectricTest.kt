@@ -981,6 +981,24 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `audience cache migration clears stale pre-vC7 contexts once`() {
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        store.resetForTest(context)
+        val stale = com.example.announcements.AnnouncementAudienceContext(
+            todayCount = 0L, dailyTarget = 2600, lastActiveAtMillis = 1_700_000_000_000L
+        )
+        store.cacheAudienceContext(context, "u1", stale)
+        assertNotNull(store.readCachedAudienceContext(context, "u1"))
+        store.clearCachedAudienceContextsOnce(context)
+        assertNull(store.readCachedAudienceContext(context, "u1"))
+        // Second call is a no-op: the flag is set, and a fresh cache written
+        // after migration is left alone.
+        store.cacheAudienceContext(context, "u1", stale)
+        store.clearCachedAudienceContextsOnce(context)
+        assertNotNull(store.readCachedAudienceContext(context, "u1"))
+    }
+
+    @Test
     fun `homeScreen shows update dialog before announcement and announcement dismisses on card scrim or X tap`() {
         Settings.Global.putFloat(
             context.contentResolver,

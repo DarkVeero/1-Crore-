@@ -1127,6 +1127,20 @@ object AnnouncementFrequencyStore {
         return readRecord(context, userId, announcementId).impressionTimestamps
     }
 
+    // Fix 77 (Round 2, P3): one-time migration — clear cached audience
+    // contexts written before vC7. On vC6 the cached lastActiveAtMillis
+    // came from app-open tracking (Fix 70 v1), so a never-counter could
+    // look "active" for up to one threshold after upgrading. Clearing once
+    // makes the first vC7 resolution derive purely from counted days.
+    fun clearCachedAudienceContextsOnce(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("ann_audience_ctx_migrated_vc7", false)) return
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith("ann_audience_ctx_") }.forEach { editor.remove(it) }
+        editor.putBoolean("ann_audience_ctx_migrated_vc7", true)
+        editor.apply()
+    }
+
     fun resetForTest(context: Context) {
         configuredMaxShowsPerDay = DEFAULT_DAILY_CAP
         AnnouncementScheduleStore.resetForTest(context)

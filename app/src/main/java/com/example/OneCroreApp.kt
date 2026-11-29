@@ -45,6 +45,9 @@ class OneCroreApp : Application(), Configuration.Provider {
                 com.example.announcements.AnnouncementFrequencyStore.loadPersistedDailyCap(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: daily cap load failed", it) }
             runCatching {
+                com.example.announcements.AnnouncementFrequencyStore.clearCachedAudienceContextsOnce(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: audience cache migration failed", it) }
+            runCatching {
                 com.example.announcements.AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: pending-announcement reschedule failed", it) }
             runCatching {
