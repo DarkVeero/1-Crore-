@@ -15,10 +15,12 @@ android {
 
   defaultConfig {
     applicationId = "com.aistudio.onecrore.xkmqzp"
-    // Fix: minSdk 24 -> 21 (Android 5.0+) so the app installs on every
-    // Android phone. java.time (used in 17 files) needs core library
-    // desugaring below API 26 — enabled in compileOptions below.
-    minSdk = 21
+    // Fix: minSdk 24 -> 23 (Android 6.0+) so the app installs on every
+    // Android phone in use. 21 was tried first, but firebase-auth 24.2.0
+    // (Firebase BOM 34.17.0) declares minSdk 23, so 23 is the floor.
+    // java.time (used in 17 files) needs core library desugaring below
+    // API 26 — enabled in compileOptions below.
+    minSdk = 23
     targetSdk = 36
     versionCode = 7
     versionName = "1.4"
