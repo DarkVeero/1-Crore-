@@ -185,10 +185,13 @@ data class MainUiState(
                 null
             }
         }
+        // C-P3-8: the fallback used to end at profile.updatedAtMillis, which
+        // changes on EVERY profile edit (name, target...) — Home then showed
+        // the last edit date as the start date. No date is better than a
+        // wrong one: with no real start known, the "Started ..." line hides.
         val millis = profile?.startedAtMillis?.takeIf { it > 0L }
             ?: accountCreatedAtMillis.takeIf { it > 0L }
             ?: earliestDayMillis
-            ?: profile?.updatedAtMillis?.takeIf { it > 0L }
         if (millis == null) null else Instant.ofEpochMilli(millis)
             .atZone(ZoneId.systemDefault())
             .toLocalDate()
