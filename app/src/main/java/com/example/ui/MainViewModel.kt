@@ -2325,6 +2325,27 @@ class MainViewModel(
         )
     }
 
+    // U-P3-3: a downloaded APK can corrupt after restore (partial write,
+    // storage glitch). Launching it anyway only produced a system installer
+    // parse error. Validate first; a damaged file is deleted, the persisted
+    // download is forgotten, and the user gets a clear in-app message — the
+    // next "Update now" re-downloads fresh.
+    private fun handleDamagedDownloadedApk(versionCode: Int?) {
+        downloadedApkFile = null
+        activeDownloadId = null
+        AppUpdateManager.cleanupPartialApkFiles(appContext, versionCode)
+        viewModelScope.launch {
+            AppUpdateManager.clearPendingDownload(appContext)
+        }
+        updateStateFlow.value = updateStateFlow.value.copy(
+            needsInstallPermission = false,
+            pendingInstallReady = false,
+            isDownloading = false,
+            downloadProgress = null,
+            errorMessage = "Downloaded file is damaged. Please download the update again."
+        )
+    }
+
     fun onResumeInstallCheck() {
         val state = updateStateFlow.value
         val apkFile = downloadedApkFile
@@ -2337,6 +2358,10 @@ class MainViewModel(
                 errorMessage = null
             )
             viewModelScope.launch {
+                if (!AppUpdateManager.isValidApkFile(appContext, apkFile)) {
+                    handleDamagedDownloadedApk(state.availableUpdate?.versionCode)
+                    return@launch
+                }
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     isSyncingFlow.value = true
                     try {
@@ -2370,6 +2395,12 @@ class MainViewModel(
                 // replace the app before the counts reached the cloud. Await
                 // the pre-install sync first (5s timeout), like onResumeInstallCheck.
                 viewModelScope.launch {
+                    // U-P3-3: re-validate before launching — the file may
+                    // have corrupted since it was restored.
+                    if (!AppUpdateManager.isValidApkFile(appContext, readyFile)) {
+                        handleDamagedDownloadedApk(current.versionCode)
+                        return@launch
+                    }
                     if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                         isSyncingFlow.value = true
                         try {

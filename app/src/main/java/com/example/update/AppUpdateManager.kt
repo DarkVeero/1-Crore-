@@ -1197,6 +1197,11 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
         }
     }.flowOn(Dispatchers.IO)
 
+    /** U-P3-3: forget a persisted download id (damaged file, superseded version) so the next attempt re-downloads fresh. */
+    suspend fun clearPendingDownload(context: Context) {
+        context.applicationContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+    }
+
     fun cancelDownload(context: Context, downloadId: Long?, versionCode: Int? = null) {
         if (downloadId != null) {
             try {
@@ -1251,7 +1256,12 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
     }
 
     fun launchApkInstaller(context: Context, apkFile: File): Boolean {
-        if (!apkFile.exists() || apkFile.length() == 0L) return false
+        // U-P3-3: exists()/length alone is not enough — a file corrupted
+        // after restore (partial write, storage glitch) used to reach the
+        // system installer, which only showed a parse error. Re-validate
+        // structure + package + signature here so every launch path is
+        // covered, including the ones that already validated at restore.
+        if (!apkFile.exists() || apkFile.length() == 0L || !isValidApkFile(context, apkFile)) return false
         return try {
             val contentUri = FileProvider.getUriForFile(
                 context,
