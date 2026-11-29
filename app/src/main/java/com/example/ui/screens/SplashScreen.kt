@@ -131,6 +131,12 @@ object SplashIntroSpec {
     // grid drifts exactly one cell across the 900 ms intro (fraction 0..1, linear so
     // the motion reads at constant speed) and fades in 0..600 ms; the static branch
     // (reduce-motion / low-RAM / already-played) never moves and is fully visible.
+    // SP-P3-1: "one cell" is the DRIFT distance, not a promise the frame is
+    // pixel-identical at start and end — the grid's own ±7dp oscillation is
+    // mid-cycle during the 900 ms (4 s EaseInOutSine) and the sparse squares
+    // are hash-placed, not cell-periodic, so their alphas/positions differ.
+    // What one cell DOES buy: the regular line pattern never jumps a fraction
+    // of a cell, so the drift reads as continuous motion, not a snap.
     fun gridDriftFraction(elapsedMs: Float, showStaticFinal: Boolean = false): Float =
         if (showStaticFinal) 0f else (elapsedMs / TOTAL_INTRO_DURATION_MS.toFloat()).coerceIn(0f, 1f)
 
@@ -455,9 +461,17 @@ private fun V11SplashWaveStage(
     // Background motion (user, 27 Nov 2026 — "background motioned wala"): the faint
     // grid drifts down exactly one cell (32dp) across the 900 ms intro and fades in
     // from frame 0, so the motion is visible the whole splash instead of only after
-    // the old 400 ms fade-in. One full cell = seamless (the lattice looks identical
-    // at start and end). Static branch (reduce-motion / low-RAM / already-played)
-    // stays perfectly still: drift 0, grid fully visible.
+    // the old 400 ms fade-in. One full cell keeps the regular line pattern
+    // continuous (no fractional-cell snap) — it does NOT make the frame
+    // pixel-identical at start and end (see gridDriftFraction: the ±7dp
+    // oscillation is mid-cycle and sparse squares are hash-placed). Static
+    // branch (reduce-motion / low-RAM / already-played) stays perfectly still:
+    // drift 0, grid fully visible.
+    // SP-P3-3: at max drift the top ~27dp strip briefly has no horizontal
+    // hairline (the whole grid translated down one cell; the line above the
+    // strip sits just off-screen) — one faint line, last frames only, wiped
+    // by the wave right after; left as-is. Total intro is 900 ms, at the edge
+    // of the 1 s splash budget but inside it.
     val gridSpacingPx = with(LocalDensity.current) { FAINT_GRID_SPACING_DP.dp.toPx() }
     val gridDriftT = SplashIntroSpec.gridDriftFraction(elapsedMsProvider(), showStaticFinal)
     val gridAlpha = SplashIntroSpec.gridAlpha(elapsedMsProvider(), showStaticFinal)
