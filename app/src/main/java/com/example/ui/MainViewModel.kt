@@ -1803,13 +1803,29 @@ class MainViewModel(
         lastHistoryCloudFetchMillis = System.currentTimeMillis()
         applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
 
+        // Fix 75 (Round 2): purge tombstoned ids from the local schedule
+        // store here too — the history-refresh purge is a different path,
+        // and a deleted announcement sitting in the local schedule could
+        // otherwise still be picked as the Home popup (or dispatched by
+        // its alarm before any history refresh runs).
+        if (fetchResult.deletedIds.isNotEmpty()) {
+            for (deletedId in fetchResult.deletedIds) {
+                AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, deletedId)
+            }
+            if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
+                isCurrentAnnouncementShownRecorded = false
+                activeAnnouncementFlow.value = null
+            }
+        }
+
         val mergedCandidates = buildList {
             val seenIds = mutableSetOf<String>()
+            val deletedIds = fetchResult.deletedIds.toSet()
             fetchResult.items.forEach {
-                if (seenIds.add(it.id)) add(it)
+                if (it.id !in deletedIds && seenIds.add(it.id)) add(it)
             }
             localActive.forEach {
-                if (seenIds.add(it.id)) add(it)
+                if (it.id !in deletedIds && seenIds.add(it.id)) add(it)
             }
             milestoneCandidates.forEach {
                 if (seenIds.add(it.id)) add(it)
@@ -2004,14 +2020,19 @@ class MainViewModel(
                     DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                     "Notification open Loaded id=${fetched.id} hasButton=${fetched.hasActionButton}"
                 )
-            } else if (byIdResult is DuroodRepository.AnnouncementByIdResult.Missing &&
+            } else if ((byIdResult is DuroodRepository.AnnouncementByIdResult.Missing ||
+                    request.announcementId in (listResult?.deletedIds ?: emptyList())) &&
                 listResult?.hadTransientError == false
             ) {
-                // A-P3-2: the server confirmed the doc is gone (deleted) — clear
-                // the local fallback instead of showing a deleted announcement,
-                // and drop the stale local copy so it cannot resurface. Only
-                // when the read actually succeeded: a failed/offline read keeps
-                // the local copy (offline behaviour unchanged).
+                // A-P3-2 + Fix 74 (Round 2): the server confirmed the doc is
+                // gone (deleted) — clear the local fallback instead of showing
+                // a deleted announcement, and drop the stale local copy so it
+                // cannot resurface. A tombstoned doc is NOT Missing (it still
+                // exists on the server; the by-id fetch returns Unavailable
+                // because it parses to nothing), so the deletedIds from the
+                // same list fetch are checked too. Only when the read actually
+                // succeeded: a failed/offline read keeps the local copy
+                // (offline behaviour unchanged).
                 if (activeAnnouncementFlow.value?.id == request.announcementId) {
                     isDirectAnnouncementFlow.value = false
                     activeAnnouncementFlow.value = null
