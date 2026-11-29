@@ -1566,7 +1566,10 @@ class MainViewModel(
                     } else if (isFuture) {
                         "Announcement scheduled"
                     } else {
-                        "Announcement scheduled"
+                        // Fix R5-A-P3-4 (Round 5): "Send Now" used to
+                        // report "Announcement scheduled" — it was sent,
+                        // not scheduled.
+                        "Announcement sent"
                     }
                     statusMessageFlow.value = message
                     refreshPendingAnnouncementCount()
@@ -1607,6 +1610,9 @@ class MainViewModel(
             val result = repository.deleteAnnouncement(item.id)
             result.fold(
                 onSuccess = {
+                    // Fix R5-A-P3-2 (Round 5): the delete landed — drop
+                    // any pending-delete record from an earlier failure.
+                    AnnouncementScheduleStore.removePendingDelete(appContext, item.id)
                     AnnouncementHistoryStore.removeAnnouncementById(
                         context = appContext,
                         userId = currentUserId,
@@ -1637,6 +1643,10 @@ class MainViewModel(
                     onComplete?.invoke(true, message)
                 },
                 onFailure = { err ->
+                    // Fix R5-A-P3-2 (Round 5): the delete failed — queue
+                    // it so the retry loop replays the tombstone write
+                    // instead of silently leaving the announcement live.
+                    AnnouncementScheduleStore.addPendingDelete(appContext, item.id)
                     val msg = err.localizedMessage ?: "Failed to delete announcement."
                     statusMessageFlow.value = msg
                     onComplete?.invoke(false, msg)

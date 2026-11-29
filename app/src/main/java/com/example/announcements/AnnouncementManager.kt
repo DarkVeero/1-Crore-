@@ -9,7 +9,6 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZoneId
-import java.time.temporal.ChronoUnit
 import java.util.Date
 import java.util.Locale
 
@@ -124,6 +123,10 @@ data class AnnouncementItem(
     val targetAudience: AnnouncementAudience = AnnouncementAudience.ALL,
     val inactiveDaysThreshold: Int = DEFAULT_INACTIVE_DAYS_THRESHOLD,
     val isUrgent: Boolean = false,
+    // Fix R5-S-P3-3 (Round 5): the owner can pause a live announcement
+    // without deleting it. The parser sets this from the doc's active
+    // flag; toFirestoreMap writes it; the dialog exposes it on edit.
+    val active: Boolean = true,
     val cloudPublished: Boolean = true,
     // Fix R4-A-P2-1 (Round 4): local-only flag — this item is an EDIT of an
     // announcement that may already have been pushed. The publish/retry
@@ -152,7 +155,9 @@ data class AnnouncementItem(
         }
         val map = mutableMapOf<String, Any?>(
             "id" to id,
-            "active" to true,
+            // Fix R5-S-P3-3 (Round 5): write the item's own active flag —
+            // hardcoding true here made pausing impossible.
+            "active" to active,
             "title" to title,
             "body" to body,
             "startAt" to com.google.firebase.Timestamp(Date(effectiveStart)),
@@ -439,7 +444,11 @@ object AnnouncementParser {
             scheduledAtMillis = scheduledAtMillis,
             targetAudience = targetAudience,
             inactiveDaysThreshold = inactiveDaysThreshold,
-            isUrgent = isUrgent
+            isUrgent = isUrgent,
+            // Fix R5-S-P3-3 (Round 5): carry the doc's active flag so a
+            // paused announcement can be listed (and unpaused) instead of
+            // vanishing everywhere.
+            active = !isExplicitlyInactive
         )
     }
 
@@ -559,6 +568,10 @@ object AnnouncementScheduleStore {
     private const val PREFS_NAME = "one_crore_scheduled_announcements_prefs"
     private const val KEY_ITEMS = "scheduled_announcement_items"
     private const val KEY_DISPATCHED_PUSH_IDS = "dispatched_push_announcement_ids"
+    // Fix R5-A-P3-2 (Round 5): ids whose owner delete failed (offline /
+    // timed out) — the retry loop replays the tombstone write for these,
+    // so a failed delete is not silently forgotten.
+    private const val KEY_PENDING_DELETE_IDS = "pending_delete_announcement_ids"
     // R3-P2-44: the store is a SharedPreferences JSON array — bound it, or every
     // announcement ever received lives here forever.
     private const val MAX_STORED_ANNOUNCEMENTS = 50
@@ -577,9 +590,49 @@ object AnnouncementScheduleStore {
         }
     }
 
-    fun saveAnnouncement(context: Context, item: AnnouncementItem) {
+    // Fix R5-A-P3-2 (Round 5): pending owner deletes, replayed by the
+    // retry loop. A success removes the id; a failure leaves it for the
+    // next retry.
+    fun addPendingDelete(context: Context, announcementId: String) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
+        if (announcementId !in current) {
+            prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current + announcementId).apply()
+        }
+    }
+
+    fun removePendingDelete(context: Context, announcementId: String) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
+        if (announcementId in current) {
+            prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current - announcementId).apply()
+        }
+    }
+
+    fun getPendingDeletes(context: Context): Set<String> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
+    }
+
+    fun saveAnnouncement(
+        context: Context,
+        item: AnnouncementItem,
+        // Fix R5-S-P3-1 (Round 5): a push-received copy must not overwrite
+        // a pending local edit of the same announcement — the edit would
+        // silently never reach the cloud. The two push call sites pass
+        // true; the owner's own local saves pass nothing.
+        preservePendingLocalEdit: Boolean = false
+    ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val nowMillis = System.currentTimeMillis()
+        if (preservePendingLocalEdit) {
+            val existing = getAllAnnouncements(context).firstOrNull { it.id == item.id }
+            if (existing != null && (!existing.cloudPublished || existing.needsRepush) &&
+                item.cloudPublished && !item.needsRepush
+            ) {
+                return
+            }
+        }
         val updated = (getAllAnnouncements(context).filterNot { it.id == item.id }
             // Drop items whose window already ended — they can never show again.
             .filter { it.endAtMillis >= nowMillis } + item)
@@ -747,18 +800,15 @@ object AnnouncementFrequencyStore {
                 }
                 val requiredDays = announcement.inactiveDaysThreshold.coerceAtLeast(1)
                 val requiredMillis = requiredDays.toLong() * AnnouncementItem.ONE_DAY_MILLIS
-                when {
-                    audienceContext.lastActiveAtMillis > 0L -> {
-                        (nowMillis - audienceContext.lastActiveAtMillis) >= requiredMillis
-                    }
-                    !audienceContext.latestActiveDateKey.isNullOrBlank() -> {
-                        val lastDate = runCatching {
-                            LocalDate.parse(audienceContext.latestActiveDateKey.trim())
-                        }.getOrNull() ?: return false
-                        val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
-                        ChronoUnit.DAYS.between(lastDate, today) >= requiredDays
-                    }
-                    else -> false
+                // Fix R5-A-P3-5 (Round 5): the rule is elapsed time since
+                // the last counted day. The calendar-day branch that used
+                // to sit here was dead — both resolvers always populate
+                // lastActiveAtMillis whenever a counted day exists — so it
+                // is deleted, not kept as a second opinion.
+                return if (audienceContext.lastActiveAtMillis > 0L) {
+                    (nowMillis - audienceContext.lastActiveAtMillis) >= requiredMillis
+                } else {
+                    false
                 }
             }
         }
@@ -927,6 +977,9 @@ object AnnouncementFrequencyStore {
         zoneId: ZoneId = ZoneId.systemDefault(),
         audienceContext: AnnouncementAudienceContext? = null
     ): Boolean {
+        // Fix R5-S-P3-3 (Round 5): a paused announcement is eligible for
+        // nothing — popup, push or dispatch — until the owner unpauses it.
+        if (!announcement.active) return false
         if (!isEligibleToShow(
                 context = context,
                 userId = userId,

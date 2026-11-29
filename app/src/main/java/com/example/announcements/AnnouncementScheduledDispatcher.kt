@@ -56,7 +56,16 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ) {
         val appContext = context.applicationContext
-        AnnouncementScheduleStore.saveAnnouncement(appContext, item)
+        // Fix R5-S-P3-3 (Round 5): a paused announcement gets no alarm —
+        // and any alarm set before the pause is cancelled, or it would
+        // still fire at its scheduled time.
+        if (!item.active) {
+            cancelScheduledAnnouncement(appContext, item.id)
+            return
+        }
+        // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
+        // local edit of the same announcement.
+        AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
         val triggerAt = item.effectiveStartAtMillis
         if (triggerAt <= nowMillis) {
             scope.launch {

@@ -21,6 +21,15 @@ class OneCroreApp : Application(), Configuration.Provider {
         super.onCreate()
         ReminderScheduler.ensureNotificationChannel(this)
         AnnouncementNotificationHelper.ensureNotificationChannel(this)
+        // Fix R5-A-P3-7 (Round 5): the owner's saved daily announcement
+        // cap used to load inside appScope.launch — an FCM push arriving
+        // at a cold start could be decided before it loaded, so the
+        // default cap 3 applied instead of the owner's setting. It is a
+        // plain SharedPreferences read, so it loads synchronously here,
+        // before any dispatch decision can run.
+        runCatching {
+            com.example.announcements.AnnouncementFrequencyStore.loadPersistedDailyCap(this)
+        }.onFailure { Log.w(TAG, "Startup: daily cap load failed", it) }
         appScope.launch {
             // S-P2-7 (SM-D5): each startup step is guarded on its own. Before,
             // one failure in this sequential block killed every later step —
@@ -39,11 +48,6 @@ class OneCroreApp : Application(), Configuration.Provider {
             runCatching {
                 ReminderScheduler.rescheduleFromSavedStateIfPossible(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: reminder reschedule failed", it) }
-            // R4-D9: load the owner's saved daily announcement cap before any
-            // dispatch decision runs.
-            runCatching {
-                com.example.announcements.AnnouncementFrequencyStore.loadPersistedDailyCap(this@OneCroreApp)
-            }.onFailure { Log.w(TAG, "Startup: daily cap load failed", it) }
             runCatching {
                 com.example.announcements.AnnouncementFrequencyStore.clearCachedAudienceContextsOnce(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: audience cache migration failed", it) }

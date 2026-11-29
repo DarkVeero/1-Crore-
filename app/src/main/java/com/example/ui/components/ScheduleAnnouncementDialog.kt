@@ -117,6 +117,11 @@ fun ScheduleAnnouncementDialog(
 
     var isUrgent by remember(existingItem) { mutableStateOf(existingItem?.isUrgent ?: false) }
 
+    // Fix R5-S-P3-3 (Round 5): pause a live announcement without
+    // deleting it. Only shown on edit — a new announcement is always
+    // active by default.
+    var isActive by remember(existingItem) { mutableStateOf(existingItem?.active ?: true) }
+
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
@@ -411,6 +416,64 @@ fun ScheduleAnnouncementDialog(
                     }
                 }
 
+                // Fix R5-S-P3-3 (Round 5): pause a live announcement
+                // without deleting it. Edit-only — a new announcement is
+                // always active. Pausing cancels its alarm and blocks
+                // popup / push / dispatch until the owner unpauses it.
+                if (existingItem != null) {
+                    Surface(
+                        color = if (isActive) palette.subtleSurface else palette.cardSurface,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, if (isActive) palette.accent else palette.hairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                isActive = !isActive
+                                validationError = null
+                            }
+                            .minimumInteractiveComponentSize()
+                            .testTag("schedule_announcement_active_toggle")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Checkbox(
+                                checked = isActive,
+                                onCheckedChange = null,
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = palette.accent,
+                                    uncheckedColor = palette.onCard,
+                                    checkmarkColor = palette.onAccent
+                                )
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Active",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (isActive) {
+                                        "Shows and pushes as scheduled"
+                                    } else {
+                                        "Paused — will not show or push until re-enabled"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.onCardSubtext
+                                )
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider(color = palette.hairline)
 
                 // Fix R2-A-P3-2: an edit keeps the original schedule — the
@@ -640,7 +703,9 @@ fun ScheduleAnnouncementDialog(
                                 existingStartAtMillis = existingItem?.effectiveStartAtMillis ?: 0L,
                                 existingEndAtMillis = existingItem?.endAtMillis ?: 0L,
                                 existingScheduledAtMillis = existingItem?.scheduledAtMillis ?: 0L,
-                                existingMaxShowsPerDay = existingItem?.maxShowsPerDay
+                                existingMaxShowsPerDay = existingItem?.maxShowsPerDay,
+                                // Fix R5-S-P3-3 (Round 5): the pause toggle.
+                                isActive = isActive
                             )
                             onSchedule(item)
                         },
@@ -824,7 +889,10 @@ internal fun buildAnnouncementItemFromForm(
     // daily cap too — the dialog never exposes a cap, so taking the current
     // global cap on every edit silently rewrote it when the owner had
     // changed the global cap since creation.
-    existingMaxShowsPerDay: Int? = null
+    existingMaxShowsPerDay: Int? = null,
+    // Fix R5-S-P3-3 (Round 5): pause a live announcement without deleting
+    // it. Defaults to active; the dialog passes the toggle's value on edit.
+    isActive: Boolean = true
 ): AnnouncementItem {
     val cleanTitle = title.trim()
     val cleanBody = body.trim()
@@ -862,6 +930,8 @@ internal fun buildAnnouncementItemFromForm(
         targetAudience = targetAudience,
         inactiveDaysThreshold = inactiveDaysThreshold.coerceAtLeast(1),
         isUrgent = isUrgent,
+        // Fix R5-S-P3-3 (Round 5): the pause toggle.
+        active = isActive,
         // Fix R4-A-P2-1 (Round 4): every edit is flagged. The repo clears
         // the push marker (and the flag) only when the cloud doc actually
         // carries one, so an edit of a never-pushed announcement costs one

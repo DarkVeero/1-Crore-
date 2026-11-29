@@ -360,9 +360,20 @@ object AnnouncementNotificationHelper {
             return false
         }
 
+        // Fix R5-A-P3-8 (Round 5): the immediate FCM path never checked
+        // wasPushDispatched, so a redelivered push could show the same
+        // announcement twice. The milestone branch above already checks
+        // it; this covers every other announcement. A failed post does
+        // not mark dispatched (R3-P2-38), so a genuine retry still works.
+        if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id)) {
+            return false
+        }
+
         // R4-D6: only now — the announcement passed every check and is about
         // to be shown — does it belong in the store.
-        AnnouncementScheduleStore.saveAnnouncement(appContext, item)
+        // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
+        // local edit of the same announcement.
+        AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
         val shown = showAnnouncementPushNotification(
             context = appContext,
             title = item.title,

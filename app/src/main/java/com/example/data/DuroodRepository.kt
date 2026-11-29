@@ -1880,7 +1880,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 AnnouncementParser.parseAnnouncementDocument(
                     id = docId,
                     data = data,
-                    allowInactiveOrExpired = false
+                    // Fix R5-S-P3-3 (Round 5): paused future items must
+                    // still appear in the owner Scheduled list (where they
+                    // can be unpaused) — the active list above keeps
+                    // filtering them out.
+                    allowInactiveOrExpired = true
                 )
             }
             .filter { item ->
@@ -2051,6 +2055,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, updatedItem)
             }
         }
+        // Fix R5-A-P3-2 (Round 5): replay owner deletes that failed
+        // (offline / timed out) — without this queue a failed delete left
+        // the announcement live in the cloud with only a toast as
+        // evidence. A success removes the id; a failure leaves it for
+        // the next retry.
+        val pendingDeletes = com.example.announcements.AnnouncementScheduleStore.getPendingDeletes(appContext)
+        for (deleteId in pendingDeletes) {
+            val deleted = writeAnnouncementTombstone(deleteId).isSuccess
+            if (deleted) {
+                com.example.announcements.AnnouncementScheduleStore.removePendingDelete(appContext, deleteId)
+                Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement delete replayed on retry: $deleteId")
+            }
+        }
         return expiredUnpublished
     }
 
@@ -2063,7 +2080,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     ): Int {
         val all = com.example.announcements.AnnouncementScheduleStore
             .getAllAnnouncements(context.applicationContext)
-        return all.count { !it.cloudPublished && nowMillis <= it.endAtMillis }
+        // Fix R5-A-P3-3 (Round 5): an edit awaiting its re-push
+        // (needsRepush) is pending work too — counting only !cloudPublished
+        // hid it from the Settings indicator.
+        return all.count { (!it.cloudPublished || it.needsRepush) && nowMillis <= it.endAtMillis }
     }
 
     suspend fun deleteAnnouncement(announcementId: String): Result<Unit> {
@@ -2076,13 +2096,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // purge their local copies (a missing doc is indistinguishable from
         // a failed fetch while offline). Owner update is allowed by the
         // deployed rules (no field restriction on announcements create/update).
+        return writeAnnouncementTombstone(cleanId)
+    }
+
+    // Fix R5-A-P3-2 (Round 5): the single tombstone write, shared by the
+    // delete path and the retry loop's pending-delete replay.
+    private suspend fun writeAnnouncementTombstone(announcementId: String): Result<Unit> {
         val cloudTombstone = runCatching {
             withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
-                    .document(cleanId)
+                    .document(announcementId)
                     .set(
                         mapOf(
-                            "id" to cleanId,
+                            "id" to announcementId,
                             "deleted" to true,
                             "deletedAtMillis" to System.currentTimeMillis()
                         ),

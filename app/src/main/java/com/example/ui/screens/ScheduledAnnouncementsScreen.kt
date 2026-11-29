@@ -325,6 +325,17 @@ private fun ScheduledAnnouncementCard(
                 modifier = Modifier.testTag("scheduled_announcements_audience_${item.id}")
             )
 
+            // Fix R5-S-P3-3 (Round 5): a paused announcement stays in this
+            // list so the owner can unpause it — say so plainly.
+            if (!item.active) {
+                Text(
+                    text = "Paused — will not show or push until re-enabled",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCardSubtext,
+                    modifier = Modifier.testTag("scheduled_announcements_paused_${item.id}")
+                )
+            }
+
             if (item.title.isNotBlank()) {
                 Text(
                     text = item.title,
