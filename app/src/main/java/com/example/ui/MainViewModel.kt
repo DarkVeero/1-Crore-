@@ -247,6 +247,11 @@ class MainViewModel(
     private var syncJob: Job? = null
     private var syncStartedAtMillis: Long = 0L
     private val statusMessageFlow = MutableStateFlow<String?>(null)
+    // R1 sync-error surfacing: the last sync failure, if any — shown
+    // persistently in Settings DATA & BACKUP until the next successful sync.
+    // Silent (auto) syncs used to swallow failures entirely, so a broken
+    // sync only showed up as a stuck total days later.
+    private val lastSyncErrorFlow = MutableStateFlow<String?>(null)
     private val initializedFlow = MutableStateFlow(false)
     private val initialLoadOfflineErrorFlow = MutableStateFlow(false)
     private val updateStateFlow = MutableStateFlow(UpdateUiState())
