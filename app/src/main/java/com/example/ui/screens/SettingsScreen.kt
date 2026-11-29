@@ -344,11 +344,27 @@ fun SettingsScreen(
                                 ) {
                                     notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 } else {
+                                    // Fix R4-U-P2-1 (Round 4):
+                                    // ACTION_APP_NOTIFICATION_SETTINGS exists only
+                                    // from API 26. On API 23-25 no activity
+                                    // resolves it, so startActivity threw and
+                                    // runCatching swallowed it — the tap did
+                                    // nothing while the row promised "tap to
+                                    // enable". Open the app-details settings
+                                    // page instead (same fallback
+                                    // FloatingCounterManager uses for the
+                                    // overlay permission on pre-M devices).
                                     runCatching {
-                                        val settingsIntent = Intent(
-                                            android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS
-                                        ).apply {
-                                            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                        val settingsIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            Intent(
+                                                android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                                            ).apply {
+                                                putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                            }
+                                        } else {
+                                            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            }
                                         }
                                         context.startActivity(settingsIntent)
                                     }

@@ -3223,6 +3223,14 @@ class MainViewModel(
                 statusMessageFlow.value = "Connect to the internet to delete your account"
                 return@launch
             }
+            // Fix R4-U-P3-1 (Round 4): stop the floating button and clear
+            // the widget user BEFORE the delete starts, not only on success
+            // (signOutUser does it at the end). During the network-bound
+            // delete the pill stayed up and tappable, and a tap wrote an
+            // orphaned +1 under the UID being deleted. Same guarded calls
+            // signOutUser uses; repeated there on success, idempotent.
+            runCatching { com.example.floating.FloatingCounterManager.stopFloatingButton(appContext) }
+            runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
             val groupsSnapshot = GroupRepository.snapshotLocalGroups(appContext)
             val currentGroups = GroupRepository.getGroupsForUser(appContext, currentUserId)
             for (group in currentGroups) {
