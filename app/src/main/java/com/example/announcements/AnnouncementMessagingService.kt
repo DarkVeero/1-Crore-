@@ -2,9 +2,21 @@ package com.example.announcements
 
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class AnnouncementMessagingService : FirebaseMessagingService() {
+
+    // S-P3-2: the handler runs on an IO coroutine, not on the FCM thread.
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
+    }
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
@@ -20,7 +32,16 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             data = message.data
         ) ?: return
 
-        runBlocking {
+        // S-P3-2: the old runBlocking held the FCM messaging thread until
+        // the whole handler finished (DB reads + caps + notification), and
+        // Firebase kills the service if onMessageReceived takes too long.
+        // Hand the work to an IO coroutine and return at once. NOTE: goAsync()
+        // is NOT available on FirebaseMessagingService in this build (CI:
+        // "Unresolved reference 'goAsync'"), so there is no pending-result
+        // keeping the service alive — the work is fast (three small DB
+        // aggregates + notification), and the 5-minute pending-announcement
+        // retry (fix 25) covers the rare case of the process dying mid-work.
+        serviceScope.launch {
             AnnouncementNotificationHelper.handleIncomingFcmAnnouncement(
                 context = applicationContext,
                 item = parsedItem

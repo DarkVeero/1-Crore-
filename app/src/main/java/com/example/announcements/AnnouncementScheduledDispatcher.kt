@@ -186,18 +186,24 @@ object AnnouncementScheduledDispatcher {
         val userId = WidgetAndFloatingBridge.resolveUserId(appContext, db, userIdOverride)
         val todayKey = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
         val profile = runCatching { db.userProfileDao().getProfile(userId) }.getOrNull()
-        val allDays = runCatching { db.dailyCountDao().getAllDays(userId) }.getOrDefault(emptyList())
-        val todayCount = allDays.firstOrNull { it.dateKey == todayKey }?.count ?: 0L
+        val todayCount = runCatching { db.dailyCountDao().getDay(userId, todayKey)?.count ?: 0L }.getOrDefault(0L)
         val dailyTarget = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
 
-        val activePastDays = allDays.filter { it.count > 0L && it.dateKey != todayKey }
-        val latestActiveDay = allDays.filter { it.count > 0L }.maxByOrNull { it.dateKey }
-        val latestPastDayMillis = activePastDays.maxOfOrNull { day ->
-            val dateStartMillis = runCatching {
-                LocalDate.parse(day.dateKey).atStartOfDay(zoneId).toInstant().toEpochMilli()
-            }.getOrDefault(0L)
-            maxOf(day.updatedAtMillis, dateStartMillis)
-        } ?: 0L
+        // S-P3-2: the old code loaded EVERY daily row (getAllDays) just to
+        // find today + the latest active day. Three aggregates give the exact
+        // same answers: max(updatedAt) over past active days and the latest
+        // past dateKey. dateStart is monotonic in dateKey, so the max
+        // dateStart is the latest key's start — maxOf over the set equals
+        // max(max(updatedAt), dateStart(latest key)).
+        val latestActiveDateKey = runCatching { db.dailyCountDao().getLatestActiveDateKey(userId) }.getOrNull()
+        val latestPastDateKey = runCatching { db.dailyCountDao().getLatestPastActiveDateKey(userId, todayKey) }.getOrNull()
+        val maxPastUpdatedAtMillis = runCatching { db.dailyCountDao().getMaxPastActiveUpdatedAtMillis(userId, todayKey) }.getOrNull() ?: 0L
+        val latestPastDayMillis = maxOf(
+            maxPastUpdatedAtMillis,
+            latestPastDateKey?.let { key ->
+                runCatching { LocalDate.parse(key).atStartOfDay(zoneId).toInstant().toEpochMilli() }.getOrDefault(0L)
+            } ?: 0L
+        )
 
         val storedAppOpenMillis = AnnouncementFrequencyStore.getEffectiveLastActiveAtMillis(
             context = appContext,
@@ -219,7 +225,7 @@ object AnnouncementScheduledDispatcher {
             todayCount = todayCount,
             dailyTarget = dailyTarget,
             lastActiveAtMillis = resolvedLastActiveMillis,
-            latestActiveDateKey = latestActiveDay?.dateKey ?: cachedAudience?.latestActiveDateKey
+            latestActiveDateKey = latestActiveDateKey ?: cachedAudience?.latestActiveDateKey
         )
         AnnouncementFrequencyStore.cacheAudienceContext(appContext, userId, resolvedContext)
         return userId to resolvedContext

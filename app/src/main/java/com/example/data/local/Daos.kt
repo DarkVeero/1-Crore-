@@ -66,6 +66,17 @@ interface DailyCountDao {
     @Query("SELECT * FROM daily_counts WHERE userId = :userId ORDER BY dateKey DESC")
     suspend fun getAllDays(userId: String): List<DailyCountEntity>
 
+    // S-P3-2: audience resolution only needs three aggregates, not the whole
+    // history — the old getAllDays() load grew with every counted day.
+    @Query("SELECT MAX(dateKey) FROM daily_counts WHERE userId = :userId AND count > 0")
+    suspend fun getLatestActiveDateKey(userId: String): String?
+
+    @Query("SELECT MAX(dateKey) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey != :todayKey")
+    suspend fun getLatestPastActiveDateKey(userId: String, todayKey: String): String?
+
+    @Query("SELECT MAX(updatedAtMillis) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey != :todayKey")
+    suspend fun getMaxPastActiveUpdatedAtMillis(userId: String, todayKey: String): Long?
+
     @Query("SELECT * FROM daily_counts WHERE userId = :userId AND pendingSync = 1 ORDER BY dateKey ASC")
     suspend fun getPendingDays(userId: String): List<DailyCountEntity>
 
