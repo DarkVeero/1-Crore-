@@ -614,6 +614,18 @@ class MainViewModel(
                 }
             }
         }
+        // Fix R3-A-P3-2 (Round 3): a delete push (or a purge) for the
+        // announcement currently on screen dismisses it at once instead
+        // of leaving the popup up until the next Home refresh.
+        viewModelScope.launch {
+            AnnouncementHistoryStore.deletedAnnouncementIds.collect { deletedId ->
+                if (activeAnnouncementFlow.value?.id == deletedId) {
+                    isCurrentAnnouncementShownRecorded = false
+                    isDirectAnnouncementFlow.value = false
+                    activeAnnouncementFlow.value = null
+                }
+            }
+        }
         viewModelScope.launch {
             MilestoneBadgeManager.badgeUpdates.collect { updatedUserId ->
                 if (updatedUserId == currentUserId) {
@@ -1817,8 +1829,16 @@ class MainViewModel(
         // and a deleted announcement sitting in the local schedule could
         // otherwise still be picked as the Home popup (or dispatched by
         // its alarm before any history refresh runs).
+        // Fix R3-A-P2-5 (Round 3): purge the local HISTORY store too, the
+        // way the Fix-71 loop does — the merged view hid the deleted item,
+        // but the entry stayed in the store and resurfaced offline.
         if (fetchResult.deletedIds.isNotEmpty()) {
             for (deletedId in fetchResult.deletedIds) {
+                AnnouncementHistoryStore.removeAnnouncementById(
+                    context = appContext,
+                    userId = currentUserId,
+                    announcementId = deletedId
+                )
                 AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, deletedId)
             }
             if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
@@ -1934,14 +1954,34 @@ class MainViewModel(
                 latestCloudAnnouncementsForHistory = fetchResult.items
                 lastHistoryCloudFetchMillis = System.currentTimeMillis()
                 applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
+                // Fix R3-A-P2-3 (Round 3): same tombstone purge as Fix 75
+                // in performAnnouncementRefresh — the retry runs precisely
+                // when the first fetch failed, and without this a deleted
+                // announcement sitting in the local schedule comes back as
+                // a popup candidate.
+                if (fetchResult.deletedIds.isNotEmpty()) {
+                    for (deletedId in fetchResult.deletedIds) {
+                        AnnouncementHistoryStore.removeAnnouncementById(
+                            context = appContext,
+                            userId = currentUserId,
+                            announcementId = deletedId
+                        )
+                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, deletedId)
+                    }
+                    if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
+                        isCurrentAnnouncementShownRecorded = false
+                        activeAnnouncementFlow.value = null
+                    }
+                }
                 val localActive = AnnouncementScheduleStore.getActiveAnnouncementsAt(appContext, now)
                 val mergedCandidates = buildList {
                     val seenIds = mutableSetOf<String>()
+                    val deletedIds = fetchResult.deletedIds.toSet()
                     fetchResult.items.forEach {
-                        if (seenIds.add(it.id)) add(it)
+                        if (it.id !in deletedIds && seenIds.add(it.id)) add(it)
                     }
                     localActive.forEach {
-                        if (seenIds.add(it.id)) add(it)
+                        if (it.id !in deletedIds && seenIds.add(it.id)) add(it)
                     }
                     milestoneCandidates.forEach {
                         if (seenIds.add(it.id)) add(it)
@@ -2047,6 +2087,15 @@ class MainViewModel(
                     activeAnnouncementFlow.value = null
                 }
                 AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                // Fix R3-A-P2-4 (Round 3): the deleted content was already
+                // put on screen and recorded SHOWN above, before the server
+                // check ran — purge the history entry too, or the deleted
+                // announcement stays in Messages History as shown.
+                AnnouncementHistoryStore.removeAnnouncementById(
+                    context = appContext,
+                    userId = currentUserId,
+                    announcementId = request.announcementId
+                )
                 Log.w(
                     DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                     "Notification open Deleted on server: cleared local copy id=${request.announcementId}"
@@ -2290,7 +2339,7 @@ class MainViewModel(
             }
             return
         }
-        val completed = AppUpdateManager.findCompletedDownload(appContext, update.versionCode)
+        val completed = AppUpdateManager.findCompletedDownload(appContext, update.versionCode, expected = update)
         if (completed != null) {
             val (downloadId, apkFile) = completed
             activeDownloadId = downloadId
@@ -2529,7 +2578,12 @@ class MainViewModel(
                 viewModelScope.launch {
                     // U-P3-3: re-validate before launching — the file may
                     // have corrupted since it was restored.
-                    if (!AppUpdateManager.isValidApkFile(appContext, readyFile)) {
+                    // Fix R3-U-P2-1 (Round 3): also compare the fingerprint
+                    // — a same-versionCode republish leaves a stale file
+                    // that isValidApkFile alone would still accept.
+                    if (!AppUpdateManager.isValidApkFile(appContext, readyFile) ||
+                        !AppUpdateManager.matchesExpectedRelease(readyFile, current)
+                    ) {
                         handleDamagedDownloadedApk(current.versionCode)
                         return@launch
                     }

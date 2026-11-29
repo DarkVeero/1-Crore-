@@ -968,7 +968,8 @@ object AppUpdateManager {
 
     suspend fun findCompletedDownload(
         context: Context,
-        expectedVersionCode: Int? = null
+        expectedVersionCode: Int? = null,
+        expected: AppUpdateInfo? = null
     ): Pair<Long, File>? = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return@withContext null
@@ -1003,7 +1004,15 @@ object AppUpdateManager {
             }
         } ?: return@withContext null
 
-        if (!candidateFile.exists() || candidateFile.length() == 0L || !isValidApkFile(appContext, candidateFile)) {
+        // Fix R3-U-P2-1 (Round 3): the fresh-download path checks the
+        // version.json fingerprint (size + SHA-256) but this remembered-
+        // APK path only ran isValidApkFile — a same-versionCode republish
+        // would install the stale remembered file. Compare against the
+        // expected release too; a mismatch is treated as invalid (deleted
+        // below) so the next download fetches the new bytes.
+        if (!candidateFile.exists() || candidateFile.length() == 0L || !isValidApkFile(appContext, candidateFile) ||
+            !matchesExpectedRelease(candidateFile, expected)
+        ) {
             if (expectedVersionCode != null) {
                 runCatching { if (candidateFile.exists()) candidateFile.delete() }
                 runCatching { dm.remove(persistedId) }
@@ -1053,7 +1062,7 @@ object AppUpdateManager {
 
         val fileName = "1crore-update-${update.versionCode}.apk"
         val destFile = File(downloadsDir, fileName)
-        val completedDownload = findCompletedDownload(appContext, update.versionCode)
+        val completedDownload = findCompletedDownload(appContext, update.versionCode, expected = update)
         if (completedDownload != null) {
             val (_, existingFile) = completedDownload
             if (canInstallPackages(appContext)) {

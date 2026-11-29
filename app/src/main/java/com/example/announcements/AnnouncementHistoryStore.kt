@@ -29,6 +29,12 @@ object AnnouncementHistoryStore {
     private val _historyUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val historyUpdates: SharedFlow<String> = _historyUpdates.asSharedFlow()
 
+    // Fix R3-A-P3-2 (Round 3): ids the owner deleted, so an on-screen
+    // popup for one can be dismissed at once. The FCM service has no
+    // path to the ViewModel — this flow is it.
+    private val _deletedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val deletedAnnouncementIds: SharedFlow<String> = _deletedAnnouncementIds.asSharedFlow()
+
     private fun historyKey(userId: String): String {
         val safeUser = userId.trim().ifBlank { "default" }
         return "history_items_$safeUser"
@@ -124,6 +130,10 @@ object AnnouncementHistoryStore {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(historyKey(userId), arr.toString()).apply()
         _historyUpdates.tryEmit(userId)
+        // Fix R3-A-P3-2 (Round 3): tell the ViewModel this id was deleted,
+        // so an on-screen popup for it can be dismissed at once. Emitted
+        // only when an entry was actually removed.
+        _deletedAnnouncementIds.tryEmit(announcementId)
     }
 
     fun getHistoryNewestFirst(

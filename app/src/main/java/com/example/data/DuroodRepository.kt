@@ -1913,9 +1913,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         for (item in pending) {
             val cloudWrite = runCatching {
                 withTimeoutOrNull(4_000L) {
+                    // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
+                    // publish path (Fix 81) uses merge precisely so a write
+                    // cannot wipe server-side markers. A plain set here
+                    // deleted pushSentAtMillis (timed-out first write that
+                    // had actually landed) so the poller re-pushed, and
+                    // could delete a tombstone the same way.
                     firestore.collection("announcements")
                         .document(item.id)
-                        .set(item.toFirestoreMap(nowMillis))
+                        .set(item.toFirestoreMap(nowMillis), SetOptions.merge())
                         .await()
                     // A-P3-3: Task<Void>.await() returns null — without this
                     // Unit the check below was always false, so retries never

@@ -387,8 +387,10 @@ fun SettingsScreen(
                     // Fix R2-U-P3-1 (Round 2): say it on the row — when both
                     // slots share one time, slot 2 is silently stood down
                     // (Fix 52 guard), so the user must see that here.
+                    // Fix R3-U-P3-2 (Round 3): only when reminders are on —
+                    // with the switch off nothing rings at all.
                     subtitle = formatTime12h(r2Hour, r2Min) +
-                        if (r1Hour == r2Hour && r1Min == r2Min) " — same as Reminder 1, only one will ring" else "",
+                        if (remindersEnabled && r1Hour == r2Hour && r1Min == r2Min) " — same as Reminder 1, only one will ring" else "",
                     onClick = { editingReminderSlot = 2 }
                 )
             }

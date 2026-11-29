@@ -12,14 +12,11 @@ val CleanerGridHairline = Color(0xFFF5F5F5)
 val TrackGrey = Color(0xFFE6E6E6)
 val ErrorRed = Color(0xFFD32F2F)
 
-// Red Theme Brand & Surface Colors
-val CharcoalBlack = Color(0xFF1C1C1C)
-val BoneWhite = Color(0xFFEDE6D8)
-val BarberRed = Color(0xFFB3261E)
-val BoneWhiteSubtle = Color(0xFFE3DAC9)
-val BoneWhiteHairline = Color(0xFFCFC6B5)
-val BoneWhiteTrack = Color(0xFFD6CEBE)
-val BoneWhiteMutedInk = Color(0xFF555048)
-val CharcoalGridHairline = Color(0xFF282828)
-val CharcoalSubtext = Color(0xFFB5AEA1)
+// Fix R3-U-P3-1 (Round 3): the old red-theme constants below were dead
+// code since Fix 43 removed the theme — only CharcoalDivider is used
+// (MonochromeComponents.kt). Deleted: CharcoalBlack, BoneWhite,
+// BarberRed, BoneWhiteSubtle, BoneWhiteHairline, BoneWhiteTrack,
+// BoneWhiteMutedInk, CharcoalGridHairline, CharcoalSubtext.
+// ErrorRed stays: it is the functional error colour (error text and
+// borders), not a theme — errors in plain black would be unreadable.
 val CharcoalDivider = Color(0xFF303030)
