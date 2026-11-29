@@ -147,11 +147,15 @@ internal fun resolveRootTabNavigationSpec(targetRoute: String): TabNavigationSpe
 // ⌬ (U+2332) as a custom tab icon. This is the Noto Sans Symbols glyph redrawn for
 // legibility at 24.dp: the faithful trace read as a solid triangle (paper plane)
 // because its outline was thick and its hollow interior + bar vanished at small
-// sizes. Here the outline is thin (2u), the hollow interior is large, and the
-// horizontal bar is thick (3u) and clearly visible, so it reads unambiguously as
-// the taper symbol at tab size. A font glyph is NOT used: the app font (Inter)
-// does not contain U+2332, so a text glyph depends on device font fallback and
-// did not render on the owner's phone. Default size 24.dp, same as the other tabs.
+// sizes. The outline is thin (2u) in the Noto ⌬ glyph itself, and at the
+// 24.dp tab size that reads as a plain paper plane — the bar disappears.
+// This is a BOLD clarified ⌬ for tab size: frame 3u, horizontal bar 5u
+// (was 3u), holes ending at x=15 so the tip stays solid. Verified by
+// rendering at 24/48/72px against the real Noto Sans Symbols U+2332 glyph:
+// at 24.dp the real glyph and the old trace both read as a paper plane,
+// the bold bar is what makes it read as ⌬. A font glyph is NOT used: the
+// app font (Inter) does not contain U+2332, so a text glyph depends on
+// device font fallback. Default size 24.dp, same as the other tabs.
 private val TaperIcon: ImageVector = ImageVector.Builder(
     name = "Taper",
     defaultWidth = 24.dp,
@@ -166,14 +170,14 @@ private val TaperIcon: ImageVector = ImageVector.Builder(
         PathNode.LineTo(21.5f, 12f),
         PathNode.Close,
         // Upper hollow region.
-        PathNode.MoveTo(3.5f, 4.5f),
-        PathNode.LineTo(18f, 10.5f),
-        PathNode.LineTo(3.5f, 10.5f),
+        PathNode.MoveTo(4.5f, 6f),
+        PathNode.LineTo(15f, 9.5f),
+        PathNode.LineTo(4.5f, 9.5f),
         PathNode.Close,
-        // Lower hollow region (leaves the 3u horizontal bar between the two holes).
-        PathNode.MoveTo(3.5f, 19.5f),
-        PathNode.LineTo(18f, 13.5f),
-        PathNode.LineTo(3.5f, 13.5f),
+        // Lower hollow region (leaves the 5u horizontal bar between the two holes).
+        PathNode.MoveTo(4.5f, 18f),
+        PathNode.LineTo(15f, 14.5f),
+        PathNode.LineTo(4.5f, 14.5f),
         PathNode.Close
     ),
     pathFillType = PathFillType.EvenOdd,
