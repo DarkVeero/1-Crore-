@@ -7269,6 +7269,33 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun fix110b_transientNoCredential_retriesTwiceMoreAndSucceedsOnFourthFetch() {
+        runBlocking {
+            val webClientId = context.getString(R.string.default_web_client_id)
+            // Owner order 23:10 PKT 29 Nov: one tap must try 2-3 times
+            // itself. First 3 fetches fail transiently, the 4th (2nd
+            // retry) succeeds — result is Success, no error shown.
+            var fetchCount = 0
+            var signedInToken: String? = null
+            val result = com.example.ui.auth.executeInteractiveGoogleCredentialFlow(
+                serverClientId = webClientId,
+                fetchCredential = {
+                    fetchCount++
+                    if (fetchCount <= 3) {
+                        throw androidx.credentials.exceptions.NoCredentialException("No credentials available")
+                    }
+                    androidx.credentials.PasswordCredential("u@example.com", "pw")
+                },
+                extractIdToken = { "retry_token_110b" },
+                signInWithIdToken = { token -> signedInToken = token }
+            )
+            assertEquals(4, fetchCount)
+            assertTrue(result is com.example.ui.auth.GoogleSignInAttemptResult.Success)
+            assertEquals("retry_token_110b", signedInToken)
+        }
+    }
+
+    @Test
     fun fixRun9Task2_inviteCodeCopy_tappingCodeCopiesToClipboardAndShowsCopiedPill() {
         Settings.Global.putFloat(
             context.contentResolver,

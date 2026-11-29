@@ -319,48 +319,58 @@ internal suspend fun executeInteractiveGoogleCredentialFlow(
     } catch (fallbackError: Throwable) {
         if (fallbackError is CancellationException) throw fallbackError
         val secondaryFailure = classifyGoogleSignInException(fallbackError)
-        if (secondaryFailure.isCancelled) {
-            GoogleSignInAttemptResult.Cancelled
-        } else if (
-            // Fix 110 (29 Nov 2026, owner report: the red "No Google account"
-            // box appears SOMETIMES, then the next tap logs in): a plain
-            // NoCredentialException from BOTH attempts is usually transient
-            // — Credential Manager / Play Services still warming up right
-            // after install or on a slow phone — not a missing account and
-            // NOT a SHA-1 problem (the old message blamed SHA-1, which was
-            // wrong and scared the user). Retry the primary request ONCE
-            // after a short pause before surfacing any error, so one tap
-            // usually just works. Never retries a config issue (a real
-            // SHA-1/config failure must surface at once) or a cancellation.
+        when {
+            secondaryFailure.isCancelled -> GoogleSignInAttemptResult.Cancelled
+            // Fix 110b (29 Nov 2026, owner order 23:10 PKT: "ak tap pr app
+            // auto 2 3 br try krry or result dy seedha, is tarah ka error
+            // nhe"): a plain NoCredentialException from BOTH attempts is
+            // transient — Credential Manager / Play Services still warming
+            // up — not a missing account and NOT a SHA-1 problem. Retry the
+            // primary request up to 2 MORE times (1.5s apart) before any
+            // error is shown, so one tap usually just logs in. A config
+            // failure or a cancellation stops the loop at once.
             !primaryFailure.isConfigurationIssue &&
-            !secondaryFailure.isConfigurationIssue &&
-            secondaryFailure.message == GOOGLE_NO_CREDENTIAL_MESSAGE
-        ) {
-            delay(1_500L)
-            try {
-                completeWithRequest(buildSignInWithGoogleRequest(serverClientId))
-            } catch (retryError: Throwable) {
-                if (retryError is CancellationException) throw retryError
-                val retryFailure = classifyGoogleSignInException(retryError)
-                if (retryFailure.isCancelled) {
-                    GoogleSignInAttemptResult.Cancelled
-                } else {
-                    GoogleSignInAttemptResult.Error(
-                        message = retryFailure.message,
-                        isConfigurationIssue = retryFailure.isConfigurationIssue
-                    )
+                !secondaryFailure.isConfigurationIssue &&
+                secondaryFailure.message == GOOGLE_NO_CREDENTIAL_MESSAGE -> {
+                var last: GoogleSignInAttemptResult = GoogleSignInAttemptResult.Error(
+                    message = secondaryFailure.message,
+                    isConfigurationIssue = false
+                )
+                for (attempt in 1..2) {
+                    delay(1_500L)
+                    val retryResult = try {
+                        completeWithRequest(buildSignInWithGoogleRequest(serverClientId))
+                    } catch (retryError: Throwable) {
+                        if (retryError is CancellationException) throw retryError
+                        val retryFailure = classifyGoogleSignInException(retryError)
+                        if (retryFailure.isCancelled) {
+                            GoogleSignInAttemptResult.Cancelled
+                        } else {
+                            GoogleSignInAttemptResult.Error(
+                                message = retryFailure.message,
+                                isConfigurationIssue = retryFailure.isConfigurationIssue
+                            )
+                        }
+                    }
+                    last = retryResult
+                    if (retryResult is GoogleSignInAttemptResult.Success) break
+                    if (retryResult is GoogleSignInAttemptResult.Cancelled) break
+                    if (retryResult is GoogleSignInAttemptResult.Error && retryResult.isConfigurationIssue) break
                 }
+                last
             }
-        } else if (primaryFailure.isConfigurationIssue && !secondaryFailure.isConfigurationIssue) {
-            GoogleSignInAttemptResult.Error(
-                message = primaryFailure.message,
-                isConfigurationIssue = true
-            )
-        } else {
-            GoogleSignInAttemptResult.Error(
-                message = secondaryFailure.message,
-                isConfigurationIssue = secondaryFailure.isConfigurationIssue || primaryFailure.isConfigurationIssue
-            )
+            primaryFailure.isConfigurationIssue && !secondaryFailure.isConfigurationIssue -> {
+                GoogleSignInAttemptResult.Error(
+                    message = primaryFailure.message,
+                    isConfigurationIssue = true
+                )
+            }
+            else -> {
+                GoogleSignInAttemptResult.Error(
+                    message = secondaryFailure.message,
+                    isConfigurationIssue = secondaryFailure.isConfigurationIssue || primaryFailure.isConfigurationIssue
+                )
+            }
         }
     }
 }
