@@ -114,7 +114,10 @@ fun SettingsScreen(
     onAnnouncementDailyCapChange: (Int) -> Unit = {},
     // Round 1 P2-4: announcements saved on this phone but not yet published
     // to the cloud. Shown persistently until the retry sends them.
-    pendingAnnouncementCount: Int = 0
+    pendingAnnouncementCount: Int = 0,
+    // Fix R5-A-P2-1 (Round 5): open the list of scheduled-future
+    // announcements, where the owner can edit or cancel before firing.
+    onOpenScheduledAnnouncements: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -571,6 +574,16 @@ fun SettingsScreen(
                         actionLabel = "Create",
                         onClick = { showScheduleAnnouncementDialog = true },
                         testTag = "settings_schedule_announcement_row"
+                    )
+                    // Fix R5-A-P2-1 (Round 5): a scheduled announcement
+                    // could not be edited or cancelled before it fired —
+                    // no surface listed it. This opens that list.
+                    SettingsActionRow(
+                        title = "Scheduled announcements",
+                        subtitle = "Edit or cancel announcements before they go out",
+                        actionLabel = "View",
+                        onClick = onOpenScheduledAnnouncements,
+                        testTag = "settings_scheduled_announcements_row"
                     )
                     // Round 1 P2-4: persistent pending indicator — a failed
                     // cloud write used to show only a transient toast, so an

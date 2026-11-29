@@ -1647,7 +1647,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val hadTransientError: Boolean,
         // Fix 71: ids of tombstoned docs in this batch — the caller purges
         // them from the phone's local stores, not just from the merged view.
-        val deletedIds: List<String> = emptyList()
+        val deletedIds: List<String> = emptyList(),
+        // Fix R5-A-P2-1 (Round 5): announcements scheduled for the future,
+        // parsed from the SAME batch so the owner "Scheduled" list needs
+        // no second fetch. The active list above filters them out.
+        val futureItems: List<AnnouncementItem> = emptyList()
     )
 
     suspend fun fetchActiveAnnouncements(
@@ -1766,7 +1770,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     return AnnouncementFetchResult(
                         items = parsed,
                         hadTransientError = false,
-                        deletedIds = collectDeletedAnnouncementIds(batch.docs)
+                        deletedIds = collectDeletedAnnouncementIds(batch.docs),
+                        futureItems = parseFutureScheduledAnnouncementEntries(batch.docs, nowMillis)
                     )
                 }
             } catch (e: CancellationException) {
@@ -1817,7 +1822,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     AnnouncementFetchResult(
                         items = parsed,
                         hadTransientError = false,
-                        deletedIds = collectDeletedAnnouncementIds(fallbackBatch.docs)
+                        deletedIds = collectDeletedAnnouncementIds(fallbackBatch.docs),
+                        futureItems = parseFutureScheduledAnnouncementEntries(fallbackBatch.docs, nowMillis)
                     )
                 }
             }

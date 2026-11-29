@@ -98,6 +98,7 @@ import com.example.ui.screens.GroupsHubScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MessagesHistoryScreen
+import com.example.ui.screens.ScheduledAnnouncementsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SetupScreen
 import com.example.ui.screens.SplashScreen
@@ -117,11 +118,13 @@ import kotlinx.coroutines.tasks.await
 private const val ROUTE_CUSTOM_COUNTERS = "custom_counters"
 private const val ROUTE_CUSTOM_COUNTER_DETAIL = "custom_counter_detail/{counterId}"
 private const val ROUTE_MESSAGES_HISTORY = "messages_history"
+private const val ROUTE_SCHEDULED_ANNOUNCEMENTS = "scheduled_announcements"
 private const val ROUTE_GROUPS = "groups"
 private const val ROUTE_GROUP_DETAIL = "group_detail/{groupId}"
 
 internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_MESSAGES_HISTORY,
+    ROUTE_SCHEDULED_ANNOUNCEMENTS,
     ROUTE_CUSTOM_COUNTER_DETAIL,
     ROUTE_CUSTOM_COUNTERS,
     ROUTE_GROUP_DETAIL,
@@ -880,7 +883,23 @@ internal fun MainTabScaffold(
                                 AnnouncementFrequencyStore.setConfiguredMaxShowsPerDay(context, value)
                                 announcementDailyCap = AnnouncementFrequencyStore.configuredMaxShowsPerDay
                             },
+                            // Fix R5-A-P2-1 (Round 5): open the owner
+                            // Scheduled list (future announcements).
+                            onOpenScheduledAnnouncements = {
+                                viewModel.refreshScheduledAnnouncements()
+                                navController.navigate(ROUTE_SCHEDULED_ANNOUNCEMENTS)
+                            },
             onVerifyPasswordForDelete = if (hasPasswordLinked) null else { _ -> reauthenticateWithGoogle(context, credentialManager) },
+                        )
+                    }
+                    composable(ROUTE_SCHEDULED_ANNOUNCEMENTS) {
+                        val scheduledItems by viewModel.scheduledAnnouncementsFlow.collectAsStateWithLifecycle()
+                        ScheduledAnnouncementsScreen(
+                            items = scheduledItems,
+                            onBack = { navController.popBackStack() },
+                            onDeleteAnnouncement = viewModel::deleteAnnouncement,
+                            onScheduleAnnouncement = viewModel::scheduleOrPublishAnnouncement,
+                            onRefresh = viewModel::refreshScheduledAnnouncements
                         )
                     }
                     composable(ROUTE_MESSAGES_HISTORY) {
