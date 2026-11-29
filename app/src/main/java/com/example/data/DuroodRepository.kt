@@ -1910,6 +1910,59 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         return Result.success(Unit)
     }
 
+    /**
+     * A-P3-2: fetchAnnouncementById returns null for three different reasons
+     * — server-confirmed missing (deleted), unparseable doc, and transient
+     * failure (offline/timeout) — and callers could not tell them apart, so
+     * a deleted announcement kept showing from its local copy. This variant
+     * keeps the distinction: only a server read that actually succeeded and
+     * found no document is Missing.
+     */
+    sealed interface AnnouncementByIdResult {
+        data class Found(val item: AnnouncementItem) : AnnouncementByIdResult
+        object Missing : AnnouncementByIdResult
+        object Unavailable : AnnouncementByIdResult
+    }
+
+    suspend fun fetchAnnouncementByIdDetailed(announcementId: String): AnnouncementByIdResult {
+        val cleanId = announcementId.trim()
+        if (cleanId.isEmpty()) return AnnouncementByIdResult.Unavailable
+        if (auth.currentUser == null) {
+            Log.w(ANNOUNCEMENT_LOG_TAG, "direct-detailed(id=$cleanId) skipped: auth.currentUser is null")
+            return AnnouncementByIdResult.Unavailable
+        }
+        runCatching {
+            withTimeoutOrNull(1_500L) {
+                auth.currentUser?.getIdToken(false)?.await()
+            }
+        }
+        // Query ONLY the configured named database (R.string.firestore_database_id); never hit non-existent (default) DB.
+        return try {
+            val snap = withTimeoutOrNull(ANNOUNCEMENT_FETCH_TIMEOUT_MS) {
+                firestore.collection("announcements").document(cleanId).get(Source.SERVER).await()
+            } ?: return AnnouncementByIdResult.Unavailable
+            if (snap.metadata.isFromCache) return AnnouncementByIdResult.Unavailable
+            if (!snap.exists()) {
+                Log.w(ANNOUNCEMENT_LOG_TAG, "direct-detailed(id=$cleanId) Missing on server")
+                return AnnouncementByIdResult.Missing
+            }
+            val parsed = AnnouncementParser.parseAnnouncementDocument(
+                id = snap.id,
+                data = snap.data,
+                allowInactiveOrExpired = true
+            )
+            if (parsed != null) AnnouncementByIdResult.Found(parsed) else AnnouncementByIdResult.Unavailable
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(
+                ANNOUNCEMENT_LOG_TAG,
+                "direct-detailed(id=$cleanId) Failed: ${e::class.java.simpleName}: ${e.message}"
+            )
+            AnnouncementByIdResult.Unavailable
+        }
+    }
+
     suspend fun fetchAnnouncementById(announcementId: String): AnnouncementItem? {
         val cleanId = announcementId.trim()
         if (cleanId.isEmpty()) {

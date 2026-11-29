@@ -1926,8 +1926,11 @@ class MainViewModel(
             }
 
             // Always fetch the live Firestore announcement doc directly (no stale cache)
-            val fetched = repository.fetchAnnouncementById(request.announcementId)
-                ?: repository.fetchActiveAnnouncements().firstOrNull { it.id == request.announcementId }
+            val byIdResult = repository.fetchAnnouncementByIdDetailed(request.announcementId)
+            val listResult = if (byIdResult is DuroodRepository.AnnouncementByIdResult.Found) null
+            else repository.fetchActiveAnnouncementsDetailed()
+            val fetched = (byIdResult as? DuroodRepository.AnnouncementByIdResult.Found)?.item
+                ?: listResult?.items?.firstOrNull { it.id == request.announcementId }
 
             if (fetched != null) {
                 isDirectAnnouncementFlow.value = true
@@ -1936,6 +1939,23 @@ class MainViewModel(
                 Log.i(
                     DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                     "Notification open Loaded id=${fetched.id} hasButton=${fetched.hasActionButton}"
+                )
+            } else if (byIdResult is DuroodRepository.AnnouncementByIdResult.Missing &&
+                listResult?.hadTransientError == false
+            ) {
+                // A-P3-2: the server confirmed the doc is gone (deleted) — clear
+                // the local fallback instead of showing a deleted announcement,
+                // and drop the stale local copy so it cannot resurface. Only
+                // when the read actually succeeded: a failed/offline read keeps
+                // the local copy (offline behaviour unchanged).
+                if (activeAnnouncementFlow.value?.id == request.announcementId) {
+                    isDirectAnnouncementFlow.value = false
+                    activeAnnouncementFlow.value = null
+                }
+                AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                Log.w(
+                    DuroodRepository.ANNOUNCEMENT_LOG_TAG,
+                    "Notification open Deleted on server: cleared local copy id=${request.announcementId}"
                 )
             } else if (localSaved == null && !hasFallbackContent && activeAnnouncementFlow.value == null) {
                 // Retry once more briefly after Auth warmup in case notification launched from killed state
