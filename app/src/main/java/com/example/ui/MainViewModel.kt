@@ -72,7 +72,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
-import kotlin.math.maxOf
 
 enum class PostLoginDestination {
     LOGO_LOADING,
