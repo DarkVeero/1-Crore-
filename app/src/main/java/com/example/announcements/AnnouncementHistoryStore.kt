@@ -24,6 +24,7 @@ object AnnouncementHistoryStore {
     // A-P3-4: cloud-only entries the user has never seen on this phone are
     // "received", not "shown" — nothing renders status text today, but the
     // data must not claim a show that never happened.
+    const val STATUS_RECEIVED = "received"
 
     private val _historyUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val historyUpdates: SharedFlow<String> = _historyUpdates.asSharedFlow()
