@@ -3253,7 +3253,16 @@ class MainViewModel(
                 AuthFlowStore.clearUser(appContext, currentUserId)
                 MilestoneBadgeManager.clearUser(appContext, currentUserId)
                 GroupCelebrationStore.clearUser(appContext, currentUserId)
-                GroupRepository.clearLocalGroupsStore(appContext)
+                // Fix R5-S-P1-1 (Round 5): NO global groups wipe here. The
+                // leave loop above already removed this user from every
+                // group and deleted groups left empty, so nothing of this
+                // user's remains in the registry. The registry is SHARED
+                // across all accounts on the phone and groups are
+                // local-only (no cloud copy), so the old
+                // clearLocalGroupsStore call destroyed OTHER accounts'
+                // groups with no way back. The surviving groups — and
+                // their pending-leave flags — belong to those accounts
+                // and must stay.
                 onSuccess()
                 }
             )

@@ -139,23 +139,6 @@ object GroupRepository {
             .apply()
     }
 
-    fun clearLocalGroupsStore(context: Context) {
-        context.applicationContext
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .remove(KEY_GROUPS_JSON)
-        .remove(KEY_DELETED_GROUP_IDS)
-        .remove(KEY_PENDING_CREATE_SYNC_IDS)
-        .remove(KEY_PENDING_JOIN_SYNC_IDS)
-        .remove(KEY_PENDING_LEAVE_SYNC_IDS)
-        .remove(KEY_PENDING_DELETE_SYNC_IDS)
-            .remove(KEY_PENDING_RENAME_SYNC_IDS)
-        .remove(KEY_DIRTY_GROUP_SYNC_IDS)
-        .remove(KEY_GROUP_FLOATING_UNSYNCED_TAPS)
-        .remove(KEY_GROUPS_JSON_PRESERVED_RAW)
-        .apply()
-    }
-
     private fun markGroupDeletedLocally(context: Context, groupId: String) {
         if (groupId.isBlank()) return
         val deleted = readStringSet(context, KEY_DELETED_GROUP_IDS)
