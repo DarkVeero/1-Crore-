@@ -2855,7 +2855,7 @@ class ExampleRobolectricTest {
 
     @Test
     fun `run5WidgetSmallSquare providerMetadata2x2 and layoutRendersAll5FeaturesWithoutClippingOrOverlap`() {
-        // 1. Verify one_crore_widget_info.xml configures compact 110dp x 80dp (2x1) default and 40dp x 40dp horizontal|vertical resize
+        // 1. Verify one_crore_widget_info.xml configures a small square 110dp x 110dp (2x2) default and 40dp x 40dp horizontal|vertical resize
         val parser = context.resources.getXml(R.xml.one_crore_widget_info)
         val attrs = mutableMapOf<String, String>()
         var eventType = parser.eventType
@@ -2868,13 +2868,13 @@ class ExampleRobolectricTest {
             eventType = parser.next()
         }
         assertEquals("110.0dip", attrs["minWidth"])
-        assertEquals("80.0dip", attrs["minHeight"])
+        assertEquals("110.0dip", attrs["minHeight"])
         assertEquals("40.0dip", attrs["minResizeWidth"])
         assertEquals("40.0dip", attrs["minResizeHeight"])
         assertEquals("2", attrs["targetCellWidth"])
-        assertEquals("1", attrs["targetCellHeight"])
+        assertEquals("2", attrs["targetCellHeight"])
 
-        // 2. Measure & layout inflated widget at compact default (110dp x 80dp), small square (110dp x 110dp), and larger (220dp x 180dp)
+        // 2. Measure & layout inflated widget at resized-small (110dp x 80dp), small square (110dp x 110dp), and larger (220dp x 180dp)
         FloatingCounterManager.resetForTest(context)
         val density = context.resources.displayMetrics.density
         val host = FrameLayout(context)

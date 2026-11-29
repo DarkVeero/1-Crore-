@@ -200,9 +200,6 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             // R3-P2-16: same as buildRemoteViews — ON whenever any pill runs.
             val isFloatingRunning = FloatingCounterManager.isRunning(appContext)
         if (lastPushedToday == todayCount && lastPushedTotal == totalCount && lastPushedFloating == isFloatingRunning) return
-        lastPushedToday = todayCount
-        lastPushedTotal = totalCount
-        lastPushedFloating = isFloatingRunning
             runCatching {
                 val manager = AppWidgetManager.getInstance(appContext) ?: return
                 val component = ComponentName(appContext, OneCroreWidgetProvider::class.java)
@@ -220,6 +217,13 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 } else {
                     manager.updateAppWidget(component, views)
                 }
+                // C-P3-7: remember the push ONLY after it succeeded. The old
+                // code recorded it first, so one failed push froze the widget
+                // on stale numbers until the counts changed or the process
+                // died — the dedup guard kept skipping every retry.
+                lastPushedToday = todayCount
+                lastPushedTotal = totalCount
+                lastPushedFloating = isFloatingRunning
             }
         }
     }
