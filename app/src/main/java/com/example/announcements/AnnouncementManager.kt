@@ -158,6 +158,12 @@ data class AnnouncementItem(
             // Fix R5-S-P3-3 (Round 5): write the item's own active flag —
             // hardcoding true here made pausing impossible.
             "active" to active,
+            // Fix R5-A-P3-1/S-P3-2 (Round 5): stamp every write with the
+            // server time. The poller records this as the version it sent
+            // (pushSentVersion), and the app's marker clear compares it —
+            // so a marker for an older version is cleared (re-push) while
+            // a marker for the current version is left alone (no duplicate).
+            "updatedAt" to FieldValue.serverTimestamp(),
             "title" to title,
             "body" to body,
             "startAt" to com.google.firebase.Timestamp(Date(effectiveStart)),

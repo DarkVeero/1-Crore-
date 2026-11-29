@@ -1895,23 +1895,41 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
     }
 
-    // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
-    // cache — a stale cached doc must never decide a re-push) and delete
-    // its pushSentAtMillis marker if one is set, so the poller sends the
-    // corrected version once. Returns true when nothing is left to re-push
-    // (no marker found, or the marker was cleared). Returns false when the
-    // read or the clear failed/timed out, so the caller keeps
-    // needsRepush=true and the next retry tries again.
-    private suspend fun clearPushMarkerIfPresent(announcementId: String): Boolean {
-        val markerPresent = runCatching {
+    // Fix R5-A-P3-1/S-P3-2 + A-P3-6 (Round 5): the marker clear is
+    // version-aware now. The old code deleted any marker it found — if
+    // the poller sent the edited version and wrote its marker between
+    // the app's read and delete, the delete caused a duplicate re-push
+    // (A-P3-1). The version comparison fixes that: a marker whose
+    // pushSentVersion matches the doc's updatedAt is for the current
+    // version and is left alone; a marker for an older version is
+    // cleared so the correction re-pushes once. Markers without a
+    // version (written before the poller change) keep the old behaviour.
+    // DELETED means the doc was tombstoned while the edit was offline —
+    // the edit is dead and the caller must say so (A-P3-6).
+    private enum class PushMarkerClearResult { CLEARED, NO_MARKER, FAILED, DELETED }
+
+    private suspend fun clearPushMarkerIfPresent(announcementId: String): PushMarkerClearResult {
+        // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
+        // cache — a stale cached doc must never decide a re-push).
+        val snap = runCatching {
             withTimeoutOrNull(4_000L) {
-                val snap = firestore.collection("announcements")
+                firestore.collection("announcements")
                     .document(announcementId)
                     .get(Source.SERVER).await()
-                snap.exists() && snap.getLong("pushSentAtMillis") != null
             }
-        }.getOrNull() ?: return false
-        if (!markerPresent) return true
+        }.getOrNull() ?: return PushMarkerClearResult.FAILED
+        if (snap == null || !snap.exists()) return PushMarkerClearResult.NO_MARKER
+        // Fix R5-A-P3-6 (Round 5): the doc was deleted while the edit was
+        // offline — the edit can never land.
+        if (snap.getBoolean("deleted") == true) return PushMarkerClearResult.DELETED
+        if (snap.getLong("pushSentAtMillis") == null) return PushMarkerClearResult.NO_MARKER
+        val markerVersion = snap.getLong("pushSentVersion") ?: 0L
+        val docVersion = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+        if (markerVersion > 0L && docVersion > 0L && markerVersion >= docVersion) {
+            // The poller already sent this exact version — leave the
+            // marker alone, or it would re-push a duplicate.
+            return PushMarkerClearResult.NO_MARKER
+        }
         val cleared = runCatching {
             withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
@@ -1924,7 +1942,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (!cleared) {
             Log.i(ANNOUNCEMENT_LOG_TAG, "edit re-push marker clear failed for $announcementId, will retry")
         }
-        return cleared
+        return if (cleared) PushMarkerClearResult.CLEARED else PushMarkerClearResult.FAILED
     }
 
     suspend fun scheduleOrPublishAnnouncement(
@@ -1971,16 +1989,31 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // read/clear fails the flag stays on the saved item and the retry
         // loop tries again — the failure is no longer silent (R4-A-P3-3).
         var resolvedNeedsRepush = item.needsRepush
+        var editOfDeletedDoc = false
         if (success && item.needsRepush) {
-            resolvedNeedsRepush = !clearPushMarkerIfPresent(item.id)
+            when (clearPushMarkerIfPresent(item.id)) {
+                PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> resolvedNeedsRepush = false
+                PushMarkerClearResult.FAILED -> resolvedNeedsRepush = true
+                // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
+                // edit was offline — the edit can never land.
+                PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
+            }
         }
         val finalItem = item.copy(cloudPublished = success, needsRepush = resolvedNeedsRepush)
         com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, finalItem)
-        com.example.announcements.AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
-            context = appContext,
-            item = finalItem,
-            nowMillis = nowMillis
-        )
+        if (editOfDeletedDoc) {
+            // Fix R5-A-P3-6: the doc is deleted — cancel any alarm for
+            // the stale edit instead of scheduling it.
+            com.example.announcements.AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                appContext, item.id
+            )
+        } else {
+            com.example.announcements.AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
+                context = appContext,
+                item = finalItem,
+                nowMillis = nowMillis
+            )
+        }
         // A-P3-3: the old code always returned Result.success, so a failed
         // cloud write was invisible to callers. Online + write failed is now
         // a real failure (timeout = null result, like the delete path). The
@@ -1996,6 +2029,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val err = cloudWrite.exceptionOrNull()
                 ?: TimeoutException("Cloud write timed out after 4000ms")
             return Result.failure(err)
+        }
+        // Fix R5-A-P3-6 (Round 5): editing a tombstoned doc used to report
+        // success while the doc stayed deleted — the merge write preserves
+        // deleted: true. Fail visibly instead.
+        if (editOfDeletedDoc) {
+            return Result.failure(IllegalStateException("This announcement was deleted"))
         }
         return Result.success(finalItem)
     }
@@ -2047,13 +2086,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
             var stillNeedsRepush = item.needsRepush
+            var editOfDeletedDoc = false
             if (published && stillNeedsRepush) {
-                stillNeedsRepush = !clearPushMarkerIfPresent(item.id)
-                if (!stillNeedsRepush) {
-                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit re-push marker cleared on retry: ${item.id}")
+                when (clearPushMarkerIfPresent(item.id)) {
+                    PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> {
+                        stillNeedsRepush = false
+                        Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit re-push marker cleared on retry: ${item.id}")
+                    }
+                    PushMarkerClearResult.FAILED -> stillNeedsRepush = true
+                    PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
                 }
             }
-            if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
+            if (editOfDeletedDoc) {
+                // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
+                // edit was offline — the edit is dead; drop the stale
+                // local copy instead of retrying it forever.
+                com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id)
+                Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id}")
+            } else if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
                 val updatedItem = item.copy(cloudPublished = published, needsRepush = stillNeedsRepush)
                 com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, updatedItem)
             }
