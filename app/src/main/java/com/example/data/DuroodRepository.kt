@@ -879,6 +879,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             for (pending in pendingCustom) {
                 pushCustomCounterToCloud(uid, pending, cloudCustomById.containsKey(pending.id), customCollection.path)
                 customDao.markCounterSynced(pending.id)
+                // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
+                // The Fix-79 purge below runs against the pre-push snapshot
+                // (cloudCustomById) and checks pendingSync AFTER this loop
+                // cleared it — without this, a counter created on this
+                // phone was hard-deleted by its own first sync.
+                pushedManualCustomIds.add(pending.id)
             }
 
             // Ensure all custom counters matching or behind cloud are marked synced
@@ -897,10 +903,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // phone and not yet pushed is also absent from cloud,
             // legitimately. Runs only on a server-confirmed list — a cached
             // snapshot must never delete local counters.
+            // Fix R3-S-P2-1 (Round 3): ids pushed in THIS sync are also
+            // skipped — the snapshot above predates the push, and the push
+            // already cleared their pendingSync, so the pending guard
+            // alone protects nothing.
             if (!cloudCustomSnap.metadata.isFromCache) {
                 val cloudIds = cloudCustomById.keys
                 for (local in customDao.getActiveCounters(uid)) {
-                    if (!local.pendingSync && local.id !in cloudIds) {
+                    if (!local.pendingSync && local.id !in cloudIds && local.id !in pushedManualCustomIds) {
                         customDao.hardDeleteCounter(local.id)
                     }
                 }
