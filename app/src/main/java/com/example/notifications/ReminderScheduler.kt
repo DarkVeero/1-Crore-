@@ -498,8 +498,12 @@ object ReminderScheduler {
         ensureNotificationChannel(appContext)
         if (!areNotificationsAllowed(appContext)) return@withLock false
 
-        // Atomic per-slot + max-2-per-day check before notifying
-        if (!canSendSlotTodayAndIncrement(appContext, todayKey, slot)) {
+        // C-P3-4: check the per-slot + max-2-per-day quota BEFORE notifying,
+        // but only CONSUME it after the notification actually shows. The old
+        // code spent the quota first, so a SecurityException from notify()
+        // (permission revoked in between) silently ate one of the 2 daily
+        // reminders even though nothing was shown.
+        if (!canSendSlotToday(appContext, todayKey, slot)) {
             return@withLock false
         }
 
@@ -531,6 +535,10 @@ object ReminderScheduler {
 
         return@withLock try {
             NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
+            // C-P3-4: spend the quota only now that the notification is shown.
+            // runCatching: if the DataStore write itself fails, the shown
+            // notification still counts — never crash the worker over the mark.
+            runCatching { markSlotSentToday(appContext, todayKey, slot) }
             true
         } catch (_: SecurityException) {
             false
@@ -564,9 +572,14 @@ object ReminderScheduler {
     // catch-up to 22:30, and the lateness perpetuated day after day. It is
     // deleted: scheduleReminders already runs first in every evaluate path
     // and writes tomorrow's scheduled trigger into the marker, and the
-    // same-day re-fire guard is canSendSlotTodayAndIncrement's per-slot
-    // last-sent date, not the due marker.
-    suspend fun canSendSlotTodayAndIncrement(
+    // same-day re-fire guard is markSlotSentToday's per-slot last-sent date
+    // (checked by canSendSlotToday), not the due marker.
+    // C-P3-4: the old canSendSlotTodayAndIncrement checked AND consumed the
+    // quota in one step, before notify() ran. Split so the quota is only
+    // spent after the notification is actually shown. Duplicate triggers are
+    // still safe: evaluateAndSendReminder serialises on evalMutex, so no
+    // second evaluation can slip in between the check and the mark.
+    suspend fun canSendSlotToday(
         context: Context,
         todayKey: String = LocalDate.now().toString(),
         slot: Int
@@ -578,14 +591,23 @@ object ReminderScheduler {
         }
         val storedDate = prefs[KEY_SENT_DATE] ?: ""
         val currentCount = if (storedDate == todayKey) prefs[KEY_SENT_COUNT] ?: 0 else 0
-        if (currentCount >= MAX_NOTIFICATIONS_PER_DAY) return false
+        return currentCount < MAX_NOTIFICATIONS_PER_DAY
+    }
 
+    suspend fun markSlotSentToday(
+        context: Context,
+        todayKey: String = LocalDate.now().toString(),
+        slot: Int
+    ) {
+        val prefs = context.reminderPrefs.data.first()
+        val slotKey = if (slot == 1) KEY_LAST_SENT_SLOT_1_DATE else KEY_LAST_SENT_SLOT_2_DATE
+        val storedDate = prefs[KEY_SENT_DATE] ?: ""
+        val currentCount = if (storedDate == todayKey) prefs[KEY_SENT_COUNT] ?: 0 else 0
         context.reminderPrefs.edit { mutable ->
             mutable[KEY_SENT_DATE] = todayKey
             mutable[KEY_SENT_COUNT] = currentCount + 1
             mutable[slotKey] = todayKey
         }
-        return true
     }
 
     suspend fun canSendTodayAndIncrement(context: Context, todayKey: String = LocalDate.now().toString()): Boolean {
