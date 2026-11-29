@@ -189,6 +189,61 @@ interface CustomCounterDao {
         )
     }
 
+    // Fix R2-U-P3-2 (Round 2): atomic signed adjust — the repository used
+    // to read the counter and upsert in two separate steps, so a tap
+    // landing between the read and the write was lost. Same shape as
+    // incrementCounter, but negative deltas are allowed (edit dialog).
+    @Transaction
+    suspend fun adjustCounter(userId: String, counterId: String, delta: Long, nowMillis: Long) {
+        if (delta == 0L) return
+        val existing = getCounter(counterId) ?: return
+        if (existing.userId != userId || existing.isDeleted) return
+        upsertCounter(
+            existing.copy(
+                currentCount = (existing.currentCount + delta).coerceIn(0L, 100_000_000L),
+                pendingSync = true,
+                updatedAtMillis = nowMillis
+            )
+        )
+    }
+
+    // Fix R2-U-P3-2: same atomicity for the metadata saves — a tap landing
+    // between their read and upsert overwrote the tapped value with the
+    // stale base. The read now happens inside the transaction, and the
+    // live count is preserved (meta) or set absolutely (details).
+    @Transaction
+    suspend fun updateCounterMeta(userId: String, counterId: String, name: String, targetCount: Long, nowMillis: Long) {
+        val existing = getCounter(counterId) ?: return
+        if (existing.userId != userId || existing.isDeleted) return
+        val cleanName = name.trim().ifBlank { existing.name }.take(80)
+        upsertCounter(
+            existing.copy(
+                name = cleanName,
+                targetCount = targetCount.coerceIn(1L, 100_000_000L),
+                pendingSync = true,
+                isManualEdit = true,
+                updatedAtMillis = nowMillis
+            )
+        )
+    }
+
+    @Transaction
+    suspend fun updateCounterDetails(userId: String, counterId: String, name: String, targetCount: Long, currentCount: Long, nowMillis: Long) {
+        val existing = getCounter(counterId) ?: return
+        if (existing.userId != userId || existing.isDeleted) return
+        val cleanName = name.trim().ifBlank { existing.name }.take(80)
+        upsertCounter(
+            existing.copy(
+                name = cleanName,
+                targetCount = targetCount.coerceIn(1L, 100_000_000L),
+                currentCount = currentCount.coerceIn(0L, 100_000_000L),
+                pendingSync = true,
+                isManualEdit = currentCount != existing.currentCount,
+                updatedAtMillis = nowMillis
+            )
+        )
+    }
+
     @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0 WHERE id = :id")
     suspend fun markCounterSynced(id: String)
 

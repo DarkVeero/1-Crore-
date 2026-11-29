@@ -290,18 +290,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         targetCount: Long,
         currentCount: Long
     ) {
-        val existing = customDao.getCounter(counterId) ?: return
-        if (existing.userId != userId || existing.isDeleted) return
-        val cleanName = name.trim().ifBlank { existing.name }.take(80)
-        customDao.upsertCounter(
-            existing.copy(
-                name = cleanName,
-                targetCount = targetCount.coerceIn(1L, 100_000_000L),
-                currentCount = currentCount.coerceIn(0L, 100_000_000L),
-                pendingSync = true,
-                isManualEdit = currentCount != existing.currentCount,
-                updatedAtMillis = System.currentTimeMillis()
-            )
+        // Fix R2-U-P3-2: the read + upsert now run inside one DAO
+        // transaction, so a tap landing mid-save cannot be lost.
+        customDao.updateCounterDetails(
+            userId, counterId, name, targetCount, currentCount, System.currentTimeMillis()
         )
     }
 
@@ -311,16 +303,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * an edit dialog's stale absolute count cannot overwrite taps made
      * while it was open. */
     suspend fun adjustCustomCounter(userId: String, counterId: String, delta: Long) {
-        if (delta == 0L) return
-        val existing = customDao.getCounter(counterId) ?: return
-        if (existing.userId != userId || existing.isDeleted) return
-        customDao.upsertCounter(
-            existing.copy(
-                currentCount = (existing.currentCount + delta).coerceIn(0L, 100_000_000L),
-                pendingSync = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-        )
+        // Fix R2-U-P3-2: atomic DAO transaction (see Daos.adjustCounter).
+        customDao.adjustCounter(userId, counterId, delta, System.currentTimeMillis())
     }
 
     /** R3-P2-35: set only a custom counter's name/target, leaving the live
@@ -331,17 +315,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         name: String,
         targetCount: Long
     ) {
-        val existing = customDao.getCounter(counterId) ?: return
-        if (existing.userId != userId || existing.isDeleted) return
-        val cleanName = name.trim().ifBlank { existing.name }.take(80)
-        customDao.upsertCounter(
-            existing.copy(
-                name = cleanName,
-                targetCount = targetCount.coerceIn(1L, 100_000_000L),
-                pendingSync = true,
-                isManualEdit = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
+        // Fix R2-U-P3-2: the read + upsert now run inside one DAO
+        // transaction, so a tap landing mid-save cannot be lost.
+        customDao.updateCounterMeta(
+            userId, counterId, name, targetCount, System.currentTimeMillis()
         )
     }
 
