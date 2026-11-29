@@ -26,6 +26,13 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        // Fix R5-S-P2-1 (Round 5): never process pushes with no signed-in
+        // user. After sign-out / account deletion a queued or re-delivered
+        // push must not post a notification, record history, or re-store
+        // the old UID as active (resolveUserId falls back to the latest
+        // Room UID and stores it). The unsubscribe in signOutUser stops
+        // delivery; this guard covers the pushes that slip through.
+        if (com.google.firebase.Firebase.auth.currentUser == null) return
         // Fix 71: a delete push carries no notification — it tells this phone
         // to drop the owner's deleted announcement at once, even with the app
         // closed. Handle it before the announcement parse (a tombstoned doc

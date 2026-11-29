@@ -105,6 +105,64 @@ fun resolvePostLoginDestination(
     return PostLoginDestination.SETUP
 }
 
+// Fix R5-U-P2-1 (Round 5): the streak / start-date maths behind
+// MainUiState's derived fields, shared by the constructor defaults and
+// by withAllDays() so both compute from the SAME day list.
+private fun computeCurrentStreak(
+    days: List<DailyCountEntity>,
+    profile: UserProfileEntity?,
+    currentDate: LocalDate
+): Int {
+    val target = (profile?.dailyTarget?.coerceAtLeast(1)
+        ?: DuroodRepository.DEFAULT_DAILY_TARGET).toLong()
+    val byDate = days.associateBy { it.dateKey }
+    var cursor = currentDate
+    val todayDone = (byDate[cursor.toString()]?.count ?: 0L) >= target
+    if (!todayDone) {
+        cursor = cursor.minusDays(1)
+    }
+    var streak = 0
+    while (true) {
+        val entry = byDate[cursor.toString()]
+        if (entry != null && entry.count >= target) {
+            streak++
+            cursor = cursor.minusDays(1)
+        } else {
+            break
+        }
+    }
+    return streak
+}
+
+private fun computeStartDateFormatted(
+    days: List<DailyCountEntity>,
+    profile: UserProfileEntity?,
+    accountCreatedAtMillis: Long
+): String? {
+    val earliestDayMillis = days.minOfOrNull { it.dateKey }?.let { key ->
+        try {
+            LocalDate.parse(key)
+                .atStartOfDay(ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+        } catch (_: Exception) {
+            null
+        }
+    }
+    // C-P3-8: the fallback used to end at profile.updatedAtMillis, which
+    // changes on EVERY profile edit (name, target...) — Home then showed
+    // the last edit date as the start date. No date is better than a
+    // wrong one: with no real start known, the "Started ..." line hides.
+    val millis = profile?.startedAtMillis?.takeIf { it > 0L }
+        ?: accountCreatedAtMillis.takeIf { it > 0L }
+        ?: earliestDayMillis
+    if (millis == null) return null
+    return Instant.ofEpochMilli(millis)
+        .atZone(ZoneId.systemDefault())
+        .toLocalDate()
+        .format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US))
+}
+
 data class MainUiState(
     val isLoading: Boolean = true,
     val initialLoadOfflineError: Boolean = false,
@@ -148,57 +206,34 @@ data class MainUiState(
     // allDays list on EVERY read — every recomposition re-ran the scans and
     // rebuilt the date map on the main thread. They are now constructor
     // values, computed ONCE per state (each combine emission) and read as
-    // plain fields afterwards. Logic is unchanged; the state is only ever
-    // built fresh (no copy(allDays = ...) exists anywhere), so the values
-    // can never go stale.
+    // plain fields afterwards. Logic is unchanged. Copies that replace
+    // allDays MUST go through withAllDays() below — a plain copy() leaves
+    // these five on the old window (R5-U-P2-1: Stats showed the full
+    // history list with 366-day best-day / average / streak).
     val activeDaysCount: Int = allDays.count { it.count > 0L },
     val bestDay: DailyCountEntity? = allDays.filter { it.count > 0L }.maxByOrNull { it.count },
     val averagePerActiveDay: Long =
         if (activeDaysCount == 0) 0L else allDays.sumOf { it.count } / activeDaysCount,
-    val currentStreak: Int = run {
-        val target = (profile?.dailyTarget?.coerceAtLeast(1)
-            ?: DuroodRepository.DEFAULT_DAILY_TARGET).toLong()
-        val byDate = allDays.associateBy { it.dateKey }
-        var cursor = currentDate
-        val todayDone = (byDate[cursor.toString()]?.count ?: 0L) >= target
-        if (!todayDone) {
-            cursor = cursor.minusDays(1)
-        }
-        var streak = 0
-        while (true) {
-            val entry = byDate[cursor.toString()]
-            if (entry != null && entry.count >= target) {
-                streak++
-                cursor = cursor.minusDays(1)
-            } else {
-                break
-            }
-        }
-        streak
-    },
-    val startDateFormatted: String? = run {
-        val earliestDayMillis = allDays.minOfOrNull { it.dateKey }?.let { key ->
-            try {
-                LocalDate.parse(key)
-                    .atStartOfDay(ZoneId.systemDefault())
-                    .toInstant()
-                    .toEpochMilli()
-            } catch (_: Exception) {
-                null
-            }
-        }
-        // C-P3-8: the fallback used to end at profile.updatedAtMillis, which
-        // changes on EVERY profile edit (name, target...) — Home then showed
-        // the last edit date as the start date. No date is better than a
-        // wrong one: with no real start known, the "Started ..." line hides.
-        val millis = profile?.startedAtMillis?.takeIf { it > 0L }
-            ?: accountCreatedAtMillis.takeIf { it > 0L }
-            ?: earliestDayMillis
-        if (millis == null) null else Instant.ofEpochMilli(millis)
-            .atZone(ZoneId.systemDefault())
-            .toLocalDate()
-            .format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US))
+    val currentStreak: Int = computeCurrentStreak(allDays, profile, currentDate),
+    val startDateFormatted: String? = computeStartDateFormatted(allDays, profile, accountCreatedAtMillis),
+
+    // Fix R5-U-P2-1 (Round 5): recompute the five derived values for a
+    // replaced day list. Stats passes the FULL history here; the
+    // constructor defaults cover only the 366-day window the ViewModel
+    // combines, so a plain copy(allDays = ...) showed full-history rows
+    // with 366-day best-day / average / streak.
+    fun withAllDays(days: List<DailyCountEntity>): MainUiState {
+        val active = days.count { it.count > 0L }
+        return copy(
+            allDays = days,
+            activeDaysCount = active,
+            bestDay = days.filter { it.count > 0L }.maxByOrNull { it.count },
+            averagePerActiveDay = if (active == 0) 0L else days.sumOf { it.count } / active,
+            currentStreak = computeCurrentStreak(days, profile, currentDate),
+            startDateFormatted = computeStartDateFormatted(days, profile, accountCreatedAtMillis)
+        )
     }
+}
 ) {
     val displayName: String
         get() = profile?.displayName?.ifBlank { "Friend" } ?: "Friend"

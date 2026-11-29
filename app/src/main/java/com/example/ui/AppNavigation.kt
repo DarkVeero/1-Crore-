@@ -849,7 +849,7 @@ internal fun MainTabScaffold(
                     }
                     composable(AppTab.STATS.route) {
                         val historyDays by viewModel.historyAllDaysFlow.collectAsStateWithLifecycle()
-                        StatsScreen(uiState = uiState.copy(allDays = historyDays))
+                        StatsScreen(uiState = uiState.withAllDays(historyDays))
                     }
                     composable(AppTab.SETTINGS.route) {
         val hasPasswordLinked = Firebase.auth.currentUser?.providerData?.any { it.providerId == EmailAuthProvider.PROVIDER_ID } == true

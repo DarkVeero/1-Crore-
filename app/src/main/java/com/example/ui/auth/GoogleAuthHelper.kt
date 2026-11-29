@@ -557,6 +557,11 @@ fun signOutUser(
                 runCatching { FloatingCounterManager.stopFloatingButton(context) }
                 runCatching { WidgetAndFloatingBridge.setActiveUserId(context, null) }
                 runCatching { ReminderScheduler.cancelAll(context) }
+                // Fix R5-S-P2-1 (Round 5): leave the announcements FCM topic,
+                // or pushes keep arriving after sign-out / account deletion
+                // (delete-account reaches here via onSuccess). Each step is
+                // guarded so a cleanup failure can never block sign-out.
+                runCatching { com.example.announcements.AnnouncementNotificationHelper.unsubscribeFromAnnouncementsTopic(context) }
                 Firebase.auth.signOut()
                 onSignOutComplete()
             }

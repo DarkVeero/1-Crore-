@@ -117,6 +117,27 @@ object AnnouncementNotificationHelper {
             .apply()
     }
 
+    // Fix R5-S-P2-1 (Round 5): leave the announcements topic on sign-out.
+    // The old code never unsubscribed, so pushes kept arriving after
+    // sign-out / account deletion — and the handler's resolveUserId then
+    // re-stored the old UID as active, undoing the sign-out cleanup. The
+    // recorded flag is cleared FIRST so a failed network call cannot leave
+    // the phone subscribed-but-unrecorded; the next sign-in re-subscribes
+    // via ensureSubscribedToAnnouncementsTopic. Fire-and-forget: the
+    // receive guard in AnnouncementMessagingService drops any push that
+    // slips through before the unsubscribe lands.
+    fun unsubscribeFromAnnouncementsTopic(context: Context) {
+        val appContext = context.applicationContext
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_TOPIC_SUBSCRIBED, false).apply()
+        runCatching {
+            if (FirebaseApp.getApps(appContext).isEmpty()) {
+                FirebaseApp.initializeApp(appContext)
+            }
+            FirebaseMessaging.getInstance().unsubscribeFromTopic(TOPIC_ANNOUNCEMENTS)
+        }
+    }
+
     fun canPostNotifications(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(

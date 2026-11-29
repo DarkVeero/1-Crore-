@@ -797,6 +797,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }.toMap()
 
             // Process deletions & manual edits first
+            // Fix R5-S-P2-2 (Round 5): the last completed sync's timestamp,
+            // read fresh (the profile step may have pulled a newer one from
+            // another device). A counter created before it was in the cloud
+            // at that sync — a completed sync pushes every pending row, or
+            // fails without stamping — so its absence now means another
+            // device deleted it. See both push loops below.
+            val lastSyncedAtMillis = profileDao.getProfile(uid)?.lastSyncedAtMillis ?: 0L
             val pushedManualCustomIds = mutableSetOf<String>()
             val localCustomAll = customDao.getAllCountersIncludingDeleted(uid)
             for (local in localCustomAll) {
@@ -814,9 +821,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                     customDao.hardDeleteCounter(local.id)
                 } else if (local.isManualEdit && local.pendingSync) {
-                    pushCustomCounterToCloud(uid, local, cloudCustomById.containsKey(local.id), customCollection.path)
-                    customDao.markCounterSynced(local.id)
-                    pushedManualCustomIds.add(local.id)
+                    if (!cloudCustomById.containsKey(local.id) && lastSyncedAtMillis > 0L && local.createdAtMillis < lastSyncedAtMillis) {
+                        // Fix R5-S-P2-2 (Round 5): deleted on another device.
+                        // Recreating the doc via set() would resurrect the
+                        // counter, and the merge loop would then bring it
+                        // back on the deleting device too. The delete wins:
+                        // drop the local row instead of pushing it.
+                        customDao.hardDeleteCounter(local.id)
+                    } else {
+                        pushCustomCounterToCloud(uid, local, cloudCustomById.containsKey(local.id), customCollection.path)
+                        customDao.markCounterSynced(local.id)
+                        pushedManualCustomIds.add(local.id)
+                    }
                 }
             }
 
@@ -882,6 +898,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             val pendingCustom = customDao.getPendingCounters(uid).filter { !it.isDeleted }
             for (pending in pendingCustom) {
+                if (!cloudCustomById.containsKey(pending.id) && lastSyncedAtMillis > 0L && pending.createdAtMillis < lastSyncedAtMillis) {
+                    // Fix R5-S-P2-2 (Round 5): same resurrection guard as the
+                    // manual-edit loop above — a pending row created before
+                    // the last completed sync was in the cloud then, so its
+                    // absence now means another device deleted it. Drop it
+                    // locally instead of recreating it via set().
+                    customDao.hardDeleteCounter(pending.id)
+                    continue
+                }
                 pushCustomCounterToCloud(uid, pending, cloudCustomById.containsKey(pending.id), customCollection.path)
                 customDao.markCounterSynced(pending.id)
                 // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
