@@ -2583,20 +2583,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     ): List<AnnouncementItem> {
         val appContext = context.applicationContext
         val all = com.example.announcements.AnnouncementScheduleStore.getAllAnnouncements(appContext)
-        val expiredUnpublished = all.filter { !it.cloudPublished && nowMillis > it.endAtMillis }
-        for (item in expiredUnpublished) {
-            com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id, item.updatedAtMillis)
-            Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement expired unpublished: ${item.id}")
-        }
+        // Fix 166 (Round 10 L4-P2-2): items whose window ended while they
+        // were still unpublished are NO LONGER dropped from the store.
+        // The old code removed them here, so a scheduled announcement
+        // created offline whose window passed before the phone came back
+        // online silently never reached anyone — not even the cloud
+        // archive / Messages History. They stay pending below and
+        // publish late (the poller skips expired docs, so no late push
+        // goes out — but every user still sees the announcement in
+        // history, and Settings records that its time passed offline).
+        // The returned list is now only the window-passed items that are
+        // STILL unpublished after this attempt (offline, or the write
+        // failed) — the callers' "Could not send — announcement
+        // expired" toast keeps its meaning for those.
+        val windowPassedUnpublished = all.filter { !it.cloudPublished && nowMillis > it.endAtMillis }
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
-        if (!isOnline) return expiredUnpublished
+        if (!isOnline) return windowPassedUnpublished
+        // Fix 166 (Round 10 L4-P2-2): the pending filter no longer
+        // requires nowMillis <= endAtMillis — a past-start item (its
+        // window started, or even ended, while offline) is still
+        // published on retry instead of being dropped for starting late.
+        val pending = all.filter { !it.cloudPublished || it.needsRepush }
+        if (pending.isEmpty()) return windowPassedUnpublished
         // Fix R4-A-P2-1 (Round 4): items flagged needsRepush are retried
         // too, even when already published — that is how an offline edit's
         // marker clear gets its second chance (the publish path could not
         // read the marker while offline, and a failed clear leaves the
         // flag on the saved item).
-        val pending = all.filter { (!it.cloudPublished || it.needsRepush) && nowMillis <= it.endAtMillis }
-        if (pending.isEmpty()) return expiredUnpublished
         for (item in pending) {
             var published = item.cloudPublished
             if (!published) {
@@ -2645,6 +2658,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
                 }
             }
+            // Fix 166 (Round 10 L4-P2-2): this item was still unpublished
+            // when its window ended — it just published late. Record it
+            // so Settings can tell the owner its scheduled time passed
+            // while offline (the push itself never went out — the poller
+            // skips expired docs — but the cloud doc now reaches
+            // Messages History). Only a first publish counts: a late
+            // re-push of an already-published edit is not a missed
+            // scheduled time.
+            if (!item.cloudPublished && published && nowMillis > item.endAtMillis) {
+                recordMissedWindowAnnouncement(appContext, item.id)
+            }
             var stillNeedsRepush = item.needsRepush
             var editOfDeletedDoc = false
             if (published && stillNeedsRepush) {
@@ -2681,12 +2705,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement delete replayed on retry: $deleteId")
             }
         }
-        return expiredUnpublished
+        // Fix 166 (Round 10 L4-P2-2): return only what is STILL
+        // unpublished after this attempt — the window-passed items that
+        // published late above are done (recorded for Settings), and
+        // nothing is dropped from the store any more.
+        return com.example.announcements.AnnouncementScheduleStore
+            .getAllAnnouncements(appContext)
+            .filter { !it.cloudPublished && nowMillis > it.endAtMillis }
     }
 
     // Round 1 P2-4: how many announcements are saved on this phone but not
-    // yet published to the cloud (and not expired). Drives the persistent
-    // pending indicator in Settings; 0 when nothing is waiting.
+    // yet published to the cloud. Drives the persistent pending indicator
+    // in Settings; 0 when nothing is waiting.
     suspend fun countPendingAnnouncementCloudWrites(
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
@@ -2696,7 +2726,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix R5-A-P3-3 (Round 5): an edit awaiting its re-push
         // (needsRepush) is pending work too — counting only !cloudPublished
         // hid it from the Settings indicator.
-        return all.count { (!it.cloudPublished || it.needsRepush) && nowMillis <= it.endAtMillis }
+        // Fix 166 (Round 10 L4-P2-2): a window-passed item is still
+        // pending work — it still has to publish late to the cloud — so
+        // the old "not expired" filter no longer applies.
+        return all.count { !it.cloudPublished || it.needsRepush }
     }
 
     suspend fun deleteAnnouncement(announcementId: String): Result<Unit> {
@@ -3013,6 +3046,39 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         const val ANNOUNCEMENT_FETCH_TIMEOUT_MS = GLOBAL_STATS_FETCH_TIMEOUT_MS
         const val GLOBAL_STATS_LOG_TAG = "GlobalStats"
         const val ANNOUNCEMENT_LOG_TAG = "Announcements"
+
+        // Fix 166 (Round 10 L4-P2-2): ids of announcements whose scheduled
+        // window passed while this phone was offline and which therefore
+        // published late (no push went out). Settings reads this set to
+        // show the "scheduled time passed while offline" notice; the
+        // owner dismisses it. Kept forever until dismissed — a late
+        // publish is a fact about that announcement, and re-showing it
+        // after a restart is correct until the owner has seen it.
+        const val MISSED_WINDOW_ANNOUNCEMENT_PREFS_NAME = "one_crore_announcement_retry_prefs"
+        const val MISSED_WINDOW_ANNOUNCEMENT_IDS_KEY = "missed_window_announcement_ids"
+
+        fun getMissedWindowAnnouncementIds(context: Context): Set<String> {
+            val prefs = context.applicationContext
+                .getSharedPreferences(MISSED_WINDOW_ANNOUNCEMENT_PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getStringSet(MISSED_WINDOW_ANNOUNCEMENT_IDS_KEY, emptySet())?.toSet()
+                ?: emptySet()
+        }
+
+        fun clearMissedWindowAnnouncements(context: Context) {
+            context.applicationContext
+                .getSharedPreferences(MISSED_WINDOW_ANNOUNCEMENT_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(MISSED_WINDOW_ANNOUNCEMENT_IDS_KEY)
+                .apply()
+        }
+
+        internal fun recordMissedWindowAnnouncement(context: Context, announcementId: String) {
+            if (announcementId.isBlank()) return
+            val prefs = context.applicationContext
+                .getSharedPreferences(MISSED_WINDOW_ANNOUNCEMENT_PREFS_NAME, Context.MODE_PRIVATE)
+            val updated = getMissedWindowAnnouncementIds(context) + announcementId
+            prefs.edit().putStringSet(MISSED_WINDOW_ANNOUNCEMENT_IDS_KEY, updated).apply()
+        }
 
         /**
          * Pure conflict resolution rule for daily counts:
