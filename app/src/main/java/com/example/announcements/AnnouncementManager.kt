@@ -3,6 +3,7 @@ package com.example.announcements
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.SystemClock
+import com.example.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -72,11 +73,19 @@ object AnnouncementOwnerConfig {
         "mrmudasir1269@gmail.com"
     )
 
+    // Fix 176 (Round 10 L5-P3-6): this test override used to be a public
+    // mutable var that any production code could set to bypass owner gating.
+    // It is now debug-only twice over: writes are a no-op in release builds,
+    // and the reads below ignore it unless BuildConfig.DEBUG. No production
+    // caller sets it today; in release it can never make a non-owner an owner.
     @Volatile
     var ownerOverrideForTest: Boolean? = null
+        set(value) {
+            if (BuildConfig.DEBUG) field = value
+        }
 
     fun isOwnerAccount(email: String?): Boolean {
-        ownerOverrideForTest?.let { return it }
+        if (BuildConfig.DEBUG) ownerOverrideForTest?.let { return it }
         val clean = email?.trim()?.lowercase(Locale.US).orEmpty()
         return clean in DEFAULT_OWNER_EMAILS
     }
@@ -85,7 +94,7 @@ object AnnouncementOwnerConfig {
     // The old owner_tools_unlocked flag + setter had zero callers but
     // bypassed the email check if any future code called it — deleted.
     fun isOwnerUnlocked(context: Context, email: String?): Boolean {
-        ownerOverrideForTest?.let { return it }
+        if (BuildConfig.DEBUG) ownerOverrideForTest?.let { return it }
         return isOwnerAccount(email)
     }
 
