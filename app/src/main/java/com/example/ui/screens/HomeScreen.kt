@@ -541,9 +541,16 @@ fun HomeScreen(
                 onOpenGroups = onOpenGroups
             )
 
+            // Fix 172 (Round 10 L5-P2-2): the row reads "any pill running"
+            // now, not Main-only — while a group pill runs it shows ON with
+            // the group name, and a tap stops that pill instead of starting
+            // Main over it.
             val floatingState by FloatingCounterManager.state.collectAsStateWithLifecycle()
             FloatingButtonHomeToggleRow(
-                isEnabled = floatingState.isMainRunning,
+                isEnabled = floatingState.isRunning,
+                activeGroupName = floatingState.activeGroupName.takeIf {
+                    floatingState.isRunning && floatingState.activeGroupId != null
+                },
                 onToggle = {
                     FloatingCounterManager.toggleFloatingButton(context)
                 }
@@ -1113,7 +1120,11 @@ private fun HomeCustomCounterRow(
 fun FloatingButtonHomeToggleRow(
     isEnabled: Boolean,
     onToggle: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // Fix 172 (Round 10 L5-P2-2): name of the group the running pill is
+    // counting to, or null when Main (or nothing) runs. Shown in the row so
+    // the user can see the active target instead of a bare ON.
+    activeGroupName: String? = null
 ) {
     val palette = AppThemeColors.palette
     Surface(
@@ -1159,7 +1170,7 @@ fun FloatingButtonHomeToggleRow(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = "Count Durood over WhatsApp or any app",
+                        text = if (activeGroupName != null) "Group: $activeGroupName — ON" else "Count Durood over WhatsApp or any app",
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCardSubtext
                     )
