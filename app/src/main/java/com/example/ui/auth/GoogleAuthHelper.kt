@@ -327,7 +327,12 @@ internal suspend fun executeInteractiveGoogleCredentialFlow(
             // transient — Credential Manager / Play Services still warming
             // up — not a missing account and NOT a SHA-1 problem. Retry the
             // primary request up to 2 MORE times (1.5s apart) before any
-            // error is shown, so one tap usually just logs in. A config
+            // error is shown, so one tap usually just logs in. Fix 173
+            // (Round 10 L5-P3-1): that is up to 2 retries after the primary
+            // + fallback attempts — up to 4 credential fetches per tap, NOT
+            // the "1 retry" the original brief said. The behaviour stays as
+            // is (deliberate and safe: config/cancel break out at once); only
+            // this spec comment is corrected. A config
             // failure or a cancellation stops the loop at once.
             !primaryFailure.isConfigurationIssue &&
                 !secondaryFailure.isConfigurationIssue &&
