@@ -503,6 +503,9 @@ class MainViewModel(
         )
     }
 
+    // Fix 129b: this combine has SIX flows — the typed combine overloads
+    // in this coroutines version only go up to five, so the six-param
+    // lambda did not resolve. Use the vararg/array form instead.
     private val extraUiFlow = combine(
         updateStateFlow,
         globalStatsFlow,
@@ -510,14 +513,15 @@ class MainViewModel(
         isDirectAnnouncementFlow,
         announcementHistoryFlow,
         announcementHistoryLoadedFlow
-    ) { updateState, globalStats, activeAnnouncement, isDirectAnnouncement, announcementHistory, historyLoaded ->
+    ) { args ->
+        @Suppress("UNCHECKED_CAST")
         ExtraUiState(
-            updateState = updateState,
-            globalStats = globalStats,
-            activeAnnouncement = activeAnnouncement,
-            isDirectAnnouncement = isDirectAnnouncement,
-            announcementHistory = announcementHistory,
-            announcementHistoryLoaded = historyLoaded
+            updateState = args[0] as UpdateUiState,
+            globalStats = args[1] as GlobalCounterStats?,
+            activeAnnouncement = args[2] as AnnouncementItem?,
+            isDirectAnnouncement = args[3] as Boolean,
+            announcementHistory = args[4] as List<AnnouncementHistoryEntry>,
+            announcementHistoryLoaded = args[5] as Boolean
         )
     }
 
