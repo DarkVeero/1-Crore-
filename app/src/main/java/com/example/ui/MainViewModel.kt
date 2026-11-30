@@ -3383,8 +3383,22 @@ class MainViewModel(
         if (!online) return
 
         if (group != null) {
-            dirtyGroupSyncIds.remove(groupId)
-            GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)
+            // Fix 138 (Round 9 L1-P1-2): the old code cleared the flag
+            // BEFORE the push and ignored its Boolean, so one failed
+            // transaction orphaned the contribution permanently and
+            // silently. Clear only on success; on failure keep both the
+            // in-memory flag and the persistent dirty flag, and say WHY
+            // (timeout / rejected / conflict / offline) so the failure is
+            // visible instead of silent.
+            val pushed = GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)
+            if (pushed) {
+                dirtyGroupSyncIds.remove(groupId)
+                GroupRepository.clearGroupDirtyForSync(appContext, groupId)
+            } else {
+                GroupRepository.markGroupDirtyForSync(appContext, groupId)
+                statusMessageFlow.value = GroupRepository.lastMemberStatsError
+                    ?: "Group sync failed — will retry"
+            }
         }
     }
 
