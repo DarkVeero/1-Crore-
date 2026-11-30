@@ -195,9 +195,13 @@ fun HomeScreen(
         animationSpec = tween(durationMillis = if (reduceMotion) 0 else 280, easing = FastOutSlowInEasing),
         label = "home_progress"
     )
-    val finishDateFormatted = uiState.estimatedFinishDate.format(
-        DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)
-    )
+    // Fix 129 (Round 8 P3-1): the formatter was rebuilt on every
+    // recomposition — memoize it on the date it formats.
+    val finishDateFormatted = remember(uiState.estimatedFinishDate) {
+        uiState.estimatedFinishDate.format(
+            DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)
+        )
+    }
 
     LaunchedEffect(Unit) {
         onCheckForUpdate()

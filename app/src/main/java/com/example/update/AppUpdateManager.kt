@@ -1211,7 +1211,10 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                     // show finer steps anyway.
                     val progressPct =
                         if (totalBytes > 0) (bytesDownloaded * 100 / totalBytes).toInt() else 0
-                    if (progressPct != lastEmittedProgressPct || bytesDownloaded >= totalBytes) {
+                    // Fix 129 (Round 8 P3-3): when the size is unknown
+                    // (totalBytes == -1) the second clause was always true,
+                    // so every poll emitted — guard it on a known size.
+                    if (progressPct != lastEmittedProgressPct || (totalBytes > 0 && bytesDownloaded >= totalBytes)) {
                         lastEmittedProgressPct = progressPct
                         emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
                     }

@@ -200,6 +200,7 @@ fun HomeMyGroupsCard(
 @Composable
 fun GroupsHubScreen(
     groups: List<GroupItem>,
+    groupsLoaded: Boolean = false,
     statusMessage: String?,
     isJoiningGroup: Boolean = false,
     onClearStatusMessage: () -> Unit,
@@ -371,7 +372,10 @@ fun GroupsHubScreen(
             )
             }
 
-            if (groups.isEmpty()) {
+            // Fix 129 (Round 8 P3-4): the empty state used to flash on a
+            // cold start while the groups were still loading — only show
+            // it once the first load has landed.
+            if (groupsLoaded && groups.isEmpty()) {
                 item {
                 Surface(
                     color = palette.cardSurface,

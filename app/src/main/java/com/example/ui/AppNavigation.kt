@@ -930,7 +930,13 @@ internal fun MainTabScaffold(
                     }
                     composable(AppTab.STATS.route) {
                         val historyDays by viewModel.historyAllDaysFlow.collectAsStateWithLifecycle()
-                        StatsScreen(uiState = uiState.withAllDays(historyDays))
+                        // Fix 129 (Round 8 P3-2): withAllDays ran on every
+                        // recomposition — memoize on the inputs StatsScreen
+                        // can see (history + profile + date + account age).
+                        val statsUiState = remember(historyDays, uiState.profile, uiState.currentDate, uiState.accountCreatedAtMillis) {
+                            uiState.withAllDays(historyDays)
+                        }
+                        StatsScreen(uiState = statsUiState)
                     }
                     composable(AppTab.SETTINGS.route) {
         val hasPasswordLinked = Firebase.auth.currentUser?.providerData?.any { it.providerId == EmailAuthProvider.PROVIDER_ID } == true
@@ -989,6 +995,7 @@ internal fun MainTabScaffold(
                         }
                         MessagesHistoryScreen(
                             entries = uiState.announcementHistory,
+                            historyLoaded = uiState.announcementHistoryLoaded,
                             onBack = { navController.popBackStack() },
                             onActionClick = viewModel::onHistoryAnnouncementActionClicked,
                             isOwner = AnnouncementOwnerConfig.isOwnerAccount(effectiveEmail),
@@ -1036,6 +1043,7 @@ internal fun MainTabScaffold(
                         }
                         GroupsHubScreen(
                             groups = uiState.userGroups,
+                            groupsLoaded = uiState.userGroupsLoaded,
                             statusMessage = uiState.statusMessage,
                             isJoiningGroup = uiState.isJoiningGroup,
                             onClearStatusMessage = viewModel::clearStatusMessage,

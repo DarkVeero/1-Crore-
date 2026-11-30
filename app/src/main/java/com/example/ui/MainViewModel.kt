@@ -61,6 +61,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.TimeoutException
@@ -202,9 +203,11 @@ data class MainUiState(
     val activeAnnouncement: AnnouncementItem? = null,
     val isDirectAnnouncement: Boolean = false,
     val announcementHistory: List<AnnouncementHistoryEntry> = emptyList(),
+    val announcementHistoryLoaded: Boolean = false,
     val badgeProgress: MilestoneBadgeProgress = MilestoneBadgeManager.evaluatePureProgress(0L),
     val pendingMilestoneBadge: MilestoneBadge? = null,
     val userGroups: List<GroupItem> = emptyList(),
+    val userGroupsLoaded: Boolean = false,
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
@@ -310,6 +313,11 @@ class MainViewModel(
     // values arrive a moment later with nothing lost.
     private val announcementHistoryFlow =
         MutableStateFlow<List<AnnouncementHistoryEntry>>(emptyList())
+    // Fix 129 (Round 8 P3-4): the history + groups flows start empty and
+    // fill from IO in init — the screens gate their empty states on these
+    // flags so a cold start never flashes "No groups joined yet" /
+    // "No messages yet" before the first load lands.
+    private val announcementHistoryLoadedFlow = MutableStateFlow(false)
     // Round 1 P2-4: announcements saved on this phone but not yet published
     // to the cloud. Shown persistently in Settings until the retry sends
     // them or they expire.
@@ -318,6 +326,7 @@ class MainViewModel(
     private val pendingMilestoneBadgeFlow = MutableStateFlow<MilestoneBadge?>(null)
     private val userGroupsFlow =
         MutableStateFlow<List<GroupItem>>(emptyList())
+    private val userGroupsLoadedFlow = MutableStateFlow(false)
     private val pendingGroupCelebrationFlow = MutableStateFlow<GroupCelebrationNotice?>(null)
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
@@ -459,12 +468,14 @@ class MainViewModel(
 
     private val groupUiStateFlow = combine(
         userGroupsFlow,
+        userGroupsLoadedFlow,
         pendingGroupCelebrationFlow,
         isGroupRefreshingFlow,
         isJoiningGroupFlow
-    ) { groups, pendingGroupCelebration, isRefreshing, isJoining ->
+    ) { groups, groupsLoaded, pendingGroupCelebration, isRefreshing, isJoining ->
         GroupUiTuple(
             userGroups = groups,
+            userGroupsLoaded = groupsLoaded,
             pendingGroupCelebration = pendingGroupCelebration,
             isGroupRefreshing = isRefreshing,
             isJoiningGroup = isJoining
@@ -485,6 +496,7 @@ class MainViewModel(
             ),
             pendingMilestoneBadge = pendingBadge,
             userGroups = groupState.userGroups,
+            userGroupsLoaded = groupState.userGroupsLoaded,
             pendingGroupCelebration = groupState.pendingGroupCelebration,
             isGroupRefreshing = groupState.isGroupRefreshing,
             isJoiningGroup = groupState.isJoiningGroup
@@ -496,14 +508,16 @@ class MainViewModel(
         globalStatsFlow,
         activeAnnouncementFlow,
         isDirectAnnouncementFlow,
-        announcementHistoryFlow
-    ) { updateState, globalStats, activeAnnouncement, isDirectAnnouncement, announcementHistory ->
+        announcementHistoryFlow,
+        announcementHistoryLoadedFlow
+    ) { updateState, globalStats, activeAnnouncement, isDirectAnnouncement, announcementHistory, historyLoaded ->
         ExtraUiState(
             updateState = updateState,
             globalStats = globalStats,
             activeAnnouncement = activeAnnouncement,
             isDirectAnnouncement = isDirectAnnouncement,
-            announcementHistory = announcementHistory
+            announcementHistory = announcementHistory,
+            announcementHistoryLoaded = historyLoaded
         )
     }
 
@@ -530,9 +544,11 @@ class MainViewModel(
             activeAnnouncement = extra.activeAnnouncement,
             isDirectAnnouncement = extra.isDirectAnnouncement,
             announcementHistory = extra.announcementHistory,
+            announcementHistoryLoaded = extra.announcementHistoryLoaded,
             badgeProgress = badgeAndGroup.badgeProgress,
             pendingMilestoneBadge = badgeAndGroup.pendingMilestoneBadge,
             userGroups = badgeAndGroup.userGroups,
+            userGroupsLoaded = badgeAndGroup.userGroupsLoaded,
             pendingGroupCelebration = badgeAndGroup.pendingGroupCelebration,
             isGroupRefreshing = badgeAndGroup.isGroupRefreshing,
             isJoiningGroup = badgeAndGroup.isJoiningGroup
@@ -596,9 +612,11 @@ class MainViewModel(
             activeAnnouncement = base.activeAnnouncement,
             isDirectAnnouncement = base.isDirectAnnouncement,
             announcementHistory = base.announcementHistory,
+            announcementHistoryLoaded = base.announcementHistoryLoaded,
             badgeProgress = base.badgeProgress,
             pendingMilestoneBadge = base.pendingMilestoneBadge,
             userGroups = base.userGroups,
+            userGroupsLoaded = base.userGroupsLoaded,
             pendingGroupCelebration = base.pendingGroupCelebration,
             isGroupRefreshing = base.isGroupRefreshing,
             isJoiningGroup = base.isJoiningGroup,
@@ -626,7 +644,9 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             announcementHistoryFlow.value =
                 AnnouncementHistoryStore.getHistoryNewestFirst(appContext, currentUserId)
+            announcementHistoryLoadedFlow.value = true
             userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
+            userGroupsLoadedFlow.value = true
         }
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
@@ -1361,26 +1381,39 @@ class MainViewModel(
     suspend fun exportBackupJson(): String {
         // Round 1 P1-3: groups are local-only, so the backup is their only
         // durability — include the user's groups as registry JSON.
-        val groupJson = GroupRepository.getGroupsForUser(appContext, currentUserId)
-            .map { GroupRepository.encodeGroupForBackup(it) }
-        return repository.exportBackupJson(currentUserId, groupJson)
+        // Fix 129 (Round 8 P3-5): the registry read + JSON encode ran on
+        // the caller's thread (Settings, Main) — move it to IO.
+        return withContext(Dispatchers.IO) {
+            val groupJson = GroupRepository.getGroupsForUser(appContext, currentUserId)
+                .map { GroupRepository.encodeGroupForBackup(it) }
+            repository.exportBackupJson(currentUserId, groupJson)
+        }
     }
 
     fun restoreBackupJson(jsonText: String) {
         viewModelScope.launch {
-            val result = repository.restoreBackupJson(currentUserId, jsonText)
+            // Fix 129 (Round 8 P3-5): the backup JSON parse ran on Main.
+            val result = withContext(Dispatchers.IO) {
+                repository.restoreBackupJson(currentUserId, jsonText)
+            }
             // Round 1 P1-3: merge the backup's groups back into the local
             // registry (newer updatedAtMillis wins per group; locally deleted
             // groups are never resurrected).
             var restoredGroups = 0
             if (result.isSuccess) {
-                val backupGroups = result.getOrNull()?.groupsJson
-                    ?.mapNotNull { GroupRepository.decodeGroupFromBackup(it) }
-                    .orEmpty()
+                // Fix 129 (Round 8 P3-5): the group decode + registry
+                // restore are disk IO — off Main.
+                val backupGroups = withContext(Dispatchers.IO) {
+                    result.getOrNull()?.groupsJson
+                        ?.mapNotNull { GroupRepository.decodeGroupFromBackup(it) }
+                        .orEmpty()
+                }
                 if (backupGroups.isNotEmpty()) {
-                    restoredGroups = GroupRepository.restoreGroupsFromBackup(
-                        appContext, currentUserId, backupGroups
-                    )
+                    restoredGroups = withContext(Dispatchers.IO) {
+                        GroupRepository.restoreGroupsFromBackup(
+                            appContext, currentUserId, backupGroups
+                        )
+                    }
                     if (restoredGroups > 0) reloadUserGroupsAndCelebrations()
                 }
                 val profile = repository.getProfileOnce(currentUserId)
@@ -2672,15 +2705,20 @@ class MainViewModel(
         }
     }
 
-    private fun restoreDownloadedApkIfReady(update: AppUpdateInfo, autoShow: Boolean) {
+    private suspend fun restoreDownloadedApkIfReady(update: AppUpdateInfo, autoShow: Boolean) {
         val downloadsDir = appContext.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: return
         val file = java.io.File(downloadsDir, "1crore-update-${update.versionCode}.apk")
         // Fix R5-U-P3-1 (Round 5): a remembered APK is only "ready" if it
         // still matches the expected release (size + SHA-256) — a stale or
         // swapped file used to pass the structure check alone.
-        if (!file.exists() || file.length() == 0L || !AppUpdateManager.isValidApkFile(appContext, file) ||
-            !AppUpdateManager.matchesExpectedRelease(file, update)
-        ) return
+        if (!file.exists() || file.length() == 0L) return
+        // Fix 129 (Round 8 P2-1): the structure + SHA-256 checks stream a
+        // ~27MB file and parse its ZIP — never on Main.
+        val valid = withContext(Dispatchers.IO) {
+            AppUpdateManager.isValidApkFile(appContext, file) &&
+                AppUpdateManager.matchesExpectedRelease(file, update)
+        }
+        if (!valid) return
         downloadedApkFile = file
         updateStateFlow.value = updateStateFlow.value.copy(
             isDownloading = false,
@@ -2876,9 +2914,13 @@ class MainViewModel(
             viewModelScope.launch {
                 // Fix R5-U-P3-1 (Round 5): same fingerprint check as the
                 // restore path — a swapped file must not reach the installer.
-                if (!AppUpdateManager.isValidApkFile(appContext, apkFile) ||
-                    !AppUpdateManager.matchesExpectedRelease(apkFile, state.availableUpdate)
-                ) {
+                // Fix 129 (Round 8 P2-1): the checks stream a ~27MB file —
+                // never on Main.
+                val valid = withContext(Dispatchers.IO) {
+                    AppUpdateManager.isValidApkFile(appContext, apkFile) &&
+                        AppUpdateManager.matchesExpectedRelease(apkFile, state.availableUpdate)
+                }
+                if (!valid) {
                     handleDamagedDownloadedApk(state.availableUpdate?.versionCode)
                     return@launch
                 }
@@ -2892,7 +2934,11 @@ class MainViewModel(
                         isSyncingFlow.value = false
                     }
                 }
-                val launched = AppUpdateManager.launchApkInstaller(appContext, apkFile)
+                // Fix 129 (Round 8 P2-1): launchApkInstaller re-validates
+                // (ZIP + package + signature) — also off Main.
+                val launched = withContext(Dispatchers.IO) {
+                    AppUpdateManager.launchApkInstaller(appContext, apkFile)
+                }
                 if (!launched) {
                     updateStateFlow.value = updateStateFlow.value.copy(
                         errorMessage = "Could not open the Android installer for the downloaded APK."
@@ -2920,9 +2966,13 @@ class MainViewModel(
                     // Fix R3-U-P2-1 (Round 3): also compare the fingerprint
                     // — a same-versionCode republish leaves a stale file
                     // that isValidApkFile alone would still accept.
-                    if (!AppUpdateManager.isValidApkFile(appContext, readyFile) ||
-                        !AppUpdateManager.matchesExpectedRelease(readyFile, current)
-                    ) {
+                    // Fix 129 (Round 8 P2-1): the checks stream a ~27MB
+                    // file — never on Main.
+                    val valid = withContext(Dispatchers.IO) {
+                        AppUpdateManager.isValidApkFile(appContext, readyFile) &&
+                            AppUpdateManager.matchesExpectedRelease(readyFile, current)
+                    }
+                    if (!valid) {
                         handleDamagedDownloadedApk(current.versionCode)
                         return@launch
                     }
@@ -2936,7 +2986,11 @@ class MainViewModel(
                             isSyncingFlow.value = false
                         }
                     }
-                    val launched = AppUpdateManager.launchApkInstaller(appContext, readyFile)
+                    // Fix 129 (Round 8 P2-1): launchApkInstaller
+                    // re-validates (ZIP + package + signature) — off Main.
+                    val launched = withContext(Dispatchers.IO) {
+                        AppUpdateManager.launchApkInstaller(appContext, readyFile)
+                    }
                     if (!launched) {
                         updateStateFlow.value = state.copy(
                             errorMessage = "Could not open the Android installer. Please try again."
@@ -3024,7 +3078,11 @@ class MainViewModel(
                         )
                         // Sync once more before the installer opens, so the latest counts are on the server before the update restarts the app. A failed sync must never block the installer.
             withTimeoutOrNull(5_000L) { runCatching { repository.syncWithCloud() } }
-            val launched = AppUpdateManager.launchApkInstaller(appContext, downloadState.apkFile)
+            // Fix 129 (Round 8 P2-1): launchApkInstaller re-validates
+            // (ZIP + package + signature) — off Main.
+            val launched = withContext(Dispatchers.IO) {
+                AppUpdateManager.launchApkInstaller(appContext, downloadState.apkFile)
+            }
                         if (!launched) {
                             updateStateFlow.value = updateStateFlow.value.copy(
                                 errorMessage = "Could not open the Android installer for this APK."
@@ -3300,6 +3358,7 @@ class MainViewModel(
     private fun reloadUserGroupsAndCelebrations() {
         val groups = GroupRepository.getGroupsForUser(appContext, currentUserId)
         userGroupsFlow.value = groups
+        userGroupsLoadedFlow.value = true
         com.example.floating.FloatingCounterManager.syncActiveGroupState(appContext, currentUserId)
         val today = currentDateFlow.value
         val nextCelebration = GroupCelebrationStore.getNextUnseenCelebration(
@@ -3635,6 +3694,7 @@ class MainViewModel(
 
     private data class GroupUiTuple(
         val userGroups: List<GroupItem>,
+        val userGroupsLoaded: Boolean,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean,
         val isJoiningGroup: Boolean
@@ -3644,6 +3704,7 @@ class MainViewModel(
         val badgeProgress: MilestoneBadgeProgress,
         val pendingMilestoneBadge: MilestoneBadge?,
         val userGroups: List<GroupItem>,
+        val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
         val isJoiningGroup: Boolean = false
@@ -3654,7 +3715,8 @@ class MainViewModel(
         val globalStats: GlobalCounterStats?,
         val activeAnnouncement: AnnouncementItem?,
         val isDirectAnnouncement: Boolean,
-        val announcementHistory: List<AnnouncementHistoryEntry>
+        val announcementHistory: List<AnnouncementHistoryEntry>,
+        val announcementHistoryLoaded: Boolean = false
     )
 
     private data class StatusAndThemeUi(
@@ -3681,9 +3743,11 @@ class MainViewModel(
         val activeAnnouncement: AnnouncementItem?,
         val isDirectAnnouncement: Boolean,
         val announcementHistory: List<AnnouncementHistoryEntry>,
+        val announcementHistoryLoaded: Boolean = false,
         val badgeProgress: MilestoneBadgeProgress,
         val pendingMilestoneBadge: MilestoneBadge?,
         val userGroups: List<GroupItem>,
+        val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
         val isJoiningGroup: Boolean = false

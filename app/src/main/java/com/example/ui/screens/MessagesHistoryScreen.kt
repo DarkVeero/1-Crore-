@@ -55,6 +55,7 @@ import java.util.Locale
 @Composable
 fun MessagesHistoryScreen(
     entries: List<AnnouncementHistoryEntry>,
+    historyLoaded: Boolean = false,
     onBack: () -> Unit,
     onActionClick: (AnnouncementItem) -> Unit,
     isOwner: Boolean = false,
@@ -107,7 +108,9 @@ fun MessagesHistoryScreen(
 
             HorizontalDivider(color = palette.hairline, thickness = 1.dp)
 
-            if (entries.isEmpty()) {
+            // Fix 129 (Round 8 P3-4): same cold-start flash as the groups
+            // hub — only show the empty state once the first load lands.
+            if (historyLoaded && entries.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
