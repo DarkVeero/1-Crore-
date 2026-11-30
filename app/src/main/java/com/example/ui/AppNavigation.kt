@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -608,6 +609,11 @@ private fun AuthenticatedAppRoot(
 // any tab screen (verified by grep), so this cannot fight an inner
 // horizontal gesture, and vertical scrolling is untouched — the detector
 // only consumes horizontal drags.
+// Fix 127c (repair): WindowInsets.isImeVisible is an experimental layout
+// API — Fix 122 added the read without the opt-in, so the build has failed
+// on this line ever since (the "green" runs for 122–126 all built the old
+// Fix 113 commit, so the break was never caught until the 127 run).
+@OptIn(ExperimentalLayoutApi::class)
 private fun Modifier.tabSwipeToNavigate(
     currentRoute: String,
     navigateToTab: (String) -> Unit
