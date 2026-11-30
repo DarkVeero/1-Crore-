@@ -1291,11 +1291,30 @@ object GroupRepository {
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return getGroupById(context, groupId)
         if (authUser.uid.isBlank()) return getGroupById(context, groupId)
 
-        val doc = runCatching {
+        var readFailed = false
+        val doc = try {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.collection("groups").document(groupId).get().await()
             }
-        }.getOrNull() ?: return getGroupById(context, groupId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Fix 150 (Round 10 L1-P2-2): a failed server get() used to
+            // silently serve the local copy — log WHY (with the
+            // Firestore code) and remember it so the detail screen can
+            // say so instead of presenting stale data as fresh.
+            readFailed = true
+            val code = (e as? FirebaseFirestoreException)?.code
+            Log.w(LOG_TAG, "Group $groupId server read failed (${code ?: e::class.simpleName})", e)
+            null
+        }
+        if (doc == null) {
+            if (!readFailed) {
+                Log.w(LOG_TAG, "Group $groupId server read timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms")
+            }
+            lastGroupReadError = "Couldn't reach the server — showing the saved copy."
+            return getGroupById(context, groupId)
+        }
 
         if (!doc.exists()) {
             if (!doc.metadata.isFromCache && groupId !in readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS)) {
@@ -1304,7 +1323,14 @@ object GroupRepository {
             }
             return getGroupById(context, groupId)
         }
-        val remote = parseFirestoreGroupDoc(doc.id, doc.data) ?: return getGroupById(context, groupId)
+        val remote = parseFirestoreGroupDoc(doc.id, doc.data) ?: run {
+            // Fix 150 (Round 10 L1-P2-2): an unreadable server doc is a
+            // failed read too — say so instead of silently serving local.
+            lastGroupReadError = "Could not read the group from the server — showing the saved copy."
+            Log.w(LOG_TAG, "Group $groupId server doc could not be parsed; serving local copy.")
+            return getGroupById(context, groupId)
+        }
+        lastGroupReadError = null
         return upsertRemoteGroupLocally(context, remote)
     }
 
@@ -1316,7 +1342,12 @@ object GroupRepository {
         context: Context,
         groupId: String,
         onUpdated: (GroupItem) -> Unit,
-        onDeleted: (() -> Unit)? = null
+        onDeleted: (() -> Unit)? = null,
+        // Fix 150 (Round 10 L1-P2-2): listener errors used to return
+        // silently — the detail screen kept showing stale data as if it
+        // were live. The reason is delivered here (and in
+        // lastGroupReadError) so it can reach the status banner.
+        onError: ((String) -> Unit)? = null
     ): (() -> Unit)? {
         if (groupId.isBlank()) return null
         // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — there is no
@@ -1332,6 +1363,18 @@ object GroupRepository {
                 .document(groupId)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null || snapshot == null) {
+                        // Fix 150 (Round 10 L1-P2-2): log the listener
+                        // error with its Firestore code and surface it —
+                        // the old silent return left stale data on screen
+                        // with no hint the live feed had died.
+                        val message = "Couldn't reach the server — showing the saved copy."
+                        Log.w(
+                            LOG_TAG,
+                            "Group $groupId listener error (${error?.code ?: "no snapshot"})",
+                            error
+                        )
+                        lastGroupReadError = message
+                        onError?.invoke(message)
                         return@addSnapshotListener
                     }
                     if (!snapshot.exists()) {
@@ -1344,9 +1387,17 @@ object GroupRepository {
                         return@addSnapshotListener
                     }
                     val remote = parseFirestoreGroupDoc(snapshot.id, snapshot.data) ?: return@addSnapshotListener
+                    lastGroupReadError = null
                     val merged = upsertRemoteGroupLocally(context, remote)
                     onUpdated(merged)
                 }
+        }.onFailure { err ->
+            // Fix 150 (Round 10 L1-P2-2): an attach that throws (e.g.
+            // PERMISSION_DENIED) is a failed live feed too — log it with
+            // the Firestore code instead of silently having no listener.
+            val code = (err as? FirebaseFirestoreException)?.code
+            lastGroupReadError = "Couldn't reach the server — showing the saved copy."
+            Log.w(LOG_TAG, "Group $groupId listener attach failed (${code ?: err.message})", err)
         }.getOrNull() ?: return null
 
         activeGroupListenersForTest.incrementAndGet()
@@ -1943,6 +1994,16 @@ object GroupRepository {
     // (timeout vs permission-denied vs conflict vs offline).
     @Volatile
     var lastMemberStatsError: String? = null
+        private set
+
+    // Fix 150 (Round 10 L1-P2-2): the last group READ failure reason
+    // (failed server get() or listener error), so the detail screen can
+    // say the shown copy may be stale instead of presenting it as
+    // fresh. Set on failure; cleared on a successful read. The
+    // ViewModel reads it after a single-group refresh, and the listener
+    // reports through its onError callback.
+    @Volatile
+    var lastGroupReadError: String? = null
         private set
 
     private suspend fun upsertMemberStatsTransactionBestEffort(
