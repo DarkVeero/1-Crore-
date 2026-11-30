@@ -97,19 +97,20 @@ object GroupRepository {
     private const val KEY_PENDING_LEAVE_SYNC_IDS = "pending_leave_sync_ids"
     private const val KEY_PENDING_DELETE_SYNC_IDS = "pending_delete_sync_ids"
     private const val KEY_PENDING_RENAME_SYNC_IDS = "pending_rename_sync_ids"
+    private const val KEY_PENDING_OWNER_SYNC_IDS = "pending_owner_sync_ids"
     private const val KEY_PENDING_RENAME_NAME_PREFIX = "pending_rename_name_"
     private const val KEY_DIRTY_GROUP_SYNC_IDS = "dirty_group_sync_ids"
     private const val KEY_GROUP_FLOATING_UNSYNCED_TAPS = "group_floating_unsynced_taps"
     private const val GROUP_FLOATING_BATCH_SYNC_THRESHOLD = 100L
     private const val FIRESTORE_OP_TIMEOUT_MS = 8_000L
-    // Round 1 P2-2 / P1-3: groups have NEVER synced to the cloud (no groups
-    // rule in firestore.rules; every group is local-only). The stale-deletion
-    // in refreshGroupsFromServer must stay OFF until real groups cloud sync
-    // ships — the day a groups read succeeds with an empty result, it would
-    // delete every local group not covered by a pending flag on hub entry
-    // (incl. groups restored from a delete-account snapshot, which carry no
-    // pending flags). Flip to true only as part of the groups-sync work.
-    private const val GROUPS_CLOUD_SYNC_ENABLED = false
+    // Groups cloud sync — LIVE 30 Nov 2026 (owner order: "Durood jaisa
+    // system"). firestore.rules now carries the groups + group_invites
+    // blocks (ruleset 7d34b2dd, byte-identical to repo). The stale-deletion
+    // in refreshGroupsFromServer is guarded by the migration check below:
+    // a local group absent from the server snapshot is uploaded first
+    // (never synced) — only a group whose cloud copy exists WITHOUT this
+    // user is dropped locally (left on another device).
+    private const val GROUPS_CLOUD_SYNC_ENABLED = true
 
     private val _groupUpdates = MutableSharedFlow<Unit>(extraBufferCapacity = 32)
     val groupUpdates: SharedFlow<Unit> = _groupUpdates.asSharedFlow()
@@ -165,6 +166,15 @@ object GroupRepository {
         val changed = if (pending) pendingSet.add(groupId) else pendingSet.remove(groupId)
         if (changed) {
             writeStringSet(context, KEY_PENDING_CREATE_SYNC_IDS, pendingSet)
+        }
+    }
+
+    private fun markPendingOwnerSync(context: Context, groupId: String, pending: Boolean) {
+        if (groupId.isBlank()) return
+        val pendingSet = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
+        val changed = if (pending) pendingSet.add(groupId) else pendingSet.remove(groupId)
+        if (changed) {
+            writeStringSet(context, KEY_PENDING_OWNER_SYNC_IDS, pendingSet)
         }
     }
 
@@ -546,6 +556,8 @@ object GroupRepository {
         val pushed = pushGroupToFirestoreBestEffort(context, group)
         if (pushed) {
             markPendingCreateSync(context, group.id, pending = false)
+            // Groups sync: publish the invite lookup so the code resolves.
+            writeGroupInviteBestEffort(context, group)
         }
         return Result.success(group)
     }
@@ -782,14 +794,18 @@ object GroupRepository {
      * the last member leaves, so a group never strands with no members.
      */
     private suspend fun deleteGroupNowLocked(context: Context, groupId: String) {
+        val allGroups = readAllGroups(context)
+        // Groups sync: drop the invite lookup too (best-effort; a stale
+        // invite only fails a join with "Invalid code").
+        val inviteCode = allGroups[groupId]?.inviteCode.orEmpty()
         markGroupDeletedLocally(context, groupId)
         markPendingDeleteSync(context, groupId, pending = true)
         clearGroupDirtyForSync(context, groupId)
-        val allGroups = readAllGroups(context)
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
         deleteGroupInFirestoreBestEffort(context, groupId)
+        if (inviteCode.isNotBlank()) deleteGroupInviteBestEffort(context, inviteCode)
     }
 
     // C-P3-6: returns the group as it stands after the leave, or null when
@@ -890,7 +906,13 @@ object GroupRepository {
             allGroups[groupId] = updatedGroup
             writeAllGroups(context, allGroups)
             markGroupDirtyForSync(context, groupId)
-            pushGroupToFirestoreBestEffort(context, updatedGroup)
+            // Groups sync: targeted owner transaction (a blind full-doc
+            // set would be denied by the rules when the local copy is
+            // stale on members). A failed write stays pending for the
+            // refresh retry.
+            if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
+                markPendingOwnerSync(context, groupId, pending = true)
+            }
             Result.success(updatedGroup)
         }
     }
@@ -928,7 +950,10 @@ object GroupRepository {
             allGroups[groupId] = updatedGroup
             writeAllGroups(context, allGroups)
             markGroupDirtyForSync(context, groupId)
-            pushGroupToFirestoreBestEffort(context, updatedGroup)
+            // Groups sync: targeted owner transaction (see addGroupOwner).
+            if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
+                markPendingOwnerSync(context, groupId, pending = true)
+            }
             Result.success(updatedGroup)
         }
     }
@@ -1302,6 +1327,7 @@ object GroupRepository {
             writeStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS, emptySet())
             writeStringSet(context, KEY_PENDING_DELETE_SYNC_IDS, emptySet())
             writeStringSet(context, KEY_PENDING_RENAME_SYNC_IDS, emptySet())
+            writeStringSet(context, KEY_PENDING_OWNER_SYNC_IDS, emptySet())
             return
         }
         val db = firestoreOrNull(context) ?: return
@@ -1318,6 +1344,7 @@ object GroupRepository {
                     markPendingCreateSync(context, pendingId, pending = false)
                 } else if (pushGroupToFirestoreBestEffort(context, pendingGroup)) {
                     markPendingCreateSync(context, pendingId, pending = false)
+                    writeGroupInviteBestEffort(context, pendingGroup)
                 }
             }
         }
@@ -1372,6 +1399,23 @@ object GroupRepository {
             }
         }
     }
+
+        // Groups sync: retry owner changes whose cloud write hasn't landed
+        // yet. If the group is still pending creation, the create upload
+        // carries the new owners — clear the flag instead of retrying.
+        val pendingOwners = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS).toList()
+        if (pendingOwners.isNotEmpty()) {
+            val allLocal = readAllGroups(context)
+            val pendingCreatesNow = readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS)
+            pendingOwners.forEach { pendingId ->
+                val pendingGroup = allLocal[pendingId]
+                if (pendingGroup == null || pendingId in pendingCreatesNow) {
+                    markPendingOwnerSync(context, pendingId, pending = false)
+                } else if (updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis()) != null) {
+                    markPendingOwnerSync(context, pendingId, pending = false)
+                }
+            }
+        }
 
     // Retry any locally joined groups whose cloud member add hasn't succeeded yet.
         val pendingJoinIds = readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS).toList()
@@ -1431,9 +1475,37 @@ object GroupRepository {
                 }
                 .map { it.id }
             staleIds.forEach { staleId ->
-                markGroupDeletedLocally(context, staleId)
-                all.remove(staleId)
-                changed = true
+                // Groups sync migration (30 Nov 2026): a local group absent
+                // from the server snapshot is either never uploaded
+                // (created while sync was off — its pending flag was
+                // cleared by Fixes 115/120) or left on another device.
+                // Distinguish by reading the cloud doc by id: missing ->
+                // upload it now; present without this user -> left
+                // elsewhere, drop it locally. An unreadable check
+                // (offline/timeout) keeps the local copy for next time —
+                // never delete on an unknown.
+                val localGroup = all[staleId]
+                val cloudSnap = runCatching {
+                    withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                        db.collection("groups").document(staleId).get().await()
+                    }
+                }.getOrNull()
+                when {
+                    cloudSnap == null -> Unit
+                    !cloudSnap.exists() -> {
+                        if (localGroup != null && pushGroupToFirestoreBestEffort(context, localGroup)) {
+                            writeGroupInviteBestEffort(context, localGroup)
+                        }
+                    }
+                    else -> {
+                        val remote = parseFirestoreGroupDoc(cloudSnap.id, cloudSnap.data)
+                        if (remote == null || remote.members.none { it.userId == userId }) {
+                            markGroupDeletedLocally(context, staleId)
+                            all.remove(staleId)
+                            changed = true
+                        }
+                    }
+                }
             }
         }
 
@@ -1513,12 +1585,16 @@ object GroupRepository {
 
         val outcome = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
-                val snap = db.collection("groups")
-                    .whereEqualTo("inviteCode", inviteCode)
-                    .limit(1)
-                    .get()
-                    .await()
-                val doc = snap.documents.firstOrNull() ?: return@withTimeoutOrNull InviteLookupOutcome.NotFound
+                // Groups sync (30 Nov 2026): resolve the code through the
+                // group_invites lookup — never a groups query (the groups
+                // list rule is member-only, so whereEqualTo("inviteCode")
+                // is denied by design). Then read the group doc by id.
+                val code = GroupLogic.normalizeInviteCode(inviteCode)
+                val inviteSnap = db.collection("group_invites").document(code).get().await()
+                val groupId = inviteSnap.getString("groupId").orEmpty()
+                if (groupId.isBlank()) return@withTimeoutOrNull InviteLookupOutcome.NotFound
+                val doc = db.collection("groups").document(groupId).get().await()
+                if (!doc.exists()) return@withTimeoutOrNull InviteLookupOutcome.NotFound
                 val parsed = parseFirestoreGroupDoc(doc.id, doc.data)
                     ?: return@withTimeoutOrNull InviteLookupOutcome.NotFound
                 InviteLookupOutcome.Found(parsed)
@@ -1535,13 +1611,6 @@ object GroupRepository {
         val fsCode = (error as? FirebaseFirestoreException)?.code
         return when (fsCode) {
             FirebaseFirestoreException.Code.NOT_FOUND -> InviteLookupOutcome.NotFound
-            // Round 1 P2-5: PERMISSION_DENIED is the KNOWN state, not the
-            // internet — groups have no Firestore rule yet, so a code from
-            // another phone can never be checked. Saying "check internet"
-            // sent users with working internet retrying a dead code forever.
-            FirebaseFirestoreException.Code.PERMISSION_DENIED -> InviteLookupOutcome.Error(
-                "Group codes from another phone can't be checked yet — groups are saved on this phone only."
-            )
             else -> InviteLookupOutcome.Error("Couldn't check invite code right now. Check internet and try again.")
         }
     }
@@ -1591,6 +1660,53 @@ object GroupRepository {
         )
     }
 
+    // Groups sync (30 Nov 2026): the invite-code lookup collection.
+    // A code resolves to a group id WITHOUT listing groups (the groups
+    // list rule is member-only, so a whereEqualTo("inviteCode") query can
+    // never work). The code IS the capability — anyone holding it may
+    // resolve it, exactly like the Durood invite codes.
+    private suspend fun writeGroupInviteBestEffort(
+        context: Context,
+        group: GroupItem
+    ): Boolean {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
+        val db = firestoreOrNull(context) ?: return false
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
+        if (authUser.uid.isBlank()) return false
+        val code = GroupLogic.normalizeInviteCode(group.inviteCode)
+        if (code.length != 6) return false
+        return runCatching {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.collection("group_invites").document(code)
+                    .set(mapOf("groupId" to group.id, "creatorUserId" to group.creatorUserId))
+                    .await()
+                true
+            } ?: false
+        }.onFailure { err ->
+            Log.i(LOG_TAG, "Group ${group.id} invite lookup deferred (${err.message})")
+        }.getOrDefault(false)
+    }
+
+    private suspend fun deleteGroupInviteBestEffort(
+        context: Context,
+        inviteCode: String
+    ): Boolean {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
+        val db = firestoreOrNull(context) ?: return false
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
+        if (authUser.uid.isBlank()) return false
+        val code = GroupLogic.normalizeInviteCode(inviteCode)
+        if (code.length != 6) return false
+        return runCatching {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.collection("group_invites").document(code).delete().await()
+                true
+            } ?: false
+        }.onFailure { err ->
+            Log.i(LOG_TAG, "Group invite $code delete deferred (${err.message})")
+        }.getOrDefault(false)
+    }
+
     private suspend fun pushGroupToFirestoreBestEffort(
         context: Context,
         group: GroupItem
@@ -1616,6 +1732,46 @@ object GroupRepository {
             Log.i(LOG_TAG, "Group ${group.id} saved locally (cloud sync deferred: ${err.message})")
         }.getOrDefault(false)
         return pushed
+    }
+
+    // Groups sync (30 Nov 2026): owner changes go through a targeted
+    // transaction that reads the cloud base and writes ONLY ownerUserIds +
+    // updatedAtMillis. A blind full-doc set() would be DENIED by the rules
+    // whenever the local copy is stale on members (the diff would carry
+    // fields an owner update may not touch). Returns null when the write
+    // did not land (offline / group missing / no longer an owner) — the
+    // caller keeps it pending for the refresh retry.
+    private suspend fun updateGroupOwnersTransactionBestEffort(
+        context: Context,
+        groupId: String,
+        ownerUserIds: List<String>,
+        nowMillis: Long
+    ): GroupItem? {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return null
+        val db = firestoreOrNull(context) ?: return null
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
+        if (authUser.uid.isBlank()) return null
+
+        cloudGroupWritesForTest.incrementAndGet()
+        val docRef = db.collection("groups").document(groupId)
+        return runCatching {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    val snap = tx.get(docRef)
+                    val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
+                    if (base == null) return@runTransaction null
+                    if (authUser.uid !in base.effectiveOwnerUserIds()) return@runTransaction null
+                    val updated = base.copy(
+                        ownerUserIds = ownerUserIds,
+                        updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
+                    )
+                    tx.set(docRef, toFirestoreMap(updated))
+                    updated
+                }.await()
+            }
+        }.onFailure { err ->
+            Log.i(LOG_TAG, "Group $groupId owner update deferred (${err.message})")
+        }.getOrNull()
     }
 
     private suspend fun renameGroupInFirestoreTransactionBestEffort(
@@ -1748,8 +1904,30 @@ object GroupRepository {
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
                     if (base == null) return@runTransaction null
                     val remaining = base.members.filterNot { it.userId == userId }
+                    if (remaining.isEmpty()) {
+                        // Last member out — delete the group instead of
+                        // leaving an ownerless empty doc behind.
+                        tx.delete(docRef)
+                        return@runTransaction null
+                    }
+                    // Groups sync (30 Nov 2026): the leave used to drop the
+                    // member but keep the CLOUD owners stale — a last owner
+                    // leaving left the cloud doc owned by a non-member, and
+                    // the next merge could flip ownership back. Hand the
+                    // ownership over inside the same transaction, from the
+                    // cloud base (same rule as the local leave: earliest
+                    // remaining member becomes owner when the last one left).
+                    val baseOwners = base.effectiveOwnerUserIds()
+                    val baseRemainingOwners = baseOwners.filterNot { it == userId }
+                    val (txOwners, txCreator) = when {
+                        userId !in baseOwners -> baseOwners to base.creatorUserId
+                        baseRemainingOwners.isNotEmpty() -> baseRemainingOwners to base.creatorUserId
+                        else -> listOf(remaining.first().userId) to remaining.first().userId
+                    }
                     val updated = base.copy(
                         members = remaining,
+                        ownerUserIds = txOwners,
+                        creatorUserId = txCreator,
                         serverTotalCount = remaining.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
                         updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
                     )
