@@ -16,7 +16,6 @@ import com.example.announcements.AnnouncementHistoryEntry
 import com.example.announcements.AnnouncementHistoryStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementLaunchRequest
-import com.example.announcements.AnnouncementManager
 import com.example.announcements.AnnouncementScheduleStore
 import com.example.announcements.AnnouncementScheduledDispatcher
 import com.example.announcements.MilestoneAnnouncementManager
@@ -1902,9 +1901,9 @@ class MainViewModel(
                 // the same version a SECOND time (the bare entry recorded
                 // at local publish blocks only version-less checks).
                 if (cloudItem.updatedAtMillis > 0L &&
-                    AnnouncementManager.wasPushDispatched(appContext, cloudItem.id, 0L)
+                    AnnouncementScheduleStore.wasPushDispatched(appContext, cloudItem.id, 0L)
                 ) {
-                    AnnouncementManager.markPushDispatched(appContext, cloudItem.id, cloudItem.updatedAtMillis)
+                    AnnouncementScheduleStore.markPushDispatched(appContext, cloudItem.id, cloudItem.updatedAtMillis)
                 }
                 AnnouncementScheduleStore.saveAnnouncement(appContext, cloudItem, preservePendingLocalEdit = true)
                 scheduleStoreChanged = true
