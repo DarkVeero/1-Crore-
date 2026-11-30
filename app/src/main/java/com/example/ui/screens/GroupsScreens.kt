@@ -270,11 +270,12 @@ fun GroupsHubScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext
                     )
-                    // Round 1 P1-3: honest note while groups are local-only —
-                    // no cloud sync yet, so a code from another phone cannot
-                    // join, and a backup is the only way a group survives.
+                    // Fix 156 (Round 10 L2-P3-2): groups have synced to
+                    // the cloud since 30 Nov — the old "saved on this
+                    // phone only" line was untrue. Say what is true: the
+                    // cloud holds the groups and counts sync automatically.
                     Text(
-                        text = "Groups are saved on this phone only for now.",
+                        text = "Groups sync to the cloud — counts update automatically.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext
                     )
