@@ -906,6 +906,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             for ((counterId, cloudCounter) in cloudCustomById) {
                 if (counterId in pushedManualCustomIds) continue
                 val local = localCustomMap[counterId]
+                // Fix 123 (Round 8 S-P2-1): mirror the days loop — a manual
+                // row still pending at merge time must not go through the
+                // merge's maxOf: a reduction that landed after the manual
+                // loop's snapshot would be reverted in this same sync and
+                // never pushed. It stays pending; the pending loop below
+                // pushes it with the flag in this same run.
+                if (local != null && local.isManualEdit && local.pendingSync) continue
                 val wasDeletedLocally = localCustomAll.any { it.id == counterId && it.isDeleted }
                 if (wasDeletedLocally) continue
                 val cloudUpdatedMillis = maxOf(
@@ -995,7 +1002,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     customDao.hardDeleteCounter(pending.id)
                     continue
                 }
-                pushCustomCounterToCloud(uid, pending, cloudCustomById.containsKey(pending.id), customCollection.path)
+                // Fix 123 (Round 8 S-P2-2): the pending loop is the catch-all
+                // for rows still pending after the merge — including manual
+                // rows whose edit landed after the merge snapshot. Push them
+                // WITH the flag, or the other phone's merge reverts the
+                // reduction via maxOf. (The manual loop above already passes
+                // isManualEdit = true; this loop used to drop it.)
+                pushCustomCounterToCloud(uid, pending, cloudCustomById.containsKey(pending.id), customCollection.path, isManualEdit = pending.isManualEdit)
                 // Fix 120 (Round 7 S-P2-3): only clear if the row is
                 // unchanged since it was read for the push — an edit
                 // landing during the await must stay pending.
