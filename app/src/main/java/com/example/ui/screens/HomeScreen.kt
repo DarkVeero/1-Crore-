@@ -676,7 +676,11 @@ fun GlobalCounterTopLeftBlock(
             Text(
                 text = GlobalStatsCache.formatSubtitleLine(
                     isOnline = isOnline,
-                    fetchedAtMillis = stats.fetchedAtMillis
+                    fetchedAtMillis = stats.fetchedAtMillis,
+                    // Fix 160 (Round 10 L3-P2-4): show the age of the
+                    // global total itself (server updatedAtMillis) and
+                    // warn when it is older than ~2 h.
+                    serverUpdatedAtMillis = stats.serverUpdatedAtMillis
                 ),
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontSize = (9f * textScale).sp,
