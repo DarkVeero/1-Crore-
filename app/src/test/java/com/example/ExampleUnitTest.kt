@@ -1451,6 +1451,41 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun fix133_groupFirestoreMapNeverSendsNullZikrName_mainDuroodSendsEmptyString() {
+        // Fix 133 (30 Nov 2026): the Firestore rules require `zikrName is
+        // string` — a null (every MAIN_DUROOD group) denied every groups
+        // create/update, so a created group could never reach the cloud.
+        val member = com.example.groups.GroupMemberProgress(
+            userId = "u_a",
+            displayName = "Amina",
+            todayCount = 10L,
+            todayDateKey = "2026-11-30",
+            lifetimeTotalCount = 100L
+        )
+        val mainGroup = com.example.groups.GroupItem(
+            id = "grp_fix133",
+            name = "Six Group",
+            inviteCode = "ABC123",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            creatorUserId = "u_a",
+            members = listOf(member)
+        )
+        val map = com.example.groups.GroupManager.groupFirestoreMapForTest(mainGroup)
+        assertEquals("", map["zikrName"])
+        assertFalse(map.values.any { it == null })
+        val memberMaps = map["members"] as List<*>
+        assertEquals(1, memberMaps.size)
+        val memberMap = memberMaps[0] as Map<*, *>
+        assertFalse(memberMap.values.any { it == null })
+
+        val zikrGroup = mainGroup.copy(
+            type = com.example.groups.GroupType.CUSTOM_ZIKR,
+            zikrName = "Ya Allah"
+        )
+        assertEquals("Ya Allah", com.example.groups.GroupManager.groupFirestoreMapForTest(zikrGroup)["zikrName"])
+    }
+
+    @Test
     fun run9Task2_milestoneBadges_defines200BadgesEvery50kUpTo1CroreAndProgressMath() {
         assertEquals(50_000L, com.example.badges.MilestoneBadgeManager.BADGE_STEP)
         assertEquals(200, com.example.badges.MilestoneBadgeManager.TOTAL_BADGES)

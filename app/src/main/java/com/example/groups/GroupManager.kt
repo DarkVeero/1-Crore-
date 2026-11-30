@@ -663,9 +663,37 @@ object GroupRepository {
                 return Result.success(cloudResult.group)
                 }
                 CloudJoinOutcome.GroupNotFound -> {
-                    allGroups.remove(targetGroup.id)
-                    markGroupDeletedLocally(context, targetGroup.id)
-                    writeAllGroups(context, allGroups)
+                    if (foundViaCloud) {
+                        // The invite resolved but the group doc is gone
+                        // (deleted by its owner): drop the stale local copy.
+                        allGroups.remove(targetGroup.id)
+                        markGroupDeletedLocally(context, targetGroup.id)
+                        writeAllGroups(context, allGroups)
+                    } else {
+                        // Fix 133 (30 Nov 2026): the group was found in the
+                        // phone's local registry but is NOT in the cloud —
+                        // it was never uploaded (create push failed or is
+                        // still pending). NEVER delete it: that wiped the
+                        // creator's only copy. Try once to upload it, then
+                        // retry the join; if it still isn't there, fail
+                        // cleanly and keep the local copy for next time.
+                        if (pushGroupToFirestoreBestEffort(context, targetGroup)) {
+                            writeGroupInviteBestEffort(context, targetGroup)
+                            val retry = joinMemberInFirestoreTransaction(
+                                context = context,
+                                groupId = targetGroup.id,
+                                member = memberPayload,
+                                nowMillis = nowMillis
+                            )
+                            if (retry is CloudJoinOutcome.Success) {
+                                allGroups[retry.group.id] = retry.group
+                                writeAllGroups(context, allGroups)
+                                clearGroupDeletedLocally(context, retry.group.id)
+                                markPendingJoinSync(context, retry.group.id, pending = false)
+                                return Result.success(retry.group)
+                            }
+                        }
+                    }
                     return Result.failure(IllegalStateException("Invalid code"))
                 }
                 is CloudJoinOutcome.Error -> {
@@ -2019,13 +2047,22 @@ object GroupRepository {
         }
     }
 
+    // Fix 133 (30 Nov 2026): the Firestore rules require `zikrName is
+    // string` — a null (every MAIN_DUROOD group) denied EVERY groups
+    // create/update, so a created group could never reach the cloud
+    // (verified live 30 Nov: 0 group docs after a real create on v1.5).
+    // Send "" instead of null; parseFirestoreGroupDoc already treats ""
+    // as absent. This one map feeds all six write paths (create, join,
+    // leave, rename, owner update, stats), so the fix covers all of them.
+    internal fun groupFirestoreMapForTest(group: GroupItem): Map<String, Any?> = toFirestoreMap(group)
+
     private fun toFirestoreMap(group: GroupItem): Map<String, Any?> {
         return mapOf(
             "id" to group.id,
             "name" to group.name,
             "inviteCode" to GroupLogic.normalizeInviteCode(group.inviteCode),
             "type" to group.type.wireValue,
-            "zikrName" to group.zikrName,
+            "zikrName" to (group.zikrName ?: ""),
             "targetCount" to group.targetCount,
             "creatorUserId" to group.creatorUserId,
             "ownerUserIds" to group.effectiveOwnerUserIds(),
