@@ -551,6 +551,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         return try {
             // 1. Sync user profile
             val localProfile = profileDao.getProfile(uid)
+            // Fix 124 (Round 8 S-P2-3): snapshot the profile BEFORE step 1
+            // — the values the push branches below actually send to the
+            // cloud. Fix 120 took it AFTER the push, so an edit landing
+            // during the push await was captured in the snapshot, the
+            // end-of-sync comparison matched, pendingSync was cleared, and
+            // the next sync's cloud pull reverted the edit. A pre-push
+            // snapshot mismatches on any mid-sync edit, so the stamp below
+            // keeps pendingSync and the next sync uploads it. (A branch-1/2
+            // upsert already sets pendingSync=false, so falling through to
+            // stampLastSyncedAt there is safe.)
+            val profileSnapshotBeforePush = localProfile
             val cloudProfileSnap = try {
                 profileRef.get().await()
             } catch (e: CancellationException) {
@@ -724,13 +735,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     throw e
                 }
             }
-
-            // Fix 120 (Round 7 S-P2-4): snapshot the profile AFTER the
-            // push step — the end-of-sync stamp below only clears
-            // pendingSync when the profile is unchanged since this point,
-            // so an edit landing mid-sync is uploaded by the next sync
-            // instead of being cleared and then reverted by the cloud pull.
-            val profileSnapshotAfterPush = profileDao.getProfile(uid)
 
             // 2. Fetch cloud daily counts
             val cloudCountsSnap = try {
@@ -1138,13 +1142,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val syncedAt = System.currentTimeMillis()
             val currentProfile = profileDao.getProfile(uid)
             if (currentProfile != null) {
-                // Fix 120 (Round 7 S-P2-4): only clear pendingSync when the
-                // profile is unchanged since the push step. An edit landing
-                // mid-sync keeps pendingSync set (the next sync uploads the
-                // new values); the sync timestamp still advances either way.
-                if (profileSnapshotAfterPush != null &&
-                    currentProfile.updatedAtMillis == profileSnapshotAfterPush.updatedAtMillis &&
-                    currentProfile.pendingSync == profileSnapshotAfterPush.pendingSync
+                // Fix 124 (Round 8 S-P2-3) + Fix 120 (Round 7 S-P2-4):
+                // only clear pendingSync when the profile is unchanged
+                // since BEFORE the push step — i.e. no edit landed while
+                // the push was in flight. A mid-sync edit keeps pendingSync
+                // set (the next sync uploads the new values); the sync
+                // timestamp still advances either way.
+                if (profileSnapshotBeforePush != null &&
+                    currentProfile.updatedAtMillis == profileSnapshotBeforePush.updatedAtMillis &&
+                    currentProfile.pendingSync == profileSnapshotBeforePush.pendingSync
                 ) {
                     profileDao.markProfileSynced(uid, syncedAt)
                 } else {
