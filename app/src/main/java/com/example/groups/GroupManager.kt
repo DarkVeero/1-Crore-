@@ -1290,7 +1290,14 @@ object GroupRepository {
         // Firestore call below only fails PERMISSION_DENIED, and the
         // pending-create/join flags can never clear while the rule is
         // absent. Skip the whole cloud attempt until groups sync is built.
-        if (!GROUPS_CLOUD_SYNC_ENABLED) return
+        // Fix 115 (Round 6 S6-P3-6): drop the stale create/join ids instead
+        // of letting them pile up for the day groups sync is built — a
+        // months-old pending id would fire on first refresh.
+        if (!GROUPS_CLOUD_SYNC_ENABLED) {
+            writeStringSet(context, KEY_PENDING_CREATE_SYNC_IDS, emptySet())
+            writeStringSet(context, KEY_PENDING_JOIN_SYNC_IDS, emptySet())
+            return
+        }
         val db = firestoreOrNull(context) ?: return
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
         if (authUser.uid != userId) return

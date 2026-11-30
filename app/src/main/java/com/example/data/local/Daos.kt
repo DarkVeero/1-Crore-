@@ -202,6 +202,11 @@ interface CustomCounterDao {
             existing.copy(
                 currentCount = (existing.currentCount + delta).coerceIn(0L, 100_000_000L),
                 pendingSync = true,
+                // Fix 115 (Round 6 S6-P3-5): an edit-dialog reduction is a
+                // manual edit, exactly like adjustDay — otherwise a sync
+                // landing between this write and the metadata save reverts
+                // the reduction to the cloud count via maxOf.
+                isManualEdit = true,
                 updatedAtMillis = nowMillis
             )
         )

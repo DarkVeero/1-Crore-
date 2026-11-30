@@ -16,9 +16,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 class SyncWorker(
     appContext: Context,
@@ -30,15 +28,16 @@ class SyncWorker(
         val repository = DuroodRepository(applicationContext)
 
         val syncResult: kotlin.Result<Unit> = runCatching {
-            withTimeoutOrNull(DuroodRepository.CLOUD_SYNC_TIMEOUT_MS) {
-                repository.syncWithCloud().getOrThrow()
-            } ?: throw TimeoutException("SyncWorker syncWithCloud timed out")
+            // Fix 115 (Round 6 S6-P3-3): no outer timeout here — syncWithCloud
+            // already bounds itself with the same 10s timeout, and the outer
+            // wrapper always fired first, so the inner timeout path never ran.
+            repository.syncWithCloud().getOrThrow()
         }
 
         val groupFlushResult: kotlin.Result<Unit> = runCatching {
-            withTimeoutOrNull(DuroodRepository.CLOUD_SYNC_TIMEOUT_MS) {
-                com.example.groups.GroupRepository.flushDirtyGroupsToCloud(applicationContext, currentUser.uid)
-            } ?: throw TimeoutException("SyncWorker flushDirtyGroups timed out")
+            // Fix 115 (Round 6 S6-P3-3): same — the flush owns its own
+            // errors (best-effort, returns Boolean); no outer timeout.
+            com.example.groups.GroupRepository.flushDirtyGroupsToCloud(applicationContext, currentUser.uid)
         }
 
         val syncError = syncResult.exceptionOrNull()

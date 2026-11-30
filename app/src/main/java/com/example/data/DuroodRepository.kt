@@ -775,10 +775,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             // 5. Push all remaining pending local days to cloud
-            val pendingDays = dailyDao.getPendingDays(uid)
-            for (pending in pendingDays) {
-                pushPendingDayRaceSafe(uid, pending, countsCollection.path)
-            }
+            // Fix 115 (Round 6 S6-P2-2): one race-safe transaction per chunk
+            // instead of one per day — a long offline stretch needed a round
+            // trip per pending day and every run reported "timed out" while
+            // converging.
+            pushPendingDaysRaceSafeBatch(uid, dailyDao.getPendingDays(uid), countsCollection.path)
 
             // Ensure all daily counts matching or behind cloud are marked synced
             // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a History edit
@@ -1062,8 +1063,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * so batching changes nothing semantically — same writes, one round trip.
      * Days are marked synced only after the batch commits; a failed commit
      * throws, the sync aborts, and the next sync retries — same as before.
-     * Chunked at 500 ops (Firestore WriteBatch limit). The race-safe
-     * per-day transactions in pushPendingDayRaceSafe (step 5) are untouched.
+     * Chunked at 500 ops (Firestore WriteBatch limit). Step 5's pending
+     * days go out the same way, in one race-safe transaction per chunk
+     * (pushPendingDaysRaceSafeBatch, Fix 115) instead of one transaction
+     * per day.
      */
     private suspend fun pushManualDaysToCloudBatch(
         uid: String,
@@ -1111,69 +1114,89 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
     }
 
-    private suspend fun pushPendingDayRaceSafe(
+    /**
+     * Fix 115 (Round 6 S6-P2-2): push pending days in ONE transaction per
+     * chunk instead of one transaction per day. A long offline stretch
+     * needed a round trip per pending day, so every run reported "timed
+     * out" while converging. The transaction still reads each cloud doc
+     * fresh and takes maxOf(local, cloud), so the race safety of the old
+     * per-day transactions is preserved — only the round trips collapse.
+     * Chunked at 100 days, well under the 500-doc transaction limit. The
+     * local days are re-read BEFORE the transaction (the transaction
+     * lambda cannot suspend); the post-write reconciliation below is the
+     * same per-day logic as before.
+     */
+    private suspend fun pushPendingDaysRaceSafeBatch(
         uid: String,
-        initialDay: DailyCountEntity,
+        pendingDays: List<DailyCountEntity>,
         collectionPath: String
     ) {
-        val day = dailyDao.getDay(uid, initialDay.dateKey) ?: initialDay
-        val docRef = firestore.collection("users").document(uid)
-            .collection("daily_counts").document(day.dateKey)
-
-        val finalCount = try {
-            firestore.runTransaction { tx ->
-                val snap = tx.get(docRef)
-                if (snap.exists()) {
-                    val cloudCount = (snap.getLong("count") ?: 0L).coerceAtLeast(0L)
-                    val targetCount = if (day.isManualEdit) day.count else maxOf(day.count, cloudCount)
-                    if (targetCount != cloudCount || day.isManualEdit) {
-                        val updatePayload = mutableMapOf<String, Any>(
-                            "count" to targetCount,
-                            "clientUpdatedAt" to day.updatedAtMillis,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                        // R4-C9: sync the day's own target; never overwrite it with 0.
-                        if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
-                        tx.update(docRef, updatePayload)
+        if (pendingDays.isEmpty()) return
+        for (chunk in pendingDays.chunked(100)) {
+            val days = chunk.map { dailyDao.getDay(uid, it.dateKey) ?: it }
+            val finalCounts = try {
+                firestore.runTransaction { tx ->
+                    val results = mutableMapOf<String, Long>()
+                    for (day in days) {
+                        val docRef = firestore.collection("users").document(uid)
+                            .collection("daily_counts").document(day.dateKey)
+                        val snap = tx.get(docRef)
+                        if (snap.exists()) {
+                            val cloudCount = (snap.getLong("count") ?: 0L).coerceAtLeast(0L)
+                            val targetCount = if (day.isManualEdit) day.count else maxOf(day.count, cloudCount)
+                            if (targetCount != cloudCount || day.isManualEdit) {
+                                val updatePayload = mutableMapOf<String, Any>(
+                                    "count" to targetCount,
+                                    "clientUpdatedAt" to day.updatedAtMillis,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                                // R4-C9: sync the day's own target; never overwrite it with 0.
+                                if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
+                                tx.update(docRef, updatePayload)
+                            }
+                            results[day.dateKey] = targetCount
+                        } else {
+                            val createPayload = mutableMapOf<String, Any>(
+                                "userId" to uid,
+                                "dateKey" to day.dateKey,
+                                "count" to day.count,
+                                "clientUpdatedAt" to day.updatedAtMillis,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                            // R4-C9: a new cloud day carries the target recorded on the device.
+                            if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
+                            tx.set(docRef, createPayload)
+                            results[day.dateKey] = day.count
+                        }
                     }
-                    targetCount
-                } else {
-                    val createPayload = mutableMapOf<String, Any>(
-                        "userId" to uid,
-                        "dateKey" to day.dateKey,
-                        "count" to day.count,
-                        "clientUpdatedAt" to day.updatedAtMillis,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    // R4-C9: a new cloud day carries the target recorded on the device.
-                    if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
-                    tx.set(docRef, createPayload)
-                    day.count
-                }
-            }.await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "$collectionPath/${day.dateKey}", auth)
-            throw e
-        }
+                    results
+                }.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.UPDATE, collectionPath, auth)
+                throw e
+            }
 
-        val localAfter = dailyDao.getDay(uid, day.dateKey)
-        if (localAfter != null && localAfter.count > finalCount && !localAfter.isManualEdit) {
-            return
-        }
-        if (finalCount > (localAfter?.count ?: day.count) && !(localAfter?.isManualEdit ?: day.isManualEdit)) {
-            dailyDao.upsertDay(
-                (localAfter ?: day).copy(
-                    count = finalCount,
-                    pendingSync = false,
-                    isManualEdit = false,
-                    updatedAtMillis = maxOf(localAfter?.updatedAtMillis ?: day.updatedAtMillis, System.currentTimeMillis())
-                )
-            )
-        } else {
-            dailyDao.markDaySynced(uid, day.dateKey)
+            for ((dateKey, finalCount) in finalCounts) {
+                val localAfter = dailyDao.getDay(uid, dateKey) ?: continue
+                if (localAfter.count > finalCount && !localAfter.isManualEdit) {
+                    continue
+                }
+                if (finalCount > localAfter.count && !localAfter.isManualEdit) {
+                    dailyDao.upsertDay(
+                        localAfter.copy(
+                            count = finalCount,
+                            pendingSync = false,
+                            isManualEdit = false,
+                            updatedAtMillis = maxOf(localAfter.updatedAtMillis, System.currentTimeMillis())
+                        )
+                    )
+                } else {
+                    dailyDao.markDaySynced(uid, dateKey)
+                }
+            }
         }
     }
 
