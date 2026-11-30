@@ -56,20 +56,30 @@ jobs:
       - name: Verify debug keystore
         run: keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey
 
+      - name: Restore release keystore from secret (Fix 136: permanent signing)
+        run: |
+          echo "$RELEASE_KEYSTORE_B64" | base64 -d > my-upload-key.jks
+          ls -la my-upload-key.jks
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: "9.3.1"
 
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --console=plain --stacktrace
+      - name: Build release APK (Fix 136: permanent release signing)
+        run: gradle assembleRelease --no-daemon --console=plain --stacktrace
+        env:
+          STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
 
       - name: Rename to 1 Crore.apk
-        run: cp app/build/outputs/apk/debug/app-debug.apk "1 Crore.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "1 Crore.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 1-Crore-v1.2-test-apk
+          name: 1-Crore-v1.9-release-apk
           path: "1 Crore.apk"
           if-no-files-found: error
