@@ -1486,6 +1486,75 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun fix151_groupFirestoreRoundTrip_isIdentityForUnchangedMembers() {
+        // Fix 151 (Round 10 L1-P2-3b): the stats transaction is allowed
+        // only if exactly one member entry changes (rules
+        // groupMemberStatsUpdate) — so toFirestoreMap(parse(doc)) must be
+        // the identity for unchanged members, in the same order, or every
+        // push is a PERMISSION_DENIED. Mirrors the live Sixth Year group
+        // shape: 4 members, owner first, total 80.
+        val members = listOf(
+            com.example.groups.GroupMemberProgress(
+                userId = "u_owner", displayName = "Rza",
+                todayCount = 0L, todayDateKey = "2026-12-01",
+                lifetimeTotalCount = 0L, weeklyCount = 0L, weeklyDateKey = "2026-W48",
+                updatedAtMillis = 1_794_800_000_000L
+            ),
+            com.example.groups.GroupMemberProgress(
+                userId = "u_sia", displayName = "Sia",
+                todayCount = 66L, todayDateKey = "2026-12-01",
+                lifetimeTotalCount = 66L, weeklyCount = 66L, weeklyDateKey = "2026-W48",
+                updatedAtMillis = 1_794_800_000_000L
+            ),
+            com.example.groups.GroupMemberProgress(
+                userId = "u_crore", displayName = "1 Crore",
+                todayCount = 10L, todayDateKey = "2026-12-01",
+                lifetimeTotalCount = 10L, weeklyCount = 10L, weeklyDateKey = "2026-W48",
+                updatedAtMillis = 1_794_800_000_000L
+            ),
+            com.example.groups.GroupMemberProgress(
+                userId = "u_shah", displayName = "Shahzaib",
+                todayCount = 4L, todayDateKey = "2026-12-01",
+                lifetimeTotalCount = 4L, weeklyCount = 4L, weeklyDateKey = "2026-W48",
+                updatedAtMillis = 1_794_800_000_000L
+            )
+        )
+        val group = com.example.groups.GroupItem(
+            id = "grp_fix151",
+            name = "Sixth Year",
+            inviteCode = "ABC123",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            creatorUserId = "u_owner",
+            ownerUserIds = listOf("u_owner"),
+            members = members,
+            serverTotalCount = 80L,
+            createdAtMillis = 1_794_790_000_000L,
+            updatedAtMillis = 1_794_800_000_000L
+        )
+        val parsed = com.example.groups.GroupManager.parseFirestoreGroupDocForTest(
+            group.id,
+            com.example.groups.GroupManager.groupFirestoreMapForTest(group)
+        )
+        assertNotNull(parsed)
+        // Identity: the parsed group is the group that was written.
+        assertEquals(group, parsed)
+        // The rules-relevant shape: same members, same order, same
+        // memberIds — a reorder alone would deny the transaction.
+        assertEquals(
+            group.members.map { it.userId },
+            parsed?.members?.map { it.userId }
+        )
+        assertEquals(group.members, parsed?.members)
+        assertEquals(group.effectiveOwnerUserIds(), parsed?.effectiveOwnerUserIds())
+        assertEquals(group.serverTotalCount, parsed?.serverTotalCount)
+        // And the second serialisation is stable — no drift on re-write.
+        assertEquals(
+            com.example.groups.GroupManager.groupFirestoreMapForTest(group),
+            com.example.groups.GroupManager.groupFirestoreMapForTest(parsed!!)
+        )
+    }
+
+    @Test
     fun run9Task2_milestoneBadges_defines200BadgesEvery50kUpTo1CroreAndProgressMath() {
         assertEquals(50_000L, com.example.badges.MilestoneBadgeManager.BADGE_STEP)
         assertEquals(200, com.example.badges.MilestoneBadgeManager.TOTAL_BADGES)
