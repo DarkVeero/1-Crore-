@@ -56,7 +56,7 @@ jobs:
       - name: Verify debug keystore
         run: keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey
 
-      - name: Restore release keystore from secret (Fix 136: permanent signing)
+      - name: Restore release keystore from secret (Fix 136 - permanent signing)
         run: |
           echo "$RELEASE_KEYSTORE_B64" | base64 -d > my-upload-key.jks
           ls -la my-upload-key.jks
@@ -68,7 +68,7 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Build release APK (Fix 136: permanent release signing)
+      - name: Build release APK (Fix 136 - permanent release signing)
         run: gradle assembleRelease --no-daemon --console=plain --stacktrace
         env:
           STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
