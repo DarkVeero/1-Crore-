@@ -1675,6 +1675,26 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // login, and the UI re-authenticates before this call — so a
             // tombstone followed by a failed Auth delete is rare and
             // retryable; the tombstone write is idempotent.)
+            // Fix 177 (Round 10 L5-P3-7): group leaves ran before this call
+            // (MainViewModel delete loop → GroupRepository.leaveGroup), whose
+            // cloud removal is best-effort with a pending-leave flag
+            // (markPendingLeaveSync). VERIFIED: the flag IS consumed —
+            // refreshGroupsFromServer retries pending leaves and only clears
+            // the flag when the cloud removal lands (GroupManager), called on
+            // login and on hub refresh — so a failed leave is retried, not
+            // silently dropped, while the user keeps using the app. Two
+            // residuals remain, both outside this file: (a) the post-Auth-
+            // delete cloud wipe above is expected denied by the rules, so
+            // leftover day/counter docs depend on the daily
+            // one-crore-deleted-cleanup cron — the scheduler reports it has
+            // NOT run yet (next run 03:30 PKT 1 Dec 2026), so no recent run
+            // could be confirmed from here; (b) after Auth delete this uid
+            // never signs in again, so a leave that failed at delete time is
+            // never retried AS this uid — the pending set is keyed by group
+            // id only, with no uid, so a later account's refresh would retry
+            // it under the wrong uid. That needs a GroupManager-side fix
+            // (store the uid with the pending leave); it cannot be fixed
+            // from this file.
             val firebaseUser = auth.currentUser
                 ?: return Result.failure(
                     IllegalStateException("You're not signed in. Please sign in again and retry delete.")
