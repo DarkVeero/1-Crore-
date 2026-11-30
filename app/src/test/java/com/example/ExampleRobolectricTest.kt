@@ -5154,7 +5154,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `run10_shareButtonOpensChoiceDialog rendersFreshMonochromeProgressCardOnEachShare and keepsSimpleProgressUnchanged`() {
+    fun `run10_shareButtonDirectlySharesPromoTextWithLogoAndNoChoiceDialog`() {
         Settings.Global.putFloat(
             context.contentResolver,
             Settings.Global.ANIMATOR_DURATION_SCALE,
@@ -5198,104 +5198,28 @@ class ExampleRobolectricTest {
         }
         composeTestRule.waitForIdle()
 
-        // 1. Existing Share button on Home opens the Share Choice Dialog (no second share button added)
+        // 1. One Share button on Home, no promo card on Home, no choice dialog anywhere.
         assertEquals(
             1,
             composeTestRule.onAllNodesWithTag("home_share_app_button").fetchSemanticsNodes().size
         )
+        assertEquals(
+            0,
+            composeTestRule.onAllNodesWithTag("home_promo_card").fetchSemanticsNodes().size
+        )
+        assertEquals(
+            0,
+            composeTestRule.onAllNodesWithTag("share_choice_dialog").fetchSemanticsNodes().size
+        )
+
+        // 2. Tap Share this app -> directly shares logo + promo text, no dialog in between.
         composeTestRule.onNodeWithTag("home_share_app_button")
             .performScrollTo()
             .assertIsDisplayed()
             .performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("share_choice_dialog").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("share_choice_dialog_title").assertTextEquals("Share")
-        composeTestRule.onNodeWithTag("share_choice_progress_card_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("share_choice_simple_progress_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("share_choice_cancel_button").assertIsDisplayed()
-
-        // 2. Tap (1) Progress card -> renders fresh monochrome PNG card and launches ACTION_SEND
-        composeTestRule.onNodeWithTag("share_choice_progress_card_button").performClick()
-        val deadlineShare1 = System.currentTimeMillis() + 3_000L
-        while (com.example.update.AppUpdateManager.getProgressCardRenderCountForTest() < 1 &&
-            System.currentTimeMillis() < deadlineShare1
-        ) {
-            org.robolectric.shadows.ShadowLooper.idleMainLooper(20, java.util.concurrent.TimeUnit.MILLISECONDS)
-            Thread.sleep(15L)
-        }
-        composeTestRule.waitForIdle()
-
-        assertEquals(1, com.example.update.AppUpdateManager.getProgressCardRenderCountForTest())
-        assertEquals("progress_card", com.example.update.AppUpdateManager.getLastShareModeForTest())
-        val firstSpec = com.example.update.AppUpdateManager.getLastProgressCardSpecForTest()
-        assertNotNull(firstSpec)
-        assertEquals(1_500L, firstSpec!!.todayCount)
-        assertEquals(250_000L, firstSpec.totalCount)
-        assertEquals("1,500", firstSpec.todayFormatted)
-        assertEquals("250,000", firstSpec.totalFormatted)
-        assertEquals("2.50%", firstSpec.percentFormatted)
-        assertEquals(com.example.update.UpdateConfig.UPDATE_VERSION_URL, firstSpec.downloadUrl)
-
-        val cardFile = java.io.File(java.io.File(context.cacheDir, "share"), "progress_share_card.png")
-        assertTrue("Progress card PNG must be written at share time", cardFile.exists() && cardFile.length() > 0L)
-
-        // Verify rendered bitmap is strictly monochrome (R == G == B for sampled pixels)
-        val renderedBitmap = com.example.update.AppUpdateManager.renderProgressShareCardBitmap(firstSpec)
-        assertEquals(1080, renderedBitmap.width)
-        assertEquals(1080, renderedBitmap.height)
-        for (y in 0 until renderedBitmap.height step 60) {
-            for (x in 0 until renderedBitmap.width step 60) {
-                val pixel = renderedBitmap.getPixel(x, y)
-                val r = android.graphics.Color.red(pixel)
-                val g = android.graphics.Color.green(pixel)
-                val b = android.graphics.Color.blue(pixel)
-                assertEquals("Pixel ($x,$y) must be monochrome R==G", r, g)
-                assertEquals("Pixel ($x,$y) must be monochrome G==B", g, b)
-            }
-        }
-
-        // 3. Counts change in ViewModel/UI state -> tapping Share & Progress card renders FRESH numbers (never stale)
-        currentToday = 4_200L
-        currentTotal = 1_750_000L // 17.50% of 10,000,000
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("home_share_app_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("share_choice_dialog").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("share_choice_progress_card_button").performClick()
-        val deadlineShare2 = System.currentTimeMillis() + 3_000L
-        while (com.example.update.AppUpdateManager.getProgressCardRenderCountForTest() < 2 &&
-            System.currentTimeMillis() < deadlineShare2
-        ) {
-            org.robolectric.shadows.ShadowLooper.idleMainLooper(20, java.util.concurrent.TimeUnit.MILLISECONDS)
-            Thread.sleep(15L)
-        }
-        composeTestRule.waitForIdle()
-
-        assertEquals(2, com.example.update.AppUpdateManager.getProgressCardRenderCountForTest())
-        val secondSpec = com.example.update.AppUpdateManager.getLastProgressCardSpecForTest()
-        assertNotNull(secondSpec)
-        assertEquals(4_200L, secondSpec!!.todayCount)
-        assertEquals(1_750_000L, secondSpec.totalCount)
-        assertEquals("4,200", secondSpec.todayFormatted)
-        assertEquals("1,750,000", secondSpec.totalFormatted)
-        assertEquals("17.50%", secondSpec.percentFormatted)
-        assertTrue(secondSpec.shareCaptionText.contains("Today: 4,200"))
-        assertTrue(secondSpec.shareCaptionText.contains("Total: 1,750,000 / 10,000,000 (17.50%)"))
-
-        // 4. Tap Share again -> tap (2) Simple progress -> calls existing text share unchanged, zero Firestore writes
-        composeTestRule.onNodeWithTag("home_share_app_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("share_choice_simple_progress_button").performClick()
-        val deadlineSimple = System.currentTimeMillis() + 3_000L
+        val deadlineShare = System.currentTimeMillis() + 3_000L
         while (com.example.update.AppUpdateManager.getSimpleShareCountForTest() < 1 &&
-            System.currentTimeMillis() < deadlineSimple
+            System.currentTimeMillis() < deadlineShare
         ) {
             org.robolectric.shadows.ShadowLooper.idleMainLooper(20, java.util.concurrent.TimeUnit.MILLISECONDS)
             Thread.sleep(15L)
@@ -5303,6 +5227,28 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
 
         assertEquals(1, com.example.update.AppUpdateManager.getSimpleShareCountForTest())
+        assertEquals("simple_progress", com.example.update.AppUpdateManager.getLastShareModeForTest())
+        val logoFile = java.io.File(java.io.File(context.cacheDir, "share"), "1_crore_logo.png")
+        assertTrue("Share logo PNG must be written at share time", logoFile.exists() && logoFile.length() > 0L)
+        assertEquals(
+            0,
+            composeTestRule.onAllNodesWithTag("share_choice_dialog").fetchSemanticsNodes().size
+        )
+
+        // 3. Tap Share again -> shares again directly, zero Firestore writes.
+        composeTestRule.onNodeWithTag("home_share_app_button")
+            .performScrollTo()
+            .performClick()
+        val deadlineShare2 = System.currentTimeMillis() + 3_000L
+        while (com.example.update.AppUpdateManager.getSimpleShareCountForTest() < 2 &&
+            System.currentTimeMillis() < deadlineShare2
+        ) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(15L)
+        }
+        composeTestRule.waitForIdle()
+
+        assertEquals(2, com.example.update.AppUpdateManager.getSimpleShareCountForTest())
         assertEquals("simple_progress", com.example.update.AppUpdateManager.getLastShareModeForTest())
         assertEquals(0, com.example.groups.GroupRepository.getCloudGroupWriteCountForTest())
     }
