@@ -97,7 +97,9 @@ object AnnouncementScheduledDispatcher {
             // Fix 113 (Round 6 P2-1): never re-arm an alarm for a paused
             // announcement — a reload must not resurrect its push.
             if (!item.active) continue
-            if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id)) continue
+            // Fix 119 (Round 7 A-P2-1): version-aware — a re-push of a
+            // newer version must flow; only the same version is blocked.
+            if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis)) continue
             if (nowMillis > item.endAtMillis) continue
             val triggerAt = item.effectiveStartAtMillis
             if (triggerAt <= nowMillis) {
@@ -278,7 +280,9 @@ object AnnouncementScheduledDispatcher {
         val all = AnnouncementScheduleStore.getAllAnnouncements(appContext)
         val dueCandidates = all.filter { item ->
             (specificAnnouncementId == null || item.id == specificAnnouncementId) &&
-                !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id) &&
+                // Fix 119 (Round 7 A-P2-1): version-aware — a re-push of a
+                // newer version must flow; only the same version is blocked.
+                !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis) &&
                 nowMillis in item.effectiveStartAtMillis..item.endAtMillis
         }
         if (dueCandidates.isEmpty()) return 0
@@ -323,8 +327,9 @@ object AnnouncementScheduledDispatcher {
             if (posted) {
                 // R3-P2-38: mark dispatched only once the push was actually
                 // posted — a failed post (e.g. permission denied) must not
-                // consume the announcement.
-                AnnouncementScheduleStore.markPushDispatched(appContext, item.id)
+                // consume the announcement. Fix 119 (Round 7 A-P2-1): stamp
+                // the version, so a later re-push of a newer version flows.
+                AnnouncementScheduleStore.markPushDispatched(appContext, item.id, item.updatedAtMillis)
                 // Fix 73: record the push as a show of THIS announcement too,
                 // so maxShowsPerDay counts pushes (not just popups).
                 AnnouncementFrequencyStore.recordPushShown(appContext, userId, item, nowMillis)
@@ -335,8 +340,10 @@ object AnnouncementScheduledDispatcher {
                     status = AnnouncementHistoryStore.STATUS_PUSHED,
                     recordedAtMillis = nowMillis
                 )
+                // Fix 119 (Round 7 A-P3-7): the due-event is a "posted"
+                // signal — a failed post must not trigger a Home refresh.
+                _dueAnnouncementEvents.tryEmit(item.id)
             }
-            _dueAnnouncementEvents.tryEmit(item.id)
             if (posted) dispatchedCount++
         }
         return dispatchedCount

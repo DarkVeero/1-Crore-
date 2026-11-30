@@ -377,7 +377,9 @@ object AnnouncementNotificationHelper {
         // announcement twice. The milestone branch above already checks
         // it; this covers every other announcement. A failed post does
         // not mark dispatched (R3-P2-38), so a genuine retry still works.
-        if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id)) {
+        // Fix 119 (Round 7 A-P2-1): version-aware — a re-push of a newer
+        // version (an edit, or an unpause) must flow.
+        if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis)) {
             return false
         }
 
@@ -397,8 +399,9 @@ object AnnouncementNotificationHelper {
         if (shown) {
             // R3-P2-38: mark dispatched only once the push was actually
             // posted — a failed post (e.g. permission denied) must not
-            // consume the announcement.
-            AnnouncementScheduleStore.markPushDispatched(appContext, item.id)
+            // consume the announcement. Fix 119 (Round 7 A-P2-1): stamp
+            // the version, so a later re-push of a newer version flows.
+            AnnouncementScheduleStore.markPushDispatched(appContext, item.id, item.updatedAtMillis)
             // Fix 73: record the push as a show of THIS announcement too,
             // so maxShowsPerDay counts pushes (not just popups).
             AnnouncementFrequencyStore.recordPushShown(appContext, resolvedUserId, item, nowMillis)

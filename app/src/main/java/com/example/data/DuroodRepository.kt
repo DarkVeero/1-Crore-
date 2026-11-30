@@ -2136,6 +2136,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         for (item in pending) {
             var published = item.cloudPublished
             if (!published) {
+                // Fix 119 (Round 7 A-P2-4): the first write may have
+                // landed server-side while the await timed out — re-stamping
+                // updatedAt would mint a spurious "new version" and the
+                // poller + popup would re-push / re-show identical content.
+                // If the doc already exists, re-write WITHOUT stamping so
+                // the landed version stands; stamp only a genuinely new
+                // doc. A failed read falls back to stamping (old behaviour).
+                val alreadyExists = runCatching {
+                    withTimeoutOrNull(4_000L) {
+                        firestore.collection("announcements").document(item.id)
+                            .get(Source.SERVER).await()
+                    }?.exists() == true
+                }.getOrDefault(false)
                 val cloudWrite = runCatching {
                     withTimeoutOrNull(4_000L) {
                         // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
@@ -2146,7 +2159,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // could delete a tombstone the same way.
                         firestore.collection("announcements")
                             .document(item.id)
-                            .set(item.toFirestoreMap(nowMillis), SetOptions.merge())
+                            .set(item.toFirestoreMap(nowMillis, stampUpdatedAt = !alreadyExists), SetOptions.merge())
                             .await()
                         // A-P3-3: Task<Void>.await() returns null — without this
                         // Unit the check below was always false, so retries never

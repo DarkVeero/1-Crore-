@@ -151,7 +151,13 @@ data class AnnouncementItem(
         return effectiveStartAtMillis > nowMillis
     }
 
-    fun toFirestoreMap(nowMillis: Long = System.currentTimeMillis()): Map<String, Any?> {
+    // Fix 119 (Round 7 A-P2-4): the retry loop must not re-stamp
+    // updatedAt — a re-write of an already-landed write would mint a
+    // spurious "new version" and the poller + popup would re-push /
+    // re-show identical content. The publish path stamps every genuine
+    // create/edit (default true); the retry passes false when the doc
+    // already exists server-side.
+    fun toFirestoreMap(nowMillis: Long = System.currentTimeMillis(), stampUpdatedAt: Boolean = true): Map<String, Any?> {
         val effectiveStart = effectiveStartAtMillis.takeIf { it > 0L } ?: nowMillis
         val effectiveEnd = if (endAtMillis == Long.MAX_VALUE) {
             effectiveStart + 7L * ONE_DAY_MILLIS
@@ -168,7 +174,6 @@ data class AnnouncementItem(
             // (pushSentVersion), and the app's marker clear compares it —
             // so a marker for an older version is cleared (re-push) while
             // a marker for the current version is left alone (no duplicate).
-            "updatedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp(),
             "title" to title,
             "body" to body,
             "startAt" to com.google.firebase.Timestamp(Date(effectiveStart)),
@@ -182,6 +187,11 @@ data class AnnouncementItem(
             "inactiveDays" to inactiveDaysThreshold.coerceAtLeast(1),
             "isUrgent" to isUrgent
         )
+        // Fix 119 (Round 7 A-P2-4): stamp only when asked — a retry
+        // re-write of an already-landed doc must keep the landed version.
+        if (stampUpdatedAt) {
+            map["updatedAt"] = com.google.firebase.firestore.FieldValue.serverTimestamp()
+        }
         // Fix 118 (Round 6 S6-P3-1): stamp the author so a departing
         // owner's announcements can be found for cleanup.
         if (authorEmail.isNotBlank()) {
@@ -627,7 +637,9 @@ object AnnouncementScheduleStore {
 
     private fun pruneDispatchedIds(prefs: SharedPreferences, liveIds: Set<String>) {
         val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
-        val kept = current.intersect(liveIds)
+        // Fix 119 (Round 7 A-P2-1): entries are versioned "id:version" —
+        // compare the id part, not the whole entry.
+        val kept = current.filter { dispatchedEntryId(it) in liveIds }.toSet()
         if (kept.size != current.size) {
             prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
         }
@@ -723,19 +735,47 @@ object AnnouncementScheduleStore {
         }
     }
 
-    fun wasPushDispatched(context: Context, announcementId: String): Boolean {
+    // Fix 119 (Round 7 A-P2-1): the dispatched flag is version-aware.
+    // Entries are "id" (legacy, version unknown -> 0) or "id:version".
+    // A re-push of a NEWER version (an edit, or an unpause) must flow;
+    // only the same-or-older version is blocked. Callers with no version
+    // (milestones) pass 0, which keeps the old "any dispatch blocks"
+    // behaviour.
+    fun wasPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L): Boolean {
         if (announcementId.isBlank()) return true
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
-        return announcementId in set
+        return set.any { entry -> dispatchedEntryMatches(entry, announcementId, versionMillis) }
     }
 
-    fun markPushDispatched(context: Context, announcementId: String) {
+    fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L) {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
-        current.add(announcementId)
-        prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, current).apply()
+        val kept = current.filterNot { dispatchedEntryId(it) == announcementId }.toMutableSet()
+        kept.add(if (versionMillis > 0L) "$announcementId:$versionMillis" else announcementId)
+        prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
+    }
+
+    fun clearPushDispatched(context: Context, announcementId: String) {
+        if (announcementId.isBlank()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        val kept = current.filterNot { dispatchedEntryId(it) == announcementId }.toSet()
+        if (kept.size != current.size) {
+            prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
+        }
+    }
+
+    private fun dispatchedEntryId(entry: String): String = entry.substringBefore(':')
+    private fun dispatchedEntryVersion(entry: String): Long =
+        entry.substringAfter(':', "").toLongOrNull() ?: 0L
+
+    private fun dispatchedEntryMatches(entry: String, announcementId: String, versionMillis: Long): Boolean {
+        if (dispatchedEntryId(entry) != announcementId) return false
+        // A legacy bare id (version 0) blocks only version-less checks;
+        // a versioned re-push flows once and is then stamped.
+        return versionMillis <= 0L || dispatchedEntryVersion(entry) >= versionMillis
     }
 
     fun removeAnnouncement(context: Context, announcementId: String) {
@@ -745,6 +785,10 @@ object AnnouncementScheduleStore {
         val arr = JSONArray()
         existing.forEach { arr.put(it.toJsonObject()) }
         prefs.edit().putString(KEY_ITEMS, arr.toString()).apply()
+        // Fix 119 (Round 7 A-P2-1): a removed announcement must not keep
+        // its dispatched flag — a re-created item with the same id would
+        // otherwise never push again.
+        clearPushDispatched(context, announcementId)
     }
 
     fun resetForTest(context: Context) {
@@ -1278,9 +1322,8 @@ object AnnouncementFrequencyStore {
         )
     }
 
-    fun hasActedOn(context: Context, userId: String, announcementId: String): Boolean {
-        return readRecord(context, userId, announcementId).actedOn
-    }
+    // Fix 119 (Round 7 A-P3-8): the version-blind hasActedOn is dead —
+    // every call site uses hasActedOnVersion. Deleted, not deprecated.
 
     /**
      * Fix 113 (Round 6 P2-2): version-aware acted-on check for the refresh

@@ -26,6 +26,17 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         AnnouncementNotificationHelper.resubscribeToAnnouncementsTopic(applicationContext)
     }
 
+    // Fix 119 (Round 7 A-P2-2): cancel the posted tray notification for
+    // a paused/deleted announcement. Same id formula as the post path
+    // (AnnouncementNotificationHelper: hashCode + 4000).
+    private fun cancelTrayNotification(context: android.content.Context, announcementId: String) {
+        runCatching {
+            val nm = context.applicationContext
+                .getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            nm.cancel(announcementId.hashCode() + 4000)
+        }
+    }
+
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         // Fix R5-S-P2-1 (Round 5): never process pushes with no signed-in
@@ -44,6 +55,11 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                 ?.trim().orEmpty()
             if (deletedId.isNotBlank()) {
                 serviceScope.launch {
+                    // Fix 119 (Round 7 A-P2-2): the tray notification stays
+                    // tappable otherwise — and tapping it would resurrect
+                    // the deleted announcement. Same id formula as the
+                    // post path (AnnouncementNotificationHelper).
+                    cancelTrayNotification(applicationContext, deletedId)
                     runCatching {
                         val userId = WidgetAndFloatingBridge.resolveUserId(applicationContext)
                         AnnouncementHistoryStore.removeAnnouncementById(
@@ -68,6 +84,10 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                 ?.trim().orEmpty()
             if (pausedId.isNotBlank()) {
                 serviceScope.launch {
+                    // Fix 119 (Round 7 A-P2-2): cancel the posted tray
+                    // notification too — otherwise tapping it resurrects
+                    // the paused announcement.
+                    cancelTrayNotification(applicationContext, pausedId)
                     AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
                         applicationContext, pausedId
                     )

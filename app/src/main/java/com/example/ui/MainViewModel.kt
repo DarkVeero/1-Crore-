@@ -1848,6 +1848,41 @@ class MainViewModel(
         }
     }
 
+    // Fix 119 (Round 7 A-P2-3): the schedule store is the alarm's only
+    // source of truth, but nothing ever synced cloud state into it — a
+    // phone that missed the retract/edit push kept firing the stale local
+    // copy. On every successful cloud fetch, sync the STORED copies:
+    // paused items leave (alarm cancelled), edited items are replaced
+    // with the cloud copy (pending local edits preserved by
+    // saveAnnouncement). New cloud items are NOT added here — they arrive
+    // via FCM, and the delivery path must not change. Alarms are re-armed
+    // only when something actually changed.
+    private fun syncScheduleStoreWithCloud(
+        cloudItems: List<com.example.announcements.AnnouncementItem>,
+        nowMillis: Long
+    ) {
+        var scheduleStoreChanged = false
+        for (cloudItem in cloudItems) {
+            val stored = AnnouncementScheduleStore.getAnnouncementById(appContext, cloudItem.id)
+                ?: continue
+            if (!cloudItem.active) {
+                AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, cloudItem.id)
+                AnnouncementScheduleStore.removeAnnouncement(appContext, cloudItem.id)
+                scheduleStoreChanged = true
+            } else if (stored.title != cloudItem.title || stored.body != cloudItem.body ||
+                stored.updatedAtMillis != cloudItem.updatedAtMillis || stored.endAtMillis != cloudItem.endAtMillis ||
+                stored.effectiveStartAtMillis != cloudItem.effectiveStartAtMillis ||
+                stored.active != cloudItem.active
+            ) {
+                AnnouncementScheduleStore.saveAnnouncement(appContext, cloudItem, preservePendingLocalEdit = true)
+                scheduleStoreChanged = true
+            }
+        }
+        if (scheduleStoreChanged) {
+            AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(appContext, nowMillis)
+        }
+    }
+
     internal suspend fun performAnnouncementRefresh(
         nowMillis: Long = System.currentTimeMillis(),
         audienceContextOverride: AnnouncementAudienceContext? = null,
@@ -1967,6 +2002,11 @@ class MainViewModel(
                 activeAnnouncementFlow.value = null
             }
         }
+
+        // Fix 119 (Round 7 A-P2-3): sync the schedule store with the
+        // cloud fetch (see syncScheduleStoreWithCloud) — a phone that
+        // missed the retract/edit push kept firing the stale local copy.
+        syncScheduleStoreWithCloud(fetchResult.items, nowMillis)
 
         val mergedCandidates = buildList {
             val seenIds = mutableSetOf<String>()
@@ -2094,6 +2134,10 @@ class MainViewModel(
                         activeAnnouncementFlow.value = null
                     }
                 }
+                // Fix 119 (Round 7 A-P2-3): same store sync as
+                // performAnnouncementRefresh — the retry runs precisely
+                // when the first fetch failed.
+                syncScheduleStoreWithCloud(fetchResult.items, now)
                 val localActive = AnnouncementScheduleStore.getActiveAnnouncementsAt(appContext, now)
                 val mergedCandidates = buildList {
                     val seenIds = mutableSetOf<String>()
@@ -2148,11 +2192,14 @@ class MainViewModel(
 
             val localSaved = AnnouncementScheduleStore.getAnnouncementById(appContext, request.announcementId)
             val hasFallbackContent = !request.fallbackTitle.isNullOrBlank() || !request.fallbackBody.isNullOrBlank()
-            if (localSaved != null) {
+            // Fix 119 (Round 7 A-P2-2): a paused local copy must not flash
+            // on screen from a tray tap — the fetch below is authoritative.
+            // (A paused copy can only be here if the retract was missed.)
+            if (localSaved != null && localSaved.active) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
                 recordDisplayedDirectAnnouncement(localSaved)
-            } else if (hasFallbackContent) {
+            } else if (localSaved == null && hasFallbackContent) {
                 val fallbackUrl = request.fallbackUrl?.trim()?.takeIf {
                     it.startsWith("https://", ignoreCase = true) ||
                         it.startsWith("http://", ignoreCase = true)
@@ -2183,13 +2230,25 @@ class MainViewModel(
                 ?: listResult?.items?.firstOrNull { it.id == request.announcementId }
 
             if (fetched != null) {
-                isDirectAnnouncementFlow.value = true
-                activeAnnouncementFlow.value = fetched
-                recordDisplayedDirectAnnouncement(fetched)
-                Log.i(
-                    DuroodRepository.ANNOUNCEMENT_LOG_TAG,
-                    "Notification open Loaded id=${fetched.id} hasButton=${fetched.hasActionButton}"
-                )
+                // Fix 119 (Round 7 A-P2-2): a paused/expired announcement
+                // must not resurrect from a tray tap — the retract may have
+                // been missed, so the cloud copy is the authority. Clear
+                // the stale local copy like the delete rescue below.
+                if (!fetched.active || System.currentTimeMillis() > fetched.endAtMillis) {
+                    if (activeAnnouncementFlow.value?.id == request.announcementId) {
+                        isDirectAnnouncementFlow.value = false
+                        activeAnnouncementFlow.value = null
+                    }
+                    AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                } else {
+                    isDirectAnnouncementFlow.value = true
+                    activeAnnouncementFlow.value = fetched
+                    recordDisplayedDirectAnnouncement(fetched)
+                    Log.i(
+                        DuroodRepository.ANNOUNCEMENT_LOG_TAG,
+                        "Notification open Loaded id=${fetched.id} hasButton=${fetched.hasActionButton}"
+                    )
+                }
             } else if ((byIdResult is DuroodRepository.AnnouncementByIdResult.Missing ||
                     request.announcementId in (listResult?.deletedIds ?: emptyList())) &&
                 listResult?.hadTransientError == false
@@ -2404,6 +2463,11 @@ class MainViewModel(
     }
 
     fun onHistoryAnnouncementActionClicked(announcement: AnnouncementItem) {
+        // Fix 119 (Round 7 A-P2-2): a paused announcement must not
+        // resurrect from a history Join tap — its button is hidden in the
+        // UI, and this is the backstop for a stale history entry.
+        // (Milestones are active by construction, so they are unaffected.)
+        if (!announcement.active) return
         // Fix 117 (Round 6 A-P3-3): a Join tap from history marks the
         // announcement acted-on (with its version), like the popup tap —
         // otherwise the same announcement could still pop up later.

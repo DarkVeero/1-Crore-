@@ -344,7 +344,9 @@ private fun AnnouncementHistoryCard(
                 )
             }
 
-            if (item.hasActionButton && !item.buttonText.isNullOrBlank()) {
+            // Fix 119 (Round 7 A-P2-2): a paused announcement's Join
+            // button must not show — tapping it would resurrect it.
+            if (item.hasActionButton && !item.buttonText.isNullOrBlank() && item.active) {
                 Spacer(modifier = Modifier.height(4.dp))
                 BlackPillButton(
                     text = item.buttonText,

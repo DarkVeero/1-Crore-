@@ -705,7 +705,8 @@ fun ScheduleAnnouncementDialog(
                                 existingScheduledAtMillis = existingItem?.scheduledAtMillis ?: 0L,
                                 existingMaxShowsPerDay = existingItem?.maxShowsPerDay,
                                 // Fix R5-S-P3-3 (Round 5): the pause toggle.
-                                isActive = isActive
+                                isActive = isActive,
+                                existingAuthorEmail = existingItem?.authorEmail
                             )
                             onSchedule(item)
                         },
@@ -892,7 +893,11 @@ internal fun buildAnnouncementItemFromForm(
     existingMaxShowsPerDay: Int? = null,
     // Fix R5-S-P3-3 (Round 5): pause a live announcement without deleting
     // it. Defaults to active; the dialog passes the toggle's value on edit.
-    isActive: Boolean = true
+    isActive: Boolean = true,
+    // Fix 119 (Round 7 A-P3-4): an edit must keep the ORIGINAL author —
+    // the publish path stamps the editor's email when the field is blank,
+    // so edits silently re-attributed the announcement.
+    existingAuthorEmail: String? = null
 ): AnnouncementItem {
     val cleanTitle = title.trim()
     val cleanBody = body.trim()
@@ -932,6 +937,8 @@ internal fun buildAnnouncementItemFromForm(
         isUrgent = isUrgent,
         // Fix R5-S-P3-3 (Round 5): the pause toggle.
         active = isActive,
+        // Fix 119 (Round 7 A-P3-4): keep the original author on edit.
+        authorEmail = existingAuthorEmail.orEmpty(),
         // Fix R4-A-P2-1 (Round 4): every edit is flagged. The repo clears
         // the push marker (and the flag) only when the cloud doc actually
         // carries one, so an edit of a never-pushed announcement costs one
