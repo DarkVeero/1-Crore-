@@ -1,5 +1,6 @@
 package com.example.announcements
 
+import com.example.sync.SyncWorker
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -46,6 +47,20 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // Room UID and stores it). The unsubscribe in signOutUser stops
         // delivery; this guard covers the pushes that slip through.
         if (Firebase.auth.currentUser == null) return
+        // Fix 158 (Round 10 L3-P2-2): the announcement poller piggybacks
+        // a sync trigger on every topic send (data sync=true). A data
+        // message wakes the app even when it is closed, so pending offline
+        // counts flush through SyncWorker without waiting for the next
+        // open or the 15-min WorkManager slot (which OEM kills can
+        // suppress on Tecno-class phones). Runs BEFORE the type branches
+        // below, so delete/pause pushes trigger a sync too, and it never
+        // interferes with the announcement handling itself.
+        // Fallback, unchanged: opening the app syncs (triggerSync on
+        // resume + the 5-minute loop), and the 15-min periodic SyncWorker
+        // covers phones that got no announcement push at all.
+        if (message.data["sync"] == "true") {
+            SyncWorker.enqueueWhenOnline(applicationContext)
+        }
         // Fix 71: a delete push carries no notification — it tells this phone
         // to drop the owner's deleted announcement at once, even with the app
         // closed. Handle it before the announcement parse (a tombstoned doc
