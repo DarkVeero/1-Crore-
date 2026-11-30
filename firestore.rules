@@ -197,5 +197,128 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(counterId) && request.auth.uid == userId;
       }
     }
+
+    // Groups cloud sync — built 30 Nov 2026 on the owner's order
+    // ("Durood jaisa system"): groups + all members go to the cloud, a
+    // leave removes the member everywhere, logout/login brings it back.
+    //
+    // Reads: get by id for any signed-in user. Group ids are random
+    // (grp_ + 12 hex) — unguessable — and the invite code is the shared
+    // capability, so a get leaks nothing enumerable. There is NO open list:
+    // the only list allowed is the member-only refresh query
+    // (whereArrayContains memberIds == own uid). The invite-code lookup
+    // never queries groups — it reads group_invites/{CODE} below.
+    //
+    // Writes are diff-checked: create is the full shape; update is one of
+    // four narrow cases (own stats / self-join / self-leave / owner ops).
+    // Residual (rules cannot iterate a list): a member COULD replace
+    // another member's members[] entry in a stats write — it self-heals on
+    // that member's next sync, and memberIds (the authoritative membership)
+    // can never be touched by another member.
+    function isValidGroup(data, groupId) {
+      return data.id is string && data.id == groupId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.inviteCode is string && data.inviteCode.size() == 6 &&
+             data.inviteCode.matches('^[A-Z0-9]{6}$') &&
+             data.type is string && data.type in ['main_durood', 'custom_zikr'] &&
+             data.zikrName is string && data.zikrName.size() <= 80 &&
+             data.targetCount is int && data.targetCount >= 1 && data.targetCount <= 100000000 &&
+             data.creatorUserId is string && data.creatorUserId.size() >= 1 &&
+             data.ownerUserIds is list && data.ownerUserIds.size() >= 1 && data.ownerUserIds.size() <= 5 &&
+             data.memberIds is list && data.memberIds.size() >= 1 &&
+             data.members is list &&
+             data.memberIds.size() == data.members.size() &&
+             data.serverTotalCount is int && data.serverTotalCount >= 0 &&
+             data.createdAtMillis is int && data.createdAtMillis >= 0 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0;
+    }
+
+    function groupMemberStatsUpdate() {
+      // A member refreshes ONLY their own stats entry (the tap-sync path).
+      return request.auth.uid in existing().memberIds &&
+             incoming().memberIds == existing().memberIds &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'serverTotalCount', 'updatedAtMillis']) &&
+             incoming().members.size() == existing().members.size() &&
+             existing().members.toSet().difference(incoming().members.toSet()).size() <= 1 &&
+             incoming().members.toSet().difference(existing().members.toSet()).size() <= 1;
+    }
+
+    function groupSelfJoin() {
+      // A non-member joins with ONLY their own uid + entry.
+      return !(request.auth.uid in existing().memberIds) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis']) &&
+             incoming().memberIds.toSet().difference(existing().memberIds.toSet()) == [request.auth.uid].toSet() &&
+             existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
+             (incoming().members.size() == existing().members.size() + 1 ||
+              incoming().members.size() == existing().members.size()) &&
+             existing().members.toSet().difference(incoming().members.toSet()).size() <= 1 &&
+             incoming().members.toSet().difference(existing().members.toSet()).size() == 1;
+    }
+
+    function groupSelfLeave() {
+      // A member leaves; only their own uid + entry go. Ownership may
+      // hand over when the leaver was the last owner.
+      return request.auth.uid in existing().memberIds &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             existing().memberIds.toSet().difference(incoming().memberIds.toSet()) == [request.auth.uid].toSet() &&
+             incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
+             incoming().members.size() == existing().members.size() - 1 &&
+             incoming().members.toSet().difference(existing().members.toSet()).size() == 0 &&
+             existing().members.toSet().difference(incoming().members.toSet()).size() == 1 &&
+             incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
+             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
+             incoming().creatorUserId in incoming().memberIds;
+    }
+
+    function groupOwnerUpdate() {
+      // An owner renames / retargets / changes zikr / adds or removes owners.
+      return request.auth.uid in existing().ownerUserIds &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetCount', 'zikrName', 'ownerUserIds', 'updatedAtMillis']) &&
+             incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
+             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0;
+    }
+
+    match /groups/{groupId} {
+      allow get: if isSignedIn() && isValidId(groupId);
+      allow list: if isSignedIn() && isValidId(groupId) &&
+                     request.auth.uid in resource.data.memberIds;
+
+      allow create: if isSignedIn() && isValidId(groupId) &&
+                       request.auth.uid == incoming().creatorUserId &&
+                       incoming().memberIds == [request.auth.uid] &&
+                       incoming().ownerUserIds == [request.auth.uid] &&
+                       incoming().keys().hasOnly([
+                         'id', 'name', 'inviteCode', 'type', 'zikrName', 'targetCount',
+                         'creatorUserId', 'ownerUserIds', 'memberIds', 'serverTotalCount',
+                         'createdAtMillis', 'updatedAtMillis', 'members'
+                       ]) &&
+                       isValidGroup(incoming(), groupId);
+
+      allow update: if isSignedIn() && isValidId(groupId) &&
+                       isValidGroup(incoming(), groupId) &&
+                       incoming().id == existing().id &&
+                       incoming().createdAtMillis == existing().createdAtMillis &&
+                       incoming().inviteCode == existing().inviteCode &&
+                       (groupMemberStatsUpdate() || groupSelfJoin() || groupSelfLeave() || groupOwnerUpdate());
+
+      allow delete: if isSignedIn() && isValidId(groupId) &&
+                       request.auth.uid in existing().ownerUserIds;
+    }
+
+    // Invite-code lookup: code -> group id. The code IS the capability —
+    // anyone holding it may resolve it (like the Durood invite codes).
+    // No listing: codes are resolved one at a time, never enumerated.
+    // An invite may only be created for a group the requester created.
+    match /group_invites/{code} {
+      allow get: if isSignedIn();
+      allow list, update: if false;
+      allow create: if isSignedIn() &&
+                       code.size() == 6 && code.matches('^[A-Z0-9]{6}$') &&
+                       incoming().keys().hasOnly(['groupId', 'creatorUserId']) &&
+                       incoming().creatorUserId == request.auth.uid &&
+                       incoming().groupId is string && incoming().groupId.size() >= 1 &&
+                       get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.creatorUserId == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.creatorUserId == request.auth.uid;
+    }
   }
 }
