@@ -1425,22 +1425,49 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
             require(firebaseUser.uid == uid) { "Authenticated UID mismatch." }
             val userDocRef = firestore.collection("users").document(uid)
-            try {
-                userDocRef.set(
-                    mapOf(
-                        "deleted" to true,
-                        "deletedAtMillis" to System.currentTimeMillis(),
-                        "setupCompleted" to false,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    ),
-                    SetOptions.merge()
-                ).await()
+            // Fix 125 (Round 8 S-P2-4): a merge-set on a NON-EXISTENT
+            // profile doc is evaluated as a CREATE by the rules, and the
+            // users create rule requires the full profile key set — so the
+            // tombstone write is DENIED for a never-synced account, forever,
+            // with a message blaming the connection. If no cloud profile
+            // exists there is nothing in the cloud to guard: skip the
+            // tombstone and proceed to Auth delete + local wipe. An
+            // unreadable existence check (offline) keeps the old behaviour
+            // — attempt the tombstone and fail safe.
+            val profileExists: Boolean? = try {
+                userDocRef.get().await().exists()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                return Result.failure(
-                    IllegalStateException("Could not mark your account for deletion. Please check your connection and retry delete.", e)
-                )
+            } catch (_: Exception) {
+                null
+            }
+            if (profileExists != false) {
+                try {
+                    userDocRef.set(
+                        mapOf(
+                            "deleted" to true,
+                            "deletedAtMillis" to System.currentTimeMillis(),
+                            "setupCompleted" to false,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        SetOptions.merge()
+                    ).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Fix 125 (Round 8 S-P2-4): a rules denial is not a
+                    // connection problem — say so instead of blaming the
+                    // connection forever.
+                    val denied = (e as? com.google.firebase.firestore.FirebaseFirestoreException)
+                        ?.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    return Result.failure(
+                        IllegalStateException(
+                            if (denied) "Could not mark your account for deletion — the server refused the change. Please retry delete."
+                            else "Could not mark your account for deletion. Please check your connection and retry delete.",
+                            e
+                        )
+                    )
+                }
             }
             // Best-effort: tombstone the owner's announcements so they
             // leave every phone (S6-P3-1). A failure here must not block
@@ -1499,7 +1526,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     for (doc in customSnap.documents) {
                         docsToDelete.add(doc.reference)
                     }
-                    docsToDelete.add(userDocRef)
+                    // Fix 125 (Round 8 S-P3-1): the wipe must NOT delete the
+                    // profile doc itself — it holds the deletion tombstone,
+                    // the resurrection guard. Deleting it would silently
+                    // reopen Round 7 S-P2-2 the first time a wipe ever
+                    // succeeds (today it is denied post-Auth-delete, which is
+                    // the only thing masking this). The cleanup job never
+                    // deletes profile docs either.
 
                     for (chunk in docsToDelete.chunked(500)) {
                         val batch = firestore.batch()
