@@ -41,14 +41,21 @@ import java.util.concurrent.TimeoutException
 class DuroodRepository(
     private val localDb: AppDatabase,
     private val firestore: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth = Firebase.auth,
+    // Fix 162 (Round 10 L3-P3-2): application context for the
+    // manual-edit conflict store (SharedPreferences). Null for the
+    // primary constructor (tests) — conflicts then still block within
+    // one sync (re-derived from the cloud read each run), but a re-edit
+    // cannot re-base without the stored cloud count.
+    private val appContext: Context? = null
 ) {
     constructor(context: Context) : this(
         localDb = AppDatabase.getInstance(context),
         firestore = FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
         ),
-        auth = Firebase.auth
+        auth = Firebase.auth,
+        appContext = context.applicationContext
     )
 
     private val profileDao = localDb.userProfileDao()
@@ -258,10 +265,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun setDayCount(userId: String, dateKey: String, newCount: Long) {
         dailyDao.setDayCount(userId, dateKey, newCount, System.currentTimeMillis())
+        // Fix 162: a re-edit of a conflict-blocked day re-bases it — see
+        // rebaseConflictBlockedDay.
+        rebaseConflictBlockedDay(userId, dateKey)
     }
 
     suspend fun adjustDayCount(userId: String, dateKey: String, delta: Long) {
         dailyDao.adjustDay(userId, dateKey, delta, System.currentTimeMillis())
+        // Fix 162: a re-edit of a conflict-blocked day re-bases it — see
+        // rebaseConflictBlockedDay.
+        rebaseConflictBlockedDay(userId, dateKey)
     }
 
     suspend fun createCustomCounter(userId: String, name: String, targetCount: Long): String {
@@ -779,8 +792,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val pushedManualDateKeys = mutableSetOf<String>()
             val localDaysBeforeMerge = dailyDao.getAllDays(uid)
             val manualEditDays = localDaysBeforeMerge.filter { it.isManualEdit && it.pendingSync }
-            pushManualDaysToCloudBatch(uid, manualEditDays, { cloudByDate.containsKey(it) }, countsCollection.path)
+            val conflictedManualDateKeys = pushManualDaysToCloudBatch(
+                uid, manualEditDays, { cloudByDate.containsKey(it) }, countsCollection.path,
+                cloudCountByDate = { cloudByDate[it]?.count }
+            )
             for (local in manualEditDays) {
+                // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
+                // never written — never mark it synced, or the edit is
+                // lost silently.
+                if (local.dateKey in conflictedManualDateKeys) continue
                 // Fix 120 (Round 7 S-P2-3): only clear if the row is
                 // unchanged since it was read for the push — a second edit
                 // to the same day during the batch commit must stay pending.
@@ -839,8 +859,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             // Manual edits that turned pending mid-sync go out in one batch too (S-P2-1).
-            pushManualDaysToCloudBatch(uid, manualDaysFromMerge, { cloudByDate.containsKey(it) }, countsCollection.path)
+            val conflictedMergeManualDateKeys = pushManualDaysToCloudBatch(
+                uid, manualDaysFromMerge, { cloudByDate.containsKey(it) }, countsCollection.path,
+                cloudCountByDate = { cloudByDate[it]?.count }
+            )
             for (local in manualDaysFromMerge) {
+                // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
+                // never written — never mark it synced, or the edit is
+                // lost silently.
+                if (local.dateKey in conflictedMergeManualDateKeys) continue
                 // Fix 120 (Round 7 S-P2-3): same compare-and-clear as
                 // above — a further edit during this batch must stay pending.
                 val afterPush = dailyDao.getDay(uid, local.dateKey)
@@ -1238,6 +1265,94 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * (pushPendingDaysRaceSafeBatch, Fix 115) instead of one transaction
      * per day.
      */
+    /**
+     * Fix 162 (Round 10 L3-P3-2): a manual day edit starts from the cloud
+     * count this phone last agreed with — the row's lastSyncedCount
+     * (the delta-sync baseline, Fix 144). If the cloud count has moved
+     * since that baseline, another device changed the same day, and this
+     * phone's absolute set would silently overwrite it. The write is
+     * REJECTED instead: the row stays pending + manual, and the conflict
+     * is recorded so the user is told (MainViewModel.triggerSync drains
+     * takeNewManualEditConflicts) instead of the edit dying quietly.
+     * The block persists in SharedPreferences until the user edits that
+     * day again — the re-edit re-bases the row to the stored cloud count,
+     * so a deliberate re-asserted edit uploads on the next sync, while a
+     * further cloud change conflicts again instead of overwriting.
+     * The block itself is re-derived on every sync from the fresh cloud
+     * read, so a conflict found by a background SyncWorker surfaces on
+     * the next foreground sync too.
+     */
+    data class ManualEditConflict(
+        val dateKey: String,
+        val localCount: Long,
+        val cloudCount: Long
+    )
+
+    private val manualEditConflictPrefsName = "one_crore_manual_edit_conflicts"
+    private val manualEditConflictLock = Any()
+    // Conflicts detected by the most recent sync run(s), not yet surfaced.
+    private val newManualEditConflicts = mutableListOf<ManualEditConflict>()
+
+    private fun conflictPrefsKey(uid: String, dateKey: String) = "$uid|$dateKey"
+
+    private fun getBlockedManualEditCloudCount(uid: String, dateKey: String): Long? {
+        val prefs = appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
+            ?: return null
+        return prefs.getLong(conflictPrefsKey(uid, dateKey), -1L).takeIf { it >= 0L }
+    }
+
+    private fun recordManualEditConflict(uid: String, dateKey: String, localCount: Long, cloudCount: Long) {
+        appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
+            ?.edit()?.putLong(conflictPrefsKey(uid, dateKey), cloudCount)?.apply()
+        synchronized(manualEditConflictLock) {
+            if (newManualEditConflicts.none { it.dateKey == dateKey }) {
+                newManualEditConflicts.add(ManualEditConflict(dateKey, localCount, cloudCount))
+            }
+        }
+        Log.w(
+            "ManualEditConflict",
+            "manual edit to $dateKey rejected: cloud=$cloudCount, baseline/local=${localCount}; kept pending until re-edit"
+        )
+    }
+
+    private fun clearManualEditConflict(uid: String, dateKey: String) {
+        appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
+            ?.edit()?.remove(conflictPrefsKey(uid, dateKey))?.apply()
+    }
+
+    /** Conflicts detected since the last call — drained exactly once per detection. */
+    fun takeNewManualEditConflicts(): List<ManualEditConflict> {
+        synchronized(manualEditConflictLock) {
+            if (newManualEditConflicts.isEmpty()) return emptyList()
+            val out = newManualEditConflicts.toList()
+            newManualEditConflicts.clear()
+            return out
+        }
+    }
+
+    // A re-edit of a conflict-blocked day is the user re-asserting the
+    // change after being told the cloud moved: re-base the row to the
+    // cloud count recorded at conflict time, so the next sync's check
+    // passes and the new edit uploads. If the cloud moved AGAIN since,
+    // the next sync conflicts again instead of overwriting.
+    private suspend fun rebaseConflictBlockedDay(uid: String, dateKey: String) {
+        val cloudCount = getBlockedManualEditCloudCount(uid, dateKey) ?: return
+        dailyDao.updateLastSyncedCount(uid, dateKey, cloudCount)
+        clearManualEditConflict(uid, dateKey)
+    }
+
+    // True when this manual day must NOT be written: the cloud count
+    // moved since the row's baseline, or a previous sync already blocked
+    // it. Records the conflict the first time it is seen.
+    private fun isManualEditConflicted(uid: String, day: DailyCountEntity, cloudCount: Long): Boolean {
+        if (getBlockedManualEditCloudCount(uid, day.dateKey) != null) return true
+        // Migration: no baseline, nothing to compare against — allow it.
+        if (day.lastSyncedCount < 0L) return false
+        if (cloudCount == day.lastSyncedCount) return false
+        recordManualEditConflict(uid, day.dateKey, day.count, cloudCount)
+        return true
+    }
+
     // Fix 118 (Round 6 S6-P3-10) + Fix 120 (Round 7 S-P2-1): DELIBERATE
     // — a manual day edit always wins over other phones' counts. The edit
     // is an absolute correction (e.g. fixing a wrongly-high count), not a
@@ -1253,15 +1368,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         uid: String,
         days: List<DailyCountEntity>,
         existsInCloud: (String) -> Boolean,
-        collectionPath: String
-    ) {
-        if (days.isEmpty()) return
+        collectionPath: String,
+        // Fix 162 (Round 10 L3-P3-2): the cloud count per day, from the
+        // fresh fetch at the start of this sync run. A manual write is an
+        // absolute set — it must not land when the cloud moved since the
+        // edit's baseline (see isManualEditConflicted).
+        cloudCountByDate: (String) -> Long?
+        // Returns the dateKeys whose write was rejected as conflicted, so
+        // callers never mark them synced — the edit stays pending until
+        // the user re-edits that day.
+    ): List<String> {
+        if (days.isEmpty()) return emptyList()
+        val conflicted = mutableListOf<String>()
         for (chunk in days.chunked(500)) {
             val batch = firestore.batch()
+            var hasWrites = false
             for (day in chunk) {
                 val docRef = firestore.collection("users").document(uid)
                     .collection("daily_counts").document(day.dateKey)
                 if (existsInCloud(day.dateKey)) {
+                    // Fix 162: the pre-edit count check — if the cloud
+                    // value changed since this edit started, reject the
+                    // write instead of silently overwriting it.
+                    val cloudCount = cloudCountByDate(day.dateKey)
+                    if (cloudCount != null && isManualEditConflicted(uid, day, cloudCount)) {
+                        conflicted.add(day.dateKey)
+                        continue
+                    }
                     val updatePayload = mutableMapOf<String, Any>(
                         "count" to day.count,
                         "clientUpdatedAt" to day.updatedAtMillis,
@@ -1271,6 +1404,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // R4-C9: sync the day's own target; never overwrite a recorded target with 0.
                     if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
                     batch.update(docRef, updatePayload)
+                    hasWrites = true
                 } else {
                     val createPayload = mutableMapOf<String, Any>(
                         "userId" to uid,
@@ -1284,8 +1418,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // R4-C9: a new cloud day carries the target recorded on the device.
                     if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
                     batch.set(docRef, createPayload)
+                    hasWrites = true
                 }
             }
+            if (!hasWrites) continue
             try {
                 batch.commit().await()
             } catch (e: CancellationException) {
@@ -1295,6 +1431,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 throw e
             }
         }
+        return conflicted
     }
 
     /**
@@ -1335,6 +1472,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         if (snap.exists()) {
                             val cloudCount = (snap.getLong("count") ?: 0L).coerceAtLeast(0L)
                             if (day.isManualEdit) {
+                                // Fix 162 (Round 10 L3-P3-2): same guard
+                                // as the batch path, against the freshest
+                                // cloud count (this transaction's own
+                                // read). A conflicted day is skipped, not
+                                // written, and left out of `results` so the
+                                // reconciliation below leaves it pending
+                                // until the user re-edits it.
+                                if (isManualEditConflicted(uid, day, cloudCount)) {
+                                    continue
+                                }
                                 // Manual edits keep the absolute-set
                                 // semantics (Fix 118/120) — a correction is
                                 // authoritative, not a delta. The write is
