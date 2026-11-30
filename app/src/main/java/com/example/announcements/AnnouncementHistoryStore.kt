@@ -304,13 +304,21 @@ object AnnouncementHistoryStore {
             .map { item ->
                 AnnouncementHistoryEntry(
                     announcement = item,
-                    // A-P3-4: this phone has never shown this announcement —
-                    // mark it received, not shown. recordedAtMillis stays the
-                    // announcement's start date on purpose: the merge is
-                    // in-memory only, so stamping "now" would re-stamp on
-                    // every refresh and the entry would never age. The status
-                    // now carries the unseen distinction.
-                    recordedAtMillis = item.startAtMillis,
+                    // Fix 169 (Round 10 L4-P3-3): stamp ARRIVAL time
+                    // (nowMillis — when this phone first learned of the
+                    // announcement), not the announcement's start date.
+                    // The old startAtMillis stamp was there only because
+                    // the merge lived in memory only: stamping "now"
+                    // would have re-stamped on every refresh and the
+                    // entry would never age. Fix 147 (Round 9 L4-P1-4)
+                    // persists the merged list via saveHistory(), so a
+                    // cloud-only entry is stamped exactly once — on its
+                    // first merge — and later merges keep it as a local
+                    // entry with its recorded time intact. A cloud-only
+                    // entry now sorts newest-first by arrival, instead
+                    // of being buried under entries that merely started
+                    // earlier.
+                    recordedAtMillis = nowMillis,
                     status = STATUS_RECEIVED
                 )
             }
