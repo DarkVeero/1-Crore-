@@ -1905,10 +1905,17 @@ class MainViewModel(
             appContext,
             currentUserId
         )
-        announcementHistoryFlow.value = AnnouncementHistoryStore.mergeWithCloudAnnouncements(
+        val merged = AnnouncementHistoryStore.mergeWithCloudAnnouncements(
             localEntries = localHistory,
-            cloudAnnouncements = cloudAnnouncements
+            cloudAnnouncements = cloudAnnouncements,
+            tombstonedIds = AnnouncementHistoryStore.getTombstonedIds(appContext, currentUserId)
         )
+        announcementHistoryFlow.value = merged
+        // Fix 147 (Round 9 L4-P1-4): persist the pruned merge — the merge
+        // used to live in memory only, so expired/deleted entries it
+        // dropped came back on the next app start from the stale
+        // persisted list. Saving the merged list makes the prune stick.
+        AnnouncementHistoryStore.saveHistory(appContext, currentUserId, merged)
     }
 
     fun refreshAnnouncementHistory() {
