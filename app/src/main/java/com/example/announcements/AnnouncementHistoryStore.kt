@@ -199,10 +199,16 @@ object AnnouncementHistoryStore {
             localEntries.forEach { entry ->
                 val id = entry.announcement.id
                 if (id.isBlank() || !seenLocalIds.add(id)) return@forEach
-                val inCloud = id in cloudIds
                 val isMilestone = MilestoneAnnouncementManager.isMilestoneAnnouncementId(id)
-                if (inCloud || isMilestone) {
+                if (isMilestone) {
                     add(entry)
+                } else if (id in cloudIds) {
+                    // Fix 113 (Round 6 P2-4): the cloud copy's content wins
+                    // after a correction — keep only the local status and
+                    // recorded time, so a user who saw v1 does not keep
+                    // reading the superseded title/body in history.
+                    val cloudItem = distinctCloud.first { it.id == id }
+                    add(entry.copy(announcement = cloudItem))
                 }
             }
         }

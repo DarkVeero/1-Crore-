@@ -1836,7 +1836,7 @@ class MainViewModel(
         if (currentShown != null &&
             (nowMillis !in currentShown.effectiveStartAtMillis..currentShown.endAtMillis ||
                 !AnnouncementFrequencyStore.isAudienceEligible(currentShown, resolvedAudience, nowMillis) ||
-                AnnouncementFrequencyStore.hasActedOn(appContext, currentUserId, currentShown.id))
+                AnnouncementFrequencyStore.hasActedOnVersion(appContext, currentUserId, currentShown))
         ) {
             isCurrentAnnouncementShownRecorded = false
             activeAnnouncementFlow.value = null
@@ -1960,7 +1960,7 @@ class MainViewModel(
                 matched?.takeIf { candidate ->
                     nowMillis in candidate.effectiveStartAtMillis..candidate.endAtMillis &&
                         AnnouncementFrequencyStore.isAudienceEligible(candidate, resolvedAudience, nowMillis) &&
-                        !AnnouncementFrequencyStore.hasActedOn(appContext, currentUserId, candidate.id)
+                        !AnnouncementFrequencyStore.hasActedOnVersion(appContext, currentUserId, candidate)
                 }
             }
         }

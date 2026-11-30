@@ -241,6 +241,12 @@ data class AnnouncementItem(
             put("targetAudience", targetAudience.wireValue)
             put("inactiveDaysThreshold", inactiveDaysThreshold.coerceAtLeast(1))
             put("isUrgent", isUrgent)
+            // Fix 113 (Round 6 P2-1/P2-3): round-trip pause + version, or
+            // every stored copy reloads as active with version 0 — a paused
+            // announcement keeps popping/pushing, and a Join tap on a stored
+            // copy never sticks (the next cloud fetch looks like a new version).
+            put("active", active)
+            put("updatedAtMillis", updatedAtMillis)
             put("cloudPublished", cloudPublished)
             put("needsRepush", needsRepush)
         }
@@ -274,7 +280,12 @@ data class AnnouncementItem(
                 "scheduledAtMillis" to obj.optLong("scheduledAtMillis", 0L),
                 "targetAudience" to obj.optString("targetAudience", AnnouncementAudience.ALL.wireValue),
                 "inactiveDaysThreshold" to obj.optInt("inactiveDaysThreshold", DEFAULT_INACTIVE_DAYS_THRESHOLD),
-                "isUrgent" to obj.optBoolean("isUrgent", false)
+                "isUrgent" to obj.optBoolean("isUrgent", false),
+                // Fix 113 (Round 6 P2-1/P2-3): the parser reads data["active"]
+                // and data["updatedAtMillis"] — without these keys a stored
+                // copy reloads as active with version 0.
+                "active" to obj.optBoolean("active", true),
+                "updatedAtMillis" to obj.optLong("updatedAtMillis", 0L)
             )
             val item = AnnouncementParser.parseAnnouncementDocument(
                 id = id,
@@ -898,6 +909,14 @@ object AnnouncementFrequencyStore {
         if (nowMillis < announcement.effectiveStartAtMillis || nowMillis > announcement.endAtMillis) {
             return false
         }
+        // Fix 113 (Round 6 P2-1): a paused announcement is eligible for
+        // nothing — popup, push or dispatch — until the owner unpauses it.
+        // isEligibleForPush already checks this; the popup path did not,
+        // and stored items reloaded as active because the JSON round-trip
+        // dropped the flag.
+        if (!announcement.active) {
+            return false
+        }
         if (MilestoneAnnouncementManager.isMilestoneCompletedForUser(context, userId, announcement.id)) {
             return false
         }
@@ -1223,7 +1242,12 @@ object AnnouncementFrequencyStore {
                 impressionTimestamps = updatedTimestamps,
                 actedOn = true,
                 lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis),
-                lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, actedOnVersionMillis)
+                lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, actedOnVersionMillis),
+                // Fix 113 (Round 6 P2-2): remember WHICH version was acted
+                // on — the refresh clear must not kill a newer correction
+                // the user has only seen, not acted on. 0 leaves the stored
+                // version untouched (unknown version, same as before).
+                actedOnVersionMillis = maxOf(current.actedOnVersionMillis, actedOnVersionMillis)
             )
         )
     }
@@ -1256,6 +1280,21 @@ object AnnouncementFrequencyStore {
 
     fun hasActedOn(context: Context, userId: String, announcementId: String): Boolean {
         return readRecord(context, userId, announcementId).actedOn
+    }
+
+    /**
+     * Fix 113 (Round 6 P2-2): version-aware acted-on check for the refresh
+     * clear / stay-open checks. actedOn suppresses only the version acted
+     * on — a correction the user has only SEEN must stay on screen. An
+     * unstamped shown item (updatedAt 0) clears exactly like before, and an
+     * acted-on version of 0 (unknown) never clears a stamped correction.
+     */
+    fun hasActedOnVersion(context: Context, userId: String, announcement: AnnouncementItem): Boolean {
+        val record = readRecord(context, userId, announcement.id)
+        if (!record.actedOn) return false
+        val shownVersion = announcement.updatedAtMillis
+        if (shownVersion <= 0L) return true
+        return shownVersion <= record.actedOnVersionMillis
     }
 
     fun getLastGlobalShownAtMillis(context: Context, userId: String): Long {
@@ -1311,7 +1350,14 @@ object AnnouncementFrequencyStore {
         // actedOn and the caps stop suppressing it until this version has
         // been shown once. 0 = never seen a stamped version (old records
         // and pre-fix-105 docs) → any stamped version counts as new.
-        val lastSeenVersionMillis: Long = 0L
+        val lastSeenVersionMillis: Long = 0L,
+        // Fix 113 (Round 6 P2-2): the highest updatedAt version the user
+        // has ACTED on (Join tap). lastSeenVersionMillis alone cannot tell
+        // "acted on v1, saw v2" apart — recordShown stamps it to v2 — so
+        // the refresh clear needs the acted-on version separately. 0 =
+        // acted on an unstamped/unknown version: any stamped version counts
+        // as not-yet-acted-on.
+        val actedOnVersionMillis: Long = 0L
     )
 
     private data class GlobalStoredRecord(
@@ -1338,7 +1384,8 @@ object AnnouncementFrequencyStore {
                 actedOn = obj.optBoolean("actedOn", false),
                 lastShownAtMillis = effectiveLastShown,
                 dismissedAtMillis = obj.optLong("dismissedAtMillis", 0L),
-                lastSeenVersionMillis = obj.optLong("lastSeenVersionMillis", 0L)
+                lastSeenVersionMillis = obj.optLong("lastSeenVersionMillis", 0L),
+                actedOnVersionMillis = obj.optLong("actedOnVersionMillis", 0L)
             )
         } catch (_: Exception) {
             StoredRecord()
@@ -1360,6 +1407,7 @@ object AnnouncementFrequencyStore {
             put("lastShownAtMillis", record.lastShownAtMillis)
             put("dismissedAtMillis", record.dismissedAtMillis)
             put("lastSeenVersionMillis", record.lastSeenVersionMillis)
+            put("actedOnVersionMillis", record.actedOnVersionMillis)
         }
         prefs.edit()
             .putString(stateKey(userId, announcementId), obj.toString())

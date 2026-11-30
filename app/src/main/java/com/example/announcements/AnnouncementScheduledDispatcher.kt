@@ -94,6 +94,9 @@ object AnnouncementScheduledDispatcher {
         val all = AnnouncementScheduleStore.getAllAnnouncements(appContext)
         var hasDue = false
         for (item in all) {
+            // Fix 113 (Round 6 P2-1): never re-arm an alarm for a paused
+            // announcement — a reload must not resurrect its push.
+            if (!item.active) continue
             if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id)) continue
             if (nowMillis > item.endAtMillis) continue
             val triggerAt = item.effectiveStartAtMillis
