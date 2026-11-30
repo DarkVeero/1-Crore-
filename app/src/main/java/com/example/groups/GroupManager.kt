@@ -628,6 +628,18 @@ object GroupRepository {
         }
 
         val alreadyMember = targetGroup.members.any { it.userId == userId }
+        if (alreadyMember && foundViaCloud) {
+            // Fix 134 (30 Nov 2026): re-joining after clear data — the user
+            // is already a member in the cloud, so there is nothing to add.
+            // The join transaction used to run anyway and the rules denied
+            // it (self-join requires a non-member), surfacing as
+            // "couldn't join / check internet". Just restore the local copy.
+            allGroups[targetGroup.id] = targetGroup
+            writeAllGroups(context, allGroups)
+            clearGroupDeletedLocally(context, targetGroup.id)
+            markPendingJoinSync(context, targetGroup.id, pending = false)
+            return Result.success(targetGroup)
+        }
         val userGroups = allGroups.values.filter { g -> g.members.any { it.userId == userId } }
         if (!alreadyMember && userGroups.size >= GroupLogic.MAX_GROUPS_PER_USER) {
             return Result.failure(

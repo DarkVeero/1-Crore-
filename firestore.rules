@@ -280,7 +280,15 @@ service cloud.firestore {
 
     match /groups/{groupId} {
       allow get: if isSignedIn() && isValidId(groupId);
-      allow list: if isSignedIn() && isValidId(groupId) &&
+      // Fix 134 (30 Nov 2026): isValidId(groupId) REMOVED from the list
+      // rule. Firestore cannot prove a document-ID condition from a
+      // collection query, so the refresh query (whereArrayContains
+      // memberIds == own uid) was denied outright (403 PERMISSION_DENIED)
+      // and groups never restored after clear data + login — verified live
+      // as the user. The membership condition IS provable from the query
+      // filter, so the query is allowed now. get/create/update/delete keep
+      // the ID check (concrete IDs there).
+      allow list: if isSignedIn() &&
                      request.auth.uid in resource.data.memberIds;
 
       allow create: if isSignedIn() && isValidId(groupId) &&

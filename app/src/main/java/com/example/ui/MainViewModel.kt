@@ -651,6 +651,12 @@ class MainViewModel(
             announcementHistoryLoadedFlow.value = true
             userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
             userGroupsLoadedFlow.value = true
+            // Fix 134 (30 Nov 2026): restore groups from the cloud on
+            // login/app start, like the main Durood counts — clear data must
+            // not strand the user with an empty hub. Silent no-op when
+            // offline or denied; the hub-open refresh remains the fallback.
+            GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
+            userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
         }
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
