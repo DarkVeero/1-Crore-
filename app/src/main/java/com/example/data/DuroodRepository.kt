@@ -2466,6 +2466,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             .get(Source.SERVER).await()
                     }?.exists() == true
                 }.getOrDefault(false)
+                // Fix 146 (Round 9 L4-P1-2): stamp the version when the
+                // item carries an offline edit (needsRepush). Fix 119's
+                // no-re-stamp rule stays for a plain timed-out first
+                // write (needsRepush=false) — re-stamping that would mint
+                // a spurious "new version" and re-push identical content.
+                // But an EDIT changes the content: without a new
+                // updatedAt the edited title/body land while the version
+                // never advances, so the poller's version compare never
+                // re-pushes and users keep seeing the old text.
                 val cloudWrite = runCatching {
                     withTimeoutOrNull(4_000L) {
                         // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
@@ -2476,7 +2485,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // could delete a tombstone the same way.
                         firestore.collection("announcements")
                             .document(item.id)
-                            .set(item.toFirestoreMap(nowMillis, stampUpdatedAt = !alreadyExists), SetOptions.merge())
+                            .set(item.toFirestoreMap(nowMillis, stampUpdatedAt = !alreadyExists || item.needsRepush), SetOptions.merge())
                             .await()
                         // A-P3-3: Task<Void>.await() returns null — without this
                         // Unit the check below was always false, so retries never
