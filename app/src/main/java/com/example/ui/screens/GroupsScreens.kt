@@ -552,6 +552,15 @@ internal fun formatGroupMemberCount(count: Int): String {
     return "$count ${if (count == 1) "member" else "members"}"
 }
 
+// Fix 155 (Round 10 L2-P3-1): the Make/Remove owner tap the confirm
+// dialog below is confirming — one accidental tap used to promote or
+// demote a member with no undo signal.
+private data class PendingOwnerAction(
+    val memberUserId: String,
+    val displayName: String,
+    val isRemove: Boolean
+)
+
 @Composable
 fun GroupDetailScreen(
     group: GroupItem?,
@@ -599,6 +608,9 @@ fun GroupDetailScreen(
 
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // Fix 155 (Round 10 L2-P3-1): the member whose Make/Remove owner tap
+    // is awaiting confirmation (null when no dialog is open).
+    var pendingOwnerAction by remember { mutableStateOf<PendingOwnerAction?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf("") }
     var showMainCustomDialog by remember { mutableStateOf(false) }
@@ -1019,11 +1031,16 @@ fun GroupDetailScreen(
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier
                                             .clickable(enabled = !ownerActionBusy) {
-                                                if (memberIsOwner) {
-                                                    onRemoveGroupOwner(group.id, member.userId, member.displayName)
-                                                } else {
-                                                    onAddGroupOwner(group.id, member.userId, member.displayName)
-                                                }
+                                                // Fix 155 (Round 10
+                                                // L2-P3-1): no direct
+                                                // promote/demote — ask
+                                                // first, so one accidental
+                                                // tap cannot change owners.
+                                                pendingOwnerAction = PendingOwnerAction(
+                                                    memberUserId = member.userId,
+                                                    displayName = member.displayName,
+                                                    isRemove = memberIsOwner
+                                                )
                                             }
                                             .testTag(if (memberIsOwner) "group_remove_owner_${member.userId}" else "group_make_owner_${member.userId}")
                                     )
@@ -1132,6 +1149,59 @@ fun GroupDetailScreen(
                 TextButton(
                     onClick = { showLeaveConfirm = false },
                     modifier = Modifier.testTag("group_leave_cancel_button")
+                ) {
+                    Text("Cancel", color = palette.onCardSubtext)
+                }
+            }
+        )
+    }
+
+    // Fix 155 (Round 10 L2-P3-1): confirm before promoting or demoting
+    // an owner — one accidental tap used to change owners with no undo
+    // signal. Same AlertDialog pattern as the leave confirmation.
+    if (pendingOwnerAction != null && group != null) {
+        val action = pendingOwnerAction!!
+        AlertDialog(
+            onDismissRequest = { pendingOwnerAction = null },
+            containerColor = palette.cardSurface,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .border(1.dp, palette.strongBorder, RoundedCornerShape(16.dp))
+                .testTag("group_owner_confirm_dialog"),
+            title = {
+                Text(
+                    text = if (action.isRemove) "Remove ${action.displayName} as owner?" else "Make ${action.displayName} an owner?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("group_owner_dialog_title")
+                )
+            },
+            text = {
+                Text(
+                    if (action.isRemove) "${action.displayName} will stay a member of ${group.name} but will no longer be able to manage owners." else "${action.displayName} will be able to manage owners of ${group.name} (up to $MAX_GROUP_OWNERS owners).",
+                    color = palette.onCardSubtext
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingOwnerAction = null
+                        if (action.isRemove) {
+                            onRemoveGroupOwner(group.id, action.memberUserId, action.displayName)
+                        } else {
+                            onAddGroupOwner(group.id, action.memberUserId, action.displayName)
+                        }
+                    },
+                    modifier = Modifier.testTag("group_owner_confirm_button")
+                ) {
+                    Text(if (action.isRemove) "Remove owner" else "Make owner", color = palette.accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingOwnerAction = null },
+                    modifier = Modifier.testTag("group_owner_cancel_button")
                 ) {
                     Text("Cancel", color = palette.onCardSubtext)
                 }
