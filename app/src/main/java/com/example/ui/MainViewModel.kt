@@ -605,6 +605,13 @@ class MainViewModel(
     )
 
     init {
+        // Fix 118 (Round 6 S6-P3-4): restore the last sync error from
+        // storage — the old comment said it was recorded "persistently"
+        // but the flow died with the process, so Settings showed no error
+        // after a restart. Cleared on the next successful sync.
+        lastSyncErrorFlow.value = appContext
+            .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_SYNC_ERROR, null)
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
             addAction(Intent.ACTION_TIME_CHANGED)
@@ -659,6 +666,17 @@ class MainViewModel(
         viewModelScope.launch {
             AnnouncementHistoryStore.deletedAnnouncementIds.collect { deletedId ->
                 if (activeAnnouncementFlow.value?.id == deletedId) {
+                    isCurrentAnnouncementShownRecorded = false
+                    isDirectAnnouncementFlow.value = false
+                    activeAnnouncementFlow.value = null
+                }
+            }
+        }
+        // Fix 118 (Round 6 S6-P3-2): a pause retract dismisses the popup
+        // on screen at once, the same way a delete push does.
+        viewModelScope.launch {
+            AnnouncementHistoryStore.pausedAnnouncementIds.collect { pausedId ->
+                if (activeAnnouncementFlow.value?.id == pausedId) {
                     isCurrentAnnouncementShownRecorded = false
                     isDirectAnnouncementFlow.value = false
                     activeAnnouncementFlow.value = null
@@ -1293,10 +1311,15 @@ class MainViewModel(
                 // own result sets/clears this line.
                 if (result.isSuccess) {
                     lastSyncErrorFlow.value = null
+                    appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().remove(KEY_LAST_SYNC_ERROR).apply()
                 } else {
                     val errMsg = result.exceptionOrNull()?.message.orEmpty()
                     if (!errMsg.contains("already in progress", ignoreCase = true)) {
-                        lastSyncErrorFlow.value = mapSyncErrorMessage(result.exceptionOrNull())
+                        val mapped = mapSyncErrorMessage(result.exceptionOrNull())
+                        lastSyncErrorFlow.value = mapped
+                        appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit().putString(KEY_LAST_SYNC_ERROR, mapped).apply()
                     }
                 }
                 if (!silent) {
@@ -1906,6 +1929,21 @@ class MainViewModel(
         scheduledAnnouncementsFlow.value = fetchResult.futureItems
         lastHistoryCloudFetchMillis = System.currentTimeMillis()
         applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
+
+        // Fix 118 (Round 6 S6-P3-2): a pause also retracts a popup that is
+        // already on screen, even on a phone that missed the retract push
+        // (offline when paused). The cloud copy in this fetch carries the
+        // current active flag; the shown item is the stale local copy.
+        // Only clear when the cloud copy EXISTS and is paused — absence
+        // alone must not clear (a parse miss is not a pause).
+        val shownNow = activeAnnouncementFlow.value
+        if (shownNow != null) {
+            val cloudShown = fetchResult.items.firstOrNull { it.id == shownNow.id }
+            if (cloudShown != null && !cloudShown.active) {
+                isCurrentAnnouncementShownRecorded = false
+                activeAnnouncementFlow.value = null
+            }
+        }
 
         // Fix 75 (Round 2): purge tombstoned ids from the local schedule
         // store here too — the history-refresh purge is a different path,
@@ -3490,5 +3528,9 @@ class MainViewModel(
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
         const val INITIAL_CLOUD_SYNC_TIMEOUT_MS = 2_000L
+        // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
+        // Settings still shows it after a restart.
+        private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"
+        private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
     }
 }

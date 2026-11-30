@@ -126,6 +126,11 @@ data class AnnouncementItem(
     // NEW version, so actedOn and the daily/weekly caps stop suppressing
     // it until the new version has been shown once. 0 = no version
     // stamped (docs written before fix 105) → old behaviour.
+    // Fix 118 (Round 6 S6-P3-1): which owner authored this announcement,
+    // so a departing owner can be identified for cleanup. Stamped by the
+    // publish path from the signed-in owner's email; empty for docs
+    // written before this fix (the other owner can still delete those).
+    val authorEmail: String = "",
     val updatedAtMillis: Long = 0L,
     val cloudPublished: Boolean = true,
     // Fix R4-A-P2-1 (Round 4): local-only flag — this item is an EDIT of an
@@ -177,6 +182,11 @@ data class AnnouncementItem(
             "inactiveDays" to inactiveDaysThreshold.coerceAtLeast(1),
             "isUrgent" to isUrgent
         )
+        // Fix 118 (Round 6 S6-P3-1): stamp the author so a departing
+        // owner's announcements can be found for cleanup.
+        if (authorEmail.isNotBlank()) {
+            map["authorEmail"] = authorEmail
+        }
         if (scheduledAtMillis > 0L) {
             map["scheduledAt"] = com.google.firebase.Timestamp(Date(scheduledAtMillis))
             map["scheduledAtMillis"] = scheduledAtMillis
@@ -238,6 +248,8 @@ data class AnnouncementItem(
             // copy never sticks (the next cloud fetch looks like a new version).
             put("active", active)
             put("updatedAtMillis", updatedAtMillis)
+            // Fix 118 (Round 6 S6-P3-1): round-trip the author.
+            if (authorEmail.isNotBlank()) put("authorEmail", authorEmail)
             put("cloudPublished", cloudPublished)
             put("needsRepush", needsRepush)
         }
@@ -276,7 +288,8 @@ data class AnnouncementItem(
                 // and data["updatedAtMillis"] — without these keys a stored
                 // copy reloads as active with version 0.
                 "active" to obj.optBoolean("active", true),
-                "updatedAtMillis" to obj.optLong("updatedAtMillis", 0L)
+                "updatedAtMillis" to obj.optLong("updatedAtMillis", 0L),
+                "authorEmail" to obj.optString("authorEmail", "")
             )
             val item = AnnouncementParser.parseAnnouncementDocument(
                 id = id,
@@ -476,7 +489,9 @@ object AnnouncementParser {
             // vanishing everywhere.
             active = !isExplicitlyInactive,
             // Fix 109: carry the doc's version stamp (see the field comment).
-            updatedAtMillis = updatedAtMillis
+            updatedAtMillis = updatedAtMillis,
+            // Fix 118 (Round 6 S6-P3-1): carry the author's email.
+            authorEmail = (data["authorEmail"] as? String)?.trim().orEmpty()
         )
     }
 

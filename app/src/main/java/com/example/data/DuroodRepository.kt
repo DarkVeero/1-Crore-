@@ -882,7 +882,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     val cloudTarget = cloudCounter.targetCount.coerceAtLeast(1L)
                     val cloudCount = cloudCounter.currentCount.coerceAtLeast(0L)
 
-                    val preferCloudMetadata = !local.pendingSync || cloudUpdatedMillis > local.updatedAtMillis
+                    // Fix 118 (Round 6 S6-P3-9): a local rename/target edit
+                    // made after the last successful sync must not lose to
+                    // a STALE cloud copy. The old rule preferred the cloud
+                    // whenever the row was already pushed (!pendingSync),
+                    // even when the cloud copy had not changed since the
+                    // last sync — so a rename lost silently to older cloud
+                    // metadata. The cloud only wins when it actually
+                    // changed since the last sync; a genuine two-phone
+                    // conflict (both changed) still resolves by timestamp.
+                    val preferCloudMetadata = (!local.pendingSync || cloudUpdatedMillis > local.updatedAtMillis) &&
+                        cloudUpdatedMillis > lastSyncedAtMillis
                     val resolvedName = if (preferCloudMetadata) cloudName else local.name
                     val resolvedTarget = if (preferCloudMetadata) cloudTarget else local.targetCount
                     val resolvedCount = maxOf(local.currentCount, cloudCount)
@@ -1068,6 +1078,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * (pushPendingDaysRaceSafeBatch, Fix 115) instead of one transaction
      * per day.
      */
+    // Fix 118 (Round 6 S6-P3-10): DELIBERATE — a manual day edit always
+    // wins over other phones' counts. The edit is an absolute correction
+    // (e.g. fixing a wrongly-high count), not a delta, so it is written
+    // with the local count only and no base check. The loss on the other
+    // phone is transient: its merge (resolveDailyCountConflict) takes
+    // maxOf(local, cloud) and never lets the cloud overwrite local with a
+    // smaller number, so its higher count comes back on its next sync and
+    // re-pushes. Taking maxOf here instead would break deliberate
+    // reductions (fix 101).
     private suspend fun pushManualDaysToCloudBatch(
         uid: String,
         days: List<DailyCountEntity>,
@@ -2001,6 +2020,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         nowMillis: Long = System.currentTimeMillis()
     ): Result<AnnouncementItem> {
         val appContext = context.applicationContext
+        // Fix 118 (Round 6 S6-P3-1): stamp the author so the announcement
+        // can be attributed to its owner later (delete-account cleanup).
+        // The publish path is the only cloud writer, so every stamped doc
+        // went through here; an edit keeps the original author.
+        val authoredItem = item.copy(authorEmail = item.authorEmail.ifBlank { auth.currentUser?.email.orEmpty() })
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
         val cloudWrite = if (isOnline) {
             runCatching {
@@ -2011,8 +2035,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // or the poller would re-push it to everyone as if new.
                     // For a fresh doc merge == set.
                     firestore.collection("announcements")
-                        .document(item.id)
-                        .set(item.toFirestoreMap(nowMillis), SetOptions.merge())
+                        .document(authoredItem.id)
+                        .set(authoredItem.toFirestoreMap(nowMillis), SetOptions.merge())
                         .await()
                     Unit
                 }
@@ -2038,10 +2062,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // timed-out first create can never be wrongly re-pushed. If the
         // read/clear fails the flag stays on the saved item and the retry
         // loop tries again — the failure is no longer silent (R4-A-P3-3).
-        var resolvedNeedsRepush = item.needsRepush
+        var resolvedNeedsRepush = authoredItem.needsRepush
         var editOfDeletedDoc = false
-        if (success && item.needsRepush) {
-            when (clearPushMarkerIfPresent(item.id)) {
+        if (success && authoredItem.needsRepush) {
+            when (clearPushMarkerIfPresent(authoredItem.id)) {
                 PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> resolvedNeedsRepush = false
                 PushMarkerClearResult.FAILED -> resolvedNeedsRepush = true
                 // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
@@ -2049,7 +2073,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
             }
         }
-        val finalItem = item.copy(cloudPublished = success, needsRepush = resolvedNeedsRepush)
+        val finalItem = authoredItem.copy(cloudPublished = success, needsRepush = resolvedNeedsRepush)
         com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, finalItem)
         if (editOfDeletedDoc) {
             // Fix R5-A-P3-6: the doc is deleted — cancel any alarm for

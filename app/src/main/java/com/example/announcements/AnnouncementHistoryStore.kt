@@ -35,6 +35,17 @@ object AnnouncementHistoryStore {
     private val _deletedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val deletedAnnouncementIds: SharedFlow<String> = _deletedAnnouncementIds.asSharedFlow()
 
+    // Fix 118 (Round 6 S6-P3-2): a pause retract dismisses an on-screen
+    // popup at once. Unlike the delete flow, NOTHING is purged — the
+    // history entry stays (the doc still exists and reappears on unpause).
+    private val _pausedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val pausedAnnouncementIds: SharedFlow<String> = _pausedAnnouncementIds.asSharedFlow()
+
+    fun emitPausedAnnouncementId(announcementId: String) {
+        if (announcementId.isBlank()) return
+        _pausedAnnouncementIds.tryEmit(announcementId)
+    }
+
     private fun historyKey(userId: String): String {
         val safeUser = userId.trim().ifBlank { "default" }
         return "history_items_$safeUser"

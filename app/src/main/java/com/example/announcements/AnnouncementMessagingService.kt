@@ -59,6 +59,26 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             }
             return
         }
+        // Fix 118 (Round 6 S6-P3-2): a pause retract — the owner paused an
+        // announcement that was already pushed. Cancel the scheduled copy
+        // and dismiss an on-screen popup, but keep the history entry (the
+        // doc still exists; it reappears on unpause).
+        if (message.data["type"] == "announcement_paused") {
+            val pausedId = (message.data["announcementId"] ?: message.data["id"])
+                ?.trim().orEmpty()
+            if (pausedId.isNotBlank()) {
+                serviceScope.launch {
+                    AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                        applicationContext, pausedId
+                    )
+                    runCatching {
+                        AnnouncementScheduleStore.removeAnnouncement(applicationContext, pausedId)
+                    }
+                    AnnouncementHistoryStore.emitPausedAnnouncementId(pausedId)
+                }
+            }
+            return
+        }
         val parsedItem = AnnouncementParser.parseFromFcmData(
             messageId = message.messageId,
             notificationTitle = message.notification?.title,
