@@ -152,7 +152,7 @@ class FloatingCounterService : Service() {
         )
         return NotificationCompat.Builder(applicationContext, FOREGROUND_CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("1 Crore floating button on hai")
+            .setContentTitle("1 Crore floating button is on")
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
