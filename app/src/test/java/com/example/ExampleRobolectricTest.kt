@@ -5139,8 +5139,8 @@ class ExampleRobolectricTest {
             assertEquals(0, com.example.groups.GroupRepository.getCloudGroupWriteCountForTest())
             viewModel.closeGroupDetail(zikrGroup.id)
 
-            // 4. Verify Global hourly aggregate stays untouched at 1 hour
-            assertEquals(3_600_000L, GlobalStatsCache.ONE_HOUR_MILLIS)
+            // 4. Verify the global stats cache TTL is 30 minutes (auto extras)
+            assertEquals(1_800_000L, GlobalStatsCache.CACHE_TTL_MILLIS)
             val cachedGlobal = GlobalCounterStats(
                 totalCount = 9_999L,
                 userCount = 42L,

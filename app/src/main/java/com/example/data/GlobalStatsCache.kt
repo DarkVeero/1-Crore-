@@ -14,7 +14,12 @@ data class GlobalCounterStats(
 )
 
 object GlobalStatsCache {
-    const val ONE_HOUR_MILLIS = 60L * 60L * 1000L
+    // Auto extras (user order 30 Nov 2026): the app display follows the
+    // cloud within 30 minutes, not an hour — total Durood + total users
+    // update automatically. One stats/global doc read per fetch; even at
+    // 100 users fetching every 30 min while the app is open that is far
+    // inside the Spark free tier.
+    const val CACHE_TTL_MILLIS = 30L * 60L * 1000L
     private const val PREFS_NAME = "one_crore_global_stats_cache"
     private const val KEY_HAS_VALUE = "has_value"
     private const val KEY_TOTAL_COUNT = "total_count"
@@ -31,7 +36,7 @@ object GlobalStatsCache {
         if (cached == null) return true
         if (cached.fetchedAtMillis <= 0L) return true
         val ageMillis = nowMillis - cached.fetchedAtMillis
-        return ageMillis < 0L || ageMillis >= ONE_HOUR_MILLIS
+        return ageMillis < 0L || ageMillis >= CACHE_TTL_MILLIS
     }
 
     private fun parseNonNegativeLong(raw: Any?): Long? {
@@ -101,9 +106,9 @@ object GlobalStatsCache {
         nowMillis: Long = System.currentTimeMillis()
     ): String {
         if (isOnline || fetchedAtMillis <= 0L) {
-            return "Updates every hour"
+            return "Updates every 30 minutes"
         }
-        return "Updates every hour · Updated ${formatLastUpdatedTime(fetchedAtMillis, nowMillis)}"
+        return "Updates every 30 minutes · Updated ${formatLastUpdatedTime(fetchedAtMillis, nowMillis)}"
     }
 
     fun formatLastUpdatedTime(

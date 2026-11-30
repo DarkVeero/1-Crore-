@@ -336,7 +336,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun globalStatsCache_oneHourCacheGuard_fetchesOnlyWhenOlderThanOneHourAndOnline() {
+    fun globalStatsCache_thirtyMinuteCacheGuard_fetchesOnlyWhenOlderThanThirtyMinutesAndOnline() {
         val t0 = 1_700_000_000_000L
         val cached = com.example.data.GlobalCounterStats(
             totalCount = 1_250_000L,
@@ -344,7 +344,7 @@ class ExampleUnitTest {
             fetchedAtMillis = t0
         )
 
-        assertEquals(3_600_000L, com.example.data.GlobalStatsCache.ONE_HOUR_MILLIS)
+        assertEquals(1_800_000L, com.example.data.GlobalStatsCache.CACHE_TTL_MILLIS)
 
         // No cache + online -> fetch from server
         assertTrue(
@@ -355,10 +355,31 @@ class ExampleUnitTest {
             )
         )
 
-        // Fresh cache (30 minutes old, < 1h) + online -> do NOT fetch, use cached value
-        val thirtyMinutesLater = t0 + 30L * 60_000L
+        // Fresh cache (15 minutes old, < 30 min) + online -> do NOT fetch, use cached value
+        val fifteenMinutesLater = t0 + 15L * 60_000L
         assertEquals(
             false,
+            com.example.data.GlobalStatsCache.shouldFetchFromServer(
+                cached = cached,
+                nowMillis = fifteenMinutesLater,
+                isOnline = true
+            )
+        )
+
+        // Just under 30 minutes (30 min - 1ms) + online -> do NOT fetch
+        val justUnderThirtyMinutes = t0 + com.example.data.GlobalStatsCache.CACHE_TTL_MILLIS - 1L
+        assertEquals(
+            false,
+            com.example.data.GlobalStatsCache.shouldFetchFromServer(
+                cached = cached,
+                nowMillis = justUnderThirtyMinutes,
+                isOnline = true
+            )
+        )
+
+        // At/older than 30 minutes + online -> fetch from server
+        val thirtyMinutesLater = t0 + com.example.data.GlobalStatsCache.CACHE_TTL_MILLIS
+        assertTrue(
             com.example.data.GlobalStatsCache.shouldFetchFromServer(
                 cached = cached,
                 nowMillis = thirtyMinutesLater,
@@ -366,33 +387,12 @@ class ExampleUnitTest {
             )
         )
 
-        // Just under 1 hour (1h - 1ms) + online -> do NOT fetch
-        val justUnderOneHour = t0 + com.example.data.GlobalStatsCache.ONE_HOUR_MILLIS - 1L
+        // Offline -> never fetch from server even if cache is older than 30 minutes
         assertEquals(
             false,
             com.example.data.GlobalStatsCache.shouldFetchFromServer(
                 cached = cached,
-                nowMillis = justUnderOneHour,
-                isOnline = true
-            )
-        )
-
-        // At/older than 1 hour + online -> fetch from server
-        val oneHourLater = t0 + com.example.data.GlobalStatsCache.ONE_HOUR_MILLIS
-        assertTrue(
-            com.example.data.GlobalStatsCache.shouldFetchFromServer(
-                cached = cached,
-                nowMillis = oneHourLater,
-                isOnline = true
-            )
-        )
-
-        // Offline -> never fetch from server even if cache is older than 1 hour
-        assertEquals(
-            false,
-            com.example.data.GlobalStatsCache.shouldFetchFromServer(
-                cached = cached,
-                nowMillis = oneHourLater + 3_600_000L,
+                nowMillis = thirtyMinutesLater + 1_800_000L,
                 isOnline = false
             )
         )
@@ -725,8 +725,8 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun batchSyncAndHourlyGlobalConstants_matchExactSpecification() {
-        assertEquals(3_600_000L, com.example.data.GlobalStatsCache.ONE_HOUR_MILLIS)
+    fun batchSyncAndThirtyMinuteGlobalCacheConstants_matchExactSpecification() {
+        assertEquals(1_800_000L, com.example.data.GlobalStatsCache.CACHE_TTL_MILLIS)
         assertEquals(100, com.example.ui.MainViewModel.BATCH_SYNC_TAP_THRESHOLD)
         assertEquals(100L, com.example.widget.WidgetAndFloatingBridge.BATCH_SYNC_TAP_THRESHOLD)
         assertEquals(5L * 60L * 1000L, com.example.ui.MainViewModel.AUTO_SYNC_INTERVAL_MILLIS)
@@ -1482,9 +1482,9 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun run9FollowUp_hourlyGlobalAggregateAndBatchConstants_remainSparkFreeTierSafe() {
+    fun run9FollowUp_thirtyMinuteGlobalCacheAndBatchConstants_remainSparkFreeTierSafe() {
         val now = 1_797_100_000_000L
-        assertEquals(60L * 60L * 1000L, com.example.data.GlobalStatsCache.ONE_HOUR_MILLIS)
+        assertEquals(30L * 60L * 1000L, com.example.data.GlobalStatsCache.CACHE_TTL_MILLIS)
         assertEquals(1_500L, com.example.ui.MainViewModel.GROUP_FLUSH_DEBOUNCE_MILLIS)
         assertEquals(100, com.example.ui.MainViewModel.BATCH_SYNC_TAP_THRESHOLD)
 
@@ -1493,8 +1493,8 @@ class ExampleUnitTest {
             userCount = 25L,
             fetchedAtMillis = now - 30L * 60L * 1000L
         )
-        assertFalse(
-            "Global hourly aggregate MUST NOT refresh before 1 full hour elapses",
+        assertTrue(
+            "Global aggregate refreshes once 30 minutes have elapsed",
             com.example.data.GlobalStatsCache.shouldFetchFromServer(
                 cached = thirtyMinCached,
                 nowMillis = now,
