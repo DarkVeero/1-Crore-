@@ -1840,8 +1840,9 @@ object GroupRepository {
         groupId: String,
         member: GroupMemberProgress
     ): Boolean {
-        // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — skip the
-        // doomed transaction (it only fails PERMISSION_DENIED).
+        // Fix R5-S-P3-5 (Round 5): while groups cloud sync was off, this
+        // only failed PERMISSION_DENIED — the flag is ON since 30 Nov 2026,
+        // so the guard below is defensive only now.
         if (!GROUPS_CLOUD_SYNC_ENABLED) return false
         val db = firestoreOrNull(context) ?: return false
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
@@ -1849,12 +1850,16 @@ object GroupRepository {
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
+        val groupMissing = java.util.concurrent.atomic.AtomicBoolean(false)
         val mergedGroup = runCatching {
             withTimeoutOrNull(3_500L) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
                     val remote = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else null
-                    val base = remote ?: return@runTransaction null
+                    val base = remote ?: run {
+                        groupMissing.set(true)
+                        return@runTransaction null
+                    }
                     val updatedMembers = base.members
                         .filterNot { it.userId == member.userId }
                         .plus(member)
@@ -1874,6 +1879,14 @@ object GroupRepository {
 
         if (mergedGroup != null) {
             upsertRemoteGroupLocally(context, mergedGroup)
+            return true
+        } else if (groupMissing.get()) {
+            // Fix 127 (Round 8 S-P3-3): the group is gone on the server
+            // (deleted elsewhere) — there is nothing to sync to. Report
+            // done so the dirty id clears and the tap counter can reset
+            // instead of retrying a dead id forever; the next refresh
+            // removes the stale local copy. (Same contract as
+            // pushGroupMemberSnapshotToCloud: missing group = done.)
             return true
         } else {
             return false

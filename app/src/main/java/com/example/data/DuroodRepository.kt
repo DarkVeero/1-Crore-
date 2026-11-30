@@ -781,7 +781,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val manualDaysFromMerge = mutableListOf<DailyCountEntity>()
             for ((dateKey, cloudDay) in cloudByDate) {
                 if (dateKey in pushedManualDateKeys) continue
-                val local = localMapAfterEdits[dateKey]
+                val snapshotLocal = localMapAfterEdits[dateKey]
+                // Fix 127 (Round 8 S-P3-2): the loop upserted from the
+                // pre-loop snapshot — an edit landing after the snapshot
+                // read but before this row's iteration was overwritten by
+                // the resolved value. Re-read the row here and resolve
+                // from the fresh values, so a mid-sync edit survives.
+                val freshLocal = dailyDao.getDay(uid, dateKey)
+                val local = if (freshLocal != null && (snapshotLocal == null ||
+                    freshLocal.count != snapshotLocal.count || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis)
+                ) freshLocal else snapshotLocal
         if (local != null && local.isManualEdit && local.pendingSync) {
             // Collect for the batch push after the merge loop (S-P2-1) — same
             // authoritative write as before, just not one network call per day.
@@ -909,7 +918,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val localCustomMap = customDao.getActiveCounters(uid).associateBy { it.id }.toMutableMap()
             for ((counterId, cloudCounter) in cloudCustomById) {
                 if (counterId in pushedManualCustomIds) continue
-                val local = localCustomMap[counterId]
+                val snapshotLocal = localCustomMap[counterId]
+                // Fix 127 (Round 8 S-P3-2): same stale-snapshot hazard as
+                // the days loop — re-read the row and resolve from the
+                // fresh values, so a rename / target / count edit landing
+                // mid-sync is not overwritten by the merge.
+                val freshLocal = customDao.getCounter(counterId)
+                if (freshLocal?.isDeleted == true) continue
+                val local = if (freshLocal != null && freshLocal.userId == uid && (snapshotLocal == null ||
+                    freshLocal.currentCount != snapshotLocal.currentCount || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis ||
+                    freshLocal.name != snapshotLocal.name || freshLocal.targetCount != snapshotLocal.targetCount)
+                ) freshLocal else snapshotLocal
                 // Fix 123 (Round 8 S-P2-1): mirror the days loop — a manual
                 // row still pending at merge time must not go through the
                 // merge's maxOf: a reduction that landed after the manual
