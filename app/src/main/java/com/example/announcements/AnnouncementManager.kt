@@ -2,6 +2,7 @@ package com.example.announcements
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -9,6 +10,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.util.Date
 import java.util.Locale
 
@@ -434,7 +436,12 @@ object AnnouncementParser {
 
         val maxShowsPerDay = parsePositiveInt(
             data["maxShowsPerDay"] ?: data["max_shows_per_day"],
-            defaultVal = AnnouncementFrequencyStore.configuredMaxShowsPerDay
+            // Fix 167 (Round 10 L4-P3-1): the doc's cap is authoritative.
+            // The old fallback was the VIEWING phone's local setting
+            // (configuredMaxShowsPerDay) — a phone set to 5 let a
+            // 3/day announcement show 5 times. A doc carrying no cap
+            // gets the product default (3), never the local setting.
+            defaultVal = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_DAY
         )
         val maxShowsPerWeek = parsePositiveInt(
             data["maxShowsPerWeek"] ?: data["max_shows_per_week"],
@@ -818,7 +825,7 @@ object AnnouncementScheduleStore {
  * - Only inside [effectiveStartAtMillis, endAtMillis] window (never before scheduledAtMillis).
  * - Matches targetAudience (ALL, INCOMPLETE_DAILY_TARGET, or INACTIVE_DAYS with configurable X days).
  * - Minimum 10-minute gap between any two announcement shows.
- * - Configurable daily cap (3..5, default 3) per local calendar day.
+ * - Configurable daily cap (3..5, default 3) per UTC calendar day (Fix 167).
  * - Rolling 7-day weekly cap of 21 shows.
  * - Dismissing makes the announcement eligible again after 10 minutes until caps or Join tap.
  * - Tapping the Join/action button marks acted-on so that announcement never shows again.
@@ -851,6 +858,53 @@ object AnnouncementFrequencyStore {
         configuredMaxShowsPerDay = value
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putInt(KEY_DAILY_CAP, configuredMaxShowsPerDay).apply()
+    }
+
+    // Fix 167 (Round 10 L4-P3-1): the 10-min gap must not be bypassed
+    // by moving the device clock. The old check was a wall-clock delta
+    // `(nowMillis - lastShown) in 0 until minInterval` — a clock set
+    // backwards yields a NEGATIVE delta, which is outside that range,
+    // so the gap (and the dismiss suppression) passed at once. Every
+    // record now also stamps SystemClock.elapsedRealtime() (monotonic,
+    // immune to clock changes), and the gap delta is the LARGER of the
+    // wall delta and the elapsed delta: a backwards wall clock can only
+    // shrink the wall delta, never the elapsed one, so the gap can no
+    // longer be opened by moving the clock — while a simulated future
+    // time (tests, and callers passing an explicit nowMillis) still
+    // opens the gap on schedule, because the wall delta carries it.
+    // Records written before this fix carry no elapsed stamp (0): for
+    // those the wall delta is used, clamped at 0, so a negative delta
+    // still suppresses instead of passing.
+    private fun gapDeltaMillis(
+        lastShownAtMillis: Long,
+        lastShownAtElapsedRealtime: Long,
+        nowMillis: Long
+    ): Long {
+        if (lastShownAtMillis <= 0L) return Long.MAX_VALUE
+        val wallDelta = nowMillis - lastShownAtMillis
+        if (lastShownAtElapsedRealtime <= 0L) {
+            return maxOf(wallDelta, 0L)
+        }
+        val elapsedDelta = SystemClock.elapsedRealtime() - lastShownAtElapsedRealtime
+        return maxOf(wallDelta, elapsedDelta)
+    }
+
+    private fun isWithinGap(
+        lastShownAtMillis: Long,
+        lastShownAtElapsedRealtime: Long,
+        nowMillis: Long,
+        minIntervalMillis: Long
+    ): Boolean {
+        if (lastShownAtMillis <= 0L) return false
+        return gapDeltaMillis(lastShownAtMillis, lastShownAtElapsedRealtime, nowMillis) in 0L until minIntervalMillis
+    }
+
+    // Fix 167 (Round 10 L4-P3-1): "today" is a UTC calendar day, not
+    // the device-local day. A phone whose timezone (or clock) puts it
+    // on a different local date than the rest of the world got a fresh
+    // daily cap while everyone else was still capped, and vice versa.
+    private fun utcLocalDate(epochMillis: Long): LocalDate {
+        return Instant.ofEpochMilli(epochMillis).atZone(ZoneOffset.UTC).toLocalDate()
     }
 
     private fun stateKey(userId: String, announcementId: String): String {
@@ -1002,9 +1056,14 @@ object AnnouncementFrequencyStore {
         // Round 1 P2: dismissing suppresses for one interval (10 min), then
         // the announcement is eligible again — urgent ones too. This check
         // sits before the urgent bypass on purpose: urgent bypasses the
-        // caps, not a dismissal the user just made.
-        if (record.dismissedAtMillis > 0L &&
-            (nowMillis - record.dismissedAtMillis) in 0L until minIntervalMillis
+        // caps, not a dismissal the user just made. (Fix 167: the gap is
+        // elapsed-aware — a backwards clock no longer opens it.)
+        if (isWithinGap(
+                record.dismissedAtMillis,
+                record.dismissedAtElapsedRealtime,
+                nowMillis,
+                minIntervalMillis
+            )
         ) {
             return false
         }
@@ -1016,7 +1075,10 @@ object AnnouncementFrequencyStore {
         }
 
         val weekStartMillis = nowMillis - SEVEN_DAYS_MILLIS
-        val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
+        // Fix 167 (Round 10 L4-P3-1): "today" is bucketed in UTC, not in
+        // the device-local zone (see utcLocalDate). The zoneId parameter
+        // is kept for signature compatibility only.
+        val todayUtc = utcLocalDate(nowMillis)
         val effectiveGlobalDailyCap = globalDailyCap.coerceIn(
             MIN_CONFIGURABLE_DAILY_CAP,
             MAX_CONFIGURABLE_DAILY_CAP
@@ -1030,12 +1092,24 @@ object AnnouncementFrequencyStore {
         // separately while the comment claimed a shared budget.)
         val globalRecord = readGlobalRecord(context, userId)
         val pushRecord = readPushGlobalRecord(context, userId)
-        val globalLastShown = globalRecord.lastShownAtMillis
-        if (globalLastShown > 0L && (nowMillis - globalLastShown) in 0L until minIntervalMillis) {
+        // Fix 167 (Round 10 L4-P3-1): elapsed-aware gaps — a backwards
+        // clock no longer opens the cooldown (see isWithinGap).
+        if (isWithinGap(
+                globalRecord.lastShownAtMillis,
+                globalRecord.lastShownAtElapsedRealtime,
+                nowMillis,
+                minIntervalMillis
+            )
+        ) {
             return false
         }
-        val pushLastShown = pushRecord.lastShownAtMillis
-        if (pushLastShown > 0L && (nowMillis - pushLastShown) in 0L until minIntervalMillis) {
+        if (isWithinGap(
+                pushRecord.lastShownAtMillis,
+                pushRecord.lastShownAtElapsedRealtime,
+                nowMillis,
+                minIntervalMillis
+            )
+        ) {
             return false
         }
         // Fix 109: a version the user has never seen bypasses the
@@ -1049,10 +1123,10 @@ object AnnouncementFrequencyStore {
                 return false
             }
             val globalImpressionsToday = globalRecord.impressionTimestamps.count { ts ->
-                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+                utcLocalDate(ts) == todayUtc
             }
             val pushImpressionsToday = pushRecord.impressionTimestamps.count { ts ->
-                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+                utcLocalDate(ts) == todayUtc
             }
             if (globalImpressionsToday + pushImpressionsToday >= effectiveGlobalDailyCap) {
                 return false
@@ -1060,8 +1134,14 @@ object AnnouncementFrequencyStore {
         }
 
         // 2. Per-announcement cooldown & daily/weekly ceilings
-        val docLastShown = record.lastShownAtMillis
-        if (docLastShown > 0L && (nowMillis - docLastShown) in 0L until minIntervalMillis) {
+        // Fix 167 (Round 10 L4-P3-1): elapsed-aware gap (see isWithinGap).
+        if (isWithinGap(
+                record.lastShownAtMillis,
+                record.lastShownAtElapsedRealtime,
+                nowMillis,
+                minIntervalMillis
+            )
+        ) {
             return false
         }
 
@@ -1075,7 +1155,7 @@ object AnnouncementFrequencyStore {
             }
 
             val docImpressionsToday = record.impressionTimestamps.count { ts ->
-                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+                utcLocalDate(ts) == todayUtc
             }
             if (docImpressionsToday >= docDailyCap) {
                 return false
@@ -1116,8 +1196,13 @@ object AnnouncementFrequencyStore {
             return true
         }
         val pushRecord = readPushGlobalRecord(context, userId)
-        if (pushRecord.lastShownAtMillis > 0L &&
-            (nowMillis - pushRecord.lastShownAtMillis) in 0L until MIN_SHOW_INTERVAL_MILLIS
+        // Fix 167 (Round 10 L4-P3-1): elapsed-aware gap (see isWithinGap).
+        if (isWithinGap(
+                pushRecord.lastShownAtMillis,
+                pushRecord.lastShownAtElapsedRealtime,
+                nowMillis,
+                MIN_SHOW_INTERVAL_MILLIS
+            )
         ) {
             return false
         }
@@ -1135,13 +1220,15 @@ object AnnouncementFrequencyStore {
             if (pushRecord.impressionTimestamps.count { it >= weekStartMillis } >= DEFAULT_WEEKLY_CAP) {
                 return false
             }
-            val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
+            // Fix 167 (Round 10 L4-P3-1): "today" is bucketed in UTC
+            // (see utcLocalDate), not in the device-local zone.
+            val todayUtc = utcLocalDate(nowMillis)
             val effectiveDailyCap = configuredMaxShowsPerDay.coerceIn(
                 MIN_CONFIGURABLE_DAILY_CAP,
                 MAX_CONFIGURABLE_DAILY_CAP
             )
             val pushesToday = pushRecord.impressionTimestamps.count { ts ->
-                Instant.ofEpochMilli(ts).atZone(zoneId).toLocalDate() == today
+                utcLocalDate(ts) == todayUtc
             }
             return pushesToday < effectiveDailyCap
         }
@@ -1161,7 +1248,10 @@ object AnnouncementFrequencyStore {
             userId = userId,
             record = current.copy(
                 impressionTimestamps = updated,
-                lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis)
+                lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis),
+                // Fix 167 (Round 10 L4-P3-1): stamp the monotonic clock
+                // for the gap (see gapDeltaMillis).
+                lastShownAtElapsedRealtime = SystemClock.elapsedRealtime()
             )
         )
     }
@@ -1190,6 +1280,9 @@ object AnnouncementFrequencyStore {
             record = currentDoc.copy(
                 impressionTimestamps = updatedDocTimestamps,
                 lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis),
+                // Fix 167 (Round 10 L4-P3-1): stamp the monotonic clock
+                // for the gap (see gapDeltaMillis).
+                lastShownAtElapsedRealtime = SystemClock.elapsedRealtime(),
                 // Fix 109: this version has now been seen (see recordShown).
                 lastSeenVersionMillis = maxOf(currentDoc.lastSeenVersionMillis, announcement.updatedAtMillis)
             )
@@ -1247,6 +1340,9 @@ object AnnouncementFrequencyStore {
             record = currentDoc.copy(
                 impressionTimestamps = updatedDocTimestamps,
                 lastShownAtMillis = maxOf(currentDoc.lastShownAtMillis, nowMillis),
+                // Fix 167 (Round 10 L4-P3-1): stamp the monotonic clock
+                // for the gap (see gapDeltaMillis).
+                lastShownAtElapsedRealtime = SystemClock.elapsedRealtime(),
                 // Fix 109: this version has now been seen — later checks
                 // treat it as the current version (caps + actedOn apply
                 // again until the next edit stamps a newer one).
@@ -1265,7 +1361,10 @@ object AnnouncementFrequencyStore {
             userId = userId,
             record = currentGlobal.copy(
                 impressionTimestamps = updatedGlobalTimestamps,
-                lastShownAtMillis = maxOf(currentGlobal.lastShownAtMillis, nowMillis)
+                lastShownAtMillis = maxOf(currentGlobal.lastShownAtMillis, nowMillis),
+                // Fix 167 (Round 10 L4-P3-1): stamp the monotonic clock
+                // for the gap (see gapDeltaMillis).
+                lastShownAtElapsedRealtime = SystemClock.elapsedRealtime()
             )
         )
     }
@@ -1298,6 +1397,11 @@ object AnnouncementFrequencyStore {
                 impressionTimestamps = updatedTimestamps,
                 actedOn = true,
                 lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis),
+                // Fix 167 (Round 10 L4-P3-1): the acted-on tap advances
+                // the last-shown moment, so it advances the monotonic
+                // stamp too — otherwise the gap would read the older
+                // show's elapsed time.
+                lastShownAtElapsedRealtime = SystemClock.elapsedRealtime(),
                 lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, actedOnVersionMillis),
                 // Fix 113 (Round 6 P2-2): remember WHICH version was acted
                 // on — the refresh clear must not kill a newer correction
@@ -1329,6 +1433,9 @@ object AnnouncementFrequencyStore {
             announcementId = announcementId,
             record = current.copy(
                 dismissedAtMillis = nowMillis,
+                // Fix 167 (Round 10 L4-P3-1): stamp the monotonic clock
+                // for the dismiss gap (see gapDeltaMillis).
+                dismissedAtElapsedRealtime = SystemClock.elapsedRealtime(),
                 lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis)
             )
         )
@@ -1399,6 +1506,10 @@ object AnnouncementFrequencyStore {
         // suppresses it for one interval (10 min), then it is eligible again
         // — unlike actedOn, which suppresses forever.
         val dismissedAtMillis: Long = 0L,
+        // Fix 167 (Round 10 L4-P3-1): monotonic-clock stamps for the
+        // 10-min gap (see gapDeltaMillis). 0 = written before this fix.
+        val lastShownAtElapsedRealtime: Long = 0L,
+        val dismissedAtElapsedRealtime: Long = 0L,
         // Fix 109: the highest updatedAt version of this announcement the
         // user has SEEN (shown or acted on). An edit stamps a newer
         // updatedAt, so the correction counts as a version never seen —
@@ -1417,7 +1528,10 @@ object AnnouncementFrequencyStore {
 
     private data class GlobalStoredRecord(
         val impressionTimestamps: List<Long> = emptyList(),
-        val lastShownAtMillis: Long = 0L
+        val lastShownAtMillis: Long = 0L,
+        // Fix 167 (Round 10 L4-P3-1): monotonic-clock stamp for the
+        // 10-min gap (see gapDeltaMillis). 0 = written before this fix.
+        val lastShownAtElapsedRealtime: Long = 0L
     )
 
     private fun readRecord(context: Context, userId: String, announcementId: String): StoredRecord {
@@ -1440,7 +1554,9 @@ object AnnouncementFrequencyStore {
                 lastShownAtMillis = effectiveLastShown,
                 dismissedAtMillis = obj.optLong("dismissedAtMillis", 0L),
                 lastSeenVersionMillis = obj.optLong("lastSeenVersionMillis", 0L),
-                actedOnVersionMillis = obj.optLong("actedOnVersionMillis", 0L)
+                actedOnVersionMillis = obj.optLong("actedOnVersionMillis", 0L),
+                lastShownAtElapsedRealtime = obj.optLong("lastShownElapsedRealtime", 0L),
+                dismissedAtElapsedRealtime = obj.optLong("dismissedAtElapsedRealtime", 0L)
             )
         } catch (_: Exception) {
             StoredRecord()
@@ -1463,6 +1579,8 @@ object AnnouncementFrequencyStore {
             put("dismissedAtMillis", record.dismissedAtMillis)
             put("lastSeenVersionMillis", record.lastSeenVersionMillis)
             put("actedOnVersionMillis", record.actedOnVersionMillis)
+            put("lastShownElapsedRealtime", record.lastShownAtElapsedRealtime)
+            put("dismissedAtElapsedRealtime", record.dismissedAtElapsedRealtime)
         }
         prefs.edit()
             .putString(stateKey(userId, announcementId), obj.toString())
@@ -1485,7 +1603,8 @@ object AnnouncementFrequencyStore {
             val effectiveLastShown = maxOf(savedLastShown, timestamps.maxOrNull() ?: 0L)
             GlobalStoredRecord(
                 impressionTimestamps = timestamps,
-                lastShownAtMillis = effectiveLastShown
+                lastShownAtMillis = effectiveLastShown,
+                lastShownAtElapsedRealtime = obj.optLong("lastShownElapsedRealtime", 0L)
             )
         } catch (_: Exception) {
             GlobalStoredRecord()
@@ -1503,6 +1622,7 @@ object AnnouncementFrequencyStore {
         val obj = JSONObject().apply {
             put("timestamps", arr)
             put("lastShownAtMillis", record.lastShownAtMillis)
+            put("lastShownElapsedRealtime", record.lastShownAtElapsedRealtime)
         }
         prefs.edit()
             .putString(globalStateKey(userId), obj.toString())
@@ -1525,7 +1645,8 @@ object AnnouncementFrequencyStore {
             val effectiveLastShown = maxOf(savedLastShown, timestamps.maxOrNull() ?: 0L)
             GlobalStoredRecord(
                 impressionTimestamps = timestamps,
-                lastShownAtMillis = effectiveLastShown
+                lastShownAtMillis = effectiveLastShown,
+                lastShownAtElapsedRealtime = obj.optLong("lastShownElapsedRealtime", 0L)
             )
         } catch (_: Exception) {
             GlobalStoredRecord()
@@ -1543,6 +1664,7 @@ object AnnouncementFrequencyStore {
         val obj = JSONObject().apply {
             put("timestamps", arr)
             put("lastShownAtMillis", record.lastShownAtMillis)
+            put("lastShownElapsedRealtime", record.lastShownAtElapsedRealtime)
         }
         prefs.edit()
             .putString(pushGlobalStateKey(userId), obj.toString())
