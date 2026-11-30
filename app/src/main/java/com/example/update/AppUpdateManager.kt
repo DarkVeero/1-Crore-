@@ -1113,6 +1113,9 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
         var finishedNormally = false
         var lastProgressBytes = 0L
         var lastProgressAtMillis = System.currentTimeMillis()
+        // Fix 122 (Round 7 U-P2-2): last emitted download progress percent,
+        // for the >=1% emission throttle below.
+        var lastEmittedProgressPct = -1
         try {
             while (true) {
                 var status = -1
@@ -1197,7 +1200,17 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                         finishedNormally = true
                         break
                     }
-emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
+                    // Fix 122 (Round 7 U-P2-2): progress used to emit ~3x/sec
+                    // into the shared uiState, recomposing the whole tree
+                    // for minutes while the user counts. Emit only on a
+                    // >=1% change (or completion) — the progress bar cannot
+                    // show finer steps anyway.
+                    val progressPct =
+                        if (totalBytes > 0) (bytesDownloaded * 100 / totalBytes).toInt() else 0
+                    if (progressPct != lastEmittedProgressPct || bytesDownloaded >= totalBytes) {
+                        lastEmittedProgressPct = progressPct
+                        emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded, totalBytes))
+                    }
                     }
                 }
 

@@ -17,6 +17,10 @@ import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class SyncWorker(
     appContext: Context,
@@ -85,7 +89,15 @@ class SyncWorker(
         private const val UNIQUE_SYNC_WORK = "one_crore_background_sync"
         private const val UNIQUE_PERIODIC_SYNC_WORK = "one_crore_periodic_sync"
 
+        // Fix 122 (Round 7 U-P3-1): enqueueWhenOnline used to run
+        // WorkManager's enqueue (disk I/O) on the CALLER's thread — every
+        // counter tap, on the main thread. All 18 call sites are fixed at
+        // once by dispatching here: the enqueue now runs on a shared IO
+        // scope, and the callers return immediately.
+        private val enqueueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         fun enqueueWhenOnline(context: Context) {
+            enqueueScope.launch {
             val appContext = context.applicationContext
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -99,6 +111,7 @@ class SyncWorker(
                     .enqueueUniqueWork(UNIQUE_SYNC_WORK, ExistingWorkPolicy.REPLACE, request)
             } catch (_: IllegalStateException) {
                 // Ignored in test environments where WorkManager is intentionally uninitialized
+            }
             }
         }
 

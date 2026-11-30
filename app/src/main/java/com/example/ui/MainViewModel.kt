@@ -46,6 +46,7 @@ import com.example.update.AppUpdateManager
 import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -160,8 +161,14 @@ private fun computeStartDateFormatted(
     return Instant.ofEpochMilli(millis)
         .atZone(ZoneId.systemDefault())
         .toLocalDate()
-        .format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US))
+        .format(START_DATE_FORMATTER)
 }
+
+// Fix 122 (Round 7 U-P3-6): the "dd MMM yyyy" formatter was created on
+// every start-date computation — once per uiState emission. One shared
+// instance; DateTimeFormatter is thread-safe.
+private val START_DATE_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)
 
 data class MainUiState(
     val isLoading: Boolean = true,
@@ -201,38 +208,37 @@ data class MainUiState(
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
-    val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE,
-    // S2(c): these five used to be getters that re-scanned the whole unbounded
-    // allDays list on EVERY read — every recomposition re-ran the scans and
-    // rebuilt the date map on the main thread. They are now constructor
-    // values, computed ONCE per state (each combine emission) and read as
-    // plain fields afterwards. Logic is unchanged. Copies that replace
-    // allDays MUST go through withAllDays() below — a plain copy() leaves
-    // these five on the old window (R5-U-P2-1: Stats showed the full
-    // history list with 366-day best-day / average / streak).
-    val activeDaysCount: Int = allDays.count { it.count > 0L },
-    val bestDay: DailyCountEntity? = allDays.filter { it.count > 0L }.maxByOrNull { it.count },
-    val averagePerActiveDay: Long =
-        if (activeDaysCount == 0) 0L else allDays.sumOf { it.count } / activeDaysCount,
-    val currentStreak: Int = computeCurrentStreak(allDays, profile, currentDate),
-    val startDateFormatted: String? = computeStartDateFormatted(allDays, profile, accountCreatedAtMillis)
+    val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE
 ) {
-    // Fix R5-U-P2-1 (Round 5): recompute the five derived values for a
-    // replaced day list. Stats passes the FULL history here; the
-    // constructor defaults cover only the 366-day window the ViewModel
-    // combines, so a plain copy(allDays = ...) showed full-history rows
-    // with 366-day best-day / average / streak.
-    fun withAllDays(days: List<DailyCountEntity>): MainUiState {
-        val active = days.count { it.count > 0L }
-        return copy(
-            allDays = days,
-            activeDaysCount = active,
-            bestDay = days.filter { it.count > 0L }.maxByOrNull { it.count },
-            averagePerActiveDay = if (active == 0) 0L else days.sumOf { it.count } / active,
-            currentStreak = computeCurrentStreak(days, profile, currentDate),
-            startDateFormatted = computeStartDateFormatted(days, profile, accountCreatedAtMillis)
-        )
+    // S2(c) → Fix 122 (Round 7 U-P2-1): these five used to be constructor
+    // values computed on EVERY combine emission — every counter tap re-ran
+    // 4+ passes over the 366-day list plus a map build plus a formatter,
+    // even when the reading screen was not Stats. They are now lazy:
+    // computed once per state instance, only when actually read. Home
+    // reads only startDateFormatted; Stats reads the other four. They are
+    // intentionally NOT constructor params, so two states that differ
+    // only in these values are equal and the StateFlow does not re-emit
+    // for them. A copy(allDays = ...) gets fresh values from the new
+    // list automatically — withAllDays() below is now just that copy
+    // (R5-U-P2-1's full-history fix still holds: the values follow
+    // allDays, whatever window it carries).
+    val activeDaysCount: Int by lazy { allDays.count { it.count > 0L } }
+    val bestDay: DailyCountEntity? by lazy {
+        allDays.filter { it.count > 0L }.maxByOrNull { it.count }
     }
+    val averagePerActiveDay: Long by lazy {
+        if (activeDaysCount == 0) 0L else allDays.sumOf { it.count } / activeDaysCount
+    }
+    val currentStreak: Int by lazy { computeCurrentStreak(allDays, profile, currentDate) }
+    val startDateFormatted: String? by lazy {
+        computeStartDateFormatted(allDays, profile, accountCreatedAtMillis)
+    }
+    // Fix 122 (Round 7 U-P2-1 + U-P3-7): the five derived values are lazy
+    // now, so swapping the list is all this has to do — the values follow
+    // from the new list on first read. Stats passes the FULL history here;
+    // the values it reads are computed from that full list, not from the
+    // 366-day window the ViewModel combines (R5-U-P2-1 still holds).
+    fun withAllDays(days: List<DailyCountEntity>): MainUiState = copy(allDays = days)
 
     val displayName: String
         get() = profile?.displayName?.ifBlank { "Friend" } ?: "Friend"
@@ -297,18 +303,21 @@ class MainViewModel(
     // active list. Powers the owner "Scheduled" screen, where a future
     // announcement can be edited or cancelled before it fires.
     val scheduledAnnouncementsFlow = MutableStateFlow<List<AnnouncementItem>>(emptyList())
-    private val announcementHistoryFlow = MutableStateFlow(
-        AnnouncementHistoryStore.getHistoryNewestFirst(appContext, currentUserId)
-    )
+    // Fix 122 (Round 7 U-P3-10): these two used to parse their JSON /
+    // registry synchronously in the field initializers — on the main
+    // thread at cold start, before the first frame. They start empty and
+    // fill from IO in init below; the UI collects them, so the first
+    // values arrive a moment later with nothing lost.
+    private val announcementHistoryFlow =
+        MutableStateFlow<List<AnnouncementHistoryEntry>>(emptyList())
     // Round 1 P2-4: announcements saved on this phone but not yet published
     // to the cloud. Shown persistently in Settings until the retry sends
     // them or they expire.
     val pendingAnnouncementCountFlow = MutableStateFlow(0)
     private val badgeRefreshTickFlow = MutableStateFlow(0)
     private val pendingMilestoneBadgeFlow = MutableStateFlow<MilestoneBadge?>(null)
-    private val userGroupsFlow = MutableStateFlow(
-        GroupRepository.getGroupsForUser(appContext, currentUserId)
-    )
+    private val userGroupsFlow =
+        MutableStateFlow<List<GroupItem>>(emptyList())
     private val pendingGroupCelebrationFlow = MutableStateFlow<GroupCelebrationNotice?>(null)
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
@@ -612,6 +621,13 @@ class MainViewModel(
         lastSyncErrorFlow.value = appContext
             .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_LAST_SYNC_ERROR, null)
+        // Fix 122 (Round 7 U-P3-10): fill the two stores that used to be
+        // parsed on the main thread at construction.
+        viewModelScope.launch(Dispatchers.IO) {
+            announcementHistoryFlow.value =
+                AnnouncementHistoryStore.getHistoryNewestFirst(appContext, currentUserId)
+            userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
+        }
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
             addAction(Intent.ACTION_TIME_CHANGED)
@@ -2621,7 +2637,6 @@ class MainViewModel(
         ) {
             return
         }
-        lastUpdateCheckAtMillis = nowMillis
         viewModelScope.launch {
             val settleWatchdog = launch {
                 delay(2_000L)
@@ -2647,6 +2662,12 @@ class MainViewModel(
                 val online = NetworkMonitor.isCurrentlyOnline(appContext) ||
                     NetworkMonitor.hasNetworkConnection(appContext)
                 if (!online) return@launch
+
+                // Fix 122 (Round 7 U-P3-9): the 15-min throttle used to be
+                // stamped BEFORE the offline early-return, so an offline
+                // open suppressed the next online check for 15 minutes.
+                // Stamp only once the check actually runs.
+                lastUpdateCheckAtMillis = nowMillis
 
                 val latest = AppUpdateManager.checkForUpdate(appContext)
                 if (latest == null) {

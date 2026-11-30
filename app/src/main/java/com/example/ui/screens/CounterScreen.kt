@@ -44,9 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -75,7 +73,6 @@ fun CounterScreen(
     onConsumedInitialCustomDialog: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
     val reduceMotion = rememberReduceMotion()
     val palette = AppThemeColors.palette
     var showCustomDialog by remember { mutableStateOf(initialShowCustomDialog) }
@@ -162,7 +159,11 @@ fun CounterScreen(
                             indication = null,
                             role = Role.Button
                         ) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            // Fix 122 (Round 7 U-P2-3): the counter used to
+                            // fire TWO haptics on every tap — a framework
+                            // TextHandleMove buzz AND the custom vibration.
+                            // One buzz per tap is enough; the custom one
+                            // (strong on target completion) stays.
                             val willCompleteTarget = (uiState.todayCount + 1L) == uiState.dailyTarget.toLong()
                             triggerTapVibration(context, strong = willCompleteTarget)
                             onTapPlusOne()

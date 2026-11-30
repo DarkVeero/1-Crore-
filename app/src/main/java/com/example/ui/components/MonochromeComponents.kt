@@ -12,7 +12,6 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -114,7 +113,15 @@ fun rememberReduceMotion(): Boolean {
     }
 }
 
-fun formatNumber(value: Long): String = NumberFormat.getNumberInstance(Locale.US).format(value)
+// Fix 122 (Round 7 U-P3-4/U-P3-5): these formatters were allocated on
+// every call — formatNumber runs on every counter/Home recomposition.
+// Cached at file level; all callers are on the main thread, and neither
+// formatter is shared across threads.
+private val cachedNumberFormat: NumberFormat = NumberFormat.getNumberInstance(Locale.US)
+private val cachedSyncTimeFormat: SimpleDateFormat =
+    SimpleDateFormat("dd MMM, h:mm a", Locale.getDefault())
+
+fun formatNumber(value: Long): String = cachedNumberFormat.format(value)
 
 fun formatSyncTime(millis: Long): String {
     if (millis <= 0L) return "Not synced yet"
@@ -122,7 +129,7 @@ fun formatSyncTime(millis: Long): String {
     return when {
         diff < 60_000L -> "Just now"
         diff < 3_600_000L -> "${diff / 60_000L}m ago"
-        else -> SimpleDateFormat("dd MMM, h:mm a", Locale.getDefault()).format(Date(millis))
+        else -> cachedSyncTimeFormat.format(Date(millis))
     }
 }
 

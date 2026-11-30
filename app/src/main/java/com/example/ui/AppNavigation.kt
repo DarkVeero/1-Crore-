@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -615,7 +616,14 @@ private fun Modifier.tabSwipeToNavigate(
     val thresholdPx = with(density) { 64.dp.toPx() }
     val tabs = AppTab.entries
     val currentIndex = tabs.indexOfFirst { it.route == currentRoute }
-    pointerInput(currentRoute) {
+    // Fix 122 (Round 7 U-P3-8): the detector used to swallow horizontal
+    // drags even while the user was typing in a text field (cursor moves,
+    // text selection). When the keyboard is up, the swipe is off — the
+    // key includes imeVisible so the detector re-registers as the
+    // keyboard opens and closes.
+    val imeVisible = WindowInsets.isImeVisible
+    pointerInput(currentRoute, imeVisible) {
+        if (imeVisible) return@pointerInput
         if (currentIndex < 0) return@pointerInput
         var totalDrag = 0f
         detectHorizontalDragGestures(
@@ -920,7 +928,7 @@ internal fun MainTabScaffold(
                     }
                     composable(AppTab.SETTINGS.route) {
         val hasPasswordLinked = Firebase.auth.currentUser?.providerData?.any { it.providerId == EmailAuthProvider.PROVIDER_ID } == true
-        val credentialManager = CredentialManager.create(context)
+        val credentialManager = remember(context) { CredentialManager.create(context) }
         // R4-D9: the owner's daily announcement cap, kept in state so the
         // picker reflects the saved value immediately after a change.
         var announcementDailyCap by remember {
