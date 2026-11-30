@@ -469,7 +469,14 @@ object ReminderScheduler {
         val savedCfg = getSavedScheduleConfig(appContext)
 
         val enabled = profile?.remindersEnabled ?: savedCfg?.enabled ?: false
-        val setupCompleted = (profile?.setupCompleted == true) || (savedCfg != null)
+        // Fix 178 (Round 10 L5-P3-8): the old fallback treated ANY saved
+        // schedule config as "setup completed" — a config saved by a
+        // previous account on this phone made reminders fire for a user who
+        // never completed setup. The fallback now counts only when the saved
+        // config belongs to the current user (its stored userId matches the
+        // resolved uid); a previous account's config no longer qualifies.
+        val setupCompleted = (profile?.setupCompleted == true) ||
+            (savedCfg?.userId != null && savedCfg.userId == uid)
         val r1H = profile?.reminder1Hour ?: savedCfg?.r1Hour ?: 18
         val r1M = profile?.reminder1Minute ?: savedCfg?.r1Minute ?: 0
         val r2H = profile?.reminder2Hour ?: savedCfg?.r2Hour ?: 21
