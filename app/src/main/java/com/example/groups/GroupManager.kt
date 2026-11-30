@@ -1530,8 +1530,9 @@ object GroupRepository {
         val remainingPendingCreates = readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS)
         val pendingJoins = readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
         // Fix 143 (Round 9 L2-P1-3): the bulk merge below needs the
-        // pending-owner set too.
-        val pendingOwners = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
+        // pending-owner set too. (Named pendingOwnerIds — an earlier
+        // block in this function already declares pendingOwners.)
+        val pendingOwnerIds = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
         val remoteIds = hashSetOf<String>()
         var changed = false
 
@@ -1544,7 +1545,7 @@ object GroupRepository {
             // Fix 143 (Round 9 L2-P1-3): the bulk refresh merges directly
             // (not via upsertRemoteGroupLocally), so the pending-owner
             // guard must be passed here too.
-            val merged = mergeRemoteAndLocalGroup(local, remote, preserveLocalOwners = remote.id in pendingOwners)
+            val merged = mergeRemoteAndLocalGroup(local, remote, preserveLocalOwners = remote.id in pendingOwnerIds)
             if (merged != local) {
                 all[remote.id] = merged
                 changed = true
