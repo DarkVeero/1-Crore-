@@ -3253,8 +3253,13 @@ class MainViewModel(
     fun closeGroupDetail(groupId: String) {
         if (openGroupListenerGroupId == groupId || openGroupIdFlow.value == groupId) {
             openGroupIdFlow.value = null
-            openGroupFlushJob?.cancel()
-            openGroupFlushJob = null
+            // Fix 139 (Round 9 L1-P1-3): do NOT cancel the debounced
+            // flush on close — the old cancel threw away taps made just
+            // before leaving the screen, and the close flush below ran
+            // with forceCloudFlush=false so it only flushed the
+            // in-memory flag. Leaving the screen must never lose counts:
+            // the debounced job still fires (its guard is dirty-flag
+            // based now) and the close flush forces the push.
             openGroupRefreshJob?.cancel()
             openGroupRefreshJob = null
             isGroupRefreshingFlow.value = false
@@ -3262,7 +3267,7 @@ class MainViewModel(
             openGroupListenerRemover = null
             openGroupListenerGroupId = null
             viewModelScope.launch {
-                flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = false)
+                flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = true)
             }
         }
     }
@@ -3347,13 +3352,16 @@ class MainViewModel(
         openGroupFlushJob?.cancel()
         openGroupFlushJob = viewModelScope.launch {
             delay(groupFlushDebounceMillis)
-            if (openGroupIdFlow.value == groupId) {
-                flushPendingCountsForGroup(
-                    groupId = groupId,
-                    reason = "debounced_open_flush",
-                    forceCloudFlush = false
-                )
-            }
+            // Fix 139 (Round 9 L1-P1-3): no open-screen guard — a flush
+            // for a dirty group is still useful after leaving the screen
+            // (that is the whole point: counts must reach the cloud
+            // without the user staying on the page). The flush itself is
+            // a no-op when nothing is dirty.
+            flushPendingCountsForGroup(
+                groupId = groupId,
+                reason = "debounced_open_flush",
+                forceCloudFlush = false
+            )
         }
     }
 
@@ -3363,7 +3371,13 @@ class MainViewModel(
         forceCloudFlush: Boolean
     ) {
         val group = GroupRepository.getGroupById(appContext, groupId)
-        val hasDirtyGroup = groupId in dirtyGroupSyncIds
+        // Fix 139 (Round 9 L1-P1-3): flush-on-open must be unconditional
+        // for persistently-dirty groups — the old check read only the
+        // in-memory set, so after a process restart the open refresh
+        // skipped the flush entirely and only a manual Refresh could
+        // push. The persistent set (Fix 137) survives restarts.
+        val hasDirtyGroup = groupId in dirtyGroupSyncIds ||
+            groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
         val shouldFlush = forceCloudFlush || hasDirtyGroup
         if (!shouldFlush) return
 
