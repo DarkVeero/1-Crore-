@@ -349,7 +349,31 @@ class MainViewModel(
     // shows the optimistic local/fallback copy, and recording it would
     // leave a SHOWN row for a deleted/paused/expired announcement.
     private var isDirectAnnouncementLiveConfirmed: Boolean = false
-    private var unsyncedTapCount: Int = 0
+    // Fix 163 (Round 10 L3-P3-3): the 100-tap batch counter is persisted,
+    // not in-memory — a process kill used to reset the countdown (delay
+    // only, not loss; pending rows still sync via the 5-min loop /
+    // SyncWorker). It lives in the same SharedPreferences the
+    // widget/floating bridge uses, so app taps and widget/floating taps
+    // share ONE countdown that survives a kill. Reads/resets go through
+    // the bridge's public helpers; the increment writes the same file
+    // (the bridge's name/key are private there — see the companion
+    // constants, which must match). A lost increment in a read/write race
+    // between the Main-thread tap path and the bridge's IO scope only
+    // delays the flush by one tap.
+    private fun getPersistedUnsyncedTapCount(): Int =
+        WidgetAndFloatingBridge.getUnsyncedTapCount(appContext).toInt().coerceAtLeast(0)
+
+    private fun incrementPersistedUnsyncedTapCount(): Int {
+        val next = getPersistedUnsyncedTapCount() + 1
+        appContext.getSharedPreferences(BATCH_SYNC_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_BATCH_UNSYNCED_TAP_COUNT, next.toLong()).apply()
+        return next
+    }
+
+    private fun resetPersistedUnsyncedTapCount() {
+        WidgetAndFloatingBridge.resetUnsyncedTapCount(appContext)
+    }
+
     private var initialLoadJob: Job? = null
     private var globalStatsRefreshJob: Job? = null
     private var globalStatsRetryJob: Job? = null
@@ -1061,7 +1085,7 @@ class MainViewModel(
         statusMessageFlow.value = null
     }
 
-    fun getUnsyncedTapCountForTest(): Int = unsyncedTapCount
+    fun getUnsyncedTapCountForTest(): Int = getPersistedUnsyncedTapCount()
 
     fun onTapPlusOne() {
         // C-P3-1: snapshot the persisted base only when no tap is pending;
@@ -1084,9 +1108,8 @@ class MainViewModel(
         }
              
             SyncWorker.enqueueWhenOnline(appContext)
-            unsyncedTapCount++
-            if (unsyncedTapCount >= BATCH_SYNC_TAP_THRESHOLD) {
-                unsyncedTapCount = 0
+            if (incrementPersistedUnsyncedTapCount() >= BATCH_SYNC_TAP_THRESHOLD) {
+                resetPersistedUnsyncedTapCount()
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     triggerSync(silent = true)
                 }
@@ -1147,9 +1170,8 @@ class MainViewModel(
         launchSafe {
             repository.incrementCustomCounter(currentUserId, counterId, 1L)
             SyncWorker.enqueueWhenOnline(appContext)
-            unsyncedTapCount++
-            if (unsyncedTapCount >= BATCH_SYNC_TAP_THRESHOLD) {
-                unsyncedTapCount = 0
+            if (incrementPersistedUnsyncedTapCount() >= BATCH_SYNC_TAP_THRESHOLD) {
+                resetPersistedUnsyncedTapCount()
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     triggerSync(silent = true)
                 }
@@ -1373,9 +1395,11 @@ class MainViewModel(
                     // R3-P2-33: reset the batch counters only on a successful
                     // sync — resetting on attempt meant a failed/offline sync
                     // wiped the counter and the next batch sync needed 100
-                    // fresh taps.
-                    unsyncedTapCount = 0
-                    WidgetAndFloatingBridge.resetUnsyncedTapCount(appContext)
+                    // fresh taps. Fix 163 (Round 10 L3-P3-3): one call now
+                    // resets the single shared persisted counter (the two
+                    // lines used to reset an in-memory var + the bridge's
+                    // persisted one separately).
+                    resetPersistedUnsyncedTapCount()
                     val profile = repository.getProfileOnce(currentUserId)
                     if (profile != null && !hadPendingSyncBefore && !profile.pendingSync) {
                         ThemePreferenceStore.setThemeMode(
@@ -3938,5 +3962,12 @@ class MainViewModel(
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"
         private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
+        // Fix 163 (Round 10 L3-P3-3): MUST match WidgetAndFloatingBridge's
+        // private PREFS_NAME / KEY_UNSYNCED_TAP_COUNT — the app taps and
+        // the widget/floating taps share one persisted 100-tap countdown
+        // in that file. If the bridge ever renames them, this breaks
+        // silently (two counters), so keep the names in sync.
+        private const val BATCH_SYNC_PREFS_NAME = "one_crore_widget_floating_prefs"
+        private const val KEY_BATCH_UNSYNCED_TAP_COUNT = "unsynced_tap_count"
     }
 }
