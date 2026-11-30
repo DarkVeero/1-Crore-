@@ -1143,10 +1143,17 @@ object GroupRepository {
         )
         allGroups[groupId] = updatedGroup
         writeAllGroups(context, allGroups)
+        // Fix 137 (Round 9 L1-P1-1): a group contribution is durably
+        // dirty the moment it lands locally — the old code only added it
+        // to the ViewModel's in-memory set, which died with the process,
+        // so the contribution could never reach the cloud afterwards.
+        // The persistent flag is what SyncWorker / the flush paths read.
+        markGroupDirtyForSync(context, groupId)
+        com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
             val member = newMembers.firstOrNull { it.userId == userId }
-            if (member != null) {
-                upsertMemberStatsTransactionBestEffort(context, groupId, member)
+            if (member != null && upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
+                clearGroupDirtyForSync(context, groupId)
             }
         }
         return Result.success(updatedGroup)
@@ -1234,10 +1241,15 @@ object GroupRepository {
         )
         allGroups[groupId] = updatedGroup
         writeAllGroups(context, allGroups)
+        // Fix 137 (Round 9 L1-P1-1): same durable-dirty marking as
+        // adjustMainGroupCountLocked — a custom-zikr contribution must
+        // survive process death, not just the ViewModel's memory.
+        markGroupDirtyForSync(context, groupId)
+        com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
             val member = newMembers.firstOrNull { it.userId == userId }
-            if (member != null) {
-                upsertMemberStatsTransactionBestEffort(context, groupId, member)
+            if (member != null && upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
+                clearGroupDirtyForSync(context, groupId)
             }
         }
         return Result.success(updatedGroup)
