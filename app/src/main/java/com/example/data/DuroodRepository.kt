@@ -583,6 +583,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     (rawDailyTarget > 0L && (cloudStartedMillis > 0L || cloudProfileSnap?.contains("dailyTarget") == true))
                 )
 
+            // Fix 121 (Round 7 S-P2-2 + delete redesign): the account was
+            // deleted on another device — its cloud profile is a tombstone
+            // (deleted=true, setupCompleted=false). Refuse to sync or
+            // recreate anything for it, even on a never-synced device or a
+            // backup restore (Fix 112's lastSyncedAtMillis guard could not
+            // see those — a never-synced device has lastSyncedAtMillis 0
+            // and a restore rebuilds the profile with 0). The tombstone is
+            // the cloud-side signal; it outlives the ~1h ID-token window.
+            if (cloudProfileSnap?.exists() == true &&
+                runCatching { cloudProfileSnap.getBoolean("deleted") }.getOrNull() == true
+            ) {
+                return Result.failure(
+                    IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
+                )
+            }
+
             if (cloudProfileSnap != null && (cloudProfile == null || !cloudProfileSnap.exists())) {
                 // Fix 112 (Round 6 S6-P1-1): never recreate a cloud profile
                 // for an account that has synced before. A missing cloud doc
@@ -1365,21 +1381,62 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val uid = requireUserId()
             require(uid == userId) { "Authenticated UID mismatch." }
 
-            // P1-2 (Round 1): delete the Firebase Auth account FIRST, before
-            // wiping any data. Firebase requires a recent login to delete an
-            // account, so a user signed in for weeks/months hits
-            // FirebaseAuthRecentLoginRequiredException here — if the data wipe
-            // ran first, the counts would already be destroyed in both places
-            // while the account survived. A null currentUser is a failure, not
-            // a success (the old `?.delete()` silently short-circuited and
-            // reported success without deleting anything). On Auth-delete
-            // failure nothing is touched and the user stays signed in, so they
-            // can re-authenticate and retry.
+            // Fix 121 (Round 7 delete redesign — PROVEN broken 30 Nov by the
+            // owner's own phone test): the old order deleted the Auth
+            // account FIRST, then tried to wipe cloud docs — but every
+            // delete rule requires isSignedIn(), so the post-Auth-delete
+            // wipe was DENIED and the profile + counts stayed in the cloud
+            // forever (totals never dropped). New order, while still signed
+            // in: (1) write the deletion TOMBSTONE on the profile doc —
+            // deleted=true + setupCompleted=false, so the hourly aggregate
+            // drops this user at once and no stale device can re-sync or
+            // recreate the account (the Fix 121 sync guard above refuses
+            // tombstoned profiles); (2) tombstone the owner's announcements
+            // (S6-P3-1) so they vanish from every phone; (3) delete Auth;
+            // (4) best-effort wipe as before. The profile tombstone is
+            // REQUIRED — if it fails (offline), nothing is deleted and the
+            // user stays signed in to retry, like the P1-2 Auth failure.
+            // (P1-2, Round 1, still holds: Auth delete needs a recent
+            // login, and the UI re-authenticates before this call — so a
+            // tombstone followed by a failed Auth delete is rare and
+            // retryable; the tombstone write is idempotent.)
             val firebaseUser = auth.currentUser
                 ?: return Result.failure(
                     IllegalStateException("You're not signed in. Please sign in again and retry delete.")
                 )
             require(firebaseUser.uid == uid) { "Authenticated UID mismatch." }
+            val userDocRef = firestore.collection("users").document(uid)
+            try {
+                userDocRef.set(
+                    mapOf(
+                        "deleted" to true,
+                        "deletedAtMillis" to System.currentTimeMillis(),
+                        "setupCompleted" to false,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return Result.failure(
+                    IllegalStateException("Could not mark your account for deletion. Please check your connection and retry delete.", e)
+                )
+            }
+            // Best-effort: tombstone the owner's announcements so they
+            // leave every phone (S6-P3-1). A failure here must not block
+            // the account deletion — the global-job cleanup is the backstop.
+            runCatching {
+                val ownerEmail = firebaseUser.email?.trim().orEmpty()
+                if (ownerEmail.isNotBlank()) {
+                    val owned = firestore.collection("announcements")
+                        .whereEqualTo("authorEmail", ownerEmail)
+                        .get().await()
+                    for (doc in owned.documents) {
+                        writeAnnouncementTombstone(doc.id)
+                    }
+                }
+            }
             try {
                 firebaseUser.delete().await()
             } catch (e: CancellationException) {
@@ -1390,7 +1447,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
             }
 
-            val userDocRef = firestore.collection("users").document(uid)
             val countsRef = userDocRef.collection("daily_counts")
             val customRef = userDocRef.collection("custom_counters")
 
@@ -1443,9 +1499,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
             if (cloudWipeError != null) {
+                // Fix 121 (Round 7 delete redesign): the residue is now
+                // bounded — the profile tombstone already dropped this user
+                // from the aggregate and blocks re-sync, and the daily
+                // cleanup job (cleanup-deleted-accounts.js) removes the
+                // leftover day/counter docs server-side.
                 Log.w(
                     "DuroodRepository",
-                    "deleteAllUserData: cloud wipe failed after Auth delete for $uid; local wipe proceeds, orphaned cloud docs remain"
+                    "deleteAllUserData: cloud wipe failed after Auth delete for $uid; tombstone stands, daily cleanup removes the residue"
                 )
             }
 
