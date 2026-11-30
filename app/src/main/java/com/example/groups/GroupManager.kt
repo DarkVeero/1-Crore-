@@ -1408,6 +1408,15 @@ object GroupRepository {
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
         if (authUser.uid != userId) return
 
+        // Fix 149 (Round 10 L1-P2-1): hub open / login refresh never
+        // uploaded contributions — the retries below cover pending
+        // create/join/leave/delete/rename/owner only, and no dirty-stats
+        // flush ran here at all. Flush persistently-dirty groups FIRST
+        // (before the cloud snapshot below merges over the local copy),
+        // reusing the durable flush (Fix 137/138): flags clear only on
+        // success, so a failed push stays dirty for the next attempt.
+        flushDirtyGroupsToCloud(context, userId)
+
         // Flush any locally created groups whose initial cloud upload hasn't succeeded yet.
         val pendingCreates = readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS).toList()
         if (pendingCreates.isNotEmpty()) {

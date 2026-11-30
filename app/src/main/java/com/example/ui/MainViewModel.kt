@@ -842,6 +842,17 @@ class MainViewModel(
                         triggerSync(silent = true)
                         refreshGlobalStats()
                     }
+                    // Fix 149 (Round 10 L1-P2-1): a reconnect must upload
+                    // dirty group counts too — triggerSync above can no-op
+                    // when a sync is already in flight, and
+                    // retryInitialLoad's fresh-install branch never calls
+                    // it, so a reconnect alone never flushed dirty groups.
+                    // Fire-and-forget (same pattern as the close-screen
+                    // flush): the durable flush is a no-op when nothing is
+                    // dirty, and flags clear only on success.
+                    viewModelScope.launch {
+                        GroupRepository.flushDirtyGroupsToCloud(appContext, currentUserId)
+                    }
                     val activeGroupId = openGroupIdFlow.value
                     if (activeGroupId != null) {
                         refreshOpenGroupDetailNow(activeGroupId)
