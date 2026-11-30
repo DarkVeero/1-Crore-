@@ -92,6 +92,7 @@ import com.example.groups.GroupCelebrationType
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupMemberProgress
+import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MAX_GROUP_OWNERS
 import com.example.ui.components.BlackPillButton
@@ -645,6 +646,17 @@ fun GroupDetailScreen(
         val isOwner = group.isOwner(currentUserId)
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
         val ownerIds = remember(group) { group.effectiveOwnerUserIds() }
+        // Fix 154 (Round 10 L2-P2-2): Fix 142's banner shows the failure
+        // once, but the screen then kept showing the optimistic owner
+        // count with no hint the change never reached the cloud — until
+        // a later refresh flipped it back with no explanation. While an
+        // owner change is pending sync, the count is labelled pending
+        // below. Recomputed whenever the group or the status message
+        // changes (the failure banner is the recomposition trigger after
+        // a failed tap; a reload recomputes it after a successful sync).
+        val ownerSyncPending = remember(group, statusMessage) {
+            GroupRepository.isOwnerSyncPending(context, group.id)
+        }
         val ownersFull = ownerIds.size >= MAX_GROUP_OWNERS
         val celebrations = remember(group, currentUserId, currentDate) {
             GroupLogic.computeCelebrations(group, currentUserId, currentDate)
@@ -954,6 +966,18 @@ fun GroupDetailScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.onCanvasSubtext
                 )
+                // Fix 154 (Round 10 L2-P2-2): explicit pending state —
+                // the count above is the saved-on-this-phone list until
+                // this line disappears, so it is never again mistaken
+                // for the cloud truth.
+                if (ownerSyncPending) {
+                    Text(
+                        text = "Owner change saved on this phone — will sync when the connection allows.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.onCanvasSubtext,
+                        modifier = Modifier.testTag("group_owner_sync_pending_note")
+                    )
+                }
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),

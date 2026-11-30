@@ -181,6 +181,14 @@ object GroupRepository {
         }
     }
 
+    // Fix 154 (Round 10 L2-P2-2): the detail screen needs to know an
+    // owner change is still unsynced, so the optimistic owner count is
+    // labelled pending instead of presented as the cloud truth.
+    fun isOwnerSyncPending(context: Context, groupId: String): Boolean {
+        if (groupId.isBlank()) return false
+        return groupId in readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
+    }
+
     private fun markPendingJoinSync(context: Context, groupId: String, pending: Boolean) {
         if (groupId.isBlank()) return
         val pendingSet = readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
