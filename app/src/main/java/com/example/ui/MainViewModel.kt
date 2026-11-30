@@ -16,6 +16,7 @@ import com.example.announcements.AnnouncementHistoryEntry
 import com.example.announcements.AnnouncementHistoryStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementLaunchRequest
+import com.example.announcements.AnnouncementManager
 import com.example.announcements.AnnouncementScheduleStore
 import com.example.announcements.AnnouncementScheduledDispatcher
 import com.example.announcements.MilestoneAnnouncementManager
@@ -1895,6 +1896,16 @@ class MainViewModel(
                 stored.effectiveStartAtMillis != cloudItem.effectiveStartAtMillis ||
                 stored.active != cloudItem.active
             ) {
+                // Fix 126 (Round 8 A-P2-2): the stored copy is replaced by
+                // the versioned cloud copy — carry any recorded dispatch
+                // forward to the cloud version, or the alarm/FCM path posts
+                // the same version a SECOND time (the bare entry recorded
+                // at local publish blocks only version-less checks).
+                if (cloudItem.updatedAtMillis > 0L &&
+                    AnnouncementManager.wasPushDispatched(appContext, cloudItem.id, 0L)
+                ) {
+                    AnnouncementManager.markPushDispatched(appContext, cloudItem.id, cloudItem.updatedAtMillis)
+                }
                 AnnouncementScheduleStore.saveAnnouncement(appContext, cloudItem, preservePendingLocalEdit = true)
                 scheduleStoreChanged = true
             }
@@ -2307,13 +2318,25 @@ class MainViewModel(
                 val retryFetched = repository.fetchAnnouncementById(request.announcementId)
                     ?: repository.fetchActiveAnnouncements().firstOrNull { it.id == request.announcementId }
                 if (retryFetched != null) {
-                    isDirectAnnouncementFlow.value = true
-                    activeAnnouncementFlow.value = retryFetched
-                    recordDisplayedDirectAnnouncement(retryFetched)
-                    Log.i(
-                        DuroodRepository.ANNOUNCEMENT_LOG_TAG,
-                        "Notification open retry Loaded id=${retryFetched.id} hasButton=${retryFetched.hasActionButton}"
-                    )
+                    // Fix 126 (Round 8 A-P2-1): the retry branch had no
+                    // active/expiry guard — a paused/expired announcement
+                    // resurrected from a tray tap when the first fetch failed
+                    // transiently. Same refusal as the main path above.
+                    if (!retryFetched.active || System.currentTimeMillis() > retryFetched.endAtMillis) {
+                        if (activeAnnouncementFlow.value?.id == request.announcementId) {
+                            isDirectAnnouncementFlow.value = false
+                            activeAnnouncementFlow.value = null
+                        }
+                        AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                    } else {
+                        isDirectAnnouncementFlow.value = true
+                        activeAnnouncementFlow.value = retryFetched
+                        recordDisplayedDirectAnnouncement(retryFetched)
+                        Log.i(
+                            DuroodRepository.ANNOUNCEMENT_LOG_TAG,
+                            "Notification open retry Loaded id=${retryFetched.id} hasButton=${retryFetched.hasActionButton}"
+                        )
+                    }
                 } else {
                     Log.w(
                         DuroodRepository.ANNOUNCEMENT_LOG_TAG,
@@ -2445,6 +2468,10 @@ class MainViewModel(
     }
 
     fun onAnnouncementActionClicked(announcement: AnnouncementItem) {
+        // Fix 126 (Round 8 A-P2-1): a paused announcement must not act
+        // from a stale on-screen copy — same backstop as the history Join
+        // guard. (Milestones are active by construction, unaffected.)
+        if (!announcement.active) return
         val wasDirect = isDirectAnnouncementFlow.value
         val nowMillis = System.currentTimeMillis()
         if (!wasDirect && !isCurrentAnnouncementShownRecorded) {
