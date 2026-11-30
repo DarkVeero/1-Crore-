@@ -211,6 +211,10 @@ data class MainUiState(
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
+    // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
+    // is in flight — the detail screen disables that row's tap target
+    // while the cloud write runs, instead of looking dead.
+    val groupOwnerActionUserId: String? = null,
     val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE
 ) {
     // S2(c) → Fix 122 (Round 7 U-P2-1): these five used to be constructor
@@ -336,6 +340,9 @@ class MainViewModel(
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
     private val isJoiningGroupFlow = MutableStateFlow(false)
+    // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
+    // is in flight (null when idle).
+    private val groupOwnerActionUserIdFlow = MutableStateFlow<String?>(null)
     private var isCurrentAnnouncementShownRecorded: Boolean = false
     // Fix 135 (Round 9 A2): a direct (tray-tap) announcement is recorded
     // SHOWN only once the live fetch confirms the doc — an offline tap
@@ -476,19 +483,25 @@ class MainViewModel(
         )
     }
 
+    // Fix 142 (Round 9 L2-P1-2): six flows — the typed combine overloads
+    // only go up to five (see Fix 129b), so this uses the vararg/array
+    // form like extraUiFlow.
     private val groupUiStateFlow = combine(
         userGroupsFlow,
         userGroupsLoadedFlow,
         pendingGroupCelebrationFlow,
         isGroupRefreshingFlow,
-        isJoiningGroupFlow
-    ) { groups, groupsLoaded, pendingGroupCelebration, isRefreshing, isJoining ->
+        isJoiningGroupFlow,
+        groupOwnerActionUserIdFlow
+    ) { args ->
+        @Suppress("UNCHECKED_CAST")
         GroupUiTuple(
-            userGroups = groups,
-            userGroupsLoaded = groupsLoaded,
-            pendingGroupCelebration = pendingGroupCelebration,
-            isGroupRefreshing = isRefreshing,
-            isJoiningGroup = isJoining
+            userGroups = args[0] as List<GroupItem>,
+            userGroupsLoaded = args[1] as Boolean,
+            pendingGroupCelebration = args[2] as GroupCelebrationNotice?,
+            isGroupRefreshing = args[3] as Boolean,
+            isJoiningGroup = args[4] as Boolean,
+            groupOwnerActionUserId = args[5] as String?
         )
     }
 
@@ -509,7 +522,8 @@ class MainViewModel(
             userGroupsLoaded = groupState.userGroupsLoaded,
             pendingGroupCelebration = groupState.pendingGroupCelebration,
             isGroupRefreshing = groupState.isGroupRefreshing,
-            isJoiningGroup = groupState.isJoiningGroup
+            isJoiningGroup = groupState.isJoiningGroup,
+            groupOwnerActionUserId = groupState.groupOwnerActionUserId
         )
     }
 
@@ -565,7 +579,8 @@ class MainViewModel(
             userGroupsLoaded = badgeAndGroup.userGroupsLoaded,
             pendingGroupCelebration = badgeAndGroup.pendingGroupCelebration,
             isGroupRefreshing = badgeAndGroup.isGroupRefreshing,
-            isJoiningGroup = badgeAndGroup.isJoiningGroup
+            isJoiningGroup = badgeAndGroup.isJoiningGroup,
+            groupOwnerActionUserId = badgeAndGroup.groupOwnerActionUserId
         )
     }
 
@@ -634,6 +649,7 @@ class MainViewModel(
             pendingGroupCelebration = base.pendingGroupCelebration,
             isGroupRefreshing = base.isGroupRefreshing,
             isJoiningGroup = base.isJoiningGroup,
+            groupOwnerActionUserId = base.groupOwnerActionUserId,
             themeMode = statusAndTheme.themeMode
         )
     }.stateIn(
@@ -3612,33 +3628,47 @@ class MainViewModel(
 
     fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         viewModelScope.launch {
-            val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
-            result.fold(
-                onSuccess = {
-                    reloadUserGroupsAndCelebrations()
-                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
-                    statusMessageFlow.value = "$name is now a group owner"
-                },
-                onFailure = { err ->
-                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
-                }
-            )
+            // Fix 142 (Round 9 L2-P1-2): the row's tap target is disabled
+            // while the cloud write runs — a tap with no visible effect
+            // ("nothing happens") is replaced by a busy row.
+            groupOwnerActionUserIdFlow.value = memberUserId
+            try {
+                val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
+                result.fold(
+                    onSuccess = {
+                        reloadUserGroupsAndCelebrations()
+                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                        statusMessageFlow.value = "$name is now a group owner"
+                    },
+                    onFailure = { err ->
+                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
+                    }
+                )
+            } finally {
+                groupOwnerActionUserIdFlow.value = null
+            }
         }
     }
 
     fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         viewModelScope.launch {
-            val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
-            result.fold(
-                onSuccess = {
-                    reloadUserGroupsAndCelebrations()
-                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
-                    statusMessageFlow.value = "$name is no longer a group owner"
-                },
-                onFailure = { err ->
-                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
-                }
-            )
+            // Fix 142 (Round 9 L2-P1-2): same busy-row rule as add.
+            groupOwnerActionUserIdFlow.value = memberUserId
+            try {
+                val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
+                result.fold(
+                    onSuccess = {
+                        reloadUserGroupsAndCelebrations()
+                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                        statusMessageFlow.value = "$name is no longer a group owner"
+                    },
+                    onFailure = { err ->
+                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
+                    }
+                )
+            } finally {
+                groupOwnerActionUserIdFlow.value = null
+            }
         }
     }
 
@@ -3794,7 +3824,8 @@ class MainViewModel(
         val userGroupsLoaded: Boolean,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean,
-        val isJoiningGroup: Boolean
+        val isJoiningGroup: Boolean,
+        val groupOwnerActionUserId: String? = null
     )
 
     private data class BadgeAndGroupUiState(
@@ -3804,7 +3835,8 @@ class MainViewModel(
         val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
-        val isJoiningGroup: Boolean = false
+        val isJoiningGroup: Boolean = false,
+        val groupOwnerActionUserId: String? = null
     )
 
     private data class ExtraUiState(
@@ -3847,7 +3879,8 @@ class MainViewModel(
         val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
-        val isJoiningGroup: Boolean = false
+        val isJoiningGroup: Boolean = false,
+        val groupOwnerActionUserId: String? = null
     )
 
     companion object {
