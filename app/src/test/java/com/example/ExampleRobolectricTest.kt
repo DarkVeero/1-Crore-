@@ -1688,7 +1688,7 @@ class ExampleRobolectricTest {
         )
 
         // 2. User taps "Later" at t0 -> suppressed in current session and for 10 minutes (user, 26 Nov 2026)
-        com.example.update.AppUpdateManager.markDismissedForToday(
+        com.example.update.AppUpdateManager.markDismissedForLater(
             context = context,
             versionCode = 4,
             nowMillis = t0

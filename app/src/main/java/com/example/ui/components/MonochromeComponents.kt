@@ -156,8 +156,6 @@ fun FaintGridBackground(
 
     val isLowRam = remember(context) { isLowEndOrLowRamDevice(context) }
     val staticMode = reduceMotion || isLowRam
-    val cycleHalfMs = (minOf(FAINT_GRID_SETTLE_DURATION_MS, driftDurationMs, pulseDurationMs) / 2)
-        .coerceAtLeast(1_000)
 
     val oscillationFractionState = if (staticMode) {
         null

@@ -1006,7 +1006,7 @@ internal fun AppUpdateDialog(
                     // Round 1 U-NEW-1 (user, 28 Nov): the download keeps running
                     // in the background while the user uses the app. This only
                     // hides the dialog — it does NOT cancel the download and does
-                    // NOT mark it dismissed-for-today. The Home badge keeps showing
+                    // NOT mark it dismissed-for-later. The Home badge keeps showing
                     // progress, and the install popup comes back to the front by
                     // itself when the download finishes. Full-width row so the
                     // label never overflows on narrow phones.

@@ -143,10 +143,13 @@ internal data class TabNavigationSpec(
 )
 
 internal fun resolveRootTabNavigationSpec(targetRoute: String): TabNavigationSpec {
+    // Fix 116 (Round 6 U-6-P2-1): save + restore the tab's state, so
+    // switching tabs keeps scroll position, dialogs and forms. The old
+    // false/false destroyed every tab's state on every switch.
     return TabNavigationSpec(
         route = targetRoute,
-        saveStateOnLeave = false,
-        restoreStateOnEnter = false,
+        saveStateOnLeave = true,
+        restoreStateOnEnter = true,
         launchSingleTop = true
     )
 }
@@ -664,11 +667,12 @@ internal fun MainTabScaffold(
 
     fun navigateToTab(route: String) {
         val spec = resolveRootTabNavigationSpec(route)
+        // Fix 116 (Round 6 U-6-P2-1): clear the NESTED routes only, so a
+        // nested screen never lingers across a tab switch. The old sweep
+        // also cleared every ROOT tab's back stack, which destroyed the
+        // state saveState/restoreState had just preserved.
         NESTED_TAB_SUB_ROUTES.forEach { nestedRoute ->
             navController.clearBackStack(nestedRoute)
-        }
-        AppTab.entries.forEach { tab ->
-            navController.clearBackStack(tab.route)
         }
 
         if (route == AppTab.HOME.route) {
@@ -884,7 +888,7 @@ internal fun MainTabScaffold(
                             onDismissAnnouncement = viewModel::dismissAnnouncement,
                             onAnnouncementAction = viewModel::onAnnouncementActionClicked,
                             onOpenUpdateDialog = viewModel::openUpdateDialog,
-                            onDismissUpdateDialog = viewModel::dismissUpdateDialogForToday,
+                            onDismissUpdateDialog = viewModel::dismissUpdateDialogForLater,
                             onMinimiseUpdateDownload = viewModel::hideUpdateDialogTemporarily,
                             onCancelUpdateDownload = viewModel::cancelUpdateDownload,
                             onUpdateNow = viewModel::onUpdateNowClicked

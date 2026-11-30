@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,7 +33,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -272,7 +272,10 @@ fun SplashScreen(
             elapsedMs.animateTo(
                 targetValue = SplashIntroSpec.TOTAL_INTRO_DURATION_MS.toFloat(),
                 animationSpec = tween(
-                    durationMillis = SplashIntroSpec.TOTAL_INTRO_DURATION_MS, delayMillis = 100,
+                    // Fix 116 (Round 6 U-6-P3-3): NO start delay — the intro
+                    // is truly 900 ms. The old 100 ms delay made it 1000 ms
+                    // in reality while every comment and constant said 900.
+                    durationMillis = SplashIntroSpec.TOTAL_INTRO_DURATION_MS,
                     easing = LinearEasing
                 )
             )
@@ -394,7 +397,7 @@ fun AnimatedLogoLoadingScreen(
             ) {
                 V11AnimatedLogoTile(
                     showStaticFinal = true,
-                    ringT = 1f
+                    ringTProvider = { 1f }
                 )
 
                 Spacer(modifier = Modifier.height(28.dp))
@@ -443,20 +446,36 @@ private fun V11SplashWaveStage(
     reduceMotion: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val frame = SplashIntroSpec.frameValuesForElapsedMs(
-        elapsedMs = elapsedMsProvider(),
-        showStaticFinal = showStaticFinal
-    )
-    val waveProgress = frame.waveProgress
-    val creditT = frame.creditT
-    val ringT = frame.ringT
+    // Fix 116 (Round 6 U-6-P3-2): elapsedMs is an Animatable — reading it
+    // during composition recomposed the whole splash every frame. The
+    // per-frame floats are now read in the draw/layout phase only
+    // (drawWithContent / Canvas onDraw / graphicsLayer lambdas); the three
+    // mount gates below are derivedStateOf, so composition re-runs only
+    // when a gate flips, not every frame.
+    val showCredit by remember(showStaticFinal) {
+        derivedStateOf {
+            SplashIntroSpec.frameValuesForElapsedMs(elapsedMsProvider(), showStaticFinal).creditT > 0f
+        }
+    }
+    val splashCleared by remember(showStaticFinal) {
+        derivedStateOf {
+            !showStaticFinal &&
+                SplashIntroSpec.frameValuesForElapsedMs(elapsedMsProvider(), showStaticFinal).waveProgress >= 1f
+        }
+    }
+    val showWaveBand by remember(showStaticFinal) {
+        derivedStateOf {
+            val w = SplashIntroSpec.frameValuesForElapsedMs(elapsedMsProvider(), showStaticFinal).waveProgress
+            w > 0f && w < 1f
+        }
+    }
     // Cold-start handoff (fix 108): the Android 12+ system splash is BLANK
     // white again and the launch window is plain white — NO logo on white
     // before this Compose splash (owner order 29 Nov 21:24 PKT). The logo
     // appears exactly once, here, on the faint-grid background. The footer
     // credit fades in 400..600 ms (fully visible by 700 ms, as the
-    // cold-start tests require).
-    val introAlpha = if (showStaticFinal) 1f else ((elapsedMsProvider() - 400f) / 200f).coerceIn(0f, 1f)
+    // cold-start tests require) — its alpha is read inside a graphicsLayer
+    // lambda below, not during composition.
     // Background motion (user, 27 Nov 2026 — "background motioned wala"): the faint
     // grid drifts down exactly one cell (32dp) across the 900 ms intro and fades in
     // from frame 0, so the motion is visible the whole splash instead of only after
@@ -472,10 +491,6 @@ private fun V11SplashWaveStage(
     // by the wave right after; left as-is. Total intro is 900 ms, at the edge
     // of the 1 s splash budget but inside it.
     val gridSpacingPx = with(LocalDensity.current) { FAINT_GRID_SPACING_DP.dp.toPx() }
-    val gridDriftT = SplashIntroSpec.gridDriftFraction(elapsedMsProvider(), showStaticFinal)
-    val gridAlpha = SplashIntroSpec.gridAlpha(elapsedMsProvider(), showStaticFinal)
-
-    val splashCleared = !showStaticFinal && waveProgress >= 1f
     val clipPath = remember { Path() }
     val waveBandPath = remember { Path() }
     val palette = AppThemeColors.palette
@@ -487,6 +502,10 @@ private fun V11SplashWaveStage(
                 modifier = Modifier
                     .fillMaxSize()
                     .drawWithContent {
+                        // Fix 116 (U-6-P3-2): read elapsedMs in the draw
+                        // phase — this lambda re-runs on redraw, not on
+                        // recomposition.
+                        val waveProgress = SplashIntroSpec.frameValuesForElapsedMs(elapsedMsProvider(), showStaticFinal).waveProgress
                         if (waveProgress <= 0f) {
                             drawContent()
                         } else {
@@ -527,8 +546,12 @@ private fun V11SplashWaveStage(
                 )
                 FaintGridBackground(
                     modifier = Modifier
-                        .alpha(gridAlpha)
-                        .graphicsLayer { translationY = gridDriftT * gridSpacingPx },
+                        .graphicsLayer {
+                            // Fix 116 (U-6-P3-2): alpha + drift read here,
+                            // in the layer phase — no recomposition per frame.
+                            alpha = SplashIntroSpec.gridAlpha(elapsedMsProvider(), showStaticFinal)
+                            translationY = SplashIntroSpec.gridDriftFraction(elapsedMsProvider(), showStaticFinal) * gridSpacingPx
+                        },
                     reduceMotion = reduceMotion
                 )
 
@@ -539,12 +562,14 @@ private fun V11SplashWaveStage(
                     // Exact full-screen center spot and 144.dp size matching Frame-0 launch window tile
                     V11AnimatedLogoTile(
                         showStaticFinal = showStaticFinal,
-                        ringT = ringT,
+                        ringTProvider = {
+                            SplashIntroSpec.frameValuesForElapsedMs(elapsedMsProvider(), showStaticFinal).ringT
+                        },
                         modifier = Modifier.align(Alignment.Center)
                     )
 
                     // Bottom footer signature ("Rza Mudasir Attari" clearly separated at footer)
-                    if (creditT > 0f) {
+                    if (showCredit) {
                         Text(
                             text = SplashIntroSpec.CREDIT_NAME,
                             fontFamily = InterFontFamily,
@@ -557,7 +582,11 @@ private fun V11SplashWaveStage(
                                 .align(Alignment.BottomCenter)
                                 .safeDrawingPadding()
                                 .padding(bottom = 26.dp)
-                                .alpha(introAlpha)
+                                // Fix 116 (U-6-P3-2): fade read in the layer
+                                // phase, not during composition.
+                                .graphicsLayer {
+                                    alpha = if (showStaticFinal) 1f else ((elapsedMsProvider() - 400f) / 200f).coerceIn(0f, 1f)
+                                }
                                 .testTag("splash_credit_name")
                         )
                     }
@@ -565,12 +594,14 @@ private fun V11SplashWaveStage(
             }
 
             // Bottom-to-top curved wave crest wiping the splash away & unveiling Home beneath
-            if (waveProgress > 0f && waveProgress < 1f) {
+            if (showWaveBand) {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("splash_wave_wipe")
                 ) {
+                    // Fix 116 (U-6-P3-2): read elapsedMs in the draw phase.
+                    val waveProgress = SplashIntroSpec.frameValuesForElapsedMs(elapsedMsProvider(), showStaticFinal).waveProgress
                     val h = size.height
                     val w = size.width
                     val bandH = 60.dp.toPx()
@@ -608,7 +639,7 @@ private fun V11SplashWaveStage(
 @Composable
 private fun V11AnimatedLogoTile(
     showStaticFinal: Boolean,
-    ringT: Float,
+    ringTProvider: () -> Float,
     modifier: Modifier = Modifier
 ) {
     val tileShape = RoundedCornerShape(30.dp)
@@ -690,7 +721,7 @@ private fun V11AnimatedLogoTile(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { rotationZ = ringT * 360f }
+                    .graphicsLayer { rotationZ = ringTProvider() * 360f }
                     .testTag("splash_logo_ring")
             )
         }

@@ -909,7 +909,11 @@ object AppUpdateManager {
         return dismissedDate != today
     }
 
-    suspend fun markDismissedForToday(
+    // Fix 116 (Round 6 U-6-P3-6): renamed from markDismissedForToday —
+    // "Later" re-shows the dialog after LATER_COOLDOWN_MILLIS (10 min),
+    // not tomorrow. The DataStore keys keep their names so a dismissal
+    // recorded by an older build still applies.
+    suspend fun markDismissedForLater(
         context: Context,
         versionCode: Int,
         nowMillis: Long = System.currentTimeMillis()

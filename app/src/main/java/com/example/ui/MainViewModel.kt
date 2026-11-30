@@ -2471,7 +2471,22 @@ class MainViewModel(
         )
     }
 
+    // Fix 116 (Round 6 U-6-P3-1): Home's onCheckForUpdate() fires on every
+    // Home entry, so a network version check ran on every tab switch back
+    // to Home. Skip the re-check within 15 minutes of the last one — the
+    // flow already holds the cached result, and a finished download re-arms
+    // the install dialog on its own.
+    private var lastUpdateCheckAtMillis = 0L
+    private val updateCheckThrottleMillis = 15 * 60 * 1000L
+
     fun checkForAppUpdate() {
+        val nowMillis = System.currentTimeMillis()
+        if (nowMillis - lastUpdateCheckAtMillis < updateCheckThrottleMillis &&
+            updateStateFlow.value.isCheckSettled
+        ) {
+            return
+        }
+        lastUpdateCheckAtMillis = nowMillis
         viewModelScope.launch {
             val settleWatchdog = launch {
                 delay(2_000L)
@@ -2534,7 +2549,7 @@ class MainViewModel(
     }
 
     // Round 1 U-NEW-1 (user, 28 Nov): hide the update dialog WITHOUT cancelling
-    // the download and WITHOUT marking it dismissed-for-today — the download
+    // the download and WITHOUT marking it dismissed-for-later — the download
     // keeps running in the background while the user uses the app. The Home
     // update badge keeps showing progress; when the download finishes, the
     // ReadyToInstall state sets showDialog = true, so the install popup
@@ -2552,13 +2567,13 @@ class MainViewModel(
         )
     }
 
-    fun dismissUpdateDialogForToday() {
+    fun dismissUpdateDialogForLater() {
         val current = updateStateFlow.value.availableUpdate ?: return
         val state = updateStateFlow.value
         if (state.isPreparingUpdate) return
         // U-P3-2: a forced dialog only becomes dismissible once its escape
         // hatch is open — and even then it is hidden for this session only,
-        // never marked dismissed-for-today, so the next cold start re-arms it.
+        // never marked dismissed-for-later, so the next cold start re-arms it.
         if (current.isForced && !state.forcedEscapeAvailable) return
         updateStateFlow.value = state.copy(
             showDialog = false,
@@ -2567,7 +2582,7 @@ class MainViewModel(
         )
         if (current.isForced) return
         viewModelScope.launch {
-            AppUpdateManager.markDismissedForToday(appContext, current.versionCode)
+            AppUpdateManager.markDismissedForLater(appContext, current.versionCode)
         }
     }
 
@@ -3329,7 +3344,7 @@ class MainViewModel(
                 val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id)
                 if (leaveResult.isFailure) {
                     GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
-                    statusMessageFlow.value = (leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again.") + " If a group leave already went through, re-join with the invite codes."
+                    statusMessageFlow.value = leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                     return@launch
                 }
             }
@@ -3337,7 +3352,7 @@ class MainViewModel(
             val result = repository.deleteAllUserData(currentUserId)
         if (result.isFailure) {
                 GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
-                statusMessageFlow.value = (result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again.") + " If a group leave already went through, re-join with the invite codes."
+                statusMessageFlow.value = result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                 return@launch
             }
         result.onSuccess({
