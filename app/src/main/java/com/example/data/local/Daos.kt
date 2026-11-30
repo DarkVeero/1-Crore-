@@ -24,6 +24,13 @@ interface UserProfileDao {
     @Query("UPDATE user_profiles SET lastSyncedAtMillis = :syncedAt, pendingSync = 0 WHERE userId = :userId")
     suspend fun markProfileSynced(userId: String, syncedAt: Long)
 
+    // Fix 120 (Round 7 S-P2-4): advance the sync timestamp WITHOUT
+    // clearing pendingSync — for a profile that changed mid-sync, the
+    // timestamp must still advance (the Fix 112 guards depend on it)
+    // while the new values stay pending for the next sync.
+    @Query("UPDATE user_profiles SET lastSyncedAtMillis = :syncedAt WHERE userId = :userId")
+    suspend fun stampLastSyncedAt(userId: String, syncedAt: Long)
+
     @Query("DELETE FROM user_profiles WHERE userId = :userId")
     suspend fun deleteProfile(userId: String)
 }

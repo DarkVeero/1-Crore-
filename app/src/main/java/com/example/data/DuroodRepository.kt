@@ -709,6 +709,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
 
+            // Fix 120 (Round 7 S-P2-4): snapshot the profile AFTER the
+            // push step — the end-of-sync stamp below only clears
+            // pendingSync when the profile is unchanged since this point,
+            // so an edit landing mid-sync is uploaded by the next sync
+            // instead of being cleared and then reverted by the cloud pull.
+            val profileSnapshotAfterPush = profileDao.getProfile(uid)
+
             // 2. Fetch cloud daily counts
             val cloudCountsSnap = try {
                 countsCollection.get().await()
@@ -733,8 +740,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val manualEditDays = localDaysBeforeMerge.filter { it.isManualEdit && it.pendingSync }
             pushManualDaysToCloudBatch(uid, manualEditDays, { cloudByDate.containsKey(it) }, countsCollection.path)
             for (local in manualEditDays) {
-                dailyDao.markDaySynced(uid, local.dateKey)
-                pushedManualDateKeys.add(local.dateKey)
+                // Fix 120 (Round 7 S-P2-3): only clear if the row is
+                // unchanged since it was read for the push — a second edit
+                // to the same day during the batch commit must stay pending.
+                // A changed row is NOT added to pushedManualDateKeys, so
+                // the merge loop below collects it for the post-merge batch
+                // push in this same run.
+                val afterPush = dailyDao.getDay(uid, local.dateKey)
+                if (afterPush != null && afterPush.count == local.count && afterPush.updatedAtMillis == local.updatedAtMillis) {
+                    dailyDao.markDaySynced(uid, local.dateKey)
+                    pushedManualDateKeys.add(local.dateKey)
+                }
             }
 
             // 4. Merge cloud days using conflict rules:
@@ -759,7 +775,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     local = local,
                     cloudCount = cloudDay.count.coerceAtLeast(0L),
                     cloudUpdatedAtMillis = cloudDay.clientUpdatedAt,
-                    cloudDailyTarget = cloudDay.dailyTarget
+                    cloudDailyTarget = cloudDay.dailyTarget,
+                    // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+                    cloudManualEditAtMillis = cloudDay.manualEditAtMillis
                 )
                 if (resolved != local) {
                     dailyDao.upsertDay(resolved)
@@ -770,8 +788,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // Manual edits that turned pending mid-sync go out in one batch too (S-P2-1).
             pushManualDaysToCloudBatch(uid, manualDaysFromMerge, { cloudByDate.containsKey(it) }, countsCollection.path)
             for (local in manualDaysFromMerge) {
-                dailyDao.markDaySynced(uid, local.dateKey)
-                pushedManualDateKeys.add(local.dateKey)
+                // Fix 120 (Round 7 S-P2-3): same compare-and-clear as
+                // above — a further edit during this batch must stay pending.
+                val afterPush = dailyDao.getDay(uid, local.dateKey)
+                if (afterPush != null && afterPush.count == local.count && afterPush.updatedAtMillis == local.updatedAtMillis) {
+                    dailyDao.markDaySynced(uid, local.dateKey)
+                    pushedManualDateKeys.add(local.dateKey)
+                }
             }
 
             // 5. Push all remaining pending local days to cloud
@@ -844,8 +867,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // drop the local row instead of pushing it.
                         customDao.hardDeleteCounter(local.id)
                     } else {
-                        pushCustomCounterToCloud(uid, local, cloudCustomById.containsKey(local.id), customCollection.path)
-                        customDao.markCounterSynced(local.id)
+                        pushCustomCounterToCloud(uid, local, cloudCustomById.containsKey(local.id), customCollection.path, isManualEdit = true)
+                        // Fix 120 (Round 7 S-P2-3): only clear if the row
+                        // is unchanged since it was read for the push — a
+                        // reduction landing during the await must stay
+                        // pending. The id stays in pushedManualCustomIds
+                        // either way: a changed manual row must NOT go
+                        // through the merge loop below (its maxOf would
+                        // revert the new reduction); it waits for the next
+                        // sync's manual push.
+                        val afterPush = customDao.getCounter(local.id)
+                        if (afterPush != null && afterPush.currentCount == local.currentCount && afterPush.updatedAtMillis == local.updatedAtMillis) {
+                            customDao.markCounterSynced(local.id)
+                        }
                         pushedManualCustomIds.add(local.id)
                     }
                 }
@@ -895,8 +929,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         cloudUpdatedMillis > lastSyncedAtMillis
                     val resolvedName = if (preferCloudMetadata) cloudName else local.name
                     val resolvedTarget = if (preferCloudMetadata) cloudTarget else local.targetCount
-                    val resolvedCount = maxOf(local.currentCount, cloudCount)
-                    val resolvedUpdatedMillis = maxOf(local.updatedAtMillis, cloudUpdatedMillis)
+                    // Fix 120 (Round 7 S-P2-1): same manual-wins rule as
+                    // days — a manual correction on another phone wins over
+                    // this phone's older count, even when smaller. The flag
+                    // is the correction's client time; it only wins when it
+                    // is newer than this row's last change and this row is
+                    // not itself a newer manual edit.
+                    val cloudManualWins = cloudCounter.manualEditAtMillis > 0L &&
+                        cloudCounter.manualEditAtMillis > local.updatedAtMillis &&
+                        !(local.isManualEdit && local.updatedAtMillis > cloudCounter.manualEditAtMillis)
+                    val resolvedCount = if (cloudManualWins) cloudCount else maxOf(local.currentCount, cloudCount)
+                    val resolvedUpdatedMillis = if (cloudManualWins) {
+                        maxOf(local.updatedAtMillis, cloudCounter.manualEditAtMillis)
+                    } else {
+                        maxOf(local.updatedAtMillis, cloudUpdatedMillis)
+                    }
 
                     val needsUploadToCloud = resolvedCount > cloudCount ||
                         resolvedName != cloudCounter.name ||
@@ -933,7 +980,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     continue
                 }
                 pushCustomCounterToCloud(uid, pending, cloudCustomById.containsKey(pending.id), customCollection.path)
-                customDao.markCounterSynced(pending.id)
+                // Fix 120 (Round 7 S-P2-3): only clear if the row is
+                // unchanged since it was read for the push — an edit
+                // landing during the await must stay pending.
+                val afterPush = customDao.getCounter(pending.id)
+                if (afterPush != null && afterPush.currentCount == pending.currentCount && afterPush.updatedAtMillis == pending.updatedAtMillis) {
+                    customDao.markCounterSynced(pending.id)
+                }
                 // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
                 // The Fix-79 purge below runs against the pre-push snapshot
                 // (cloudCustomById) and checks pendingSync AFTER this loop
@@ -1054,8 +1107,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             val syncedAt = System.currentTimeMillis()
-            if (profileDao.getProfile(uid) != null) {
-                profileDao.markProfileSynced(uid, syncedAt)
+            val currentProfile = profileDao.getProfile(uid)
+            if (currentProfile != null) {
+                // Fix 120 (Round 7 S-P2-4): only clear pendingSync when the
+                // profile is unchanged since the push step. An edit landing
+                // mid-sync keeps pendingSync set (the next sync uploads the
+                // new values); the sync timestamp still advances either way.
+                if (profileSnapshotAfterPush != null &&
+                    currentProfile.updatedAtMillis == profileSnapshotAfterPush.updatedAtMillis &&
+                    currentProfile.pendingSync == profileSnapshotAfterPush.pendingSync
+                ) {
+                    profileDao.markProfileSynced(uid, syncedAt)
+                } else {
+                    profileDao.stampLastSyncedAt(uid, syncedAt)
+                }
             }
 
             Result.success(Unit)
@@ -1078,14 +1143,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * (pushPendingDaysRaceSafeBatch, Fix 115) instead of one transaction
      * per day.
      */
-    // Fix 118 (Round 6 S6-P3-10): DELIBERATE — a manual day edit always
-    // wins over other phones' counts. The edit is an absolute correction
-    // (e.g. fixing a wrongly-high count), not a delta, so it is written
-    // with the local count only and no base check. The loss on the other
-    // phone is transient: its merge (resolveDailyCountConflict) takes
-    // maxOf(local, cloud) and never lets the cloud overwrite local with a
-    // smaller number, so its higher count comes back on its next sync and
-    // re-pushes. Taking maxOf here instead would break deliberate
+    // Fix 118 (Round 6 S6-P3-10) + Fix 120 (Round 7 S-P2-1): DELIBERATE
+    // — a manual day edit always wins over other phones' counts. The edit
+    // is an absolute correction (e.g. fixing a wrongly-high count), not a
+    // delta, so it is written with the local count only and no base check.
+    // The write also stamps manualEditAtMillis (the edit's client time)
+    // on the cloud doc: the other phone's merge adopts the correction
+    // when it is newer than its own row (see resolveDailyCountConflict).
+    // Without that flag maxOf would re-push the higher count and the
+    // reduction would ping-pong and die — the old comment's "transient"
+    // claim was wrong. Taking maxOf here instead would break deliberate
     // reductions (fix 101).
     private suspend fun pushManualDaysToCloudBatch(
         uid: String,
@@ -1103,6 +1170,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     val updatePayload = mutableMapOf<String, Any>(
                         "count" to day.count,
                         "clientUpdatedAt" to day.updatedAtMillis,
+                        "manualEditAtMillis" to day.updatedAtMillis,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                     // R4-C9: sync the day's own target; never overwrite a recorded target with 0.
@@ -1114,6 +1182,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         "dateKey" to day.dateKey,
                         "count" to day.count,
                         "clientUpdatedAt" to day.updatedAtMillis,
+                        "manualEditAtMillis" to day.updatedAtMillis,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
@@ -1153,6 +1222,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (pendingDays.isEmpty()) return
         for (chunk in pendingDays.chunked(100)) {
             val days = chunk.map { dailyDao.getDay(uid, it.dateKey) ?: it }
+            // Fix 120 (Round 7 S-P2-3): the pre-transaction snapshot — the
+            // reconciliation below only clears rows unchanged since this
+            // read, so an edit landing mid-push is never cleared unpushed.
+            val snapshotByKey = days.associate { it.dateKey to (it.count to it.updatedAtMillis) }
             val finalCounts = try {
                 firestore.runTransaction { tx ->
                     val results = mutableMapOf<String, Long>()
@@ -1169,6 +1242,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     "clientUpdatedAt" to day.updatedAtMillis,
                                     "updatedAt" to FieldValue.serverTimestamp()
                                 )
+                                // Fix 120 (Round 7 S-P2-1): a manual row going
+                                // out through this path stamps the correction
+                                // flag too, so the other phone's merge adopts
+                                // it. Normal rows leave the flag untouched —
+                                // it is the last manual correction's time.
+                                if (day.isManualEdit) updatePayload["manualEditAtMillis"] = day.updatedAtMillis
                                 // R4-C9: sync the day's own target; never overwrite it with 0.
                                 if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
                                 tx.update(docRef, updatePayload)
@@ -1183,6 +1262,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 "createdAt" to FieldValue.serverTimestamp(),
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
+                            // Fix 120 (Round 7 S-P2-1): same flag as above.
+                            if (day.isManualEdit) createPayload["manualEditAtMillis"] = day.updatedAtMillis
                             // R4-C9: a new cloud day carries the target recorded on the device.
                             if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
                             tx.set(docRef, createPayload)
@@ -1213,7 +1294,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         )
                     )
                 } else {
-                    dailyDao.markDaySynced(uid, dateKey)
+                    // Fix 120 (Round 7 S-P2-3): only clear if the row is
+                    // unchanged since the pre-transaction snapshot — a
+                    // manual reduction landing mid-push falls into this
+                    // branch and must stay pending for its own push.
+                    val snap = snapshotByKey[dateKey]
+                    if (snap != null && localAfter.count == snap.first && localAfter.updatedAtMillis == snap.second) {
+                        dailyDao.markDaySynced(uid, dateKey)
+                    }
                 }
             }
         }
@@ -1223,19 +1311,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         uid: String,
         counter: CustomCounterEntity,
         existsInCloud: Boolean,
-        collectionPath: String
+        collectionPath: String,
+        // Fix 120 (Round 7 S-P2-1): a manual edit stamps the correction
+        // flag (its client time) so the other phone's merge adopts it.
+        // Normal pushes leave the flag untouched — it is the last manual
+        // correction's time, not this push's time.
+        isManualEdit: Boolean = false
     ) {
         val docRef = firestore.collection("users").document(uid)
             .collection("custom_counters").document(counter.id)
 
         if (existsInCloud) {
-            val updatePayload = mapOf(
+            val updatePayload = mutableMapOf<String, Any>(
                 "name" to counter.name,
                 "targetCount" to counter.targetCount,
                 "currentCount" to counter.currentCount,
                 "clientUpdatedAt" to counter.updatedAtMillis,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (isManualEdit) updatePayload["manualEditAtMillis"] = counter.updatedAtMillis
             try {
                 docRef.update(updatePayload).await()
             } catch (e: CancellationException) {
@@ -1245,7 +1339,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 throw e
             }
         } else {
-            val createPayload = mapOf(
+            val createPayload = mutableMapOf<String, Any>(
                 "userId" to uid,
                 "name" to counter.name,
                 "targetCount" to counter.targetCount,
@@ -1254,6 +1348,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (isManualEdit) createPayload["manualEditAtMillis"] = counter.updatedAtMillis
             try {
                 docRef.set(createPayload).await()
             } catch (e: CancellationException) {
@@ -2544,10 +2639,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         /**
          * Pure conflict resolution rule for daily counts:
          * - If no local record exists (`local == null`), pull the cloud count (`pendingSync = false`).
-         * - For TODAY (`dateKey == todayDateKey`): when a local record exists on the device,
-         *   the device count wins (and cloud NEVER overwrites local with a smaller number).
-         *   If `local.count != cloudCount`, `pendingSync = true` so today's device count uploads to Firestore.
-         * - For PAST DAYS (`dateKey != todayDateKey`): the larger count (`maxOf(local.count, cloudCount)`) wins;
+         * - A MANUAL correction on another phone wins over this phone's OLDER
+         *   count, even when smaller: when `cloudManualEditAtMillis` (the
+         *   correction's client time) is newer than this row's last change
+         *   and this row is not itself a newer manual edit, the cloud count
+         *   is adopted as-is. (Fix 120, Round 7 S-P2-1 — the old code did
+         *   maxOf unconditionally, so the other phone re-pushed the higher
+         *   count and the reduction ping-ponged and died. The old KDoc
+         *   claimed "the device count wins" for today; the code never did
+         *   that — maxOf was the rule, and it still is for normal counting.)
+         * - Otherwise (normal counting): the larger count (`maxOf(local.count, cloudCount)`) wins;
          *   cloud NEVER overwrites local with a smaller number.
          */
         fun resolveDailyCountConflict(
@@ -2557,7 +2658,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             local: DailyCountEntity?,
             cloudCount: Long,
             cloudUpdatedAtMillis: Long,
-            cloudDailyTarget: Int = 0
+            cloudDailyTarget: Int = 0,
+            cloudManualEditAtMillis: Long = 0L
         ): DailyCountEntity {
             val safeCloudCount = cloudCount.coerceAtLeast(0L)
             if (local == null) {
@@ -2575,6 +2677,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // R4-C9: keep the day's recorded target; adopt the cloud's target only
             // when this device never recorded one for the day.
             val resolvedTarget = local.dailyTarget.takeIf { it > 0 } ?: cloudDailyTarget
+            // Fix 120 (Round 7 S-P2-1): a manual correction on another phone
+            // wins over this phone's older count, even when smaller. The
+            // flag is the correction's client time; it only wins when it is
+            // newer than this row's last change and this row is not itself
+            // a newer manual edit. The adopted row's timestamp is at least
+            // the flag time, so the flag cannot win twice (no ping-pong).
+            if (cloudManualEditAtMillis > 0L &&
+                cloudManualEditAtMillis > local.updatedAtMillis &&
+                !(local.isManualEdit && local.updatedAtMillis > cloudManualEditAtMillis)
+            ) {
+                return local.copy(
+                    count = safeCloudCount,
+                    pendingSync = false,
+                    isManualEdit = false,
+                    updatedAtMillis = maxOf(local.updatedAtMillis, cloudManualEditAtMillis),
+                    dailyTarget = resolvedTarget
+                )
+            }
             val isToday = dateKey == todayDateKey
             return if (isToday) {
                 // Today -> same rule as past days: the larger count wins; cloud NEVER overwrites local with a smaller number

@@ -43,6 +43,10 @@ service cloud.firestore {
              // so deploying this file denied every first sync). Optional so older
              // clients without the field keep working.
              (!('startedAtMillis' in data) || (data.startedAtMillis is int && data.startedAtMillis >= 0)) &&
+             // Fix 121 (Round 7 delete redesign): the account-deletion
+             // tombstone. Optional so older clients keep working.
+             (!('deleted' in data) || data.deleted is bool) &&
+             (!('deletedAtMillis' in data) || (data.deletedAtMillis is int && data.deletedAtMillis >= 0)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -56,6 +60,9 @@ service cloud.firestore {
              // stamps the profile target on create + update). Optional so days
              // written by older clients without the field keep working.
              (!('dailyTarget' in data) || (data.dailyTarget is int && data.dailyTarget >= 1 && data.dailyTarget <= 10000000)) &&
+             // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+             // Optional so days written by older clients keep working.
+             (!('manualEditAtMillis' in data) || (data.manualEditAtMillis is int && data.manualEditAtMillis >= 0)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -66,6 +73,9 @@ service cloud.firestore {
              data.targetCount is int && data.targetCount >= 1 && data.targetCount <= 100000000 &&
              data.currentCount is int && data.currentCount >= 0 && data.currentCount <= 100000000 &&
              data.clientUpdatedAt is int && data.clientUpdatedAt >= 0 &&
+             // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+             // Optional so counters written by older clients keep working.
+             (!('manualEditAtMillis' in data) || (data.manualEditAtMillis is int && data.manualEditAtMillis >= 0)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -111,7 +121,9 @@ service cloud.firestore {
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'displayName', 'dailyTarget', 'setupCompleted',
                          'reminder1Hour', 'reminder1Minute', 'reminder2Hour', 'reminder2Minute',
-                         'remindersEnabled', 'themeMode', 'startedAtMillis', 'updatedAt'
+                         'remindersEnabled', 'themeMode', 'startedAtMillis', 'updatedAt',
+                         // Fix 121 (Round 7 delete redesign): the deletion tombstone.
+                         'deleted', 'deletedAtMillis'
                        ]);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
@@ -128,7 +140,9 @@ service cloud.firestore {
                            'userId', 'dateKey', 'count', 'clientUpdatedAt', 'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
-                           'userId', 'dateKey', 'count', 'clientUpdatedAt', 'dailyTarget', 'createdAt', 'updatedAt'
+                           'userId', 'dateKey', 'count', 'clientUpdatedAt', 'dailyTarget', 'createdAt', 'updatedAt',
+                           // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+                           'manualEditAtMillis'
                          ]) &&
                          isValidDailyCount(incoming(), userId, dateKey);
 
@@ -141,7 +155,9 @@ service cloud.firestore {
                          incoming().dateKey == existing().dateKey &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
-                           'count', 'clientUpdatedAt', 'dailyTarget', 'updatedAt'
+                           'count', 'clientUpdatedAt', 'dailyTarget', 'updatedAt',
+                           // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+                           'manualEditAtMillis'
                          ]);
 
         allow delete: if isSignedIn() && isValidId(userId) && isValidDateKey(dateKey) && request.auth.uid == userId;
@@ -159,7 +175,9 @@ service cloud.firestore {
                            'userId', 'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
-                           'userId', 'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'createdAt', 'updatedAt'
+                           'userId', 'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'createdAt', 'updatedAt',
+                           // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+                           'manualEditAtMillis'
                          ]) &&
                          isValidCustomCounter(incoming(), userId);
 
@@ -171,7 +189,9 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
-                           'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'updatedAt'
+                           'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'updatedAt',
+                           // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+                           'manualEditAtMillis'
                          ]);
 
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(counterId) && request.auth.uid == userId;

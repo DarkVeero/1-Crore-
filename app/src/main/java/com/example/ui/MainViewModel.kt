@@ -1309,6 +1309,7 @@ class MainViewModel(
                 // failed only because another sync is already running is not
                 // an error — the in-flight sync covers the same data and its
                 // own result sets/clears this line.
+                var mappedError: String? = null
                 if (result.isSuccess) {
                     lastSyncErrorFlow.value = null
                     appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
@@ -1316,15 +1317,19 @@ class MainViewModel(
                 } else {
                     val errMsg = result.exceptionOrNull()?.message.orEmpty()
                     if (!errMsg.contains("already in progress", ignoreCase = true)) {
-                        val mapped = mapSyncErrorMessage(result.exceptionOrNull())
-                        lastSyncErrorFlow.value = mapped
+                        mappedError = mapSyncErrorMessage(result.exceptionOrNull())
+                        lastSyncErrorFlow.value = mappedError
                         appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                            .edit().putString(KEY_LAST_SYNC_ERROR, mapped).apply()
+                            .edit().putString(KEY_LAST_SYNC_ERROR, mappedError).apply()
                     }
                 }
                 if (!silent) {
                     statusMessageFlow.value = if (result.isSuccess) {
                         "Synced with cloud"
+                    } else if (mappedError == DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) {
+                        // Fix 120 (Round 7 S-P3-1): a deleted account can
+                        // never sync again — do not promise a retry.
+                        mappedError
                     } else {
                         "Sync queued — will retry automatically"
                     }

@@ -68,6 +68,15 @@ class SyncWorker(
             if (cause is FirebaseAuthException) {
                 return true
             }
+            // Fix 120 (Round 7 S-P3-1): the Fix 112 deleted-account failure
+            // is an IllegalStateException, not a Firestore/Auth exception —
+            // without this the worker retried a dead account forever, every
+            // 15 minutes. The account is gone; no retry can ever succeed.
+            if (cause is IllegalStateException &&
+                cause.message?.contains(DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) == true
+            ) {
+                return true
+            }
         }
         return false
     }

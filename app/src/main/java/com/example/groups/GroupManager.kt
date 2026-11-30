@@ -1296,6 +1296,12 @@ object GroupRepository {
         if (!GROUPS_CLOUD_SYNC_ENABLED) {
             writeStringSet(context, KEY_PENDING_CREATE_SYNC_IDS, emptySet())
             writeStringSet(context, KEY_PENDING_JOIN_SYNC_IDS, emptySet())
+            // Fix 120 (Round 7 S-P3-3): Fix 115 cleared only create/join —
+            // leave/delete/rename flags still piled up while sync is off
+            // and would fire on the first refresh when groups sync ships.
+            writeStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS, emptySet())
+            writeStringSet(context, KEY_PENDING_DELETE_SYNC_IDS, emptySet())
+            writeStringSet(context, KEY_PENDING_RENAME_SYNC_IDS, emptySet())
             return
         }
         val db = firestoreOrNull(context) ?: return
