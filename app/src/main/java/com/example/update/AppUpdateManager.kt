@@ -908,9 +908,22 @@ object AppUpdateManager {
             val elapsed = nowMillis - dismissedAtMillis
             return elapsed >= LATER_COOLDOWN_MILLIS || elapsed < 0L
         }
+        // Fix 175 (Round 10 L5-P3-3a): a dismissal recorded by a pre-Fix-116
+        // build has no dismissedAtMillis, so the old fallback ("dismissed
+        // date != today") suppressed the dialog until tomorrow instead of
+        // 10 minutes. Migrate it once: a legacy dismissal from today is
+        // stamped at now, so the 10-minute cooldown applies from this check
+        // on; a legacy dismissal from an earlier day is already past any
+        // cooldown and shows the dialog at once.
         val dismissedDate = prefs[KEY_DISMISSED_DATE] ?: ""
         val today = LocalDate.now().toString()
-        return dismissedDate != today
+        if (dismissedDate != today) return true
+        runCatching {
+            context.updatePrefs.edit { mutable ->
+                mutable[KEY_DISMISSED_AT_MILLIS] = nowMillis
+            }
+        }
+        return false
     }
 
     // Fix 116 (Round 6 U-6-P3-6): renamed from markDismissedForToday —
@@ -1114,7 +1127,6 @@ object AppUpdateManager {
 emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes = -1L))
 
         val query = DownloadManager.Query().setFilterById(downloadId)
-        var finishedNormally = false
         var lastProgressBytes = 0L
         var lastProgressAtMillis = System.currentTimeMillis()
         // Fix 122 (Round 7 U-P2-2): last emitted download progress percent,
@@ -1145,13 +1157,11 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                 if (!hasRow) {
                     runCatching { if (destFile.exists()) destFile.delete() }
                     emit(ApkDownloadState.Failed("Download was cancelled."))
-                    finishedNormally = true
                     break
                 }
 
                 when (status) {
                     DownloadManager.STATUS_SUCCESSFUL -> {
-                        finishedNormally = true
                         // Round 1 U-P2-3: a fresh download is also checked
                         // against the release fingerprint from version.json
                         // (size + SHA-256) before the install is offered.
@@ -1173,7 +1183,6 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                     }
 
                     DownloadManager.STATUS_FAILED -> {
-                        finishedNormally = true
                         runCatching { dm.remove(downloadId) }
                         runCatching { if (destFile.exists()) destFile.delete() }
                         emit(ApkDownloadState.Failed(mapFailureReason(reason)))
@@ -1201,7 +1210,6 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                         // findResumableDownloadId and continues from the bytes
                         // already fetched. Only the observation ends here.
                         emit(ApkDownloadState.Failed("Download paused — check your connection and tap to resume.", resumable = true))
-                        finishedNormally = true
                         break
                     }
                     // Fix 122 (Round 7 U-P2-2): progress used to emit ~3x/sec
@@ -1224,10 +1232,15 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                 delay(350L)
             }
         } catch (e: CancellationException) {
-            if (!finishedNormally) {
-                runCatching { dm.remove(downloadId) }
-                runCatching { if (destFile.exists()) destFile.delete() }
-            }
+            // Fix 175 (Round 10 L5-P3-3b): the old handler deleted the
+            // DownloadManager row + partial file on cancellation, while the
+            // stall path preserves them for resume — so a cancelled
+            // observation re-downloaded the full ~27 MB from zero. Preserve
+            // the row, the partial file and the persisted id like the stall
+            // path: the next downloadApk call re-attaches via
+            // findResumableDownloadId and continues from the bytes already
+            // fetched. Only the observation ends here. (A deliberate user
+            // cancel still cleans up through cancelDownload, not here.)
             throw e
         }
     }.flowOn(Dispatchers.IO)
