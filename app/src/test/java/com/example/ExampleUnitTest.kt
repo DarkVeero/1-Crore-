@@ -81,25 +81,28 @@ class ExampleUnitTest {
         )
 
         val testUrl = "https://example.com/1crore.apk"
+        // Fix 131 (user order 13:49 PKT Nov 30): the share text is the
+        // owner's promo text, exactly as he sent it — no version line, no
+        // pointers, no footer. Every versionName gives the same text.
         val expectedShareWithLink = """
             *صَلُّوا عَلَيْهِ وَسَلِّمُوا تَسْلِيمًا ﷺ*
-            *✅️ڈاکٹر محمد اقبالؒ* سے منسوب ایک نقل : کہ مجھ پر یہ سب کرم نوازیاں گن کر ایک کروڑ مرتبہ درود پاک پڑھنے کے سبب ہے  تو اسی سے ترغیب لیتے ہوئے، آئیے 1 CRORE DUROOD TARGET مکمل کرنے کا عزم کریں۔
 
-            *✅️مزے کی بات😇* آپ کا سارا ڈیٹا Email+Password  پہ ہمیشہ کیلئےAuto  محفوظ ہوتا رہے گا کبھی ختم نہیں ہوگا.  
-            ✅️بس آپ اپنا   Email+Password  یاد رکھیے گا 🫠
-            *Offline + Online*
-            ✅️بس ایک مرتبہ انٹرنیٹ کیساتھ دن میں یا ایک مہینے میں ایپ کو اوپن کرنا تا کہ درود کا سارا ڈیٹا  ہمیشہ کیلئے محفوظ ہو جائے۔
-            ✅️اپنی counter Tasbih  پہ درود پاک پڑھ کر دن میں ایک مرتبہ آکر اپنا درود پاک  *1 Crore App*  میں input کر دیں🫰🏻 
-            ✅️آج ہی اپنا سفر شروع کریں اور دوسروں کو بھی اس نیک عمل میں شریک کریں!
+            🌹 *ایک کروڑ درود پاک*— ایک مقصد، *ایک سفر*
 
-            *📲 DOWNLOAD APK*
+            ڈاکٹر محمد اقبالؒ سے منسوب ہے کہ مجھ پر یہ سب کرم نوازیاں ایک کروڑ مرتبہ درود پاک پڑھنے کے سبب ہیں۔
+            اسی ترغیب سے، آئیے ہم بھی ایک کروڑ درود پاک مکمل کرنے کا عزم کریں۔
 
-            👇🏻👇🏻
+            *📱 1 Crore App* — آپ کا درود، آپ کا حساب، ہمیشہ محفوظ
+
+            ✅ آپ کا سارا ڈیٹا آپ کے Email + Password پر ہمیشہ کے لیے محفوظ رہے گا — کبھی ختم نہیں ہوگا
+            ✅ Offline بھی چلے، Online بھی — انٹرنیٹ ملتے ہی ڈیٹا خودبخود محفوظ ہو جاتا ہے
+            ✅ اپنی تسبیح پر درود پڑھیں، دن میں ایک بار ایپ میں درج کریں — بس!
+            ✅ اپنا گروپ بنائیں — گھر والوں اور دوستوں کے ساتھ مل کر ایک کروڑ کا ہدف پورا کریں
+
+            🤲 آج ہی اپنا سفر شروع کریں — اور اس نیک عمل میں دوسروں کو بھی شریک کریں!
+
+            *📥 ایپ ڈاؤن لوڈ کریں:*
             https://example.com/1crore.apk
-
-            APP VERSION: *1.2*
-
-            1 CRORE — ہر شمار، ایک قدم آگے!
         """.trimIndent()
 
         assertEquals(
@@ -107,7 +110,7 @@ class ExampleUnitTest {
             com.example.update.AppUpdateManager.buildShareText(testUrl)
         )
         assertEquals(
-            expectedShareWithLink.replace("APP VERSION: *1.2*", "APP VERSION: *1.5*"),
+            expectedShareWithLink,
             com.example.update.AppUpdateManager.buildShareText(testUrl, "1.5")
         )
         assertEquals(
@@ -1602,7 +1605,9 @@ class ExampleUnitTest {
         assertTrue(expectedSimpleShare.contains(UpdateConfig.SHARE_APP_HEADER))
         assertTrue(expectedSimpleShare.contains(UpdateConfig.SHARE_APP_IQBAL_QUOTE))
         assertTrue(expectedSimpleShare.contains("https://example.com/1crore.apk"))
-        assertTrue(expectedSimpleShare.contains("APP VERSION: *1.2*"))
+        assertTrue(expectedSimpleShare.contains(UpdateConfig.SHARE_APP_HEADLINE))
+        assertTrue(expectedSimpleShare.contains(UpdateConfig.SHARE_APP_BENEFIT_4))
+        assertTrue(expectedSimpleShare.contains(UpdateConfig.SHARE_APP_DOWNLOAD_CTA))
     }
 
     @Test

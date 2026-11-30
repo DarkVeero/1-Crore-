@@ -52,28 +52,32 @@ object UpdateConfig {
     // tried when the primary uc endpoint fails.
     const val UPDATE_VERSION_URL_FALLBACK =
         "https://drive.usercontent.google.com/download?id=1T013CXTJbJFbUkNc_euHiD3f147tzlTE&export=download"
+    // Fix 131 (user order 13:49 + 14:08 PKT Nov 30): the share text is the
+    // owner's own promo text, exactly as he sent it — the old draft lines
+    // are gone. The *...* markers are WhatsApp bold on the MAIN lines only
+    // (greeting, headline, app line, download line); the benefit lines,
+    // incl. the group line, stay plain. The Home promo card renders the
+    // same spans bold (Falak style).
     const val SHARE_APP_HEADER =
         "*صَلُّوا عَلَيْهِ وَسَلِّمُوا تَسْلِيمًا ﷺ*"
+    const val SHARE_APP_HEADLINE =
+        "🌹 *ایک کروڑ درود پاک*— ایک مقصد، *ایک سفر*"
     const val SHARE_APP_IQBAL_QUOTE =
-        "*✅️ڈاکٹر محمد اقبالؒ* سے منسوب ایک نقل : کہ مجھ پر یہ سب کرم نوازیاں گن کر ایک کروڑ مرتبہ درود پاک پڑھنے کے سبب ہے  تو اسی سے ترغیب لیتے ہوئے، آئیے 1 CRORE DUROOD TARGET مکمل کرنے کا عزم کریں۔"
-    const val SHARE_APP_DATA_SAFETY_LINE_1 =
-        "*✅️مزے کی بات😇* آپ کا سارا ڈیٹا Email+Password  پہ ہمیشہ کیلئےAuto  محفوظ ہوتا رہے گا کبھی ختم نہیں ہوگا.  "
-    const val SHARE_APP_DATA_SAFETY_LINE_2 =
-        "✅️بس آپ اپنا   Email+Password  یاد رکھیے گا 🫠"
-    const val SHARE_APP_OFFLINE_ONLINE =
-        "*Offline + Online*"
-    const val SHARE_APP_SYNC_NOTE =
-        "✅️بس ایک مرتبہ انٹرنیٹ کیساتھ دن میں یا ایک مہینے میں ایپ کو اوپن کرنا تا کہ درود کا سارا ڈیٹا  ہمیشہ کیلئے محفوظ ہو جائے۔"
-    const val SHARE_APP_TASBIH_NOTE =
-        "✅️اپنی counter Tasbih  پہ درود پاک پڑھ کر دن میں ایک مرتبہ آکر اپنا درود پاک  *1 Crore App*  میں input کر دیں🫰🏻 "
+        "ڈاکٹر محمد اقبالؒ سے منسوب ہے کہ مجھ پر یہ سب کرم نوازیاں ایک کروڑ مرتبہ درود پاک پڑھنے کے سبب ہیں۔\nاسی ترغیب سے، آئیے ہم بھی ایک کروڑ درود پاک مکمل کرنے کا عزم کریں۔"
+    const val SHARE_APP_APP_LINE =
+        "*📱 1 Crore App* — آپ کا درود، آپ کا حساب، ہمیشہ محفوظ"
+    const val SHARE_APP_BENEFIT_1 =
+        "✅ آپ کا سارا ڈیٹا آپ کے Email + Password پر ہمیشہ کے لیے محفوظ رہے گا — کبھی ختم نہیں ہوگا"
+    const val SHARE_APP_BENEFIT_2 =
+        "✅ Offline بھی چلے، Online بھی — انٹرنیٹ ملتے ہی ڈیٹا خودبخود محفوظ ہو جاتا ہے"
+    const val SHARE_APP_BENEFIT_3 =
+        "✅ اپنی تسبیح پر درود پڑھیں، دن میں ایک بار ایپ میں درج کریں — بس!"
+    const val SHARE_APP_BENEFIT_4 =
+        "✅ اپنا گروپ بنائیں — گھر والوں اور دوستوں کے ساتھ مل کر ایک کروڑ کا ہدف پورا کریں"
     const val SHARE_APP_INVITE_CTA =
-        "✅️آج ہی اپنا سفر شروع کریں اور دوسروں کو بھی اس نیک عمل میں شریک کریں!"
+        "🤲 آج ہی اپنا سفر شروع کریں — اور اس نیک عمل میں دوسروں کو بھی شریک کریں!"
     const val SHARE_APP_DOWNLOAD_CTA =
-        "*📲 DOWNLOAD APK*"
-    const val SHARE_APP_DOWNLOAD_POINTERS =
-        "👇🏻👇🏻"
-    const val SHARE_APP_FOOTER =
-        "1 CRORE — ہر شمار، ایک قدم آگے!"
+        "*📥 ایپ ڈاؤن لوڈ کریں:*"
     const val SHARE_APP_TEXT_TITLE =
         "1 Crore — Durood Counter & Daily Target"
 }
@@ -448,34 +452,34 @@ object AppUpdateManager {
         )
     }
 
+    // Fix 131 (user order 13:49 PKT Nov 30): the shared text is the
+    // owner's promo text, exactly as he sent it — headline, Iqbal lines,
+    // app line, benefits (incl. the group line), invite, download line +
+    // link. No version footer, no pointers: his text ends at the link.
+    // versionName is kept for signature stability; his text carries none.
     fun buildShareText(
         downloadUrl: String?,
         versionName: String? = BuildConfig.VERSION_NAME
     ): String = buildString {
-        val resolvedVersionName = versionName?.trim().takeIf { !it.isNullOrEmpty() }
-            ?: BuildConfig.VERSION_NAME
         appendLine(UpdateConfig.SHARE_APP_HEADER)
+        appendLine()
+        appendLine(UpdateConfig.SHARE_APP_HEADLINE)
+        appendLine()
         appendLine(UpdateConfig.SHARE_APP_IQBAL_QUOTE)
         appendLine()
-        appendLine(UpdateConfig.SHARE_APP_DATA_SAFETY_LINE_1)
-        appendLine(UpdateConfig.SHARE_APP_DATA_SAFETY_LINE_2)
-        appendLine(UpdateConfig.SHARE_APP_OFFLINE_ONLINE)
-        appendLine(UpdateConfig.SHARE_APP_SYNC_NOTE)
-        appendLine(UpdateConfig.SHARE_APP_TASBIH_NOTE)
+        appendLine(UpdateConfig.SHARE_APP_APP_LINE)
+        appendLine()
+        appendLine(UpdateConfig.SHARE_APP_BENEFIT_1)
+        appendLine(UpdateConfig.SHARE_APP_BENEFIT_2)
+        appendLine(UpdateConfig.SHARE_APP_BENEFIT_3)
+        appendLine(UpdateConfig.SHARE_APP_BENEFIT_4)
+        appendLine()
         appendLine(UpdateConfig.SHARE_APP_INVITE_CTA)
         appendLine()
+        appendLine(UpdateConfig.SHARE_APP_DOWNLOAD_CTA)
         if (!downloadUrl.isNullOrBlank()) {
-            if (!downloadUrl.isNullOrBlank()) appendLine(UpdateConfig.SHARE_APP_DOWNLOAD_CTA)
-        appendLine()
-            appendLine(UpdateConfig.SHARE_APP_DOWNLOAD_POINTERS)
+            append(downloadUrl)
         }
-        if (!downloadUrl.isNullOrBlank()) {
-            appendLine(downloadUrl)
-        }
-        appendLine()
-        appendLine("APP VERSION: *$resolvedVersionName*")
-        appendLine()
-        append(UpdateConfig.SHARE_APP_FOOTER)
     }
 
     fun buildProgressShareCardSpec(

@@ -63,12 +63,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
@@ -162,6 +166,13 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val reduceMotion = rememberReduceMotion()
     val palette = AppThemeColors.palette
+    // Fix 131 (user order 13:49 PKT Nov 30): the promo card's link — the
+    // live release URL when known, else the release URL from the owner's
+    // promo text (the Home-open update check keeps the cache warm, so the
+    // fallback only shows on a cold start with no check yet).
+    val promoDownloadUrl = AppUpdateManager.resolveEffectiveShareDownloadUrl(uiState.availableUpdate?.downloadUrl)
+        .takeIf { it.isNotBlank() }
+        ?: "https://github.com/DarkVeero/1-Crore-/releases/download/v1.4/1.Crore.apk"
     var showShareChoiceDialog by remember { mutableStateOf(false) }
     var showCustomDialog by remember { mutableStateOf(initialShowCustomDialog) }
 
@@ -555,6 +566,13 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("home_share_app_button")
+            )
+
+            HomePromoCard(
+                downloadUrl = promoDownloadUrl,
+                onShare = {
+                    scope.launch { AppUpdateManager.shareApp(context) }
+                }
             )
         }
     }
@@ -1291,3 +1309,104 @@ internal fun ShareChoiceDialog(
 }
 
 
+
+
+// Fix 131 (user order 13:49 + 14:08 PKT Nov 30): the owner's promo text on
+// Home, exactly as he sent it, with the download link. Only the MAIN lines
+// are bold — greeting, headline, app line, download line — the benefit
+// lines (incl. the group line) stay plain, Falak style. Share sends the
+// same text via the existing share flow (AppUpdateManager.shareApp).
+@Composable
+private fun HomePromoCard(
+    downloadUrl: String,
+    onShare: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = AppThemeColors.palette
+    val uriHandler = LocalUriHandler.current
+    Surface(
+        color = palette.cardSurface,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
+            .testTag("home_promo_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "صَلُّوا عَلَيْهِ وَسَلِّمُوا تَسْلِيمًا ﷺ",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = palette.onCard
+            )
+            Text(
+                text = buildAnnotatedString {
+                    append("🌹 ")
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("ایک کروڑ درود پاک") }
+                    append("— ایک مقصد، ")
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("ایک سفر") }
+                },
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "ڈاکٹر محمد اقبالؒ سے منسوب ہے کہ مجھ پر یہ سب کرم نوازیاں ایک کروڑ مرتبہ درود پاک پڑھنے کے سبب ہیں۔\nاسی ترغیب سے، آئیے ہم بھی ایک کروڑ درود پاک مکمل کرنے کا عزم کریں۔",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = buildAnnotatedString {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("📱 1 Crore App") }
+                    append(" — آپ کا درود، آپ کا حساب، ہمیشہ محفوظ")
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "✅ آپ کا سارا ڈیٹا آپ کے Email + Password پر ہمیشہ کے لیے محفوظ رہے گا — کبھی ختم نہیں ہوگا",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "✅ Offline بھی چلے، Online بھی — انٹرنیٹ ملتے ہی ڈیٹا خودبخود محفوظ ہو جاتا ہے",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "✅ اپنی تسبیح پر درود پڑھیں، دن میں ایک بار ایپ میں درج کریں — بس!",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "✅ اپنا گروپ بنائیں — گھر والوں اور دوستوں کے ساتھ مل کر ایک کروڑ کا ہدف پورا کریں",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "🤲 آج ہی اپنا سفر شروع کریں — اور اس نیک عمل میں دوسروں کو بھی شریک کریں!",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.onCard
+            )
+            Text(
+                text = "📥 ایپ ڈاؤن لوڈ کریں:",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = palette.onCard
+            )
+            Text(
+                text = downloadUrl,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.onCardSubtext,
+                modifier = Modifier.clickable { uriHandler.openUri(downloadUrl) }
+            )
+            BlackPillButton(
+                text = "Share",
+                onClick = onShare,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
