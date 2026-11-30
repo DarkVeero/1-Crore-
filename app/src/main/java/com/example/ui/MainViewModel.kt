@@ -1362,8 +1362,14 @@ class MainViewModel(
                             userId = currentUserId
                         )
                     }
-                    pushDirtyGroupStatsDuringBatchSync()
                 }
+                // Fix 140 (Round 9 L1-P1-4): the group push runs
+                // independently of the personal sync result — the old code
+                // only pushed group stats inside `if (result.isSuccess)`,
+                // so a personal-sync failure skipped the group upload
+                // entirely with no error shown. Its result drives the
+                // status message below.
+                val groupPushOk = pushDirtyGroupStatsDuringBatchSync()
                 // R1 sync-error surfacing: record the failure persistently
                 // (silent or not). Cleared on the next success. A sync that
                 // failed only because another sync is already running is not
@@ -1384,7 +1390,14 @@ class MainViewModel(
                     }
                 }
                 if (!silent) {
-                    statusMessageFlow.value = if (result.isSuccess) {
+                    // Fix 140 (Round 9 L1-P1-4): a failed group push has
+                    // its own status — the old code reported "Synced with
+                    // cloud" whenever the personal sync succeeded, even
+                    // when the group counts never left the phone.
+                    statusMessageFlow.value = if (!groupPushOk) {
+                        GroupRepository.lastMemberStatsError
+                            ?: "Group sync failed — will retry"
+                    } else if (result.isSuccess) {
                         "Synced with cloud"
                     } else if (mappedError == DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) {
                         // Fix 120 (Round 7 S-P3-1): a deleted account can
@@ -3416,8 +3429,13 @@ class MainViewModel(
         }
     }
 
-    private suspend fun pushDirtyGroupStatsDuringBatchSync() {
+    // Fix 140 (Round 9 L1-P1-4): reports whether every dirty group
+    // pushed — the caller surfaces a group failure with its own status
+    // instead of hiding it behind the personal sync's "Synced" message.
+    // True when nothing was dirty or every push landed.
+    private suspend fun pushDirtyGroupStatsDuringBatchSync(): Boolean {
         val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext)).distinct()
+        var allPushed = true
         groupIds.forEach { dirtyGroupId ->
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
             // The old code cleared before pushing and discarded the result, so
@@ -3426,8 +3444,12 @@ class MainViewModel(
             if (pushed) {
                 dirtyGroupSyncIds.remove(dirtyGroupId)
                 GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
+            } else {
+                GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
+                allPushed = false
             }
         }
+        return allPushed
     }
 
     private fun reloadUserGroupsAndCelebrations() {
