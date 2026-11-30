@@ -918,6 +918,20 @@ object GroupRepository {
         return Result.success(updatedGroup)
     }
 
+    // Fix 153 (Round 10 L2-P2-1): replace the local owner list with the
+    // cloud's. The normal merge cannot do this — it keeps the newer
+    // side's owners, and the optimistic local copy carries a newer
+    // updatedAtMillis than the cloud base, so the stale list would win.
+    // Only the owner list is corrected; members, counts and name stay
+    // local. No-op when the lists already agree.
+    private fun correctLocalOwnersFromCloud(context: Context, groupId: String, cloudOwners: List<String>) {
+        val all = readAllGroups(context)
+        val local = all[groupId] ?: return
+        if (local.effectiveOwnerUserIds().toSet() == cloudOwners.toSet()) return
+        all[groupId] = local.copy(ownerUserIds = cloudOwners)
+        writeAllGroups(context, all)
+    }
+
     /**
      * Makes a member an owner. Only an existing owner can do this, and a
      * group can have at most MAX_GROUP_OWNERS owners.
@@ -964,11 +978,26 @@ object GroupRepository {
             // local change stays (optimistic) and the pending flag retries
             // it, but the caller is told honestly that it is only saved
             // on this phone for now.
-            if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
-                markPendingOwnerSync(context, groupId, pending = true)
-                return@withLock Result.failure(
-                    IllegalStateException("Saved on this phone — will sync when the connection allows.")
-                )
+            // Fix 153 (Round 10 L2-P2-1): a permanent failure is not a
+            // retry — when the caller is no longer an owner in the cloud
+            // copy, no retry can ever land. Do NOT mark it pending (the
+            // old code retried it forever behind the "will sync" lie);
+            // correct the stale local list from the cloud copy instead.
+            when (val outcome = updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis)) {
+                is OwnerWriteOutcome.Written -> { /* falls through to success below */ }
+                is OwnerWriteOutcome.NotOwnerInCloud -> {
+                    markPendingOwnerSync(context, groupId, pending = false)
+                    correctLocalOwnersFromCloud(context, groupId, outcome.cloudGroup.effectiveOwnerUserIds())
+                    return@withLock Result.failure(
+                        IllegalStateException("You are no longer an owner of this group on the server — refresh to see the latest owners.")
+                    )
+                }
+                OwnerWriteOutcome.Failed -> {
+                    markPendingOwnerSync(context, groupId, pending = true)
+                    return@withLock Result.failure(
+                        IllegalStateException("Saved on this phone — will sync when the connection allows.")
+                    )
+                }
             }
             Result.success(updatedGroup)
         }
@@ -987,15 +1016,32 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis()
     ): Result<GroupItem> {
         return groupWriteMutex.withLock {
-            val allGroups = readAllGroups(context)
-            val group = allGroups[groupId]
+            var allGroups = readAllGroups(context)
+            var group = allGroups[groupId]
                 ?: return@withLock Result.failure(IllegalStateException("Group not found."))
+            // Fix 153 (Round 10 L2-P2-1 — the "Not an owner." trap): the
+            // local owner list may be stale after a merge wipe reverted it
+            // to the cloud copy while the detail screen still showed the
+            // old list — Remove then failed "Not an owner." with no
+            // explanation and no correction, and the stale button stayed.
+            // When the local list says the action is impossible, re-read
+            // the group from the server once and judge the FRESH list: if
+            // the member IS an owner there, the local copy was stale the
+            // other way and the removal proceeds; if not, fail saying
+            // plainly that the list changed. Offline the refresh just
+            // returns the local copy, so the same failure comes back.
+            if (!group.isOwner(userId) || memberUserId !in group.effectiveOwnerUserIds()) {
+                refreshSingleGroupFromServer(context, groupId)
+                allGroups = readAllGroups(context)
+                group = allGroups[groupId]
+                    ?: return@withLock Result.failure(IllegalStateException("Group not found."))
+            }
             if (!group.isOwner(userId)) {
-                return@withLock Result.failure(IllegalStateException("Only a group owner can remove owners."))
+                return@withLock Result.failure(IllegalStateException("You are no longer an owner of this group — the group list was updated."))
             }
             val owners = group.effectiveOwnerUserIds()
             if (memberUserId !in owners) {
-                return@withLock Result.failure(IllegalStateException("Not an owner."))
+                return@withLock Result.failure(IllegalStateException("That member is no longer an owner — the group list was updated."))
             }
             if (owners.size <= 1) {
                 return@withLock Result.failure(IllegalStateException("At least one owner must remain."))
@@ -1010,11 +1056,24 @@ object GroupRepository {
             // Groups sync: targeted owner transaction (see addGroupOwner).
             // Fix 141 (Round 9 L2-P1-1): same honest-failure rule as
             // addGroupOwner — a failed cloud write is not a success.
-            if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
-                markPendingOwnerSync(context, groupId, pending = true)
-                return@withLock Result.failure(
-                    IllegalStateException("Saved on this phone — will sync when the connection allows.")
-                )
+            // Fix 153 (Round 10 L2-P2-1): same permanent-vs-transient
+            // split as addGroupOwner — a caller who lost ownership in
+            // the cloud must not retry forever behind "will sync".
+            when (val outcome = updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis)) {
+                is OwnerWriteOutcome.Written -> { /* falls through to success below */ }
+                is OwnerWriteOutcome.NotOwnerInCloud -> {
+                    markPendingOwnerSync(context, groupId, pending = false)
+                    correctLocalOwnersFromCloud(context, groupId, outcome.cloudGroup.effectiveOwnerUserIds())
+                    return@withLock Result.failure(
+                        IllegalStateException("You are no longer an owner of this group on the server — refresh to see the latest owners.")
+                    )
+                }
+                OwnerWriteOutcome.Failed -> {
+                    markPendingOwnerSync(context, groupId, pending = true)
+                    return@withLock Result.failure(
+                        IllegalStateException("Saved on this phone — will sync when the connection allows.")
+                    )
+                }
             }
             Result.success(updatedGroup)
         }
@@ -1554,9 +1613,22 @@ object GroupRepository {
                     // (The merge guard above keeps the local list intact
                     // while the flag is set; this check is the second
                     // lock: the written list must equal the pending list.)
-                    val written = updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis())
-                    if (written != null && written.effectiveOwnerUserIds().toSet() == pendingGroup.effectiveOwnerUserIds().toSet()) {
-                        markPendingOwnerSync(context, pendingId, pending = false)
+                    when (val outcome = updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis())) {
+                        is OwnerWriteOutcome.Written -> {
+                            if (outcome.group.effectiveOwnerUserIds().toSet() == pendingGroup.effectiveOwnerUserIds().toSet()) {
+                                markPendingOwnerSync(context, pendingId, pending = false)
+                            }
+                        }
+                        // Fix 153 (Round 10 L2-P2-1): the caller lost
+                        // ownership in the cloud — the pending change is
+                        // void, not retryable. Clear the flag (the bulk
+                        // merge below then picks up the cloud list) and
+                        // correct the stale local owners now.
+                        is OwnerWriteOutcome.NotOwnerInCloud -> {
+                            markPendingOwnerSync(context, pendingId, pending = false)
+                            correctLocalOwnersFromCloud(context, pendingId, outcome.cloudGroup.effectiveOwnerUserIds())
+                        }
+                        OwnerWriteOutcome.Failed -> { /* keep the flag; retry on the next refresh */ }
                     }
                 }
             }
@@ -1893,26 +1965,50 @@ object GroupRepository {
     // fields an owner update may not touch). Returns null when the write
     // did not land (offline / group missing / no longer an owner) — the
     // caller keeps it pending for the refresh retry.
+    // Fix 153 (Round 10 L2-P2-1): the owner transaction used to collapse
+    // every failure to null, so callers could not tell a permanent
+    // failure from a transient one. "Caller is not an owner in the
+    // CLOUD copy" can never succeed on retry — marking it pending (Fix
+    // 141) retried it forever behind the lying "will sync" message.
+    // Distinguish it: Written / NotOwnerInCloud (carries the cloud copy
+    // so the stale local list can be corrected) / Failed (transient).
+    private sealed interface OwnerWriteOutcome {
+        data class Written(val group: GroupItem) : OwnerWriteOutcome
+        data class NotOwnerInCloud(val cloudGroup: GroupItem) : OwnerWriteOutcome
+        data object Failed : OwnerWriteOutcome
+    }
+
     private suspend fun updateGroupOwnersTransactionBestEffort(
         context: Context,
         groupId: String,
         ownerUserIds: List<String>,
         nowMillis: Long
-    ): GroupItem? {
-        if (!GROUPS_CLOUD_SYNC_ENABLED) return null
-        val db = firestoreOrNull(context) ?: return null
-        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
-        if (authUser.uid.isBlank()) return null
+    ): OwnerWriteOutcome {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return OwnerWriteOutcome.Failed
+        val db = firestoreOrNull(context) ?: return OwnerWriteOutcome.Failed
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return OwnerWriteOutcome.Failed
+        if (authUser.uid.isBlank()) return OwnerWriteOutcome.Failed
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
-        return runCatching {
+        val notOwnerInCloud = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cloudBase = java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
+        val written = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
                     if (base == null) return@runTransaction null
-                    if (authUser.uid !in base.effectiveOwnerUserIds()) return@runTransaction null
+                    // Fix 153 (Round 10 L2-P2-1): the caller lost
+                    // ownership in the cloud (another owner demoted them,
+                    // or a wipe reverted the list) — no retry of this
+                    // write can ever land. Signal it distinctly instead
+                    // of a bare null.
+                    if (authUser.uid !in base.effectiveOwnerUserIds()) {
+                        notOwnerInCloud.set(true)
+                        cloudBase.set(base)
+                        return@runTransaction null
+                    }
                     val updated = base.copy(
                         ownerUserIds = ownerUserIds,
                         updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
@@ -1922,8 +2018,18 @@ object GroupRepository {
                 }.await()
             }
         }.onFailure { err ->
-            Log.i(LOG_TAG, "Group $groupId owner update deferred (${err.message})")
+            // Fix 153 (Round 10 L2-P2-1): log the Firestore error code
+            // (L2-P1-4 diagnostic gap) — the old Log.i with only the
+            // message hid whether this was a denial, a timeout or
+            // offline.
+            val code = (err as? FirebaseFirestoreException)?.code
+            Log.w(LOG_TAG, "Group $groupId owner update failed (${code ?: err.message})", err)
         }.getOrNull()
+        if (notOwnerInCloud.get()) {
+            val base = cloudBase.get()
+            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
+        }
+        return if (written != null) OwnerWriteOutcome.Written(written) else OwnerWriteOutcome.Failed
     }
 
     private suspend fun renameGroupInFirestoreTransactionBestEffort(
