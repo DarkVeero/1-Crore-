@@ -2348,7 +2348,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val all = com.example.announcements.AnnouncementScheduleStore.getAllAnnouncements(appContext)
         val expiredUnpublished = all.filter { !it.cloudPublished && nowMillis > it.endAtMillis }
         for (item in expiredUnpublished) {
-            com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id)
+            com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id, item.updatedAtMillis)
             Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement expired unpublished: ${item.id}")
         }
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
@@ -2415,7 +2415,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
                 // edit was offline — the edit is dead; drop the stale
                 // local copy instead of retrying it forever.
-                com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id)
+                com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id, item.updatedAtMillis)
                 Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id}")
             } else if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
                 val updatedItem = item.copy(cloudPublished = published, needsRepush = stillNeedsRepush)

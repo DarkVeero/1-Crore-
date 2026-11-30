@@ -1644,6 +1644,17 @@ class MainViewModel(
         }
     }
 
+    // Fix 128 (Round 8 A-P3-2/A-P3-3): cancel a posted tray notification
+    // when the owner deletes an announcement or a refresh finds it
+    // paused — otherwise the tray copy stays tappable. Same id formula
+    // as the post path (AnnouncementNotificationHelper: hashCode + 4000).
+    private fun cancelTrayNotification(announcementId: String) {
+        runCatching {
+            val nm = appContext.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            nm.cancel(announcementId.hashCode() + 4000)
+        }
+    }
+
     fun deleteAnnouncement(
         item: AnnouncementItem,
         onComplete: ((Boolean, String) -> Unit)? = null
@@ -1670,6 +1681,10 @@ class MainViewModel(
                     AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
                         appContext, item.id
                     )
+                    // Fix 128 (Round 8 A-P3-2): the owner's own tray copy
+                    // stayed until the poller's delete push (~2 min) —
+                    // cancel it at once, like the push path does.
+                    cancelTrayNotification(item.id)
                     latestCloudAnnouncementsForHistory = latestCloudAnnouncementsForHistory
                         ?.filterNot { it.id == item.id }
                     // Fix R5-A-P2-1 (Round 5): a cancelled future
@@ -1789,6 +1804,12 @@ class MainViewModel(
         // Fix 117 (Round 6 A-P3-2): NO expiry pruning — Messages History is
         // a full archive (owner, 26 Nov 2026). Pruning deleted every
         // expired entry, so history never went back more than ~7 days.
+        // Fix 128 (Round 8 A-P3-3): REVERSED for expired entries by the
+        // owner's decision 13:21 PKT Nov 30 ("History se bhe delete ho
+        // jaen rza") — the timer deletes from EVERYWHERE including
+        // history, so mergeWithCloudAnnouncements now drops non-milestone
+        // entries once their window has ended. Milestones (no timer) are
+        // still kept forever.
         val localHistory = AnnouncementHistoryStore.getHistoryNewestFirst(
             appContext,
             currentUserId
@@ -1888,7 +1909,15 @@ class MainViewModel(
                 ?: continue
             if (!cloudItem.active) {
                 AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, cloudItem.id)
-                AnnouncementScheduleStore.removeAnnouncement(appContext, cloudItem.id)
+                // Fix 128 (Round 8 A-P3-1): the direct removeAnnouncement
+                // call below used to sit here — it ran AFTER the dispatcher
+                // had already removed the stored copy, so its version
+                // fallback found nothing and it CLEARED the dispatch flag
+                // the dispatcher had just re-marked. The dispatcher's call
+                // alone removes the store copy and re-marks the flag.
+                // Fix 128 (Round 8 A-P3-3): the paused branch cancelled the
+                // alarm and removed the store copy but never the tray copy.
+                cancelTrayNotification(cloudItem.id)
                 scheduleStoreChanged = true
             } else if (stored.title != cloudItem.title || stored.body != cloudItem.body ||
                 stored.updatedAtMillis != cloudItem.updatedAtMillis || stored.endAtMillis != cloudItem.endAtMillis ||
@@ -2226,7 +2255,12 @@ class MainViewModel(
             // Fix 119 (Round 7 A-P2-2): a paused local copy must not flash
             // on screen from a tray tap — the fetch below is authoritative.
             // (A paused copy can only be here if the retract was missed.)
-            if (localSaved != null && localSaved.active) {
+            // Fix 128 (Round 8 A-P3-4): the local branch checked only
+            // active, not the window — an expired copy flashed on screen
+            // and left a spurious SHOWN history row before the live fetch
+            // could refuse it. (Milestones carry a real 30-day window, so
+            // the check is safe for them, like the main path below.)
+            if (localSaved != null && localSaved.active && System.currentTimeMillis() <= localSaved.endAtMillis) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
                 recordDisplayedDirectAnnouncement(localSaved)
@@ -2270,7 +2304,15 @@ class MainViewModel(
                         isDirectAnnouncementFlow.value = false
                         activeAnnouncementFlow.value = null
                     }
-                    AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                    AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId, fetched.updatedAtMillis)
+                    // Fix 128 (Round 8 A-P3-4): the expired local copy was
+                    // already put on screen and recorded SHOWN above — purge
+                    // the history entry too, like the delete rescue below.
+                    AnnouncementHistoryStore.removeAnnouncementById(
+                        context = appContext,
+                        userId = currentUserId,
+                        announcementId = request.announcementId
+                    )
                 } else {
                     isDirectAnnouncementFlow.value = true
                     activeAnnouncementFlow.value = fetched
@@ -2326,7 +2368,15 @@ class MainViewModel(
                             isDirectAnnouncementFlow.value = false
                             activeAnnouncementFlow.value = null
                         }
-                        AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                        AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId, retryFetched.updatedAtMillis)
+                        // Fix 128 (Round 8 A-P3-4): same as the main path —
+                        // the expired local copy was already recorded SHOWN,
+                        // so purge the history entry too.
+                        AnnouncementHistoryStore.removeAnnouncementById(
+                            context = appContext,
+                            userId = currentUserId,
+                            announcementId = request.announcementId
+                        )
                     } else {
                         isDirectAnnouncementFlow.value = true
                         activeAnnouncementFlow.value = retryFetched

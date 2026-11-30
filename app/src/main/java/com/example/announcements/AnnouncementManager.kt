@@ -778,17 +778,29 @@ object AnnouncementScheduleStore {
         return versionMillis <= 0L || dispatchedEntryVersion(entry) >= versionMillis
     }
 
-    fun removeAnnouncement(context: Context, announcementId: String) {
+    fun removeAnnouncement(context: Context, announcementId: String, versionMillis: Long = 0L) {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val existing = getAllAnnouncements(context).filterNot { it.id == announcementId }
+        val existing = getAllAnnouncements(context)
+        // Fix 128 (Round 8 A-P3-1): do NOT clear the dispatched flag —
+        // a redelivered pre-pause/pre-delete push (FCM queue order is not
+        // guaranteed) would re-post the retracted announcement. Re-mark
+        // the dispatch at the retracted item's version instead: the same
+        // version stays blocked, while a later edit/unpause (a NEW
+        // version) still flows. The version comes from the caller when
+        // known, else from the stored copy being removed. A re-created
+        // item gets a NEW id anyway, so Fix 119's intent is preserved.
+        val version = if (versionMillis > 0L) versionMillis
+            else existing.firstOrNull { it.id == announcementId }?.updatedAtMillis ?: 0L
+        val kept = existing.filterNot { it.id == announcementId }
         val arr = JSONArray()
-        existing.forEach { arr.put(it.toJsonObject()) }
+        kept.forEach { arr.put(it.toJsonObject()) }
         prefs.edit().putString(KEY_ITEMS, arr.toString()).apply()
-        // Fix 119 (Round 7 A-P2-1): a removed announcement must not keep
-        // its dispatched flag — a re-created item with the same id would
-        // otherwise never push again.
-        clearPushDispatched(context, announcementId)
+        if (version > 0L) {
+            markPushDispatched(context, announcementId, version)
+        } else {
+            clearPushDispatched(context, announcementId)
+        }
     }
 
     fun resetForTest(context: Context) {

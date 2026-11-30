@@ -162,7 +162,8 @@ object AnnouncementHistoryStore {
 
     fun mergeWithCloudAnnouncements(
         localEntries: List<AnnouncementHistoryEntry>,
-        cloudAnnouncements: List<AnnouncementItem>?
+        cloudAnnouncements: List<AnnouncementItem>?,
+        nowMillis: Long = System.currentTimeMillis()
     ): List<AnnouncementHistoryEntry> {
         if (cloudAnnouncements == null) {
             return localEntries
@@ -197,6 +198,13 @@ object AnnouncementHistoryStore {
                     // recorded time, so a user who saw v1 does not keep
                     // reading the superseded title/body in history.
                     val cloudItem = distinctCloud.first { it.id == id }
+                    // Fix 128 (Round 8 A-P3-3 + owner decision 13:21 PKT
+                    // Nov 30): an expired announcement leaves Messages
+                    // History on expiry — the timer deletes from EVERYWHERE
+                    // including history. Milestones have no timer and are
+                    // never dropped here. (This reverses Fix 117's full
+                    // archive for expired entries only.)
+                    if (cloudItem.endAtMillis > 0L && nowMillis > cloudItem.endAtMillis) return@forEach
                     add(entry.copy(announcement = cloudItem))
                 }
             }
@@ -205,6 +213,10 @@ object AnnouncementHistoryStore {
 
         val cloudOnlyEntries = distinctCloud
             .filter { it.id !in keptIds }
+            // Fix 128 (Round 8 A-P3-3): an expired announcement must not
+            // appear in history as RECEIVED either — the timer deletes it
+            // from EVERYWHERE. Milestones are exempt (no timer).
+            .filter { MilestoneAnnouncementManager.isMilestoneAnnouncementId(it.id) || !(it.endAtMillis > 0L && nowMillis > it.endAtMillis) }
             .map { item ->
                 AnnouncementHistoryEntry(
                     announcement = item,
