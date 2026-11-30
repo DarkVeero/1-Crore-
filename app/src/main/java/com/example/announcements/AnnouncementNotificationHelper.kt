@@ -367,8 +367,21 @@ object AnnouncementNotificationHelper {
             // R3-P2-38: do NOT mark dispatched on eligibility failure — the
             // reason is often transient (daily cap, 10-min gap). Marking here
             // lost the push forever when notification permission was later
-            // granted or the cap reset. The item is not in the store on this
-            // path, so nothing re-dispatches it spuriously.
+            // granted or the cap reset. (Fix 165 below saves the item
+            // instead, so the dispatcher — which re-checks eligibility —
+            // can retry it when the cap resets.)
+            // Fix 165 (Round 10 L4-P2-1): the item MUST be in the
+            // store, or "not marked dispatched" is still "lost forever":
+            // the poller already marked this version sent, so no
+            // redelivery is coming. Save it (without overwriting a
+            // pending local edit) so the dispatcher re-evaluates it when
+            // the cap/gap resets — dispatchDueAnnouncements re-checks
+            // eligibility on every run, so a still-ineligible item never
+            // posts spuriously. An acted-on version is the one permanent
+            // suppression: saving that would only linger until expiry.
+            if (!AnnouncementFrequencyStore.hasActedOnVersion(appContext, resolvedUserId, item)) {
+                AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
+            }
             return false
         }
 
