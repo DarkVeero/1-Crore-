@@ -14,9 +14,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -1887,6 +1890,15 @@ object GroupRepository {
         return succeeded
     }
 
+    // Fix 138 (Round 9 L1-P1-2): the last group-stats push failure
+    // reason, so the UI can say WHY the push failed instead of failing
+    // silently. Set on every false return; cleared on success. The
+    // ViewModel reads it after a failed push to surface the reason
+    // (timeout vs permission-denied vs conflict vs offline).
+    @Volatile
+    var lastMemberStatsError: String? = null
+        private set
+
     private suspend fun upsertMemberStatsTransactionBestEffort(
         context: Context,
         groupId: String,
@@ -1903,18 +1915,35 @@ object GroupRepository {
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
         val groupMissing = java.util.concurrent.atomic.AtomicBoolean(false)
-        val mergedGroup = runCatching {
-            withTimeoutOrNull(3_500L) {
+        val parseFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val mergedGroup = try {
+            // Fix 138 (Round 9 L1-P1-2): 8 s, like every other Firestore
+            // op — the old 3.5 s timeout fired first on slow mobile data.
+            withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
                     val remote = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else null
                     val base = remote ?: run {
-                        groupMissing.set(true)
+                        if (snap.exists()) parseFailed.set(true) else groupMissing.set(true)
                         return@runTransaction null
                     }
-                    val updatedMembers = base.members
-                        .filterNot { it.userId == member.userId }
-                        .plus(member)
+                    // Fix 138 (Round 9 L1-P1-2 — PROVEN live 1 Dec 01:0x
+                    // PKT with a pure-reorder write as the owner: 403
+                    // PERMISSION_DENIED): the old
+                    // filterNot().plus(member) moved the caller to the END
+                    // of the members list, so memberIds changed order and
+                    // the rules' groupMemberStatsUpdate() denied EVERY
+                    // push — memberIds must equal exactly, and the
+                    // affected-keys whitelist has no memberIds. The owner
+                    // (first in the list) could never land a count; only
+                    // the last member's push ever succeeded. Replace the
+                    // caller's entry IN PLACE so the order — and
+                    // memberIds — never change.
+                    val updatedMembers = if (base.members.any { it.userId == member.userId }) {
+                        base.members.map { if (it.userId == member.userId) member else it }
+                    } else {
+                        base.members + member
+                    }
                     val newServerSum = updatedMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
                     val updated = base.copy(
                         members = updatedMembers,
@@ -1925,11 +1954,35 @@ object GroupRepository {
                     updated
                 }.await()
             }
-        }.onFailure { err ->
-            Log.i(LOG_TAG, "Group $groupId tx deferred (${err.message})")
-        }.getOrNull()
+        } catch (e: TimeoutCancellationException) {
+            lastMemberStatsError = "Group sync timed out — will retry automatically."
+            Log.w(LOG_TAG, "Group $groupId stats push timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms", e)
+            null
+        } catch (e: FirebaseFirestoreException) {
+            lastMemberStatsError = when (e.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    "Group sync was rejected by the server — will retry automatically."
+                FirebaseFirestoreException.Code.UNAVAILABLE ->
+                    "No connection — group sync will retry when online."
+                FirebaseFirestoreException.Code.ABORTED,
+                FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
+                    "Group sync conflict — will retry automatically."
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                    "Group sync timed out — will retry automatically."
+                else -> "Group sync failed (${e.code}) — will retry automatically."
+            }
+            Log.w(LOG_TAG, "Group $groupId stats push failed (${e.code})", e)
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            lastMemberStatsError = "Group sync failed — will retry automatically."
+            Log.w(LOG_TAG, "Group $groupId stats push failed", e)
+            null
+        }
 
         if (mergedGroup != null) {
+            lastMemberStatsError = null
             upsertRemoteGroupLocally(context, mergedGroup)
             return true
         } else if (groupMissing.get()) {
@@ -1939,8 +1992,12 @@ object GroupRepository {
             // instead of retrying a dead id forever; the next refresh
             // removes the stale local copy. (Same contract as
             // pushGroupMemberSnapshotToCloud: missing group = done.)
+            lastMemberStatsError = null
             return true
         } else {
+            if (parseFailed.get() && lastMemberStatsError == null) {
+                lastMemberStatsError = "Could not read the group from the server — will retry automatically."
+            }
             return false
         }
     }
