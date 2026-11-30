@@ -198,10 +198,27 @@ object GroupRepository {
         }
     }
 
-    private fun markPendingLeaveSync(context: Context, groupId: String, pending: Boolean) {
+    // Fix 179 (Round 10 L5-P3-7 follow-up): a pending leave is keyed by
+    // "groupId|uid". The old bare-groupId entries could be retried by a
+    // DIFFERENT account signing in later on the same phone — the retry
+    // removes the CURRENT user, so a new member of the same group would
+    // be kicked out by someone else's stale flag. The consumer only
+    // retries entries whose uid matches the signed-in user.
+    private fun pendingLeaveEntry(groupId: String, userId: String): String =
+        if (userId.isBlank()) groupId else "$groupId|$userId"
+
+    private fun markPendingLeaveSync(context: Context, groupId: String, userId: String, pending: Boolean) {
         if (groupId.isBlank()) return
         val pendingSet = readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS)
-        val changed = if (pending) pendingSet.add(groupId) else pendingSet.remove(groupId)
+        val entry = pendingLeaveEntry(groupId, userId)
+        val changed = if (pending) {
+            pendingSet.add(entry)
+        } else {
+            // Clear both the keyed entry and any legacy bare-groupId entry.
+            var removed = pendingSet.remove(entry)
+            removed = pendingSet.remove(groupId) || removed
+            removed
+        }
         if (changed) {
             writeStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS, pendingSet)
         }
@@ -920,7 +937,7 @@ object GroupRepository {
         allGroups[groupId] = updatedGroup
         clearGroupDirtyForSync(context, groupId)
         writeAllGroups(context, allGroups)
-        markPendingLeaveSync(context, groupId, pending = true)
+        markPendingLeaveSync(context, groupId, userId, pending = true)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
         removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
         return Result.success(updatedGroup)
@@ -1551,14 +1568,31 @@ object GroupRepository {
         }
 
         // Retry any locally left groups whose cloud removal hasn't succeeded yet.
+        // Fix 179: entries are "groupId|uid" — only retry when the uid matches
+        // the signed-in user. A stale entry from a deleted/other account must
+        // never remove the CURRENT user from a group they belong to. Legacy
+        // bare-groupId entries (owner unknown) are dropped with a log.
         val pendingLeaves = readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS).toList()
         if (pendingLeaves.isNotEmpty()) {
-            pendingLeaves.forEach { pendingId ->
+            pendingLeaves.forEach { entry ->
+                val parts = entry.split("|", limit = 2)
+                if (parts.size < 2) {
+                    Log.i(LOG_TAG, "Dropping legacy pending leave without owner: $entry")
+                    markPendingLeaveSync(context, entry, "", pending = false)
+                    return@forEach
+                }
+                val pendingGroupId = parts[0]
+                val pendingUid = parts[1]
+                if (pendingUid != userId) {
+                    // Belongs to another (possibly deleted) account — leave it
+                    // pending; it can never be retried as this user.
+                    return@forEach
+                }
                 // NEW-5: only clear the flag when the cloud removal actually
                 // landed — clearing unconditionally stranded the user as a
                 // member server-side after any failed attempt.
-                if (removeMemberInFirestoreTransactionBestEffort(context, pendingId, userId, System.currentTimeMillis())) {
-                    markPendingLeaveSync(context, pendingId, pending = false)
+                if (removeMemberInFirestoreTransactionBestEffort(context, pendingGroupId, userId, System.currentTimeMillis())) {
+                    markPendingLeaveSync(context, pendingGroupId, userId, pending = false)
                 }
             }
         }
