@@ -2066,16 +2066,21 @@ object GroupRepository {
             Log.w(LOG_TAG, "Group $groupId stats push timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms", e)
             null
         } catch (e: FirebaseFirestoreException) {
+            // Fix 151 (Round 10 L1-P2-3a): Fix 138 already logged the
+            // Firestore error code — but the surfaced message hid it.
+            // Carry the code in the message too, so a PERMISSION_DENIED
+            // from the rules (exactly-one-member-changes) is told apart
+            // from a timeout or an offline failure at a glance.
             lastMemberStatsError = when (e.code) {
                 FirebaseFirestoreException.Code.PERMISSION_DENIED ->
-                    "Group sync was rejected by the server — will retry automatically."
+                    "Group sync was rejected by the server (${e.code}) — will retry automatically."
                 FirebaseFirestoreException.Code.UNAVAILABLE ->
-                    "No connection — group sync will retry when online."
+                    "No connection (${e.code}) — group sync will retry when online."
                 FirebaseFirestoreException.Code.ABORTED,
                 FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
-                    "Group sync conflict — will retry automatically."
+                    "Group sync conflict (${e.code}) — will retry automatically."
                 FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
-                    "Group sync timed out — will retry automatically."
+                    "Group sync timed out (${e.code}) — will retry automatically."
                 else -> "Group sync failed (${e.code}) — will retry automatically."
             }
             Log.w(LOG_TAG, "Group $groupId stats push failed (${e.code})", e)
@@ -2258,6 +2263,13 @@ object GroupRepository {
     // as absent. This one map feeds all six write paths (create, join,
     // leave, rename, owner update, stats), so the fix covers all of them.
     internal fun groupFirestoreMapForTest(group: GroupItem): Map<String, Any?> = toFirestoreMap(group)
+
+    // Fix 151 (Round 10 L1-P2-3b): test seam for the
+    // toFirestoreMap(parseFirestoreGroupDoc(doc)) round-trip — the stats
+    // transaction is allowed only if exactly one member entry changes,
+    // so any drift in another member's map is a PERMISSION_DENIED.
+    internal fun parseFirestoreGroupDocForTest(docId: String, data: Map<String, Any?>?): GroupItem? =
+        parseFirestoreGroupDoc(docId, data)
 
     private fun toFirestoreMap(group: GroupItem): Map<String, Any?> {
         return mapOf(
