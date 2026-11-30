@@ -557,6 +557,13 @@ fun GroupDetailScreen(
     currentUserId: String,
     currentDate: LocalDate,
     isRefreshing: Boolean = false,
+    // Fix 142 (Round 9 L2-P1-2): the detail screen never showed any
+    // status — both false success and real failures were invisible.
+    // Same banner as the hub + the member whose owner change is in
+    // flight (its row goes busy instead of looking dead).
+    statusMessage: String? = null,
+    onClearStatusMessage: () -> Unit = {},
+    ownerActionBusyUserId: String? = null,
     isFloatingButtonEnabled: Boolean? = null,
     onToggleFloatingButton: ((GroupItem) -> Unit)? = null,
     onScreenOpen: () -> Unit = {},
@@ -724,6 +731,29 @@ fun GroupDetailScreen(
                             modifier = Modifier.size(22.dp)
                         )
                     }
+                }
+            }
+
+            // Fix 142 (Round 9 L2-P1-2): status banner on the detail
+            // screen, same style as the hub — group sync failures and
+            // owner-change results are visible here, where the actions
+            // happen. Tap dismisses.
+            if (!statusMessage.isNullOrBlank()) {
+                Surface(
+                    color = palette.subtleSurface,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
+                        .clickable { onClearStatusMessage() }
+                        .testTag("group_detail_status_banner")
+                ) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.onCard,
+                        modifier = Modifier.padding(14.dp)
+                    )
                 }
             }
 
@@ -952,13 +982,19 @@ fun GroupDetailScreen(
                                         .padding(end = 16.dp, bottom = 8.dp),
                                     horizontalArrangement = Arrangement.End
                                 ) {
+                                    // Fix 142 (Round 9 L2-P1-2): while this
+                                    // member's owner change is in flight the
+                                    // row shows a busy label and takes no
+                                    // tap — the old plain Text + clickable
+                                    // gave no feedback at all.
+                                    val ownerActionBusy = ownerActionBusyUserId == member.userId
                                     Text(
-                                        text = if (memberIsOwner) "Remove owner" else "Make owner",
+                                        text = if (ownerActionBusy) "Saving…" else if (memberIsOwner) "Remove owner" else "Make owner",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = palette.accent,
+                                        color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier
-                                            .clickable {
+                                            .clickable(enabled = !ownerActionBusy) {
                                                 if (memberIsOwner) {
                                                     onRemoveGroupOwner(group.id, member.userId, member.displayName)
                                                 } else {
