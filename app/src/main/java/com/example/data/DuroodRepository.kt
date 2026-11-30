@@ -127,16 +127,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
         if (existing != null && existing.setupCompleted) {
             if (existing.startedAtMillis <= 0L || preservedStartedAt < existing.startedAtMillis) {
-                profileDao.upsertProfile(existing.copy(startedAtMillis = preservedStartedAt))
+                // Fix 135 (Round 9 B3): copy from a fresh read, not the
+                // snapshot above — a Settings edit landing in between
+                // would be overwritten by the stale fields.
+                val fresh = profileDao.getProfile(userId) ?: existing
+                if (fresh.startedAtMillis <= 0L || preservedStartedAt < fresh.startedAtMillis) {
+                    profileDao.upsertProfile(fresh.copy(startedAtMillis = preservedStartedAt))
+                }
             }
             return
         }
 
-        val cleanName = existing?.displayName?.takeIf { it.isNotBlank() && it != "Friend" }
-            ?: fallbackName.trim().ifBlank { existing?.displayName ?: "Friend" }.ifBlank { "Friend" }.take(80)
-        val target = existing?.dailyTarget?.takeIf { it > 0 } ?: DEFAULT_DAILY_TARGET
+        // Fix 135 (Round 9 B3): same fresh read for the setup-completion
+        // upsert — base it on the latest row, not the snapshot above.
+        val freshExisting = profileDao.getProfile(userId) ?: existing
+        val cleanName = freshExisting?.displayName?.takeIf { it.isNotBlank() && it != "Friend" }
+            ?: fallbackName.trim().ifBlank { freshExisting?.displayName ?: "Friend" }.ifBlank { "Friend" }.take(80)
+        val target = freshExisting?.dailyTarget?.takeIf { it > 0 } ?: DEFAULT_DAILY_TARGET
 
-        val updated = (existing ?: UserProfileEntity(userId = userId, displayName = cleanName)).copy(
+        val updated = (freshExisting ?: UserProfileEntity(userId = userId, displayName = cleanName)).copy(
             displayName = cleanName,
             dailyTarget = target.coerceIn(1, ONE_CRORE.toInt()),
             setupCompleted = true,
@@ -610,6 +619,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
             }
 
+            // Fix 135 (Round 9 B3): re-read the profile — a Settings edit
+            // (display name / daily plan / reminders) landing during the
+            // cloud fetch await above would be overwritten by the pull
+            // branch below (full-row upsert from stale cloud values with
+            // pendingSync=false), so the edit would never upload and the
+            // next sync would re-pull the cloud copy. If the row changed
+            // since the pre-fetch snapshot, skip the pull; the edit stays
+            // pending and its own push path uploads it on the next sync.
+            val freshLocalProfile = profileDao.getProfile(uid)
+            val profileChangedDuringFetch = freshLocalProfile?.updatedAtMillis != localProfile?.updatedAtMillis ||
+                freshLocalProfile?.pendingSync != localProfile?.pendingSync
+
             if (cloudProfileSnap != null && (cloudProfile == null || !cloudProfileSnap.exists())) {
                 // Fix 112 (Round 6 S6-P1-1): never recreate a cloud profile
                 // for an account that has synced before. A missing cloud doc
@@ -650,7 +671,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         throw e
                     }
                 }
-            } else if (cloudProfileSnap != null && cloudProfile != null && (localProfile == null || (!localProfile.pendingSync && cloudDocHasSetup) || (!localProfile.setupCompleted && cloudDocHasSetup))) {
+            } else if (cloudProfileSnap != null && cloudProfile != null && !profileChangedDuringFetch && (localProfile == null || (!localProfile.pendingSync && cloudDocHasSetup) || (!localProfile.setupCompleted && cloudDocHasSetup))) {
                 val localStarted = localProfile?.startedAtMillis?.takeIf { it > 0L }
                 val cloudStarted = cloudStartedMillis.takeIf { it > 0L }
                 val resolvedStartedAt = when {
@@ -842,7 +863,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             for ((dateKey, cloudDay) in cloudByDate) {
                 val currentLocal = dailyDao.getDay(uid, dateKey)
                 if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.count <= cloudDay.count.coerceAtLeast(0L)) {
-                    dailyDao.markDaySynced(uid, dateKey)
+                    // Fix 135 (Round 9 B1): atomic compare-and-clear, not
+                    // the unconditional mark — a manual edit landing between
+                    // the getDay above and the clear was marked synced
+                    // without being uploaded, and the next sync reverted it.
+                    dailyDao.markDaySyncedIfUnchanged(uid, dateKey, currentLocal.count, currentLocal.updatedAtMillis)
                 }
             }
 
@@ -1055,7 +1080,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             for ((counterId, cloudCounter) in cloudCustomById) {
                 val currentLocal = customDao.getCounter(counterId)
                 if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.currentCount <= cloudCounter.currentCount.coerceAtLeast(0L)) {
-                    customDao.markCounterSynced(counterId)
+                    // Fix 135 (Round 9 B1): atomic compare-and-clear, same
+                    // as the days loop above — a rename or count reduction
+                    // landing between the read and the clear stays pending.
+                    customDao.markCounterSyncedIfUnchanged(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis)
                 }
             }
 
@@ -1339,14 +1367,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     continue
                 }
                 if (finalCount > localAfter.count && !localAfter.isManualEdit) {
-                    dailyDao.upsertDay(
-                        localAfter.copy(
-                            count = finalCount,
-                            pendingSync = false,
-                            isManualEdit = false,
-                            updatedAtMillis = maxOf(localAfter.updatedAtMillis, System.currentTimeMillis())
+                    // Fix 135 (Round 9 B2): same snapshot check as the else
+                    // branch below — a manual reduction landing between the
+                    // re-read above and this upsert must not be overwritten
+                    // with the stale finalCount. A changed row stays pending
+                    // for its own manual push (taps are subsumed by maxOf,
+                    // but a changed row is still safe to leave pending).
+                    val snap = snapshotByKey[dateKey]
+                    if (snap != null && localAfter.count == snap.first && localAfter.updatedAtMillis == snap.second) {
+                        dailyDao.upsertDay(
+                            localAfter.copy(
+                                count = finalCount,
+                                pendingSync = false,
+                                isManualEdit = false,
+                                updatedAtMillis = maxOf(localAfter.updatedAtMillis, System.currentTimeMillis())
+                            )
                         )
-                    )
+                    }
                 } else {
                     // Fix 120 (Round 7 S-P2-3): only clear if the row is
                     // unchanged since the pre-transaction snapshot — a

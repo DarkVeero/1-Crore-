@@ -289,6 +289,11 @@ class MainViewModel(
     private val syncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var syncJob: Job? = null
     private var syncStartedAtMillis: Long = 0L
+    // Fix 135 (Round 9 B4): generation counter for triggerSync — the old
+    // job's finally{} runs asynchronously after cancel(), so it used to
+    // clear the NEW sync's flags mid-run. Only the latest generation's
+    // finally clears the flags.
+    private var syncGeneration = 0
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     // R1 sync-error surfacing: the last sync failure, if any — shown
     // persistently in Settings DATA & BACKUP until the next successful sync.
@@ -332,6 +337,11 @@ class MainViewModel(
     private val isGroupRefreshingFlow = MutableStateFlow(false)
     private val isJoiningGroupFlow = MutableStateFlow(false)
     private var isCurrentAnnouncementShownRecorded: Boolean = false
+    // Fix 135 (Round 9 A2): a direct (tray-tap) announcement is recorded
+    // SHOWN only once the live fetch confirms the doc — an offline tap
+    // shows the optimistic local/fallback copy, and recording it would
+    // leave a SHOWN row for a deleted/paused/expired announcement.
+    private var isDirectAnnouncementLiveConfirmed: Boolean = false
     private var unsyncedTapCount: Int = 0
     private var initialLoadJob: Job? = null
     private var globalStatsRefreshJob: Job? = null
@@ -1276,9 +1286,12 @@ class MainViewModel(
         if (!silent) {
             // Manual sync from Settings → DATA & BACKUP: must never be blocked by a stale flag
             if (isReallyActive && (now - syncStartedAtMillis > DuroodRepository.CLOUD_SYNC_TIMEOUT_MS + 2_000L)) {
+                // Fix 135 (Round 9 B4): cancel only — do NOT clear the
+                // flags here. The cancelled job's finally{} runs async
+                // afterwards; clearing here (and in that finally) wiped
+                // the replacement sync's flags mid-run. The generation
+                // counter below makes the old finally a no-op.
                 currentJob?.cancel()
-                syncInFlight.set(false)
-                isSyncingFlow.value = false
             } else if (isReallyActive) {
                 // Round 1 sync P3-4: a tap while a silent sync is in flight
                 // used to return with no feedback at all — the button still
@@ -1301,6 +1314,7 @@ class MainViewModel(
 
         syncInFlight.set(true)
         syncStartedAtMillis = now
+        val mySyncGeneration = ++syncGeneration
         // Round 1 sync P3-4: show "Syncing..." at once. The job used to set
         // this only after the online check + profile read, so between the tap
         // and that point the button still said "Sync Now" and a second tap
@@ -1382,8 +1396,13 @@ class MainViewModel(
                 }
                 refreshGlobalStats()
             } finally {
-                isSyncingFlow.value = false
-                syncInFlight.set(false)
+                // Fix 135 (Round 9 B4): only the latest generation clears
+                // the flags — a cancelled job's late finally must not wipe
+                // its replacement's state.
+                if (mySyncGeneration == syncGeneration) {
+                    isSyncingFlow.value = false
+                    syncInFlight.set(false)
+                }
             }
         }
     }
@@ -2292,6 +2311,7 @@ class MainViewModel(
             // guard so this tap records exactly once (see
             // recordDisplayedDirectAnnouncement).
             isCurrentAnnouncementShownRecorded = false
+            isDirectAnnouncementLiveConfirmed = false
 
             val localSaved = AnnouncementScheduleStore.getAnnouncementById(appContext, request.announcementId)
             val hasFallbackContent = !request.fallbackTitle.isNullOrBlank() || !request.fallbackBody.isNullOrBlank()
@@ -2303,10 +2323,16 @@ class MainViewModel(
             // and left a spurious SHOWN history row before the live fetch
             // could refuse it. (Milestones carry a real 30-day window, so
             // the check is safe for them, like the main path below.)
-            if (localSaved != null && localSaved.active && System.currentTimeMillis() <= localSaved.endAtMillis) {
+            // Fix 135 (Round 9 A2): also require the window to have
+            // started — a not-yet-due local copy must not flash — and do
+            // NOT record SHOWN here: the live fetch below is authoritative,
+            // and an offline tap would otherwise record a deleted/paused/
+            // expired announcement as shown. The popup still displays
+            // offline; the history write waits for confirmation (see
+            // onAnnouncementShown).
+            if (localSaved != null && localSaved.active && System.currentTimeMillis() >= localSaved.effectiveStartAtMillis && System.currentTimeMillis() <= localSaved.endAtMillis) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
-                recordDisplayedDirectAnnouncement(localSaved)
             } else if (localSaved == null && hasFallbackContent) {
                 val fallbackUrl = request.fallbackUrl?.trim()?.takeIf {
                     it.startsWith("https://", ignoreCase = true) ||
@@ -2323,7 +2349,6 @@ class MainViewModel(
                 )
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = fallbackItem
-                recordDisplayedDirectAnnouncement(fallbackItem)
             } else if (activeAnnouncementFlow.value?.id != request.announcementId) {
                 // Never leave an unrelated cached announcement on screen when tapping a specific notification
                 isDirectAnnouncementFlow.value = false
@@ -2342,7 +2367,7 @@ class MainViewModel(
                 // must not resurrect from a tray tap — the retract may have
                 // been missed, so the cloud copy is the authority. Clear
                 // the stale local copy like the delete rescue below.
-                if (!fetched.active || System.currentTimeMillis() > fetched.endAtMillis) {
+                if (!fetched.active || System.currentTimeMillis() < fetched.effectiveStartAtMillis || System.currentTimeMillis() > fetched.endAtMillis) {
                     if (activeAnnouncementFlow.value?.id == request.announcementId) {
                         isDirectAnnouncementFlow.value = false
                         activeAnnouncementFlow.value = null
@@ -2359,6 +2384,7 @@ class MainViewModel(
                 } else {
                     isDirectAnnouncementFlow.value = true
                     activeAnnouncementFlow.value = fetched
+                    isDirectAnnouncementLiveConfirmed = true
                     recordDisplayedDirectAnnouncement(fetched)
                     Log.i(
                         DuroodRepository.ANNOUNCEMENT_LOG_TAG,
@@ -2406,7 +2432,7 @@ class MainViewModel(
                     // active/expiry guard — a paused/expired announcement
                     // resurrected from a tray tap when the first fetch failed
                     // transiently. Same refusal as the main path above.
-                    if (!retryFetched.active || System.currentTimeMillis() > retryFetched.endAtMillis) {
+                    if (!retryFetched.active || System.currentTimeMillis() < retryFetched.effectiveStartAtMillis || System.currentTimeMillis() > retryFetched.endAtMillis) {
                         if (activeAnnouncementFlow.value?.id == request.announcementId) {
                             isDirectAnnouncementFlow.value = false
                             activeAnnouncementFlow.value = null
@@ -2423,6 +2449,7 @@ class MainViewModel(
                     } else {
                         isDirectAnnouncementFlow.value = true
                         activeAnnouncementFlow.value = retryFetched
+                        isDirectAnnouncementLiveConfirmed = true
                         recordDisplayedDirectAnnouncement(retryFetched)
                         Log.i(
                             DuroodRepository.ANNOUNCEMENT_LOG_TAG,
@@ -2489,14 +2516,24 @@ class MainViewModel(
             return
         }
         isCurrentAnnouncementShownRecorded = true
-        AnnouncementHistoryStore.recordAnnouncement(
-            context = appContext,
-            userId = currentUserId,
-            announcement = announcement,
-            status = AnnouncementHistoryStore.STATUS_SHOWN,
-            recordedAtMillis = nowMillis
-        )
-        refreshAnnouncementHistory()
+        // Fix 135 (Round 9 A2): a direct (tray-tap) show is recorded SHOWN
+        // only once the live fetch confirmed the doc — the popup still
+        // displays an offline tap's optimistic copy, but the history row
+        // waits for confirmation, so a deleted/paused/expired
+        // announcement never lands in Messages History as shown.
+        // (Non-direct popup shows are unaffected: isDirectAnnouncementFlow
+        // is false for them, and the direct path's record call above has
+        // already set the once-per-show guard when confirmed.)
+        if (!isDirectAnnouncementFlow.value || isDirectAnnouncementLiveConfirmed) {
+            AnnouncementHistoryStore.recordAnnouncement(
+                context = appContext,
+                userId = currentUserId,
+                announcement = announcement,
+                status = AnnouncementHistoryStore.STATUS_SHOWN,
+                recordedAtMillis = nowMillis
+            )
+            refreshAnnouncementHistory()
+        }
         if (isDirectAnnouncementFlow.value) {
             return
         }

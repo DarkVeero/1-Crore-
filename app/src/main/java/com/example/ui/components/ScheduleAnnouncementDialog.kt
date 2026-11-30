@@ -200,6 +200,13 @@ fun ScheduleAnnouncementDialog(
                         .testTag("schedule_announcement_body_input")
                 )
 
+                // Fix 135 (Round 9 A4): message-only edit — the type/link,
+                // image and audience controls below are create-only. On
+                // edit they are hidden and the existing values are passed
+                // through at the save site, so correcting the message can
+                // no longer silently flip an announcement to URGENT,
+                // re-target it, or add a link/image.
+                if (existingItem == null) {
                 Text(
                     text = "ANNOUNCEMENT TYPE",
                     style = MaterialTheme.typography.labelSmall,
@@ -344,9 +351,11 @@ fun ScheduleAnnouncementDialog(
                             .testTag("schedule_announcement_inactive_days_input")
                     )
                 }
+                }
 
                 HorizontalDivider(color = palette.hairline)
 
+                if (existingItem == null) {
                 Surface(
                     color = if (isUrgent) palette.subtleSurface else palette.cardSurface,
                     shape = RoundedCornerShape(12.dp),
@@ -414,6 +423,7 @@ fun ScheduleAnnouncementDialog(
                             )
                         }
                     }
+                }
                 }
 
                 // Fix R5-S-P3-3 (Round 5): pause a live announcement
@@ -689,14 +699,19 @@ fun ScheduleAnnouncementDialog(
                             val item = buildAnnouncementItemFromForm(
                                 title = cleanTitle,
                                 body = cleanBody,
-                                isLinkType = isLinkType,
-                                linkUrl = cleanLink,
-                                buttonText = buttonText.trim().ifEmpty { "Join" },
-                                imageUrl = cleanImage.ifEmpty { null },
-                                targetAudience = selectedAudience,
-                                inactiveDaysThreshold = inactiveDays,
+                                // Fix 135 (Round 9 A4): message-only edit —
+                                // the hidden controls above keep their
+                                // existing values, and the save passes them
+                                // through explicitly, so an edit can never
+                                // change audience / urgency / link / image.
+                                isLinkType = existingItem?.let { it.buttonAction == AnnouncementAction.LINK } ?: isLinkType,
+                                linkUrl = existingItem?.buttonUrl ?: cleanLink,
+                                buttonText = existingItem?.buttonText ?: buttonText.trim().ifEmpty { "Join" },
+                                imageUrl = existingItem?.imageUrl ?: cleanImage.ifEmpty { null },
+                                targetAudience = existingItem?.targetAudience ?: selectedAudience,
+                                inactiveDaysThreshold = existingItem?.inactiveDaysThreshold ?: inactiveDays,
                                 scheduledAtMillis = scheduledMillis,
-                                isUrgent = isUrgent,
+                                isUrgent = existingItem?.isUrgent ?: isUrgent,
                                 nowMillis = nowMillis,
                                 durationDays = durationDays,
                                 existingId = existingItem?.id,

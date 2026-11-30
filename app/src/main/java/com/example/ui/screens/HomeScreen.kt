@@ -1001,7 +1001,7 @@ internal fun AppUpdateDialog(
                                 .fillMaxWidth()
                                 .testTag("update_minimise_download_button")
                         ) {
-                            Text("Background me chalao", color = palette.onCardSubtext)
+                            Text("Run in background", color = palette.onCardSubtext)
                         }
                     }
                     Row(

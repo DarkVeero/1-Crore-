@@ -107,8 +107,15 @@ class SyncWorker(
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             try {
+                // Fix 135 (Round 9 B7): KEEP, not REPLACE — this is called
+                // on every tap, and REPLACE cancelled a RUNNING SyncWorker
+                // each time, so a background sync was starved for as long
+                // as the user kept tapping. A run that is already enqueued
+                // or running covers the new tap (it reads pending rows when
+                // it runs); rows that land after its read wait for the next
+                // foreground trigger / 15-min periodic sync.
                 WorkManager.getInstance(appContext)
-                    .enqueueUniqueWork(UNIQUE_SYNC_WORK, ExistingWorkPolicy.REPLACE, request)
+                    .enqueueUniqueWork(UNIQUE_SYNC_WORK, ExistingWorkPolicy.KEEP, request)
             } catch (_: IllegalStateException) {
                 // Ignored in test environments where WorkManager is intentionally uninitialized
             }

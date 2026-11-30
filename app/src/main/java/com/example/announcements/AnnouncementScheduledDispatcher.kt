@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -46,6 +48,9 @@ object AnnouncementScheduledDispatcher {
     const val EXTRA_SCHEDULED_ANNOUNCEMENT_ID = "extra_scheduled_announcement_id"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    // Fix 135 (Round 9 A3): serialize dispatch runs — see dispatchDueAnnouncements.
+    private val dispatchMutex = Mutex()
 
     private val _dueAnnouncementEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val dueAnnouncementEvents: SharedFlow<String> = _dueAnnouncementEvents.asSharedFlow()
@@ -275,7 +280,15 @@ object AnnouncementScheduledDispatcher {
         specificAnnouncementId: String? = null,
         db: AppDatabase = AppDatabase.getInstance(context),
         userIdOverride: String? = null
-    ): Int {
+    ): Int = dispatchMutex.withLock {
+        // Fix 135 (Round 9 A3): the check-then-post sequence below
+        // (wasPushDispatched filter → post → markPushDispatched) is not
+        // atomic, and this function is launched from three independent
+        // entry points (scheduleOrDispatchAnnouncement, reschedulePending-
+        // Announcements, ScheduledAnnouncementReceiver), so two overlapping
+        // runs could both post the same item and burn two daily-cap slots.
+        // One mutex serializes all runs. (The body keeps its original
+        // indentation inside this block.)
         val appContext = context.applicationContext
         val all = AnnouncementScheduleStore.getAllAnnouncements(appContext)
         val dueCandidates = all.filter { item ->
@@ -285,7 +298,7 @@ object AnnouncementScheduledDispatcher {
                 !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis) &&
                 nowMillis in item.effectiveStartAtMillis..item.endAtMillis
         }
-        if (dueCandidates.isEmpty()) return 0
+        if (dueCandidates.isEmpty()) return@withLock 0
 
         val (userId, audienceContext) = resolveAudienceContextFromDatabase(
             context = appContext,
@@ -346,7 +359,7 @@ object AnnouncementScheduledDispatcher {
             }
             if (posted) dispatchedCount++
         }
-        return dispatchedCount
+        dispatchedCount
     }
 
     fun resetForTest(context: Context) {

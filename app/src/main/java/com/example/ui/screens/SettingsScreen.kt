@@ -962,26 +962,21 @@ private fun ChangePasswordDialog(
                             try {
                                 // Round 1 A-P2-3: bounded — every password
                                 // call here used to hang with no timeout.
-                                if (isGoogleOnly) {
-                                    val credential = EmailAuthProvider.getCredential(email, newPassword)
-                                    runAuthWithTimeout {
-                                        user.linkWithCredential(credential).await()
-                                    }.getOrThrow()
-                                    // Round 1 A-P2-3: bounded too.
-                                    runCatching {
-                                        runAuthWithTimeout {
-                                            user.reload().await()
-                                        }.getOrThrow()
-                                    }
-                                } else {
-                                    val credential = EmailAuthProvider.getCredential(email, currentPassword)
-                                    runAuthWithTimeout {
-                                        user.reauthenticate(credential).await()
-                                    }.getOrThrow()
-                                    runAuthWithTimeout {
-                                        user.updatePassword(newPassword).await()
-                                    }.getOrThrow()
-                                }
+                                // Fix 135 (Round 9 B6): the Google-only
+                                // linkWithCredential branch was deleted —
+                                // this dialog only opens from the Change
+                                // Password row, which renders only when a
+                                // password is linked, so the link path could
+                                // never run; and it would have linked with
+                                // an empty new password (the fields are
+                                // hidden in Google-only mode).
+                                val credential = EmailAuthProvider.getCredential(email, currentPassword)
+                                runAuthWithTimeout {
+                                    user.reauthenticate(credential).await()
+                                }.getOrThrow()
+                                runAuthWithTimeout {
+                                    user.updatePassword(newPassword).await()
+                                }.getOrThrow()
                                 isSaving = false
                                 onPasswordChanged()
                             } catch (e: Exception) {

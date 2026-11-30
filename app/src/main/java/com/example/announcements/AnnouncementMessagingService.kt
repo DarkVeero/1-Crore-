@@ -91,9 +91,14 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
                         applicationContext, pausedId
                     )
-                    runCatching {
-                        AnnouncementScheduleStore.removeAnnouncement(applicationContext, pausedId)
-                    }
+                    // Fix 135 (Round 9 A1): do NOT call
+                    // AnnouncementScheduleStore.removeAnnouncement again
+                    // here — cancelScheduledAnnouncement already removed
+                    // the stored copy, and a second remove finds no copy,
+                    // falls to the version-0 branch, and CLEARS the
+                    // dispatched flag Fix 128 just re-marked — so a
+                    // redelivered pre-pause push re-posted the paused
+                    // announcement. One removal is the whole fix.
                     AnnouncementHistoryStore.emitPausedAnnouncementId(pausedId)
                 }
             }

@@ -152,6 +152,14 @@ interface DailyCountDao {
     @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0 WHERE userId = :userId AND dateKey = :dateKey")
     suspend fun markDaySynced(userId: String, dateKey: String)
 
+    // Fix 135 (Round 9 B1): atomic compare-and-clear — the clear only
+    // lands if the row still holds exactly the count + timestamp just
+    // read. A History edit (or tap) landing between the read and the
+    // clear leaves the row pending instead of being marked synced
+    // without ever being uploaded. Returns rows updated (0 = changed).
+    @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0 WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
+    suspend fun markDaySyncedIfUnchanged(userId: String, dateKey: String, count: Long, updatedAtMillis: Long): Int
+
     @Query("UPDATE daily_counts SET pendingSync = 1 WHERE userId = :userId")
     suspend fun markAllDaysPendingSync(userId: String)
 
@@ -258,6 +266,11 @@ interface CustomCounterDao {
 
     @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0 WHERE id = :id")
     suspend fun markCounterSynced(id: String)
+
+    // Fix 135 (Round 9 B1): same atomic compare-and-clear as
+    // markDaySyncedIfUnchanged, for the custom-counter ensure loop.
+    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0 WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
+    suspend fun markCounterSyncedIfUnchanged(id: String, currentCount: Long, updatedAtMillis: Long): Int
 
     @Query("DELETE FROM custom_counters WHERE id = :id")
     suspend fun hardDeleteCounter(id: String)
