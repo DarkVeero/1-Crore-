@@ -1898,16 +1898,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         entries: List<Pair<String, Map<String, Any?>?>>,
         nowMillis: Long
     ): List<AnnouncementItem> {
+        // Fix 117 (Round 6 A-P3-1 + A-P3-2): the history list is a FULL
+        // archive, not a live window (owner, 26 Nov 2026 — every
+        // announcement visible to every user, new users see old ones too).
+        // Paused and expired docs are therefore returned once they have
+        // STARTED; only not-yet-due docs stay out (they live in
+        // futureItems / the Scheduled list). The popup path is unaffected:
+        // selectNextEligibleAnnouncement still applies isEligibleToShow,
+        // which rejects paused, expired and future items.
         return entries
             .mapNotNull { (docId, data) ->
                 AnnouncementParser.parseAnnouncementDocument(
                     id = docId,
                     data = data,
-                    allowInactiveOrExpired = false
+                    allowInactiveOrExpired = true
                 )
             }
             .filter { item ->
-                nowMillis in item.effectiveStartAtMillis..item.endAtMillis
+                item.effectiveStartAtMillis <= nowMillis
             }
             .sortedWith(
                 compareByDescending<AnnouncementItem> { it.priority }

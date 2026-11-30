@@ -1742,7 +1742,9 @@ class MainViewModel(
     private fun applyMergedAnnouncementHistory(
         cloudAnnouncements: List<AnnouncementItem>? = latestCloudAnnouncementsForHistory
     ) {
-        AnnouncementHistoryStore.pruneExpiredAnnouncements(appContext, currentUserId)
+        // Fix 117 (Round 6 A-P3-2): NO expiry pruning — Messages History is
+        // a full archive (owner, 26 Nov 2026). Pruning deleted every
+        // expired entry, so history never went back more than ~7 days.
         val localHistory = AnnouncementHistoryStore.getHistoryNewestFirst(
             appContext,
             currentUserId
@@ -1801,7 +1803,9 @@ class MainViewModel(
                 applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
             } else {
                 latestCloudAnnouncementsForHistory = null
-                scheduledAnnouncementsFlow.value = emptyList()
+                // Fix 117 (Round 6 A-P3-9): a transient error leaves the
+                // last Scheduled list in place — the old code blanked the
+                // owner's screen on a network blip.
                 applyMergedAnnouncementHistory(cloudAnnouncements = null)
             }
         }
@@ -1855,7 +1859,9 @@ class MainViewModel(
 
         if (fetchResult.hadTransientError) {
             latestCloudAnnouncementsForHistory = null
-            scheduledAnnouncementsFlow.value = emptyList()
+            // Fix 117 (Round 6 A-P3-9): a transient error leaves the last
+            // Scheduled list in place — the old code blanked the owner's
+            // screen on a network blip.
             lastHistoryCloudFetchMillis = System.currentTimeMillis()
             applyMergedAnnouncementHistory(cloudAnnouncements = null)
             val fallbackCandidates = buildList {
@@ -2360,6 +2366,28 @@ class MainViewModel(
     }
 
     fun onHistoryAnnouncementActionClicked(announcement: AnnouncementItem) {
+        // Fix 117 (Round 6 A-P3-3): a Join tap from history marks the
+        // announcement acted-on (with its version), like the popup tap —
+        // otherwise the same announcement could still pop up later.
+        val nowMillis = System.currentTimeMillis()
+        if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(announcement.id)) {
+            MilestoneAnnouncementManager.markMilestoneCompletedForUser(appContext, currentUserId, announcement.id)
+        }
+        AnnouncementFrequencyStore.markActedOn(
+            context = appContext,
+            userId = currentUserId,
+            announcementId = announcement.id,
+            actedOnVersionMillis = announcement.updatedAtMillis,
+            nowMillis = nowMillis
+        )
+        AnnouncementHistoryStore.recordAnnouncement(
+            context = appContext,
+            userId = currentUserId,
+            announcement = announcement,
+            status = AnnouncementHistoryStore.STATUS_ACTED,
+            recordedAtMillis = nowMillis
+        )
+        refreshAnnouncementHistory()
         executeAnnouncementAction(announcement)
     }
 

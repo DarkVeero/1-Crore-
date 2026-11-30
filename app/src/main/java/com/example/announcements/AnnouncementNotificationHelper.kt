@@ -67,10 +67,18 @@ object AnnouncementNotificationHelper {
         subscribeToAnnouncementsTopic(context, attempt = 0)
     }
 
-    private fun subscribeToAnnouncementsTopic(context: Context, attempt: Int) {
+    // Fix 117 (Round 6 A-P3-7): a token rotation must re-subscribe
+    // regardless of the recorded flag — the old code returned early on
+    // the flag, so a rotated token never re-subscribed and a lost
+    // server-side subscription was never repaired.
+    fun resubscribeToAnnouncementsTopic(context: Context) {
+        subscribeToAnnouncementsTopic(context, attempt = 0, force = true)
+    }
+
+    private fun subscribeToAnnouncementsTopic(context: Context, attempt: Int, force: Boolean = false) {
         val appContext = context.applicationContext
         // Already subscribed (and recorded) — no need to subscribe again.
-        if (isTopicSubscribedRecorded(appContext)) return
+        if (!force && isTopicSubscribedRecorded(appContext)) return
         try {
             if (FirebaseApp.getApps(appContext).isEmpty()) {
                 FirebaseApp.initializeApp(appContext)
@@ -295,7 +303,11 @@ object AnnouncementNotificationHelper {
             .setContentIntent(pendingIntent)
             .build()
 
-        val notificationId = ((announcementId ?: "$cleanTitle:$cleanBody").hashCode() and 0x0FFFFFFF) + 4000
+        // Fix 117 (Round 6 A-P3-6): full hash, not the 28-bit mask — two
+        // announcements hashing to the same 28 bits overwrote each other
+        // in the tray. The +4000 offset is kept so announcement
+        // notifications stay clear of other notification ids.
+        val notificationId = (announcementId ?: "$cleanTitle:$cleanBody").hashCode() + 4000
         return try {
             NotificationManagerCompat.from(context).notify(notificationId, notification)
             true

@@ -64,7 +64,6 @@ data class AnnouncementAudienceContext(
 
 object AnnouncementOwnerConfig {
     private const val PREFS_NAME = "one_crore_owner_prefs"
-    private const val KEY_OWNER_UNLOCKED = "owner_tools_unlocked"
 
     val DEFAULT_OWNER_EMAILS = setOf(
         "1croresupport@gmail.com",
@@ -80,20 +79,12 @@ object AnnouncementOwnerConfig {
         return clean in DEFAULT_OWNER_EMAILS
     }
 
+    // Fix 117 (Round 6 A-P3-12): owner gating is the email list only.
+    // The old owner_tools_unlocked flag + setter had zero callers but
+    // bypassed the email check if any future code called it — deleted.
     fun isOwnerUnlocked(context: Context, email: String?): Boolean {
         ownerOverrideForTest?.let { return it }
-        if (isOwnerAccount(email)) return true
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_OWNER_UNLOCKED, false)
-    }
-
-    fun setOwnerUnlocked(context: Context, unlocked: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_OWNER_UNLOCKED, unlocked)
-            .apply()
+        return isOwnerAccount(email)
     }
 
     fun resetForTest(context: Context) {
@@ -714,12 +705,6 @@ object AnnouncementScheduleStore {
     fun getActiveAnnouncementsAt(context: Context, nowMillis: Long): List<AnnouncementItem> {
         return getAllAnnouncements(context).filter { item ->
             nowMillis in item.effectiveStartAtMillis..item.endAtMillis
-        }
-    }
-
-    fun getPendingFutureAnnouncements(context: Context, nowMillis: Long): List<AnnouncementItem> {
-        return getAllAnnouncements(context).filter { item ->
-            item.effectiveStartAtMillis > nowMillis && item.endAtMillis >= item.effectiveStartAtMillis
         }
     }
 

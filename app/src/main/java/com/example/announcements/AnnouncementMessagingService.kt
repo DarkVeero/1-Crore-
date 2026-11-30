@@ -23,7 +23,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        AnnouncementNotificationHelper.ensureSubscribedToAnnouncementsTopic(applicationContext)
+        AnnouncementNotificationHelper.resubscribeToAnnouncementsTopic(applicationContext)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {

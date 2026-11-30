@@ -49,9 +49,8 @@ import com.example.ui.theme.AppThemeColors
 
 // Fix R5-A-P2-1 (Round 5): the owner "Scheduled" list. A scheduled-future
 // announcement could not be edited or cancelled before it fired — no
-// surface listed it, while the helpers that could power one
-// (getPendingFutureAnnouncements, parseFutureScheduledAnnouncementEntries)
-// had zero callers. This screen lists the future items from the same
+// surface listed it, while the helper that could power one
+// (parseFutureScheduledAnnouncementEntries) had zero callers. This screen lists the future items from the same
 // cloud fetch as the active list, and reuses the existing edit dialog
 // (existingItem) and deleteAnnouncement + cancelScheduledAnnouncement
 // paths, so an edit or a cancel takes effect before the alarm fires.
