@@ -953,8 +953,18 @@ object GroupRepository {
             // set would be denied by the rules when the local copy is
             // stale on members). A failed write stays pending for the
             // refresh retry.
+            // Fix 141 (Round 9 L2-P1-1): a failed cloud write must never
+            // report success — the old code marked it pending and fell
+            // through to Result.success, so the UI announced "is now a
+            // group owner" while the cloud still said otherwise. The
+            // local change stays (optimistic) and the pending flag retries
+            // it, but the caller is told honestly that it is only saved
+            // on this phone for now.
             if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
                 markPendingOwnerSync(context, groupId, pending = true)
+                return@withLock Result.failure(
+                    IllegalStateException("Saved on this phone — will sync when the connection allows.")
+                )
             }
             Result.success(updatedGroup)
         }
@@ -994,8 +1004,13 @@ object GroupRepository {
             writeAllGroups(context, allGroups)
             markGroupDirtyForSync(context, groupId)
             // Groups sync: targeted owner transaction (see addGroupOwner).
+            // Fix 141 (Round 9 L2-P1-1): same honest-failure rule as
+            // addGroupOwner — a failed cloud write is not a success.
             if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
                 markPendingOwnerSync(context, groupId, pending = true)
+                return@withLock Result.failure(
+                    IllegalStateException("Saved on this phone — will sync when the connection allows.")
+                )
             }
             Result.success(updatedGroup)
         }
