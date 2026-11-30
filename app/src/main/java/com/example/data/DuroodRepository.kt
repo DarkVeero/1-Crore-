@@ -584,6 +584,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
 
             if (cloudProfileSnap != null && (cloudProfile == null || !cloudProfileSnap.exists())) {
+                // Fix 112 (Round 6 S6-P1-1): never recreate a cloud profile
+                // for an account that has synced before. A missing cloud doc
+                // with lastSyncedAtMillis > 0 means the account was deleted
+                // on another device — recreating it here would resurrect the
+                // deleted data (and its counts would pollute the global total
+                // forever). Only a never-synced account (lastSyncedAtMillis
+                // == 0) may create its profile. Fail visibly so the stale
+                // device tells its user to sign out and sign in again; the
+                // days/counters push below never runs after this return.
+                if (localProfile != null && localProfile.lastSyncedAtMillis > 0L) {
+                    return Result.failure(
+                        IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
+                    )
+                }
                 if (localProfile != null && localProfile.setupCompleted) {
                     val createPayload = mapOf(
                         "userId" to uid,
@@ -968,7 +982,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         ?: (auth.currentUser?.metadata?.creationTimestamp ?: 0L)
                 )
                 val healedLocal = profileDao.getProfile(uid)
-                if (healedLocal != null) {
+                // Fix 112 (Round 6 S6-P1-1): same guard as step 1 — a
+                // previously-synced account must never recreate its deleted
+                // cloud profile from the heal path either. (A synced account
+                // always has setupCompleted true locally, so in practice this
+                // only ever skips the create/update for a stale device.)
+                if (healedLocal != null && healedLocal.lastSyncedAtMillis <= 0L) {
                     if (cloudProfileSnap != null && !cloudProfileSnap.exists()) {
                         val createPayload = mapOf(
                             "userId" to uid,
@@ -2442,6 +2461,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         const val ONE_CRORE = 10_000_000L
         const val DEFAULT_DAILY_TARGET = 2600
         const val CLOUD_SYNC_TIMEOUT_MS = 10_000L
+
+        // Fix 112 (Round 6 S6-P1-1): surfaced when a sync finds the cloud
+        // profile missing for an account that has synced before — the
+        // account was deleted on another device. Kept under 80 chars so
+        // MainViewModel.mapSyncErrorMessage shows it whole.
+        const val ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE =
+            "Account deleted on another device. Please sign out and sign in again."
         const val GLOBAL_STATS_FETCH_TIMEOUT_MS = 9_000L
         const val ANNOUNCEMENT_FETCH_TIMEOUT_MS = GLOBAL_STATS_FETCH_TIMEOUT_MS
         const val GLOBAL_STATS_LOG_TAG = "GlobalStats"

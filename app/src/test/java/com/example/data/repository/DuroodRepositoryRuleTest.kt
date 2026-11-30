@@ -113,6 +113,41 @@ class DuroodRepositoryRuleTest : FirestoreEmulatorTestBase() {
     }
 
     @Test
+    fun syncWithCloud_deletedAccountOnAnotherDevice_doesNotRecreateCloudProfile() = runBlocking {
+        val uid = signInTestUser("deleted_${UUID.randomUUID()}@test.com")
+        val repository = DuroodRepository(localDb, firestore, auth)
+
+        repository.ensureLocalProfile(uid, "Sara")
+        repository.completeSetup(uid, "Sara", 2600)
+        repository.incrementCount(uid, "2026-11-14", 100L)
+        val firstSync = withTimeout(DEFAULT_TIMEOUT_MS) { repository.syncWithCloud() }
+        assertTrue(firstSync.isSuccess)
+
+        // Simulate the delete on another device: wipe the cloud user doc + day docs.
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("users").document(uid)
+                .collection("daily_counts").document("2026-11-14").delete().await()
+            firestore.collection("users").document(uid).delete().await()
+        }
+
+        // Local profile still exists with lastSyncedAtMillis > 0 (stamped by the first sync).
+        val secondSync = withTimeout(DEFAULT_TIMEOUT_MS) { repository.syncWithCloud() }
+        assertTrue(secondSync.isFailure)
+        assertTrue(secondSync.exceptionOrNull()?.message?.contains("deleted on another device") == true)
+
+        // The cloud profile must NOT have been recreated, and the day must not be re-pushed.
+        val cloudProfile = withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("users").document(uid).get().await()
+        }
+        assertTrue(!cloudProfile.exists())
+        val cloudDay = withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("users").document(uid)
+                .collection("daily_counts").document("2026-11-14").get().await()
+        }
+        assertTrue(!cloudDay.exists())
+    }
+
+    @Test
     fun crossUserRead_failsWithPermissionDenied() = runBlocking {
         val aliceUid = signInTestUser("alice_iso_${UUID.randomUUID()}@test.com")
         val aliceRepo = DuroodRepository(localDb, firestore, auth)
