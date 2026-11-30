@@ -74,6 +74,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -1340,6 +1341,14 @@ private fun HomePromoCard(
             modifier = Modifier.padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Fix 131b (user order 14:15 PKT Nov 30): the app's own logo
+            // on the side at the top of the card.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                SmallOneCroreLogoGlyph(modifier = Modifier.size(56.dp))
+            }
             Text(
                 text = "صَلُّوا عَلَيْهِ وَسَلِّمُوا تَسْلِيمًا ﷺ",
                 style = MaterialTheme.typography.titleLarge,
@@ -1400,10 +1409,13 @@ private fun HomePromoCard(
                 fontWeight = FontWeight.Bold,
                 color = palette.onCard
             )
+            // Fix 131b (user order 14:15 PKT Nov 30): the link was already
+            // tappable — now it is underlined too, so it LOOKS tappable.
             Text(
                 text = downloadUrl,
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.onCardSubtext,
+                textDecoration = TextDecoration.Underline,
                 modifier = Modifier.clickable { uriHandler.openUri(downloadUrl) }
             )
             BlackPillButton(
