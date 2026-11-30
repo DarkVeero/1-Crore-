@@ -425,7 +425,11 @@ object GroupRepository {
         // them from the group. Preserve local-only members while the join
         // is still pending.
         val preserveLocalOnly = remote.id in readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
-        val merged = mergeRemoteAndLocalGroup(all[remote.id], remote, preserveLocalOnlyMembers = preserveLocalOnly)
+        // Fix 143 (Round 9 L2-P1-3): same preservation for a pending
+        // owner change — the listener/refresh merge must not revert the
+        // new owner list before its cloud write lands.
+        val preserveLocalOwners = remote.id in readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
+        val merged = mergeRemoteAndLocalGroup(all[remote.id], remote, preserveLocalOnlyMembers = preserveLocalOnly, preserveLocalOwners = preserveLocalOwners)
         if (merged != all[remote.id]) {
             all[remote.id] = merged
             writeAllGroups(context, all)
@@ -1481,8 +1485,19 @@ object GroupRepository {
                 val pendingGroup = allLocal[pendingId]
                 if (pendingGroup == null || pendingId in pendingCreatesNow) {
                     markPendingOwnerSync(context, pendingId, pending = false)
-                } else if (updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis()) != null) {
-                    markPendingOwnerSync(context, pendingId, pending = false)
+                } else {
+                    // Fix 143 (Round 9 L2-P1-3): never clear the flag on a
+                    // retry that wrote the pre-change list — the old code
+                    // cleared on any non-null tx result, so a retry that
+                    // ran after the merge had reverted the local owners
+                    // "succeeded" as a no-op and destroyed the intent.
+                    // (The merge guard above keeps the local list intact
+                    // while the flag is set; this check is the second
+                    // lock: the written list must equal the pending list.)
+                    val written = updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis())
+                    if (written != null && written.effectiveOwnerUserIds().toSet() == pendingGroup.effectiveOwnerUserIds().toSet()) {
+                        markPendingOwnerSync(context, pendingId, pending = false)
+                    }
                 }
             }
         }
@@ -1514,6 +1529,9 @@ object GroupRepository {
         val deletedIds = readStringSet(context, KEY_DELETED_GROUP_IDS)
         val remainingPendingCreates = readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS)
         val pendingJoins = readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
+        // Fix 143 (Round 9 L2-P1-3): the bulk merge below needs the
+        // pending-owner set too.
+        val pendingOwners = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
         val remoteIds = hashSetOf<String>()
         var changed = false
 
@@ -1523,7 +1541,10 @@ object GroupRepository {
             val remote = parseFirestoreGroupDoc(doc.id, doc.data) ?: return@forEach
             if (remote.id in pendingJoins) return@forEach
             val local = all[remote.id]
-            val merged = mergeRemoteAndLocalGroup(local, remote)
+            // Fix 143 (Round 9 L2-P1-3): the bulk refresh merges directly
+            // (not via upsertRemoteGroupLocally), so the pending-owner
+            // guard must be passed here too.
+            val merged = mergeRemoteAndLocalGroup(local, remote, preserveLocalOwners = remote.id in pendingOwners)
             if (merged != local) {
                 all[remote.id] = merged
                 changed = true
@@ -2086,7 +2107,12 @@ object GroupRepository {
         // members (the joiner) exist locally but not on the server yet. The
         // remote-newer branch used to drop them; keep them until the join
         // syncs. Defaults false so existing callers/tests are unaffected.
-        preserveLocalOnlyMembers: Boolean = false
+        preserveLocalOnlyMembers: Boolean = false,
+        // Fix 143 (Round 9 L2-P1-3): when this group has a pending owner
+        // change, the LOCAL owner list is the intent — preserve it the
+        // same way. Defaults false so existing callers/tests are
+        // unaffected.
+        preserveLocalOwners: Boolean = false
     ): GroupItem {
         if (local == null) return remote
         val localByUid = local.members.associateBy { it.userId }
@@ -2121,9 +2147,19 @@ object GroupRepository {
         val resolvedUpdatedAt = maxOf(remote.updatedAtMillis, local.updatedAtMillis)
         // Multi-owner: keep the newer side's owners; if it has none (old
         // data), keep the other side's instead of dropping them.
-        val resolvedOwners = (if (isRemoteNewer) remote else local)
-            .effectiveOwnerUserIds()
-            .ifEmpty { (if (isRemoteNewer) local else remote).effectiveOwnerUserIds() }
+        // Fix 143 (Round 9 L2-P1-3): when a pending owner change exists,
+        // the LOCAL owners are the intent — the merge must not revert
+        // them to the cloud's older list (any other member's stats sync
+        // bumps the cloud time past the tap, so the remote-newer branch
+        // used to wipe the new owner).
+        val resolvedOwners = if (preserveLocalOwners) {
+            local.effectiveOwnerUserIds()
+                .ifEmpty { remote.effectiveOwnerUserIds() }
+        } else {
+            (if (isRemoteNewer) remote else local)
+                .effectiveOwnerUserIds()
+                .ifEmpty { (if (isRemoteNewer) local else remote).effectiveOwnerUserIds() }
+        }
         return if (isRemoteNewer) {
             remote.copy(
                 name = resolvedName,
