@@ -1439,6 +1439,19 @@ class MainViewModel(
                         "Sync queued — will retry automatically"
                     }
                 }
+                // Fix 162 (Round 10 L3-P3-2): a manual day edit whose
+                // cloud count moved on another device was NOT uploaded
+                // this sync — say so, instead of reporting "Synced with
+                // cloud" while the edit sits un-uploaded on this phone.
+                // Exactly once per detection (takeNew... drains); the row
+                // stays blocked until the user edits that day again.
+                val newConflicts = repository.takeNewManualEditConflicts()
+                if (newConflicts.isNotEmpty()) {
+                    val days = newConflicts.take(2).joinToString(", ") { it.dateKey }
+                    val more = if (newConflicts.size > 2) " and ${newConflicts.size - 2} more" else ""
+                    statusMessageFlow.value =
+                        "Change to $days$more not uploaded — the count changed on another device. Edit that day again to apply your change."
+                }
                 refreshGlobalStats()
             } finally {
                 // Fix 135 (Round 9 B4): only the latest generation clears
