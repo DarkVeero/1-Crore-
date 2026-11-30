@@ -3362,7 +3362,11 @@ class MainViewModel(
                 },
                 onDeleted = {
                     reloadUserGroupsAndCelebrations()
-                }
+                },
+                // Fix 150 (Round 10 L1-P2-2): a dead listener used to
+                // leave stale data on screen with no hint — surface the
+                // reason in the detail-screen status banner.
+                onError = { statusMessageFlow.value = it }
             )
         }
         if (remover != null) {
@@ -3388,6 +3392,11 @@ class MainViewModel(
                 }
             } else {
                 GroupRepository.refreshSingleGroupFromServer(appContext, groupId)
+                // Fix 150 (Round 10 L1-P2-2): a failed server get() used
+                // to silently serve the local copy — surface the reason
+                // in the detail-screen status banner instead of
+                // presenting stale data as fresh.
+                GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
             }
             reloadUserGroupsAndCelebrations()
         } finally {
