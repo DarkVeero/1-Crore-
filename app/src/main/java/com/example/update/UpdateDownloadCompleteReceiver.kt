@@ -18,6 +18,10 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 // Round 1 U-P2-2 (user, 28 Nov): when the app is closed or killed, a finished
 // update download used to surface only through the system DownloadManager
@@ -37,8 +41,28 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
         val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
         if (downloadId <= 0L) return
         val appContext = context.applicationContext
-        // Only our own update file counts — any other completed download is ignored.
-        findValidCompletedApk(appContext, downloadId) ?: return
+        // Fix 174 (Round 10 L5-P3-2): the expected release (size + SHA-256
+        // from the cached version.json) lives behind a suspend DataStore
+        // read, so the validation runs off the receiver's main thread via
+        // goAsync — the notification is posted only after the fingerprint
+        // check passes. A same-versionCode republish can no longer install
+        // stale bytes via a notification tap.
+        val pendingResult = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                // Only our own update file counts — any other completed download is ignored.
+                val expected = runCatching {
+                    AppUpdateManager.getCachedAvailableUpdate(appContext)
+                }.getOrNull()
+                findValidCompletedApk(appContext, downloadId, expected) ?: return@launch
+                postInstallNotification(appContext)
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    private fun postInstallNotification(appContext: Context) {
         ensureNotificationChannel(appContext)
         if (!canPostNotifications(appContext)) return
         val launchIntent = Intent(appContext, MainActivity::class.java).apply {
@@ -60,7 +84,14 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
         runCatching { NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification) }
     }
 
-    private fun findValidCompletedApk(context: Context, downloadId: Long): File? {
+    // Fix 174 (Round 10 L5-P3-2): the fresh-download and remembered-APK
+    // paths both validate the version.json fingerprint (size + SHA-256),
+    // but this notification path only ran isValidApkFile — a
+    // same-versionCode republish would install stale bytes via the tap.
+    // `expected` is the cached release from version.json; null (no cached
+    // update / older version.json without a fingerprint) keeps the old
+    // package + signature check, never fails closed.
+    private fun findValidCompletedApk(context: Context, downloadId: Long, expected: AppUpdateInfo? = null): File? {
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return null
         var status = -1
         var localUri: String? = null
@@ -80,7 +111,8 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
         if (uriFile.parentFile?.canonicalPath != downloadsDir.canonicalPath) return null
         if (!uriFile.name.startsWith("1crore-update-") || !uriFile.name.endsWith(".apk")) return null
         if (!uriFile.exists() || uriFile.length() == 0L) return null
-        return if (AppUpdateManager.isValidApkFile(context, uriFile)) uriFile else null
+        if (!AppUpdateManager.isValidApkFile(context, uriFile)) return null
+        return if (AppUpdateManager.matchesExpectedRelease(uriFile, expected)) uriFile else null
     }
 
     private fun ensureNotificationChannel(context: Context) {
