@@ -2597,9 +2597,14 @@ object GroupRepository {
         // flag when the cloud removal actually landed. (A missing doc means
         // the member is already gone, so the transaction completing counts
         // as success.)
+        // Fix 189 (Lane C audit, 1 Dec 2026): 8 s like every other group
+        // op — the 3.5 s bound fired first on slow mobile data, so a
+        // leave needed more futile retries than any other group write.
+        // No loss (the pending-leave flag is kept on failure), just
+        // slower convergence.
         var succeeded = false
         runCatching {
-            withTimeoutOrNull(3_500L) {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
