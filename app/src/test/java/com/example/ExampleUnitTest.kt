@@ -1906,6 +1906,57 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun fix188_dirtyGroupMergePreservesLocalMember_overNewerRemote() {
+        // Two phones, one account: this phone tapped +10 (local 110,
+        // older stamp) and the other phone's push (105, newer stamp)
+        // arrived first. Without the preserve guard the merge adopts
+        // 105 and the next delta is computed from it — the +10 is
+        // lost. With the guard (dirty group) the local 110 survives.
+        val localMember = com.example.groups.GroupMemberProgress(
+            userId = "u_self",
+            displayName = "Me",
+            todayCount = 10L,
+            todayDateKey = "2026-12-01",
+            lifetimeTotalCount = 110L,
+            weeklyCount = 10L,
+            weeklyDateKey = "2026-W49",
+            updatedAtMillis = 1_000L
+        )
+        val remoteMember = localMember.copy(
+            todayCount = 5L,
+            lifetimeTotalCount = 105L,
+            weeklyCount = 5L,
+            updatedAtMillis = 2_000L
+        )
+        val localGroup = com.example.groups.GroupItem(
+            id = "grp_fix187",
+            name = "Sixth Year",
+            inviteCode = "GV2HH8",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            creatorUserId = "u_self",
+            members = listOf(localMember),
+            updatedAtMillis = 1_000L
+        )
+        val remoteGroup = localGroup.copy(
+            members = listOf(remoteMember),
+            serverTotalCount = 105L,
+            updatedAtMillis = 2_000L
+        )
+        val unguarded = com.example.groups.GroupRepository.mergeRemoteAndLocalGroup(
+            local = localGroup,
+            remote = remoteGroup
+        )
+        assertEquals(105L, unguarded.members.first().lifetimeTotalCount)
+        val guarded = com.example.groups.GroupRepository.mergeRemoteAndLocalGroup(
+            local = localGroup,
+            remote = remoteGroup,
+            preserveLocalMemberUserId = "u_self"
+        )
+        assertEquals(110L, guarded.members.first().lifetimeTotalCount)
+        assertEquals(110L, guarded.serverTotalCount)
+    }
+
+    @Test
     fun run3Task2_inviteMessageIsCodeOnlyNoLinks_andExtractsCodeFromPastedInvite() {
         val group = com.example.groups.GroupItem(
             id = "grp_code_only",

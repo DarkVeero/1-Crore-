@@ -3497,7 +3497,7 @@ class MainViewModel(
             // in-memory flag and the persistent dirty flag, and say WHY
             // (timeout / rejected / conflict / offline) so the failure is
             // visible instead of silent.
-            // Fix 183 (Lane C audit): PUSHED_STALE means the push landed
+            // Fix 187 (Lane C audit): PUSHED_STALE means the push landed
             // but a newer tap is already waiting — keep both flags and
             // let the next flush carry it. No error: nothing failed.
             when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)) {
@@ -3529,7 +3529,7 @@ class MainViewModel(
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
             // The old code cleared before pushing and discarded the result, so
             // a failed stats push was never retried via the dirty set.
-            // Fix 183 (Lane C audit): PUSHED_STALE means the push landed
+            // Fix 187 (Lane C audit): PUSHED_STALE means the push landed
             // but a newer tap is already waiting — keep the flag, but the
             // batch itself did not fail, so it must not report
             // "Group sync failed".
