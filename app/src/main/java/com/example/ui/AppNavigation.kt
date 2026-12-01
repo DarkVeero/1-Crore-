@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.util.Log
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -485,6 +486,11 @@ private fun AuthenticatedAppRoot(
         }
     )
 
+    // Fix 195 (diagnostic): log the exact step — the on-screen step
+    // cannot update once Main stops drawing, but log lines do not depend
+    // on the UI thread, so the last line names the block.
+    Log.d("SignInTrace", "AuthRoot: VM created")
+
     // Fix 193 (diagnostic): the authenticated UI composed — if the
     // owner reads this, ViewModel creation finished and the freeze is
     // inside the Home composition itself.
@@ -534,6 +540,8 @@ private fun AuthenticatedAppRoot(
         hasPasswordLinked = hasPasswordLinked,
         hasSkippedBackupPasswordPrompt = skippedLinkPromptForUid == currentUserId
     )
+    // Fix 195 (diagnostic): log the resolved destination.
+    Log.d("SignInTrace", "AuthRoot: destination=$destination, isLoading=${uiState.isLoading}")
     var postSignupIntroActive by rememberSaveable(currentUserId) {
         mutableStateOf(AuthFlowStore.isNewEmailSignup(context, currentUserId))
     }
@@ -598,6 +606,8 @@ private fun AuthenticatedAppRoot(
                     }
 
                     PostLoginDestination.HOME -> {
+                        // Fix 195 (diagnostic): Home branch entered.
+                        Log.d("SignInTrace", "AuthRoot: HOME branch")
                         MainTabScaffold(
                             viewModel = viewModel,
                             uiState = uiState,

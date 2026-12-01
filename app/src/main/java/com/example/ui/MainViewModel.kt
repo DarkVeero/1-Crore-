@@ -691,6 +691,10 @@ class MainViewModel(
         // inside ViewModel creation / first authenticated composition —
         // record it on screen so the owner can read where it stops.
         SignInDiag.set("ViewModel ban raha hai")
+        // Fix 195 (diagnostic): log the exact step — the on-screen step
+        // cannot update once Main stops drawing, but log lines do not
+        // depend on the UI thread, so the last line names the block.
+        Log.d("SignInTrace", "VM init start")
         // Fix 118 (Round 6 S6-P3-4): restore the last sync error from
         // storage — the old comment said it was recorded "persistently"
         // but the flow died with the process, so Settings showed no error
@@ -938,6 +942,8 @@ class MainViewModel(
 
     fun retryInitialLoad() {
         loadInitialUserSession()
+        // Fix 195 (diagnostic): ViewModel init returned.
+        Log.d("SignInTrace", "VM init end")
     }
 
     private fun loadInitialUserSession() {
@@ -1056,6 +1062,8 @@ class MainViewModel(
                 initialLoadOfflineErrorFlow.value = true
             } finally {
                 initializedFlow.value = true
+                // Fix 195 (diagnostic): the loading gate resolved.
+                Log.d("SignInTrace", "Initial load done, initialized=true")
             }
         }
     }
