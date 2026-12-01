@@ -10,7 +10,9 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -103,7 +105,7 @@ object GroupRepository {
     private const val KEY_PENDING_OWNER_SYNC_IDS = "pending_owner_sync_ids"
     private const val KEY_PENDING_RENAME_NAME_PREFIX = "pending_rename_name_"
     private const val KEY_DIRTY_GROUP_SYNC_IDS = "dirty_group_sync_ids"
-    // Fix 183 (Lane C audit, 1 Dec 2026): the stats push used to report
+    // Fix 187 (Lane C audit, 1 Dec 2026): the stats push used to report
     // a plain Boolean, and every caller cleared the dirty flag on
     // `true` — but the push reads the member snapshot, spends up to 8 s
     // on the network, and only then clears. A tap landing in between
@@ -275,6 +277,127 @@ object GroupRepository {
         }
     }
 
+    // Fix 188 (Lane C audit, 1 Dec 2026): delta-sync baseline for group
+    // member stats — mirrors Fix 144 (main counts) and Fix 186 (custom
+    // counters). The stats transaction used to write the local member
+    // snapshot absolutely, so two phones counting one account silently
+    // dropped taps (cloud 100; A +50 → 150; B +30 offline → local 130,
+    // syncs 130, B's 30 vanish — the same class Round 9 L3-P1-1 fixed
+    // for main counts, which groups never got). The baseline is what
+    // this phone last agreed with the server for (groupId, uid); a push
+    // sends only (local − baseline) on top of the fresh cloud base the
+    // transaction reads.
+    private const val KEY_LAST_SYNCED_MEMBER_PREFIX = "last_synced_member_"
+
+    // Fix 188: serialises group stats pushes for one member. Two
+    // flushes (debounced + SyncWorker + close) reading the same
+    // baseline and applying the same delta would double-count; taps
+    // never take this lock, so counting is never blocked by a push.
+    private val statsPushMutex = Mutex()
+
+    private fun lastSyncedMemberKey(groupId: String, userId: String): String =
+        KEY_LAST_SYNCED_MEMBER_PREFIX + groupId + "|" + userId
+
+    // Stored as "lifetime|todayCount|todayDateKey|weeklyCount|weeklyDateKey|updatedAtMillis".
+    // The displayName is not stored (deltas never use it).
+    private fun readLastSyncedMember(context: Context, groupId: String, userId: String): GroupMemberProgress? {
+        if (groupId.isBlank() || userId.isBlank()) return null
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(lastSyncedMemberKey(groupId, userId), null) ?: return null
+        val parts = raw.split("|")
+        if (parts.size != 6) return null
+        val lifetime = parts[0].toLongOrNull() ?: return null
+        val today = parts[1].toLongOrNull() ?: return null
+        val weekly = parts[3].toLongOrNull() ?: return null
+        val updatedAt = parts[5].toLongOrNull() ?: return null
+        return GroupMemberProgress(
+            userId = userId,
+            displayName = "",
+            todayCount = today,
+            todayDateKey = parts[2],
+            lifetimeTotalCount = lifetime,
+            weeklyCount = weekly,
+            weeklyDateKey = parts[4],
+            updatedAtMillis = updatedAt
+        )
+    }
+
+    // Only ever moves forward in updatedAtMillis: a merge adopting an
+    // older server snapshot (late listener) must never drag the baseline
+    // back — that would re-send an already-pushed delta and
+    // double-count. Callers that advance the baseline from a merge use
+    // this same guard.
+    private fun writeLastSyncedMemberIfNewer(context: Context, groupId: String, member: GroupMemberProgress) {
+        if (groupId.isBlank() || member.userId.isBlank()) return
+        val existing = readLastSyncedMember(context, groupId, member.userId)
+        if (existing != null && member.updatedAtMillis < existing.updatedAtMillis) return
+        val raw = listOf(
+            member.lifetimeTotalCount.toString(),
+            member.todayCount.toString(),
+            member.todayDateKey,
+            member.weeklyCount.toString(),
+            member.weeklyDateKey,
+            member.updatedAtMillis.toString()
+        ).joinToString("|")
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(lastSyncedMemberKey(groupId, member.userId), raw)
+            .apply()
+    }
+
+    private fun clearLastSyncedMember(context: Context, groupId: String, userId: String) {
+        if (groupId.isBlank() || userId.isBlank()) return
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(lastSyncedMemberKey(groupId, userId))
+            .apply()
+    }
+
+    private fun clearLastSyncedMembersForGroup(context: Context, groupId: String) {
+        if (groupId.isBlank()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefix = KEY_LAST_SYNCED_MEMBER_PREFIX + groupId + "|"
+        val editor = prefs.edit()
+        var changed = false
+        prefs.all.keys.forEach { key ->
+            if (key.startsWith(prefix)) {
+                editor.remove(key)
+                changed = true
+            }
+        }
+        if (changed) editor.apply()
+    }
+
+    // Fix 188: when a merge adopts the remote member for a user, the
+    // baseline must advance to the adopted values — they are already on
+    // the server, so the next delta must not re-send them. (Without
+    // this, adopting another device's push and then tapping would
+    // double-count the other device's contribution.) The timestamp
+    // guard in writeLastSyncedMemberIfNewer keeps a late stale snapshot
+    // from dragging the baseline back. Members the merge kept from
+    // local (newer, or preserved while dirty) never advance it.
+    private fun advanceBaselinesForAdoptedMembers(
+        context: Context,
+        groupId: String,
+        local: GroupItem?,
+        remote: GroupItem,
+        merged: GroupItem,
+        onlyUserId: String? = null
+    ) {
+        if (local == null) return
+        val localByUid = local.members.associateBy { it.userId }
+        merged.members.forEach { mergedMember ->
+            if (onlyUserId != null && mergedMember.userId != onlyUserId) return@forEach
+            val remoteMember = remote.members.firstOrNull { it.userId == mergedMember.userId } ?: return@forEach
+            if (mergedMember == remoteMember && mergedMember != localByUid[mergedMember.userId]) {
+                writeLastSyncedMemberIfNewer(context, groupId, mergedMember)
+            }
+        }
+    }
+
     fun getDirtyGroupSyncIds(context: Context): Set<String> {
         return readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
     }
@@ -322,7 +445,7 @@ object GroupRepository {
             } else {
                 val member = group.members.firstOrNull { it.userId == userId }
                 if (member != null) {
-                    // Fix 183: route through pushGroupMemberSnapshotToCloud
+                    // Fix 187: route through pushGroupMemberSnapshotToCloud
                     // so the flag clears only when the pushed snapshot is
                     // still current — a tap landing mid-push keeps the
                     // flag (and the batch counter) instead of stranding.
@@ -448,13 +571,16 @@ object GroupRepository {
     fun removeGroupLocally(context: Context, groupId: String) {
         if (groupId.isBlank()) return
         markGroupDeletedLocally(context, groupId)
+        // Fix 188: the group is gone locally — its delta baselines die
+        // with it so no stale baseline survives for a later group.
+        clearLastSyncedMembersForGroup(context, groupId)
         val all = readAllGroups(context)
         if (all.remove(groupId) != null) {
             writeAllGroups(context, all)
         }
     }
 
-    fun upsertRemoteGroupLocally(context: Context, remote: GroupItem): GroupItem {
+    fun upsertRemoteGroupLocally(context: Context, remote: GroupItem, preserveLocalMemberUserId: String? = null): GroupItem {
         val deleted = readStringSet(context, KEY_DELETED_GROUP_IDS)
         if (remote.id in deleted) return remote
         val all = readAllGroups(context)
@@ -468,11 +594,18 @@ object GroupRepository {
         // owner change — the listener/refresh merge must not revert the
         // new owner list before its cloud write lands.
         val preserveLocalOwners = remote.id in readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
-        val merged = mergeRemoteAndLocalGroup(all[remote.id], remote, preserveLocalOnlyMembers = preserveLocalOnly, preserveLocalOwners = preserveLocalOwners)
-        if (merged != all[remote.id]) {
+        val localBefore = all[remote.id]
+        val merged = mergeRemoteAndLocalGroup(localBefore, remote, preserveLocalOnlyMembers = preserveLocalOnly, preserveLocalOwners = preserveLocalOwners, preserveLocalMemberUserId = preserveLocalMemberUserId)
+        if (merged != localBefore) {
             all[remote.id] = merged
             writeAllGroups(context, all)
         }
+        // Fix 188: advance baselines for members adopted from the server
+        // (see advanceBaselinesForAdoptedMembers) — even when the merged
+        // group equals the local one, an adopted member can hide inside
+        // it. Skipped when the remote is a locally-deleted group (early
+        // return above).
+        advanceBaselinesForAdoptedMembers(context, remote.id, localBefore, remote, merged)
         return merged
     }
 
@@ -887,6 +1020,9 @@ object GroupRepository {
         markGroupDeletedLocally(context, groupId)
         markPendingDeleteSync(context, groupId, pending = true)
         clearGroupDirtyForSync(context, groupId)
+        // Fix 188: same baseline cleanup as removeGroupLocally (this
+        // path removes the group without going through it).
+        clearLastSyncedMembersForGroup(context, groupId)
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
@@ -950,6 +1086,10 @@ object GroupRepository {
         )
         allGroups[groupId] = updatedGroup
         clearGroupDirtyForSync(context, groupId)
+        // Fix 188: the member is gone from the cloud copy after this
+        // leave — drop its delta baseline so a later rejoin starts clean
+        // instead of pushing a stale delta.
+        clearLastSyncedMember(context, groupId, userId)
         writeAllGroups(context, allGroups)
         markPendingLeaveSync(context, groupId, userId, pending = true)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
@@ -1162,11 +1302,13 @@ object GroupRepository {
      * it (a tap during the up-to-8 s network window) — the caller must
      * keep the dirty flag so the remainder is pushed, not strand it.
      * FAILED on failure so the caller keeps the dirty flag and retries
-     * later. (Fix 183: the old Boolean return cleared the flag on any
+     * later. (Fix 187: the old Boolean return cleared the flag on any
      * success, stranding mid-push taps.)
      * Round 1 P2-1: the old Unit return discarded the upsert result, so the
      * batch sync cleared the dirty flag before pushing and a failed push was
      * never retried.
+     * Fix 188: the whole read → push → re-read runs under statsPushMutex
+     * so two concurrent flushes cannot apply the same delta twice.
      */
     suspend fun pushGroupMemberSnapshotToCloud(
         context: Context,
@@ -1174,20 +1316,24 @@ object GroupRepository {
         groupId: String
     ): GroupStatsPushOutcome {
         if (userId.isBlank() || groupId.isBlank()) return GroupStatsPushOutcome.SYNCED
-        val group = getGroupById(context, groupId) ?: return GroupStatsPushOutcome.SYNCED
-        val member = group.members.firstOrNull { it.userId == userId } ?: return GroupStatsPushOutcome.SYNCED
-        if (!upsertMemberStatsTransactionBestEffort(context, group.id, member)) {
-            return GroupStatsPushOutcome.FAILED
+        return statsPushMutex.withLock {
+            val group = getGroupById(context, groupId) ?: return@withLock GroupStatsPushOutcome.SYNCED
+            val member = group.members.firstOrNull { it.userId == userId } ?: return@withLock GroupStatsPushOutcome.SYNCED
+            when (val result = upsertMemberStatsTransactionBestEffort(context, group.id, member)) {
+                is MemberStatsTxResult.Pushed -> {
+                    // Fix 187: only SYNCED when the registry still holds
+                    // exactly what the push wrote (or the member/group is
+                    // gone, leaving nothing to push). Fix 188: the
+                    // comparison is against the merged member the push
+                    // wrote (delta-applied), not the pre-push snapshot.
+                    val current = getGroupById(context, groupId)?.members?.firstOrNull { it.userId == userId }
+                        ?: return@withLock GroupStatsPushOutcome.SYNCED
+                    if (current == result.member) GroupStatsPushOutcome.SYNCED else GroupStatsPushOutcome.PUSHED_STALE
+                }
+                MemberStatsTxResult.GroupMissing -> GroupStatsPushOutcome.SYNCED
+                MemberStatsTxResult.Failed -> GroupStatsPushOutcome.FAILED
+            }
         }
-        // Fix 183: the push above read `member` before up to 8 s of
-        // network. A tap in between leaves the local member newer than
-        // the pushed snapshot — clearing the flag would strand it (see
-        // the enum note). Re-read: only SYNCED when the registry still
-        // holds exactly what was pushed (or the member/group is gone,
-        // leaving nothing to push).
-        val current = getGroupById(context, groupId)?.members?.firstOrNull { it.userId == userId }
-            ?: return GroupStatsPushOutcome.SYNCED
-        return if (current == member) GroupStatsPushOutcome.SYNCED else GroupStatsPushOutcome.PUSHED_STALE
     }
 
     private fun currentWeekKey(today: LocalDate = LocalDate.now()): String {
@@ -1287,7 +1433,7 @@ object GroupRepository {
         markGroupDirtyForSync(context, groupId)
         com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
-            // Fix 183: clear only when the pushed snapshot is still
+            // Fix 187: clear only when the pushed snapshot is still
             // current — a listener merge landing mid-push keeps the flag.
             if (pushGroupMemberSnapshotToCloud(context, userId, groupId) == GroupStatsPushOutcome.SYNCED) {
                 clearGroupDirtyForSync(context, groupId)
@@ -1384,7 +1530,7 @@ object GroupRepository {
         markGroupDirtyForSync(context, groupId)
         com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
-            // Fix 183: clear only when the pushed snapshot is still
+            // Fix 187: clear only when the pushed snapshot is still
             // current — a listener merge landing mid-push keeps the flag.
             if (pushGroupMemberSnapshotToCloud(context, userId, groupId) == GroupStatsPushOutcome.SYNCED) {
                 clearGroupDirtyForSync(context, groupId)
@@ -1447,7 +1593,13 @@ object GroupRepository {
             return getGroupById(context, groupId)
         }
         lastGroupReadError = null
-        return upsertRemoteGroupLocally(context, remote)
+        // Fix 188: while this group has unpushed local taps, the merge
+        // must not adopt the remote member over them (see
+        // mergeRemoteAndLocalGroup). The flush in performOpenGroupRefresh
+        // runs before this read, so a group whose push just landed is no
+        // longer dirty here and merges normally.
+        val preserveMember = if (groupId in getDirtyGroupSyncIds(context)) authUser.uid else null
+        return upsertRemoteGroupLocally(context, remote, preserveLocalMemberUserId = preserveMember)
     }
 
     /**
@@ -1504,7 +1656,11 @@ object GroupRepository {
                     }
                     val remote = parseFirestoreGroupDoc(snapshot.id, snapshot.data) ?: return@addSnapshotListener
                     lastGroupReadError = null
-                    val merged = upsertRemoteGroupLocally(context, remote)
+                    // Fix 188: while this group has unpushed local taps,
+                    // the listener merge must not adopt the remote member
+                    // over them (see mergeRemoteAndLocalGroup).
+                    val preserveMember = if (groupId in getDirtyGroupSyncIds(context)) authUser.uid else null
+                    val merged = upsertRemoteGroupLocally(context, remote, preserveLocalMemberUserId = preserveMember)
                     onUpdated(merged)
                 }
         }.onFailure { err ->
@@ -1741,6 +1897,10 @@ object GroupRepository {
         val pendingOwnerIds = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
         val remoteIds = hashSetOf<String>()
         var changed = false
+        // Fix 188: read after the flush at the top of this function —
+        // a group whose push just landed is no longer dirty, so its
+        // member merges normally below.
+        val dirtyAfterFlush = getDirtyGroupSyncIds(context)
 
         snap.documents.forEach { doc ->
             remoteIds.add(doc.id)
@@ -1751,7 +1911,20 @@ object GroupRepository {
             // Fix 143 (Round 9 L2-P1-3): the bulk refresh merges directly
             // (not via upsertRemoteGroupLocally), so the pending-owner
             // guard must be passed here too.
-            val merged = mergeRemoteAndLocalGroup(local, remote, preserveLocalOwners = remote.id in pendingOwnerIds)
+            // Fix 188: same direct-merge caveat for the pending-taps
+            // guard — a dirty group's local member must survive the
+            // merge (see mergeRemoteAndLocalGroup).
+            val merged = mergeRemoteAndLocalGroup(
+                local,
+                remote,
+                preserveLocalOwners = remote.id in pendingOwnerIds,
+                preserveLocalMemberUserId = if (remote.id in dirtyAfterFlush) userId else null
+            )
+            // Fix 188: the bulk merge bypasses upsertRemoteGroupLocally,
+            // so advance the baseline for an adopted member here (same
+            // rule — only the current user's member is ever pushed from
+            // this phone).
+            advanceBaselinesForAdoptedMembers(context, remote.id, local, remote, merged, onlyUserId = userId)
             if (merged != local) {
                 all[remote.id] = merged
                 changed = true
@@ -2186,23 +2359,49 @@ object GroupRepository {
     var lastGroupReadError: String? = null
         private set
 
+    // Fix 188 (Lane C audit, 1 Dec 2026): delta sync for group member
+    // stats — mirrors Fix 144 (main counts) / Fix 186 (custom
+    // counters). The old code wrote the local member snapshot
+    // absolutely, so two phones counting one account silently dropped
+    // taps. The push now sends only (local − baseline) on top of the
+    // fresh cloud base the transaction reads, and the baseline advances
+    // to the pushed member on success. Migration: no baseline yet →
+    // seed it from the cloud base, with deltas clamped ≥ 0 (a
+    // pre-upgrade local reduction is dropped once instead of ever
+    // overwriting another device's synced counts down). The merged
+    // member's updatedAt is bumped +1 past both inputs so the pushed
+    // result is strictly newest — a late listener snapshot can never
+    // win the merge tie and drag the registry (and the next delta)
+    // back. Returns the pushed group + member so the caller can tell a
+    // push that landed from one whose local member moved under it.
+    private sealed interface MemberStatsTxResult {
+        data class Pushed(val group: GroupItem, val member: GroupMemberProgress) : MemberStatsTxResult
+        data object GroupMissing : MemberStatsTxResult
+        data object Failed : MemberStatsTxResult
+    }
+
     private suspend fun upsertMemberStatsTransactionBestEffort(
         context: Context,
         groupId: String,
         member: GroupMemberProgress
-    ): Boolean {
+    ): MemberStatsTxResult {
         // Fix R5-S-P3-5 (Round 5): while groups cloud sync was off, this
         // only failed PERMISSION_DENIED — the flag is ON since 30 Nov 2026,
         // so the guard below is defensive only now.
-        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
-        val db = firestoreOrNull(context) ?: return false
-        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
-        if (authUser.uid.isBlank()) return false
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return MemberStatsTxResult.Failed
+        val db = firestoreOrNull(context) ?: return MemberStatsTxResult.Failed
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return MemberStatsTxResult.Failed
+        if (authUser.uid.isBlank()) return MemberStatsTxResult.Failed
+        // Fix 188: the caller (pushGroupMemberSnapshotToCloud) holds
+        // statsPushMutex across the snapshot read + this call, so the
+        // baseline read below cannot race another push for this member.
+        val baseline = readLastSyncedMember(context, groupId, member.userId)
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
         val groupMissing = java.util.concurrent.atomic.AtomicBoolean(false)
         val parseFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val attemptedMember = java.util.concurrent.atomic.AtomicReference<GroupMemberProgress?>(null)
         val mergedGroup = try {
             // Fix 138 (Round 9 L1-P1-2): 8 s, like every other Firestore
             // op — the old 3.5 s timeout fired first on slow mobile data.
@@ -2214,6 +2413,51 @@ object GroupRepository {
                         if (snap.exists()) parseFailed.set(true) else groupMissing.set(true)
                         return@runTransaction null
                     }
+                    val baseMember = base.members.firstOrNull { it.userId == member.userId }
+                    // Fix 188: delta against the baseline (seeded from
+                    // the cloud base on first push, clamped ≥ 0 — see the
+                    // header note). Today/weekly deltas are day/week
+                    // aware: a new day/week counts the whole local value,
+                    // and a stale cloud day/week is replaced, not added
+                    // to. A negative delta is a genuine reduction and
+                    // applies on top of the fresh base (clamped ≥ 0).
+                    val seed = baseline ?: baseMember
+                    val clampNonNegative = baseline == null
+                    fun delta(localValue: Long, seedValue: Long): Long {
+                        val d = localValue - seedValue
+                        return if (clampNonNegative) d.coerceAtLeast(0L) else d
+                    }
+                    val dLifetime = delta(member.lifetimeTotalCount, seed?.lifetimeTotalCount ?: 0L)
+                    val newLifetime = ((baseMember?.lifetimeTotalCount ?: 0L) + dLifetime).coerceAtLeast(0L)
+                    val dToday = if (member.todayDateKey == (seed?.todayDateKey ?: "")) {
+                        delta(member.todayCount, seed?.todayCount ?: 0L)
+                    } else {
+                        member.todayCount
+                    }
+                    val newToday = if (baseMember?.todayDateKey == member.todayDateKey) {
+                        ((baseMember?.todayCount ?: 0L) + dToday).coerceAtLeast(0L)
+                    } else {
+                        member.todayCount
+                    }
+                    val dWeekly = if (member.weeklyDateKey == (seed?.weeklyDateKey ?: "")) {
+                        delta(member.weeklyCount, seed?.weeklyCount ?: 0L)
+                    } else {
+                        member.weeklyCount
+                    }
+                    val newWeekly = if (baseMember?.weeklyDateKey == member.weeklyDateKey) {
+                        ((baseMember?.weeklyCount ?: 0L) + dWeekly).coerceAtLeast(0L)
+                    } else {
+                        member.weeklyCount
+                    }
+                    val newMember = member.copy(
+                        lifetimeTotalCount = newLifetime,
+                        todayCount = newToday,
+                        todayDateKey = member.todayDateKey,
+                        weeklyCount = newWeekly,
+                        weeklyDateKey = member.weeklyDateKey,
+                        updatedAtMillis = maxOf(baseMember?.updatedAtMillis ?: 0L, member.updatedAtMillis) + 1L
+                    )
+                    attemptedMember.set(newMember)
                     // Fix 138 (Round 9 L1-P1-2 — PROVEN live 1 Dec 01:0x
                     // PKT with a pure-reorder write as the owner: 403
                     // PERMISSION_DENIED): the old
@@ -2227,24 +2471,52 @@ object GroupRepository {
                     // caller's entry IN PLACE so the order — and
                     // memberIds — never change.
                     val updatedMembers = if (base.members.any { it.userId == member.userId }) {
-                        base.members.map { if (it.userId == member.userId) member else it }
+                        base.members.map { if (it.userId == member.userId) newMember else it }
                     } else {
-                        base.members + member
+                        base.members + newMember
                     }
                     val newServerSum = updatedMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
                     val updated = base.copy(
                         members = updatedMembers,
                         serverTotalCount = newServerSum,
-                        updatedAtMillis = maxOf(base.updatedAtMillis, member.updatedAtMillis)
+                        updatedAtMillis = maxOf(base.updatedAtMillis, newMember.updatedAtMillis)
                     )
                     tx.set(docRef, toFirestoreMap(updated))
                     updated
                 }.await()
             }
         } catch (e: TimeoutCancellationException) {
-            lastMemberStatsError = "Group sync timed out — will retry automatically."
-            Log.w(LOG_TAG, "Group $groupId stats push timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms", e)
-            null
+            // Fix 188: the 8 s timeout can fire after the commit landed
+            // but before await() returned — treating that as failure
+            // would re-send the same delta and double-count (the same
+            // hole Fix 185 closed for main counts). Re-read the doc once
+            // from the SERVER (a cached read could only show the old
+            // values), in NonCancellable so a genuine cancellation
+            // cannot interrupt the check either: an exact match on the
+            // pushed member means the commit landed.
+            val verified = runCatching {
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                        db.collection("groups").document(groupId).get(Source.SERVER).await()
+                    }?.takeIf { it.exists() }?.let { parseFirestoreGroupDoc(it.id, it.data) }
+                }
+            }.getOrNull()
+            val serverMember = verified?.members?.firstOrNull { it.userId == member.userId }
+            val attempted = attemptedMember.get()
+            if (verified != null && serverMember != null && attempted != null &&
+                serverMember.lifetimeTotalCount == attempted.lifetimeTotalCount &&
+                serverMember.todayCount == attempted.todayCount &&
+                serverMember.todayDateKey == attempted.todayDateKey &&
+                serverMember.weeklyCount == attempted.weeklyCount &&
+                serverMember.weeklyDateKey == attempted.weeklyDateKey
+            ) {
+                lastMemberStatsError = null
+                verified
+            } else {
+                lastMemberStatsError = "Group sync timed out — will retry automatically."
+                Log.w(LOG_TAG, "Group $groupId stats push timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms", e)
+                null
+            }
         } catch (e: FirebaseFirestoreException) {
             // Fix 151 (Round 10 L1-P2-3a): Fix 138 already logged the
             // Firestore error code — but the surfaced message hid it.
@@ -2274,9 +2546,23 @@ object GroupRepository {
         }
 
         if (mergedGroup != null) {
+            val mergedMember = mergedGroup.members.firstOrNull { it.userId == member.userId }
+            if (mergedMember != null) {
+                // Fix 188: reconcile in NonCancellable (Fix 185's
+                // pattern) — once the commit has landed, the baseline
+                // write and the local merge must complete, or the next
+                // push re-sends the same delta and double-counts.
+                withContext(NonCancellable) {
+                    writeLastSyncedMemberIfNewer(context, groupId, mergedMember)
+                    upsertRemoteGroupLocally(context, mergedGroup)
+                }
+                lastMemberStatsError = null
+                return MemberStatsTxResult.Pushed(mergedGroup, mergedMember)
+            }
+            // The member is gone from the merged doc (removed mid-push):
+            // nothing left to sync for it.
             lastMemberStatsError = null
-            upsertRemoteGroupLocally(context, mergedGroup)
-            return true
+            return MemberStatsTxResult.GroupMissing
         } else if (groupMissing.get()) {
             // Fix 127 (Round 8 S-P3-3): the group is gone on the server
             // (deleted elsewhere) — there is nothing to sync to. Report
@@ -2284,13 +2570,14 @@ object GroupRepository {
             // instead of retrying a dead id forever; the next refresh
             // removes the stale local copy. (Same contract as
             // pushGroupMemberSnapshotToCloud: missing group = done.)
+            clearLastSyncedMember(context, groupId, member.userId)
             lastMemberStatsError = null
-            return true
+            return MemberStatsTxResult.GroupMissing
         } else {
             if (parseFailed.get() && lastMemberStatsError == null) {
                 lastMemberStatsError = "Could not read the group from the server — will retry automatically."
             }
-            return false
+            return MemberStatsTxResult.Failed
         }
     }
 
@@ -2368,13 +2655,25 @@ object GroupRepository {
         // change, the LOCAL owner list is the intent — preserve it the
         // same way. Defaults false so existing callers/tests are
         // unaffected.
-        preserveLocalOwners: Boolean = false
+        preserveLocalOwners: Boolean = false,
+        // Fix 188 (Lane C audit): when this group has unpushed local taps
+        // (dirty flag set), the LOCAL member for this user is the intent
+        // — adopting the remote member would overwrite taps the server
+        // has never seen, and the next delta would be computed from the
+        // adopted values, losing them (same class as L2-P1-3 for
+        // owners). Callers pass the current uid only while the group is
+        // dirty; the transaction-success merge passes null (the pushed
+        // result wins). Defaults null so existing callers/tests are
+        // unaffected.
+        preserveLocalMemberUserId: String? = null
     ): GroupItem {
         if (local == null) return remote
         val localByUid = local.members.associateBy { it.userId }
         val mergedFromRemote = remote.members.map { remoteMember ->
             val localMember = localByUid[remoteMember.userId]
-            if (localMember != null && localMember.updatedAtMillis > remoteMember.updatedAtMillis) {
+            if (remoteMember.userId == preserveLocalMemberUserId && localMember != null) {
+                localMember
+            } else if (localMember != null && localMember.updatedAtMillis > remoteMember.updatedAtMillis) {
                 localMember
             } else {
                 remoteMember
@@ -2635,6 +2934,11 @@ object GroupRepository {
             val local = all[backup.id]
             if (local == null || backup.updatedAtMillis > local.updatedAtMillis) {
                 all[backup.id] = backup
+                // Fix 188: a restored member is not what this phone last
+                // synced — drop its baseline so the next push seeds from
+                // the cloud base (clamped ≥ 0) instead of pushing a stale
+                // delta that could undo another device's counts.
+                clearLastSyncedMember(context, backup.id, userId)
                 restored++
             }
         }
