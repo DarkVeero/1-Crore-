@@ -296,10 +296,27 @@ interface CustomCounterDao {
     @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0 WHERE id = :id")
     suspend fun markCounterSynced(id: String)
 
+    // Fix 186 (Lane B audit, 1 Dec): mark synced AND record the cloud
+    // count the row is synced to — the delta-sync baseline, mirroring
+    // markDaySyncedWithBaseline for daily counts.
+    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id")
+    suspend fun markCounterSyncedWithBaseline(id: String, baseline: Long)
+
+    // Fix 186: advance the baseline WITHOUT clearing pendingSync — after
+    // a push that still leaves the local count above the cloud (taps
+    // landed mid-push), the next push must send only the remainder.
+    @Query("UPDATE custom_counters SET lastSyncedCount = :baseline WHERE id = :id")
+    suspend fun updateCounterLastSyncedCount(id: String, baseline: Long)
+
     // Fix 135 (Round 9 B1): same atomic compare-and-clear as
     // markDaySyncedIfUnchanged, for the custom-counter ensure loop.
     @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0 WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
     suspend fun markCounterSyncedIfUnchanged(id: String, currentCount: Long, updatedAtMillis: Long): Int
+
+    // Fix 186 (Lane B audit, 1 Dec): compare-and-clear that also records
+    // the baseline — mirroring markDaySyncedIfUnchangedWithBaseline.
+    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
+    suspend fun markCounterSyncedIfUnchangedWithBaseline(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long): Int
 
     @Query("DELETE FROM custom_counters WHERE id = :id")
     suspend fun hardDeleteCounter(id: String)

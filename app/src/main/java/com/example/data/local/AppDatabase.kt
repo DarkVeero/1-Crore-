@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [UserProfileEntity::class, DailyCountEntity::class, CustomCounterEntity::class],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -81,6 +81,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Fix 186 (Lane B audit, 1 Dec): delta-sync baseline per
+                // custom counter, mirroring MIGRATION_5_6 for daily
+                // counts. Same shape (ADD COLUMN, DEFAULT -1), same
+                // semantics: -1 = unknown, first sync defaults the
+                // baseline to the current cloud count.
+                db.execSQL(
+                    "ALTER TABLE `custom_counters` ADD COLUMN `lastSyncedCount` INTEGER NOT NULL DEFAULT -1"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -88,7 +101,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "one_crore_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { instance = it }
             }

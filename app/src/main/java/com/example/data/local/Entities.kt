@@ -61,5 +61,16 @@ data class CustomCounterEntity(
     val isManualEdit: Boolean = false,
     val isDeleted: Boolean = false,
     val createdAtMillis: Long = System.currentTimeMillis(),
-    val updatedAtMillis: Long = System.currentTimeMillis()
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    /**
+     * Fix 186 (Lane B audit, 1 Dec): the delta-sync baseline for custom
+     * counters, mirroring Fix 144's lastSyncedCount on daily counts.
+     * Two phones counting the same custom zikr on one account used to
+     * lose taps exactly like daily counts did (absolute-set push +
+     * maxOf merge). A push now sends only (currentCount -
+     * lastSyncedCount) via FieldValue.increment. -1 = unknown (rows
+     * written before this field existed): the first sync treats the
+     * current cloud count as the baseline, so nothing double-counts.
+     */
+    val lastSyncedCount: Long = -1L
 )
