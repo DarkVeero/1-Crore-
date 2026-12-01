@@ -29,6 +29,7 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Co
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.AuthResult
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -46,6 +47,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val GOOGLE_CREDENTIAL_TIMEOUT_MS = 15_000L
@@ -692,7 +694,44 @@ fun onGoogleSignInClicked(
                     },
                     signInWithIdToken = { googleIdToken ->
                         val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
-                        Firebase.auth.signInWithCredential(authCredential).await()
+                        // Fix 194: the Firebase sign-in Task NEVER completes
+                        // on this phone AND Task.await() does not respond to
+                        // the 30 s withTimeoutOrNull — the Fix 193
+                        // diagnostic proved it ("Account mil gaya" stays on
+                        // screen forever, no error, no browser fallback).
+                        // So do NOT rely on await() cancellation: drive the
+                        // Task with a callback + CompletableDeferred + a
+                        // watchdog timer (same pattern as Fix 192's
+                        // credential fetch), so the sign-in ends either way
+                        // — real completion or timer. On timeout the flow
+                        // returns an Error and the browser provider fallback
+                        // runs, which does not use this token exchange at
+                        // all.
+                        coroutineScope {
+                            val deferred = CompletableDeferred<AuthResult>()
+                            Firebase.auth.signInWithCredential(authCredential)
+                                .addOnCompleteListener { task ->
+                                    if (task.isSuccessful) {
+                                        deferred.complete(task.result)
+                                    } else {
+                                        deferred.completeExceptionally(
+                                            task.exception
+                                                ?: Exception("Firebase sign-in failed.")
+                                        )
+                                    }
+                                }
+                            val watchdog = launch {
+                                delay(GOOGLE_FIREBASE_SIGN_IN_TIMEOUT_MS)
+                                deferred.completeExceptionally(
+                                    TimeoutException("Firebase sign-in timed out.")
+                                )
+                            }
+                            try {
+                                deferred.await()
+                            } finally {
+                                watchdog.cancel()
+                            }
+                        }
                         Firebase.auth.currentUser?.uid?.let { uid ->
                             AuthFlowStore.markGoogleSignIn(context, uid)
                         }
