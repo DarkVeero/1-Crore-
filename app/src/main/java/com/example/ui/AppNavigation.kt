@@ -1077,11 +1077,6 @@ internal fun MainTabScaffold(
                             currentUserId = uid,
                             currentDate = uiState.currentDate,
                             isRefreshing = uiState.isGroupRefreshing,
-                            // Fix 142 (Round 9 L2-P1-2): status + busy row
-                            // on the detail screen.
-                            statusMessage = uiState.statusMessage,
-                            onClearStatusMessage = viewModel::clearStatusMessage,
-                            ownerActionBusyUserId = uiState.groupOwnerActionUserId,
                             onScreenOpen = { viewModel.openGroupDetail(groupId) },
                             onScreenClose = { viewModel.closeGroupDetail(groupId) },
                             onRefresh = { viewModel.refreshOpenGroupDetailNow(groupId) },

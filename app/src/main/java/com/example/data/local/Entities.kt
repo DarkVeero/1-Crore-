@@ -37,17 +37,7 @@ data class DailyCountEntity(
      * 0 = not recorded (rows written before this field existed) — History falls
      * back to the current setting's target for those days.
      */
-    val dailyTarget: Int = 0,
-    /**
-     * Fix 144 (Round 9 L3-P1-1): the cloud count as of this device's last
-     * successful push of this day — the baseline for delta sync. A push
-     * sends only (count - lastSyncedCount) via FieldValue.increment, so
-     * two phones counting on one account stop overwriting each other's
-     * taps. -1 = unknown (rows written before this field existed): the
-     * first sync treats the current cloud count as the baseline, so
-     * nothing double-counts. maxOf stays only as the migration guard.
-     */
-    val lastSyncedCount: Long = -1L
+    val dailyTarget: Int = 0
 )
 
 @Entity(tableName = "custom_counters")

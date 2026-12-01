@@ -211,10 +211,6 @@ data class MainUiState(
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
-    // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
-    // is in flight — the detail screen disables that row's tap target
-    // while the cloud write runs, instead of looking dead.
-    val groupOwnerActionUserId: String? = null,
     val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE
 ) {
     // S2(c) → Fix 122 (Round 7 U-P2-1): these five used to be constructor
@@ -340,9 +336,6 @@ class MainViewModel(
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
     private val isJoiningGroupFlow = MutableStateFlow(false)
-    // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
-    // is in flight (null when idle).
-    private val groupOwnerActionUserIdFlow = MutableStateFlow<String?>(null)
     private var isCurrentAnnouncementShownRecorded: Boolean = false
     // Fix 135 (Round 9 A2): a direct (tray-tap) announcement is recorded
     // SHOWN only once the live fetch confirms the doc — an offline tap
@@ -483,25 +476,19 @@ class MainViewModel(
         )
     }
 
-    // Fix 142 (Round 9 L2-P1-2): six flows — the typed combine overloads
-    // only go up to five (see Fix 129b), so this uses the vararg/array
-    // form like extraUiFlow.
     private val groupUiStateFlow = combine(
         userGroupsFlow,
         userGroupsLoadedFlow,
         pendingGroupCelebrationFlow,
         isGroupRefreshingFlow,
-        isJoiningGroupFlow,
-        groupOwnerActionUserIdFlow
-    ) { args ->
-        @Suppress("UNCHECKED_CAST")
+        isJoiningGroupFlow
+    ) { groups, groupsLoaded, pendingGroupCelebration, isRefreshing, isJoining ->
         GroupUiTuple(
-            userGroups = args[0] as List<GroupItem>,
-            userGroupsLoaded = args[1] as Boolean,
-            pendingGroupCelebration = args[2] as GroupCelebrationNotice?,
-            isGroupRefreshing = args[3] as Boolean,
-            isJoiningGroup = args[4] as Boolean,
-            groupOwnerActionUserId = args[5] as String?
+            userGroups = groups,
+            userGroupsLoaded = groupsLoaded,
+            pendingGroupCelebration = pendingGroupCelebration,
+            isGroupRefreshing = isRefreshing,
+            isJoiningGroup = isJoining
         )
     }
 
@@ -522,8 +509,7 @@ class MainViewModel(
             userGroupsLoaded = groupState.userGroupsLoaded,
             pendingGroupCelebration = groupState.pendingGroupCelebration,
             isGroupRefreshing = groupState.isGroupRefreshing,
-            isJoiningGroup = groupState.isJoiningGroup,
-            groupOwnerActionUserId = groupState.groupOwnerActionUserId
+            isJoiningGroup = groupState.isJoiningGroup
         )
     }
 
@@ -579,8 +565,7 @@ class MainViewModel(
             userGroupsLoaded = badgeAndGroup.userGroupsLoaded,
             pendingGroupCelebration = badgeAndGroup.pendingGroupCelebration,
             isGroupRefreshing = badgeAndGroup.isGroupRefreshing,
-            isJoiningGroup = badgeAndGroup.isJoiningGroup,
-            groupOwnerActionUserId = badgeAndGroup.groupOwnerActionUserId
+            isJoiningGroup = badgeAndGroup.isJoiningGroup
         )
     }
 
@@ -649,7 +634,6 @@ class MainViewModel(
             pendingGroupCelebration = base.pendingGroupCelebration,
             isGroupRefreshing = base.isGroupRefreshing,
             isJoiningGroup = base.isJoiningGroup,
-            groupOwnerActionUserId = base.groupOwnerActionUserId,
             themeMode = statusAndTheme.themeMode
         )
     }.stateIn(
@@ -1378,14 +1362,8 @@ class MainViewModel(
                             userId = currentUserId
                         )
                     }
+                    pushDirtyGroupStatsDuringBatchSync()
                 }
-                // Fix 140 (Round 9 L1-P1-4): the group push runs
-                // independently of the personal sync result — the old code
-                // only pushed group stats inside `if (result.isSuccess)`,
-                // so a personal-sync failure skipped the group upload
-                // entirely with no error shown. Its result drives the
-                // status message below.
-                val groupPushOk = pushDirtyGroupStatsDuringBatchSync()
                 // R1 sync-error surfacing: record the failure persistently
                 // (silent or not). Cleared on the next success. A sync that
                 // failed only because another sync is already running is not
@@ -1406,14 +1384,7 @@ class MainViewModel(
                     }
                 }
                 if (!silent) {
-                    // Fix 140 (Round 9 L1-P1-4): a failed group push has
-                    // its own status — the old code reported "Synced with
-                    // cloud" whenever the personal sync succeeded, even
-                    // when the group counts never left the phone.
-                    statusMessageFlow.value = if (!groupPushOk) {
-                        GroupRepository.lastMemberStatsError
-                            ?: "Group sync failed — will retry"
-                    } else if (result.isSuccess) {
+                    statusMessageFlow.value = if (result.isSuccess) {
                         "Synced with cloud"
                     } else if (mappedError == DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) {
                         // Fix 120 (Round 7 S-P3-1): a deleted account can
@@ -1905,17 +1876,10 @@ class MainViewModel(
             appContext,
             currentUserId
         )
-        val merged = AnnouncementHistoryStore.mergeWithCloudAnnouncements(
+        announcementHistoryFlow.value = AnnouncementHistoryStore.mergeWithCloudAnnouncements(
             localEntries = localHistory,
-            cloudAnnouncements = cloudAnnouncements,
-            tombstonedIds = AnnouncementHistoryStore.getTombstonedIds(appContext, currentUserId)
+            cloudAnnouncements = cloudAnnouncements
         )
-        announcementHistoryFlow.value = merged
-        // Fix 147 (Round 9 L4-P1-4): persist the pruned merge — the merge
-        // used to live in memory only, so expired/deleted entries it
-        // dropped came back on the next app start from the stale
-        // persisted list. Saving the merged list makes the prune stick.
-        AnnouncementHistoryStore.saveHistory(appContext, currentUserId, merged)
     }
 
     fun refreshAnnouncementHistory() {
@@ -3289,13 +3253,8 @@ class MainViewModel(
     fun closeGroupDetail(groupId: String) {
         if (openGroupListenerGroupId == groupId || openGroupIdFlow.value == groupId) {
             openGroupIdFlow.value = null
-            // Fix 139 (Round 9 L1-P1-3): do NOT cancel the debounced
-            // flush on close — the old cancel threw away taps made just
-            // before leaving the screen, and the close flush below ran
-            // with forceCloudFlush=false so it only flushed the
-            // in-memory flag. Leaving the screen must never lose counts:
-            // the debounced job still fires (its guard is dirty-flag
-            // based now) and the close flush forces the push.
+            openGroupFlushJob?.cancel()
+            openGroupFlushJob = null
             openGroupRefreshJob?.cancel()
             openGroupRefreshJob = null
             isGroupRefreshingFlow.value = false
@@ -3303,7 +3262,7 @@ class MainViewModel(
             openGroupListenerRemover = null
             openGroupListenerGroupId = null
             viewModelScope.launch {
-                flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = true)
+                flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = false)
             }
         }
     }
@@ -3388,16 +3347,13 @@ class MainViewModel(
         openGroupFlushJob?.cancel()
         openGroupFlushJob = viewModelScope.launch {
             delay(groupFlushDebounceMillis)
-            // Fix 139 (Round 9 L1-P1-3): no open-screen guard — a flush
-            // for a dirty group is still useful after leaving the screen
-            // (that is the whole point: counts must reach the cloud
-            // without the user staying on the page). The flush itself is
-            // a no-op when nothing is dirty.
-            flushPendingCountsForGroup(
-                groupId = groupId,
-                reason = "debounced_open_flush",
-                forceCloudFlush = false
-            )
+            if (openGroupIdFlow.value == groupId) {
+                flushPendingCountsForGroup(
+                    groupId = groupId,
+                    reason = "debounced_open_flush",
+                    forceCloudFlush = false
+                )
+            }
         }
     }
 
@@ -3407,13 +3363,7 @@ class MainViewModel(
         forceCloudFlush: Boolean
     ) {
         val group = GroupRepository.getGroupById(appContext, groupId)
-        // Fix 139 (Round 9 L1-P1-3): flush-on-open must be unconditional
-        // for persistently-dirty groups — the old check read only the
-        // in-memory set, so after a process restart the open refresh
-        // skipped the flush entirely and only a manual Refresh could
-        // push. The persistent set (Fix 137) survives restarts.
-        val hasDirtyGroup = groupId in dirtyGroupSyncIds ||
-            groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+        val hasDirtyGroup = groupId in dirtyGroupSyncIds
         val shouldFlush = forceCloudFlush || hasDirtyGroup
         if (!shouldFlush) return
 
@@ -3433,32 +3383,13 @@ class MainViewModel(
         if (!online) return
 
         if (group != null) {
-            // Fix 138 (Round 9 L1-P1-2): the old code cleared the flag
-            // BEFORE the push and ignored its Boolean, so one failed
-            // transaction orphaned the contribution permanently and
-            // silently. Clear only on success; on failure keep both the
-            // in-memory flag and the persistent dirty flag, and say WHY
-            // (timeout / rejected / conflict / offline) so the failure is
-            // visible instead of silent.
-            val pushed = GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)
-            if (pushed) {
-                dirtyGroupSyncIds.remove(groupId)
-                GroupRepository.clearGroupDirtyForSync(appContext, groupId)
-            } else {
-                GroupRepository.markGroupDirtyForSync(appContext, groupId)
-                statusMessageFlow.value = GroupRepository.lastMemberStatsError
-                    ?: "Group sync failed — will retry"
-            }
+            dirtyGroupSyncIds.remove(groupId)
+            GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)
         }
     }
 
-    // Fix 140 (Round 9 L1-P1-4): reports whether every dirty group
-    // pushed — the caller surfaces a group failure with its own status
-    // instead of hiding it behind the personal sync's "Synced" message.
-    // True when nothing was dirty or every push landed.
-    private suspend fun pushDirtyGroupStatsDuringBatchSync(): Boolean {
+    private suspend fun pushDirtyGroupStatsDuringBatchSync() {
         val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext)).distinct()
-        var allPushed = true
         groupIds.forEach { dirtyGroupId ->
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
             // The old code cleared before pushing and discarded the result, so
@@ -3467,12 +3398,8 @@ class MainViewModel(
             if (pushed) {
                 dirtyGroupSyncIds.remove(dirtyGroupId)
                 GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
-            } else {
-                GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
-                allPushed = false
             }
         }
-        return allPushed
     }
 
     private fun reloadUserGroupsAndCelebrations() {
@@ -3635,47 +3562,33 @@ class MainViewModel(
 
     fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         viewModelScope.launch {
-            // Fix 142 (Round 9 L2-P1-2): the row's tap target is disabled
-            // while the cloud write runs — a tap with no visible effect
-            // ("nothing happens") is replaced by a busy row.
-            groupOwnerActionUserIdFlow.value = memberUserId
-            try {
-                val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
-                result.fold(
-                    onSuccess = {
-                        reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
-                        statusMessageFlow.value = "$name is now a group owner"
-                    },
-                    onFailure = { err ->
-                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
-                    }
-                )
-            } finally {
-                groupOwnerActionUserIdFlow.value = null
-            }
+            val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                    statusMessageFlow.value = "$name is now a group owner"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
+                }
+            )
         }
     }
 
     fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         viewModelScope.launch {
-            // Fix 142 (Round 9 L2-P1-2): same busy-row rule as add.
-            groupOwnerActionUserIdFlow.value = memberUserId
-            try {
-                val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
-                result.fold(
-                    onSuccess = {
-                        reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
-                        statusMessageFlow.value = "$name is no longer a group owner"
-                    },
-                    onFailure = { err ->
-                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
-                    }
-                )
-            } finally {
-                groupOwnerActionUserIdFlow.value = null
-            }
+            val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                    statusMessageFlow.value = "$name is no longer a group owner"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
+                }
+            )
         }
     }
 
@@ -3831,8 +3744,7 @@ class MainViewModel(
         val userGroupsLoaded: Boolean,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean,
-        val isJoiningGroup: Boolean,
-        val groupOwnerActionUserId: String? = null
+        val isJoiningGroup: Boolean
     )
 
     private data class BadgeAndGroupUiState(
@@ -3842,8 +3754,7 @@ class MainViewModel(
         val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
-        val isJoiningGroup: Boolean = false,
-        val groupOwnerActionUserId: String? = null
+        val isJoiningGroup: Boolean = false
     )
 
     private data class ExtraUiState(
@@ -3886,8 +3797,7 @@ class MainViewModel(
         val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
-        val isJoiningGroup: Boolean = false,
-        val groupOwnerActionUserId: String? = null
+        val isJoiningGroup: Boolean = false
     )
 
     companion object {

@@ -14,12 +14,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -425,11 +422,7 @@ object GroupRepository {
         // them from the group. Preserve local-only members while the join
         // is still pending.
         val preserveLocalOnly = remote.id in readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
-        // Fix 143 (Round 9 L2-P1-3): same preservation for a pending
-        // owner change — the listener/refresh merge must not revert the
-        // new owner list before its cloud write lands.
-        val preserveLocalOwners = remote.id in readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
-        val merged = mergeRemoteAndLocalGroup(all[remote.id], remote, preserveLocalOnlyMembers = preserveLocalOnly, preserveLocalOwners = preserveLocalOwners)
+        val merged = mergeRemoteAndLocalGroup(all[remote.id], remote, preserveLocalOnlyMembers = preserveLocalOnly)
         if (merged != all[remote.id]) {
             all[remote.id] = merged
             writeAllGroups(context, all)
@@ -957,18 +950,8 @@ object GroupRepository {
             // set would be denied by the rules when the local copy is
             // stale on members). A failed write stays pending for the
             // refresh retry.
-            // Fix 141 (Round 9 L2-P1-1): a failed cloud write must never
-            // report success — the old code marked it pending and fell
-            // through to Result.success, so the UI announced "is now a
-            // group owner" while the cloud still said otherwise. The
-            // local change stays (optimistic) and the pending flag retries
-            // it, but the caller is told honestly that it is only saved
-            // on this phone for now.
             if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
                 markPendingOwnerSync(context, groupId, pending = true)
-                return@withLock Result.failure(
-                    IllegalStateException("Saved on this phone — will sync when the connection allows.")
-                )
             }
             Result.success(updatedGroup)
         }
@@ -1008,13 +991,8 @@ object GroupRepository {
             writeAllGroups(context, allGroups)
             markGroupDirtyForSync(context, groupId)
             // Groups sync: targeted owner transaction (see addGroupOwner).
-            // Fix 141 (Round 9 L2-P1-1): same honest-failure rule as
-            // addGroupOwner — a failed cloud write is not a success.
             if (updateGroupOwnersTransactionBestEffort(context, groupId, updatedGroup.ownerUserIds, nowMillis) == null) {
                 markPendingOwnerSync(context, groupId, pending = true)
-                return@withLock Result.failure(
-                    IllegalStateException("Saved on this phone — will sync when the connection allows.")
-                )
             }
             Result.success(updatedGroup)
         }
@@ -1165,17 +1143,10 @@ object GroupRepository {
         )
         allGroups[groupId] = updatedGroup
         writeAllGroups(context, allGroups)
-        // Fix 137 (Round 9 L1-P1-1): a group contribution is durably
-        // dirty the moment it lands locally — the old code only added it
-        // to the ViewModel's in-memory set, which died with the process,
-        // so the contribution could never reach the cloud afterwards.
-        // The persistent flag is what SyncWorker / the flush paths read.
-        markGroupDirtyForSync(context, groupId)
-        com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
             val member = newMembers.firstOrNull { it.userId == userId }
-            if (member != null && upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
-                clearGroupDirtyForSync(context, groupId)
+            if (member != null) {
+                upsertMemberStatsTransactionBestEffort(context, groupId, member)
             }
         }
         return Result.success(updatedGroup)
@@ -1263,15 +1234,10 @@ object GroupRepository {
         )
         allGroups[groupId] = updatedGroup
         writeAllGroups(context, allGroups)
-        // Fix 137 (Round 9 L1-P1-1): same durable-dirty marking as
-        // adjustMainGroupCountLocked — a custom-zikr contribution must
-        // survive process death, not just the ViewModel's memory.
-        markGroupDirtyForSync(context, groupId)
-        com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
             val member = newMembers.firstOrNull { it.userId == userId }
-            if (member != null && upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
-                clearGroupDirtyForSync(context, groupId)
+            if (member != null) {
+                upsertMemberStatsTransactionBestEffort(context, groupId, member)
             }
         }
         return Result.success(updatedGroup)
@@ -1485,19 +1451,8 @@ object GroupRepository {
                 val pendingGroup = allLocal[pendingId]
                 if (pendingGroup == null || pendingId in pendingCreatesNow) {
                     markPendingOwnerSync(context, pendingId, pending = false)
-                } else {
-                    // Fix 143 (Round 9 L2-P1-3): never clear the flag on a
-                    // retry that wrote the pre-change list — the old code
-                    // cleared on any non-null tx result, so a retry that
-                    // ran after the merge had reverted the local owners
-                    // "succeeded" as a no-op and destroyed the intent.
-                    // (The merge guard above keeps the local list intact
-                    // while the flag is set; this check is the second
-                    // lock: the written list must equal the pending list.)
-                    val written = updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis())
-                    if (written != null && written.effectiveOwnerUserIds().toSet() == pendingGroup.effectiveOwnerUserIds().toSet()) {
-                        markPendingOwnerSync(context, pendingId, pending = false)
-                    }
+                } else if (updateGroupOwnersTransactionBestEffort(context, pendingId, pendingGroup.effectiveOwnerUserIds(), System.currentTimeMillis()) != null) {
+                    markPendingOwnerSync(context, pendingId, pending = false)
                 }
             }
         }
@@ -1529,10 +1484,6 @@ object GroupRepository {
         val deletedIds = readStringSet(context, KEY_DELETED_GROUP_IDS)
         val remainingPendingCreates = readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS)
         val pendingJoins = readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
-        // Fix 143 (Round 9 L2-P1-3): the bulk merge below needs the
-        // pending-owner set too. (Named pendingOwnerIds — an earlier
-        // block in this function already declares pendingOwners.)
-        val pendingOwnerIds = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
         val remoteIds = hashSetOf<String>()
         var changed = false
 
@@ -1542,10 +1493,7 @@ object GroupRepository {
             val remote = parseFirestoreGroupDoc(doc.id, doc.data) ?: return@forEach
             if (remote.id in pendingJoins) return@forEach
             val local = all[remote.id]
-            // Fix 143 (Round 9 L2-P1-3): the bulk refresh merges directly
-            // (not via upsertRemoteGroupLocally), so the pending-owner
-            // guard must be passed here too.
-            val merged = mergeRemoteAndLocalGroup(local, remote, preserveLocalOwners = remote.id in pendingOwnerIds)
+            val merged = mergeRemoteAndLocalGroup(local, remote)
             if (merged != local) {
                 all[remote.id] = merged
                 changed = true
@@ -1927,15 +1875,6 @@ object GroupRepository {
         return succeeded
     }
 
-    // Fix 138 (Round 9 L1-P1-2): the last group-stats push failure
-    // reason, so the UI can say WHY the push failed instead of failing
-    // silently. Set on every false return; cleared on success. The
-    // ViewModel reads it after a failed push to surface the reason
-    // (timeout vs permission-denied vs conflict vs offline).
-    @Volatile
-    var lastMemberStatsError: String? = null
-        private set
-
     private suspend fun upsertMemberStatsTransactionBestEffort(
         context: Context,
         groupId: String,
@@ -1952,35 +1891,18 @@ object GroupRepository {
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
         val groupMissing = java.util.concurrent.atomic.AtomicBoolean(false)
-        val parseFailed = java.util.concurrent.atomic.AtomicBoolean(false)
-        val mergedGroup = try {
-            // Fix 138 (Round 9 L1-P1-2): 8 s, like every other Firestore
-            // op — the old 3.5 s timeout fired first on slow mobile data.
-            withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
+        val mergedGroup = runCatching {
+            withTimeoutOrNull(3_500L) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
                     val remote = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else null
                     val base = remote ?: run {
-                        if (snap.exists()) parseFailed.set(true) else groupMissing.set(true)
+                        groupMissing.set(true)
                         return@runTransaction null
                     }
-                    // Fix 138 (Round 9 L1-P1-2 — PROVEN live 1 Dec 01:0x
-                    // PKT with a pure-reorder write as the owner: 403
-                    // PERMISSION_DENIED): the old
-                    // filterNot().plus(member) moved the caller to the END
-                    // of the members list, so memberIds changed order and
-                    // the rules' groupMemberStatsUpdate() denied EVERY
-                    // push — memberIds must equal exactly, and the
-                    // affected-keys whitelist has no memberIds. The owner
-                    // (first in the list) could never land a count; only
-                    // the last member's push ever succeeded. Replace the
-                    // caller's entry IN PLACE so the order — and
-                    // memberIds — never change.
-                    val updatedMembers = if (base.members.any { it.userId == member.userId }) {
-                        base.members.map { if (it.userId == member.userId) member else it }
-                    } else {
-                        base.members + member
-                    }
+                    val updatedMembers = base.members
+                        .filterNot { it.userId == member.userId }
+                        .plus(member)
                     val newServerSum = updatedMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
                     val updated = base.copy(
                         members = updatedMembers,
@@ -1991,35 +1913,11 @@ object GroupRepository {
                     updated
                 }.await()
             }
-        } catch (e: TimeoutCancellationException) {
-            lastMemberStatsError = "Group sync timed out — will retry automatically."
-            Log.w(LOG_TAG, "Group $groupId stats push timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms", e)
-            null
-        } catch (e: FirebaseFirestoreException) {
-            lastMemberStatsError = when (e.code) {
-                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
-                    "Group sync was rejected by the server — will retry automatically."
-                FirebaseFirestoreException.Code.UNAVAILABLE ->
-                    "No connection — group sync will retry when online."
-                FirebaseFirestoreException.Code.ABORTED,
-                FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
-                    "Group sync conflict — will retry automatically."
-                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
-                    "Group sync timed out — will retry automatically."
-                else -> "Group sync failed (${e.code}) — will retry automatically."
-            }
-            Log.w(LOG_TAG, "Group $groupId stats push failed (${e.code})", e)
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            lastMemberStatsError = "Group sync failed — will retry automatically."
-            Log.w(LOG_TAG, "Group $groupId stats push failed", e)
-            null
-        }
+        }.onFailure { err ->
+            Log.i(LOG_TAG, "Group $groupId tx deferred (${err.message})")
+        }.getOrNull()
 
         if (mergedGroup != null) {
-            lastMemberStatsError = null
             upsertRemoteGroupLocally(context, mergedGroup)
             return true
         } else if (groupMissing.get()) {
@@ -2029,12 +1927,8 @@ object GroupRepository {
             // instead of retrying a dead id forever; the next refresh
             // removes the stale local copy. (Same contract as
             // pushGroupMemberSnapshotToCloud: missing group = done.)
-            lastMemberStatsError = null
             return true
         } else {
-            if (parseFailed.get() && lastMemberStatsError == null) {
-                lastMemberStatsError = "Could not read the group from the server — will retry automatically."
-            }
             return false
         }
     }
@@ -2108,12 +2002,7 @@ object GroupRepository {
         // members (the joiner) exist locally but not on the server yet. The
         // remote-newer branch used to drop them; keep them until the join
         // syncs. Defaults false so existing callers/tests are unaffected.
-        preserveLocalOnlyMembers: Boolean = false,
-        // Fix 143 (Round 9 L2-P1-3): when this group has a pending owner
-        // change, the LOCAL owner list is the intent — preserve it the
-        // same way. Defaults false so existing callers/tests are
-        // unaffected.
-        preserveLocalOwners: Boolean = false
+        preserveLocalOnlyMembers: Boolean = false
     ): GroupItem {
         if (local == null) return remote
         val localByUid = local.members.associateBy { it.userId }
@@ -2148,19 +2037,9 @@ object GroupRepository {
         val resolvedUpdatedAt = maxOf(remote.updatedAtMillis, local.updatedAtMillis)
         // Multi-owner: keep the newer side's owners; if it has none (old
         // data), keep the other side's instead of dropping them.
-        // Fix 143 (Round 9 L2-P1-3): when a pending owner change exists,
-        // the LOCAL owners are the intent — the merge must not revert
-        // them to the cloud's older list (any other member's stats sync
-        // bumps the cloud time past the tap, so the remote-newer branch
-        // used to wipe the new owner).
-        val resolvedOwners = if (preserveLocalOwners) {
-            local.effectiveOwnerUserIds()
-                .ifEmpty { remote.effectiveOwnerUserIds() }
-        } else {
-            (if (isRemoteNewer) remote else local)
-                .effectiveOwnerUserIds()
-                .ifEmpty { (if (isRemoteNewer) local else remote).effectiveOwnerUserIds() }
-        }
+        val resolvedOwners = (if (isRemoteNewer) remote else local)
+            .effectiveOwnerUserIds()
+            .ifEmpty { (if (isRemoteNewer) local else remote).effectiveOwnerUserIds() }
         return if (isRemoteNewer) {
             remote.copy(
                 name = resolvedName,
