@@ -38,6 +38,7 @@ import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
 import com.example.ui.auth.AuthFlowStore
+import com.example.ui.auth.SignInDiag
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.ThemePreferenceStore
 import com.example.update.ApkDownloadState
@@ -686,6 +687,10 @@ class MainViewModel(
     )
 
     init {
+        // Fix 193 (diagnostic): the freeze is after Firebase sign-in,
+        // inside ViewModel creation / first authenticated composition —
+        // record it on screen so the owner can read where it stops.
+        SignInDiag.set("ViewModel ban raha hai")
         // Fix 118 (Round 6 S6-P3-4): restore the last sync error from
         // storage — the old comment said it was recorded "persistently"
         // but the flow died with the process, so Settings showed no error

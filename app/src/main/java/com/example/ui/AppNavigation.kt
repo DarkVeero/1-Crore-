@@ -64,7 +64,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.composed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -88,6 +91,7 @@ import com.example.data.DuroodRepository
 import com.example.floating.FloatingCounterManager
 import com.example.ui.auth.AuthFlowStore
 import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.SignInDiag
 import com.example.ui.auth.LinkPasswordScreen
 import com.example.ui.auth.VerifyEmailScreen
 import com.example.ui.auth.mapFirebaseAuthError
@@ -420,6 +424,23 @@ fun AppNavigation(
                 }
             )
         }
+
+        // Fix 193 (diagnostic, temporary): show the current sign-in
+        // step on screen so the owner can read where it stops. Drawn
+        // on top of every screen (sign-in and Home alike).
+        val diagStep by SignInDiag.step.collectAsStateWithLifecycle()
+        if (diagStep.isNotBlank()) {
+            Text(
+                text = diagStep,
+                color = Color.White,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 24.dp)
+                    .background(Color.Black.copy(alpha = 0.8f))
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+        }
     }
 }
 
@@ -463,6 +484,15 @@ private fun AuthenticatedAppRoot(
             }
         }
     )
+
+    // Fix 193 (diagnostic): the authenticated UI composed — if the
+    // owner reads this, ViewModel creation finished and the freeze is
+    // inside the Home composition itself.
+    LaunchedEffect(Unit) {
+        SignInDiag.set("Home khul gaya")
+        delay(2000)
+        SignInDiag.clear()
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, viewModel) {

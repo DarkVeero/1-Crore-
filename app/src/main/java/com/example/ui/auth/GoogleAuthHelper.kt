@@ -674,7 +674,7 @@ fun onGoogleSignInClicked(
                         // the callback API cannot run, so fall back to
                         // the suspend call (old behaviour).
                         val activity = hostContext as? Activity
-                        if (activity != null) {
+                        val credential = if (activity != null) {
                             fetchCredentialWithTimeout(
                                 credentialManager = credentialManager,
                                 activity = activity,
@@ -684,6 +684,11 @@ fun onGoogleSignInClicked(
                         } else {
                             credentialManager.getCredential(hostContext, request).credential
                         }
+                        // Fix 193 (diagnostic): the account sheet worked
+                        // and an account was picked — the freeze is after
+                        // this point, so record it on screen.
+                        SignInDiag.set("Account mil gaya")
+                        credential
                     },
                     signInWithIdToken = { googleIdToken ->
                         val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
@@ -691,6 +696,9 @@ fun onGoogleSignInClicked(
                         Firebase.auth.currentUser?.uid?.let { uid ->
                             AuthFlowStore.markGoogleSignIn(context, uid)
                         }
+                        // Fix 193 (diagnostic): Firebase sign-in finished
+                        // — the freeze is after this point.
+                        SignInDiag.set("Firebase sign-in ho gaya")
                     },
                     signInWithProviderFallback = if (hostActivity != null) {
                         {

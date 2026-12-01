@@ -328,16 +328,25 @@ fun AuthScreen(
                             errorMessage = null
                             infoMessage = null
                             isGoogleLoading = true
+                            // Fix 193 (diagnostic): record the step on
+                            // screen so the owner can read where it stops.
+                            SignInDiag.set("Google sheet khul raha hai")
                             val onSuccess: () -> Unit = {
                                 isGoogleLoading = false
+                                // Fix 193 (diagnostic): Firebase sign-in
+                                // finished and AuthScreen is handing over
+                                // — the freeze is in the step after this.
+                                SignInDiag.set("Home khul raha hai")
                                 onAuthChanged()
                             }
                             val onError: (String) -> Unit = { msg ->
                                 isGoogleLoading = false
+                                SignInDiag.clear()
                                 errorMessage = msg
                             }
                             val onCancelled: () -> Unit = {
                                 isGoogleLoading = false
+                                SignInDiag.clear()
                             }
                             if (onGoogleSignInOverride != null) {
                                 onGoogleSignInOverride(onSuccess, onError, onCancelled)
