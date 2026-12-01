@@ -103,6 +103,16 @@ object GroupRepository {
     private const val KEY_PENDING_OWNER_SYNC_IDS = "pending_owner_sync_ids"
     private const val KEY_PENDING_RENAME_NAME_PREFIX = "pending_rename_name_"
     private const val KEY_DIRTY_GROUP_SYNC_IDS = "dirty_group_sync_ids"
+    // Fix 183 (Lane C audit, 1 Dec 2026): the stats push used to report
+    // a plain Boolean, and every caller cleared the dirty flag on
+    // `true` — but the push reads the member snapshot, spends up to 8 s
+    // on the network, and only then clears. A tap landing in between
+    // bumps the local member, yet the flag was cleared anyway, stranding
+    // the new contribution with no flag, no retry and no error until the
+    // next tap in that group (or forever, on clear data). The push now
+    // reports whether the pushed snapshot is still current; callers
+    // keep the flag (silently — the push itself landed) when it is not.
+    enum class GroupStatsPushOutcome { SYNCED, PUSHED_STALE, FAILED }
     private const val KEY_GROUP_FLOATING_UNSYNCED_TAPS = "group_floating_unsynced_taps"
     private const val GROUP_FLOATING_BATCH_SYNC_THRESHOLD = 100L
     private const val FIRESTORE_OP_TIMEOUT_MS = 8_000L
@@ -312,10 +322,14 @@ object GroupRepository {
             } else {
                 val member = group.members.firstOrNull { it.userId == userId }
                 if (member != null) {
-                    if (upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
-                        clearGroupDirtyForSync(context, groupId)
-                    } else {
-                        allFlushed = false
+                    // Fix 183: route through pushGroupMemberSnapshotToCloud
+                    // so the flag clears only when the pushed snapshot is
+                    // still current — a tap landing mid-push keeps the
+                    // flag (and the batch counter) instead of stranding.
+                    when (pushGroupMemberSnapshotToCloud(context, userId, groupId)) {
+                        GroupStatsPushOutcome.SYNCED -> clearGroupDirtyForSync(context, groupId)
+                        GroupStatsPushOutcome.PUSHED_STALE,
+                        GroupStatsPushOutcome.FAILED -> allFlushed = false
                     }
                 }
             }
@@ -1141,10 +1155,15 @@ object GroupRepository {
      * Pushes a single group's current member stats for [userId] via atomic Firestore transaction.
      */
     /**
-     * Pushes one member's group stats to the cloud. Returns true when the stats
-     * are pushed — or when there is nothing to push (missing group/member, which
-     * the caller treats as done, same as flushDirtyGroupsToCloud). Returns false
-     * on failure so the caller keeps the dirty flag and retries later.
+     * Pushes one member's group stats to the cloud. SYNCED when the stats
+     * are pushed — or when there is nothing to push (missing group/member,
+     * which the caller treats as done, same as flushDirtyGroupsToCloud).
+     * PUSHED_STALE when the push landed but the local member moved under
+     * it (a tap during the up-to-8 s network window) — the caller must
+     * keep the dirty flag so the remainder is pushed, not strand it.
+     * FAILED on failure so the caller keeps the dirty flag and retries
+     * later. (Fix 183: the old Boolean return cleared the flag on any
+     * success, stranding mid-push taps.)
      * Round 1 P2-1: the old Unit return discarded the upsert result, so the
      * batch sync cleared the dirty flag before pushing and a failed push was
      * never retried.
@@ -1153,11 +1172,22 @@ object GroupRepository {
         context: Context,
         userId: String,
         groupId: String
-    ): Boolean {
-        if (userId.isBlank() || groupId.isBlank()) return true
-        val group = getGroupById(context, groupId) ?: return true
-        val member = group.members.firstOrNull { it.userId == userId } ?: return true
-        return upsertMemberStatsTransactionBestEffort(context, group.id, member)
+    ): GroupStatsPushOutcome {
+        if (userId.isBlank() || groupId.isBlank()) return GroupStatsPushOutcome.SYNCED
+        val group = getGroupById(context, groupId) ?: return GroupStatsPushOutcome.SYNCED
+        val member = group.members.firstOrNull { it.userId == userId } ?: return GroupStatsPushOutcome.SYNCED
+        if (!upsertMemberStatsTransactionBestEffort(context, group.id, member)) {
+            return GroupStatsPushOutcome.FAILED
+        }
+        // Fix 183: the push above read `member` before up to 8 s of
+        // network. A tap in between leaves the local member newer than
+        // the pushed snapshot — clearing the flag would strand it (see
+        // the enum note). Re-read: only SYNCED when the registry still
+        // holds exactly what was pushed (or the member/group is gone,
+        // leaving nothing to push).
+        val current = getGroupById(context, groupId)?.members?.firstOrNull { it.userId == userId }
+            ?: return GroupStatsPushOutcome.SYNCED
+        return if (current == member) GroupStatsPushOutcome.SYNCED else GroupStatsPushOutcome.PUSHED_STALE
     }
 
     private fun currentWeekKey(today: LocalDate = LocalDate.now()): String {
@@ -1257,8 +1287,9 @@ object GroupRepository {
         markGroupDirtyForSync(context, groupId)
         com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
-            val member = newMembers.firstOrNull { it.userId == userId }
-            if (member != null && upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
+            // Fix 183: clear only when the pushed snapshot is still
+            // current — a listener merge landing mid-push keeps the flag.
+            if (pushGroupMemberSnapshotToCloud(context, userId, groupId) == GroupStatsPushOutcome.SYNCED) {
                 clearGroupDirtyForSync(context, groupId)
             }
         }
@@ -1353,8 +1384,9 @@ object GroupRepository {
         markGroupDirtyForSync(context, groupId)
         com.example.sync.SyncWorker.enqueueWhenOnline(context)
         if (pushToCloud) {
-            val member = newMembers.firstOrNull { it.userId == userId }
-            if (member != null && upsertMemberStatsTransactionBestEffort(context, groupId, member)) {
+            // Fix 183: clear only when the pushed snapshot is still
+            // current — a listener merge landing mid-push keeps the flag.
+            if (pushGroupMemberSnapshotToCloud(context, userId, groupId) == GroupStatsPushOutcome.SYNCED) {
                 clearGroupDirtyForSync(context, groupId)
             }
         }

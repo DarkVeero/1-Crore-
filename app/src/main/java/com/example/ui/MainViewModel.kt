@@ -3517,14 +3517,23 @@ class MainViewModel(
             // in-memory flag and the persistent dirty flag, and say WHY
             // (timeout / rejected / conflict / offline) so the failure is
             // visible instead of silent.
-            val pushed = GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)
-            if (pushed) {
-                dirtyGroupSyncIds.remove(groupId)
-                GroupRepository.clearGroupDirtyForSync(appContext, groupId)
-            } else {
-                GroupRepository.markGroupDirtyForSync(appContext, groupId)
-                statusMessageFlow.value = GroupRepository.lastMemberStatsError
-                    ?: "Group sync failed — will retry"
+            // Fix 183 (Lane C audit): PUSHED_STALE means the push landed
+            // but a newer tap is already waiting — keep both flags and
+            // let the next flush carry it. No error: nothing failed.
+            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)) {
+                GroupRepository.GroupStatsPushOutcome.SYNCED -> {
+                    dirtyGroupSyncIds.remove(groupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, groupId)
+                }
+                GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
+                    GroupRepository.markGroupDirtyForSync(appContext, groupId)
+                    SyncWorker.enqueueWhenOnline(appContext)
+                }
+                GroupRepository.GroupStatsPushOutcome.FAILED -> {
+                    GroupRepository.markGroupDirtyForSync(appContext, groupId)
+                    statusMessageFlow.value = GroupRepository.lastMemberStatsError
+                        ?: "Group sync failed — will retry"
+                }
             }
         }
     }
@@ -3540,13 +3549,23 @@ class MainViewModel(
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
             // The old code cleared before pushing and discarded the result, so
             // a failed stats push was never retried via the dirty set.
-            val pushed = GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, dirtyGroupId)
-            if (pushed) {
-                dirtyGroupSyncIds.remove(dirtyGroupId)
-                GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
-            } else {
-                GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
-                allPushed = false
+            // Fix 183 (Lane C audit): PUSHED_STALE means the push landed
+            // but a newer tap is already waiting — keep the flag, but the
+            // batch itself did not fail, so it must not report
+            // "Group sync failed".
+            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, dirtyGroupId)) {
+                GroupRepository.GroupStatsPushOutcome.SYNCED -> {
+                    dirtyGroupSyncIds.remove(dirtyGroupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
+                }
+                GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
+                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
+                    SyncWorker.enqueueWhenOnline(appContext)
+                }
+                GroupRepository.GroupStatsPushOutcome.FAILED -> {
+                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
+                    allPushed = false
+                }
             }
         }
         return allPushed
