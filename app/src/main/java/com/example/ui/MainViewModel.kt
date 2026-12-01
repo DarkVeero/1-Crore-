@@ -705,7 +705,12 @@ class MainViewModel(
             // login/app start, like the main Durood counts — clear data must
             // not strand the user with an empty hub. Silent no-op when
             // offline or denied; the hub-open refresh remains the fallback.
-            GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
+            // Fix 190 (Lane C audit, 1 Dec 2026): this launch feeds the
+            // app-start path — a surprise throw here used to kill the
+            // launch before the reload line below ran. The refresh owns
+            // its own errors, so this is belt-and-braces only.
+            runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
+                .onFailure { Log.w("MainViewModel", "Groups restore on start failed", it) }
             userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
         }
         val dateFilter = IntentFilter().apply {
@@ -3394,7 +3399,13 @@ class MainViewModel(
      */
     fun refreshGroupsHubOnce() {
         viewModelScope.launch {
-            GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
+            runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
+                .onFailure { Log.w("MainViewModel", "Groups hub refresh failed", it) }
+            // Fix 190 (Lane C audit, 1 Dec 2026): a failed hub query used
+            // to die silently — surface the reason in the hub banner the
+            // way the detail screen does (Fix 150), instead of showing
+            // the saved copy as if it were fresh.
+            GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
             reloadUserGroupsAndCelebrations()
         }
     }

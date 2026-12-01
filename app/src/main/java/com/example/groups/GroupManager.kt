@@ -1885,7 +1885,17 @@ object GroupRepository {
                     .get()
                     .await()
             }
-        }.getOrNull() ?: return
+        }.getOrNull() ?: run {
+            // Fix 190 (Lane C audit, 1 Dec 2026): the hub refresh used to
+            // die silently here (timeout / offline / denied) — the hub
+            // kept showing the saved copy with no hint it was stale,
+            // while the detail screen has surfaced read failures since
+            // Fix 150. Record it the same way so the hub banner can say
+            // so; the pending retries above already ran.
+            lastGroupReadError = "Couldn't reach the server — showing the saved copy."
+            Log.w(LOG_TAG, "Groups refresh query failed for $userId; serving local copy.")
+            return
+        }
 
         val all = readAllGroups(context)
         val deletedIds = readStringSet(context, KEY_DELETED_GROUP_IDS)
