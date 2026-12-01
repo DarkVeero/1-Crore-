@@ -62,6 +62,17 @@ class OneCroreApp : Application(), Configuration.Provider {
                 )
                 repo.retryPendingAnnouncementCloudWrites(this@OneCroreApp)
             }
+            // Fix 192: warm the NAMED Firestore instance here (IO), not on
+            // the main thread during the first sign-in. The ViewModel
+            // factory calls getInstance(namedDb) while composing the first
+            // home frame; if that first init is slow it blocks the frame.
+            // Warming it at startup (while the user is on the sign-up
+            // page) makes the factory's call return the cached instance.
+            // Last in the block, so a hang here starves nothing above.
+            runCatching {
+                val namedDb = getString(com.example.R.string.firestore_database_id)
+                com.google.firebase.firestore.FirebaseFirestore.getInstance(namedDb)
+            }.onFailure { Log.w(TAG, "Startup: named Firestore warm-up failed", it) }
         }
     }
 
