@@ -1,13 +1,8 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fix 191: databases are rebuilt from the cloud on sign-in, so a torn or
+     stale database must never be restored (it froze the app on a white
+     screen after reinstall). SharedPreferences DO restore (sign-in state). -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="database" path="."/>
+    <exclude domain="file" path="firestore"/>
 </full-backup-content>

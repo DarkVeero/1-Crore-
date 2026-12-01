@@ -1056,7 +1056,10 @@ class MainViewModel(
     }
 
     fun ensureRemindersScheduled() {
-        viewModelScope.launch {
+        // Fix 191: this whole chain (Room read + AlarmManager + WorkManager)
+        // has no UI work in it — run it on IO, never on Main, so a slow
+        // WorkManager init can never freeze the first frame after sign-in.
+        viewModelScope.launch(Dispatchers.IO) {
             val profile = repository.getProfileOnce(currentUserId)
             if (profile != null && profile.setupCompleted) {
                 ReminderScheduler.scheduleReminders(

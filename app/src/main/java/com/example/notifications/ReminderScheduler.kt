@@ -33,9 +33,11 @@ import com.example.data.local.AppDatabase
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 import java.time.Duration
 import java.time.LocalDate
@@ -328,7 +330,12 @@ object ReminderScheduler {
         return triggerMillis
     }
 
-    private fun scheduleWorkManagerBackup(
+    // Fix 191: WorkManager.getInstance() does its first init synchronously on
+    // the calling thread (opens the WorkDatabase). It used to run on Main
+    // during the first composition after sign-in, and a slow init froze the
+    // app on "Signing in..." / white screen on reopen. Run it on IO so the
+    // first frame can never be blocked by it.
+    private suspend fun scheduleWorkManagerBackup(
         context: Context,
         slot: Int,
         triggerMillis: Long,
@@ -341,27 +348,32 @@ object ReminderScheduler {
                 .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
                 .setInputData(workDataOf(EXTRA_SLOT to slot))
                 .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                workName,
-                ExistingWorkPolicy.REPLACE,
-                request
-            )
+            withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    workName,
+                    ExistingWorkPolicy.REPLACE,
+                    request
+                )
+            }
         } catch (_: Exception) {
             // Safe no-op in tests where WorkManager is not initialized
         }
     }
 
-    private fun ensurePeriodicSafeguardWork(context: Context) {
+    // Fix 191: see scheduleWorkManagerBackup — same synchronous-init hazard.
+    private suspend fun ensurePeriodicSafeguardWork(context: Context) {
         try {
             val request = PeriodicWorkRequestBuilder<ReminderCheckWorker>(
                 30,
                 TimeUnit.MINUTES
             ).build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                WORK_PERIODIC_SAFEGUARD,
-                ExistingPeriodicWorkPolicy.KEEP,
-                request
-            )
+            withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                    WORK_PERIODIC_SAFEGUARD,
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    request
+                )
+            }
         } catch (_: Exception) {
         }
     }
