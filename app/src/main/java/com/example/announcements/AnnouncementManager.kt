@@ -706,18 +706,40 @@ object AnnouncementScheduleStore {
         }
         val updated = (getAllAnnouncements(context).filterNot { it.id == item.id }
             // Drop items whose window already ended — they can never show again.
-            .filter { it.endAtMillis >= nowMillis } + item)
+            // Fix 183 (Lane D audit): EXCEPT items that still owe the cloud
+            // a write (!cloudPublished, or an offline edit awaiting re-push).
+            // Fix 166 keeps those for a late publish + the missed-window
+            // record — dropping them here deleted a window-passed
+            // unpublished item on the very next save (e.g. an FCM receipt
+            // save) before the retry loop ever ran. Expired + fully
+            // published items still drop, and a kept item can never fire
+            // locally: the dispatcher filters on the window, and no alarm
+            // is armed for it.
+            .filter { it.endAtMillis >= nowMillis || !it.cloudPublished || it.needsRepush } + item)
             .sortedByDescending { it.effectiveStartAtMillis }
             .take(MAX_STORED_ANNOUNCEMENTS)
         writeItems(prefs, updated)
         pruneDispatchedIds(prefs, updated.map { it.id }.toSet())
     }
 
-    /** Deletes announcements whose window already ended. Returns how many were removed. */
+    /** Deletes announcements whose window already ended — except items
+     * that still owe the cloud a write. Returns how many were removed.
+     * Fix 183 (Lane D audit): the old filter deleted EVERY expired item,
+     * including offline-created announcements that were never published.
+     * reschedulePendingAnnouncements calls this on every app start (and
+     * OneCroreApp/BootReceiver call it before the retry loop), so a
+     * scheduled announcement whose window passed while the phone was
+     * offline was deleted from the store before
+     * retryPendingAnnouncementCloudWrites ever saw it — Fix 166's late
+     * publish + missed-window record could never fire on the normal
+     * path. Pending items are kept until the retry publishes them late
+     * (the poller skips expired docs, so no late push goes out; the
+     * dispatcher window check means a kept item can never fire
+     * locally); the next prune after a successful publish drops them. */
     fun deleteExpiredAnnouncements(context: Context, nowMillis: Long = System.currentTimeMillis()): Int {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val all = getAllAnnouncements(context)
-        val kept = all.filter { it.endAtMillis >= nowMillis }
+        val kept = all.filter { it.endAtMillis >= nowMillis || !it.cloudPublished || it.needsRepush }
         if (kept.size == all.size) return 0
         writeItems(prefs, kept)
         pruneDispatchedIds(prefs, kept.map { it.id }.toSet())
