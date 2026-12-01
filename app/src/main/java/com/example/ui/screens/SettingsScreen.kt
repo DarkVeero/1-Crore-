@@ -135,10 +135,6 @@ fun SettingsScreen(
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showScheduleAnnouncementDialog by remember { mutableStateOf(false) }
-    // Fix 166 (Round 10 L4-P2-2): dismisses the "scheduled time passed
-    // while offline" notice for this Settings visit; the ids themselves
-    // are cleared from prefs, so it stays gone.
-    var missedWindowNoticeDismissed by remember { mutableStateOf(false) }
     var pendingRestoreJson by remember { mutableStateOf<String?>(null) }
     var localNotice by remember { mutableStateOf<String?>(null) }
     val effectiveEmail = remember(userEmail) {
@@ -614,46 +610,6 @@ fun SettingsScreen(
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
                                 .testTag("settings_pending_announcements")
                         )
-                        HorizontalDivider(color = palette.hairline)
-                    }
-                    // Fix 166 (Round 10 L4-P2-2): a scheduled announcement
-                    // whose window passed while this phone was offline
-                    // publishes late to the cloud — the push never went
-                    // out, so the owner must be told, not left thinking
-                    // it went out on time. Read live from prefs on every
-                    // recomposition (the retry records it); Dismiss
-                    // clears the ids.
-                    val missedWindowCount =
-                        DuroodRepository.getMissedWindowAnnouncementIds(context).size
-                    if (missedWindowCount > 0 && !missedWindowNoticeDismissed) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (missedWindowCount == 1) {
-                                    "1 announcement missed its scheduled time while offline — sent to the cloud late, so others may have missed the push"
-                                } else {
-                                    "$missedWindowCount announcements missed their scheduled time while offline — sent to the cloud late, so others may have missed the push"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.accent,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("settings_missed_window_announcements")
-                            )
-                            TextButton(
-                                onClick = {
-                                    DuroodRepository.clearMissedWindowAnnouncements(context)
-                                    missedWindowNoticeDismissed = true
-                                }
-                            ) {
-                                Text("Dismiss")
-                            }
-                        }
                         HorizontalDivider(color = palette.hairline)
                     }
                     // R4-D9: how many announcements may show per day (3..5).

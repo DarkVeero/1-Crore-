@@ -1,18 +1,10 @@
 package com.example.announcements
 
-import android.content.Context
-import androidx.work.CoroutineWorker
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.WorkerParameters
-import com.example.sync.SyncWorker
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,20 +46,6 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // Room UID and stores it). The unsubscribe in signOutUser stops
         // delivery; this guard covers the pushes that slip through.
         if (Firebase.auth.currentUser == null) return
-        // Fix 158 (Round 10 L3-P2-2): the announcement poller piggybacks
-        // a sync trigger on every topic send (data sync=true). A data
-        // message wakes the app even when it is closed, so pending offline
-        // counts flush through SyncWorker without waiting for the next
-        // open or the 15-min WorkManager slot (which OEM kills can
-        // suppress on Tecno-class phones). Runs BEFORE the type branches
-        // below, so delete/pause pushes trigger a sync too, and it never
-        // interferes with the announcement handling itself.
-        // Fallback, unchanged: opening the app syncs (triggerSync on
-        // resume + the 5-minute loop), and the 15-min periodic SyncWorker
-        // covers phones that got no announcement push at all.
-        if (message.data["sync"] == "true") {
-            SyncWorker.enqueueWhenOnline(applicationContext)
-        }
         // Fix 71: a delete push carries no notification — it tells this phone
         // to drop the owner's deleted announcement at once, even with the app
         // closed. Handle it before the announcement parse (a tombstoned doc
@@ -133,30 +111,6 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             data = message.data
         ) ?: return
 
-        // Fix 165 (Round 10 L4-P2-1): persist the receipt synchronously,
-        // BEFORE the coroutine below — the handler runs on an IO
-        // coroutine with no goAsync() (unavailable on
-        // FirebaseMessagingService in this build), so a process death
-        // between here and the handler's own save loses the receipt
-        // entirely. The store copy is what the retry worker (below) and
-        // the next app-start reschedule re-evaluate; the handler still
-        // re-checks eligibility before posting, so an ineligible item
-        // never posts spuriously. A pending local edit is never
-        // overwritten (preservePendingLocalEdit). Expired items are
-        // dropped by the store itself; future items are armed by the
-        // handler's scheduleOrDispatch path as before.
-        runCatching {
-            AnnouncementScheduleStore.saveAnnouncement(
-                applicationContext, parsedItem, preservePendingLocalEdit = true
-            )
-        }
-        // Fix 165 (Round 10 L4-P2-1): WorkManager retry for the receipt —
-        // if the process dies mid-handling, this one-time worker fires
-        // after the 10-min gap and re-dispatches any still-due saved
-        // item. KEEP dedupes repeat receipts; a handled receipt is a
-        // no-op for the worker (dispatched flag set, nothing due).
-        AnnouncementFcmRetryWorker.enqueue(applicationContext)
-
         // S-P3-2: the old runBlocking held the FCM messaging thread until
         // the whole handler finished (DB reads + caps + notification), and
         // Firebase kills the service if onMessageReceived takes too long.
@@ -171,52 +125,6 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                 context = applicationContext,
                 item = parsedItem
             )
-        }
-    }
-}
-
-// Fix 165 (Round 10 L4-P2-1): WorkManager retry for unprocessed FCM
-// announcement receipts. Enqueued by AnnouncementMessagingService on
-// every announcement receipt; fires once, 10 minutes later (past the
-// 10-min show gap), and re-dispatches any saved item that is still due
-// and eligible. If the process died mid-handling, the receipt survives
-// in the schedule store (saved synchronously by the service) and this
-// worker is what recovers it — the FCM coroutine alone had no such
-// guarantee (no goAsync() on FirebaseMessagingService in this build).
-// A handled receipt is a no-op (dispatched flag set, nothing due); a
-// still-capped receipt stays saved for the next app-start reschedule.
-// Kept in this file (same package, no new file) — it is only ever
-// enqueued from the FCM service.
-class AnnouncementFcmRetryWorker(
-    appContext: Context,
-    params: WorkerParameters
-) : CoroutineWorker(appContext, params) {
-
-    override suspend fun doWork(): Result {
-        return runCatching {
-            AnnouncementScheduledDispatcher.dispatchDueAnnouncements(applicationContext)
-            Result.success()
-        }.getOrDefault(Result.retry())
-    }
-
-    companion object {
-        private const val UNIQUE_FCM_RETRY_WORK = "one_crore_fcm_announcement_retry"
-
-        fun enqueue(context: Context) {
-            val appContext = context.applicationContext
-            val request = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()
-                .setInitialDelay(10, TimeUnit.MINUTES)
-                .build()
-            try {
-                WorkManager.getInstance(appContext)
-                    .enqueueUniqueWork(
-                        UNIQUE_FCM_RETRY_WORK,
-                        ExistingWorkPolicy.KEEP,
-                        request
-                    )
-            } catch (_: IllegalStateException) {
-                // Ignored in test environments where WorkManager is intentionally uninitialized
-            }
         }
     }
 }

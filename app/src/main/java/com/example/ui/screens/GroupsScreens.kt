@@ -92,7 +92,6 @@ import com.example.groups.GroupCelebrationType
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupMemberProgress
-import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MAX_GROUP_OWNERS
 import com.example.ui.components.BlackPillButton
@@ -270,12 +269,11 @@ fun GroupsHubScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext
                     )
-                    // Fix 156 (Round 10 L2-P3-2): groups have synced to
-                    // the cloud since 30 Nov — the old "saved on this
-                    // phone only" line was untrue. Say what is true: the
-                    // cloud holds the groups and counts sync automatically.
+                    // Round 1 P1-3: honest note while groups are local-only —
+                    // no cloud sync yet, so a code from another phone cannot
+                    // join, and a backup is the only way a group survives.
                     Text(
-                        text = "Groups sync to the cloud — counts update automatically.",
+                        text = "Groups are saved on this phone only for now.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext
                     )
@@ -553,28 +551,12 @@ internal fun formatGroupMemberCount(count: Int): String {
     return "$count ${if (count == 1) "member" else "members"}"
 }
 
-// Fix 155 (Round 10 L2-P3-1): the Make/Remove owner tap the confirm
-// dialog below is confirming — one accidental tap used to promote or
-// demote a member with no undo signal.
-private data class PendingOwnerAction(
-    val memberUserId: String,
-    val displayName: String,
-    val isRemove: Boolean
-)
-
 @Composable
 fun GroupDetailScreen(
     group: GroupItem?,
     currentUserId: String,
     currentDate: LocalDate,
     isRefreshing: Boolean = false,
-    // Fix 142 (Round 9 L2-P1-2): the detail screen never showed any
-    // status — both false success and real failures were invisible.
-    // Same banner as the hub + the member whose owner change is in
-    // flight (its row goes busy instead of looking dead).
-    statusMessage: String? = null,
-    onClearStatusMessage: () -> Unit = {},
-    ownerActionBusyUserId: String? = null,
     isFloatingButtonEnabled: Boolean? = null,
     onToggleFloatingButton: ((GroupItem) -> Unit)? = null,
     onScreenOpen: () -> Unit = {},
@@ -609,9 +591,6 @@ fun GroupDetailScreen(
 
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    // Fix 155 (Round 10 L2-P3-1): the member whose Make/Remove owner tap
-    // is awaiting confirmation (null when no dialog is open).
-    var pendingOwnerAction by remember { mutableStateOf<PendingOwnerAction?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf("") }
     var showMainCustomDialog by remember { mutableStateOf(false) }
@@ -659,17 +638,6 @@ fun GroupDetailScreen(
         val isOwner = group.isOwner(currentUserId)
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
         val ownerIds = remember(group) { group.effectiveOwnerUserIds() }
-        // Fix 154 (Round 10 L2-P2-2): Fix 142's banner shows the failure
-        // once, but the screen then kept showing the optimistic owner
-        // count with no hint the change never reached the cloud — until
-        // a later refresh flipped it back with no explanation. While an
-        // owner change is pending sync, the count is labelled pending
-        // below. Recomputed whenever the group or the status message
-        // changes (the failure banner is the recomposition trigger after
-        // a failed tap; a reload recomputes it after a successful sync).
-        val ownerSyncPending = remember(group, statusMessage) {
-            GroupRepository.isOwnerSyncPending(context, group.id)
-        }
         val ownersFull = ownerIds.size >= MAX_GROUP_OWNERS
         val celebrations = remember(group, currentUserId, currentDate) {
             GroupLogic.computeCelebrations(group, currentUserId, currentDate)
@@ -756,29 +724,6 @@ fun GroupDetailScreen(
                             modifier = Modifier.size(22.dp)
                         )
                     }
-                }
-            }
-
-            // Fix 142 (Round 9 L2-P1-2): status banner on the detail
-            // screen, same style as the hub — group sync failures and
-            // owner-change results are visible here, where the actions
-            // happen. Tap dismisses.
-            if (!statusMessage.isNullOrBlank()) {
-                Surface(
-                    color = palette.subtleSurface,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
-                        .clickable { onClearStatusMessage() }
-                        .testTag("group_detail_status_banner")
-                ) {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.onCard,
-                        modifier = Modifier.padding(14.dp)
-                    )
                 }
             }
 
@@ -979,18 +924,6 @@ fun GroupDetailScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.onCanvasSubtext
                 )
-                // Fix 154 (Round 10 L2-P2-2): explicit pending state —
-                // the count above is the saved-on-this-phone list until
-                // this line disappears, so it is never again mistaken
-                // for the cloud truth.
-                if (ownerSyncPending) {
-                    Text(
-                        text = "Owner change saved on this phone — will sync when the connection allows.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.onCanvasSubtext,
-                        modifier = Modifier.testTag("group_owner_sync_pending_note")
-                    )
-                }
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1019,29 +952,18 @@ fun GroupDetailScreen(
                                         .padding(end = 16.dp, bottom = 8.dp),
                                     horizontalArrangement = Arrangement.End
                                 ) {
-                                    // Fix 142 (Round 9 L2-P1-2): while this
-                                    // member's owner change is in flight the
-                                    // row shows a busy label and takes no
-                                    // tap — the old plain Text + clickable
-                                    // gave no feedback at all.
-                                    val ownerActionBusy = ownerActionBusyUserId == member.userId
                                     Text(
-                                        text = if (ownerActionBusy) "Saving…" else if (memberIsOwner) "Remove owner" else "Make owner",
+                                        text = if (memberIsOwner) "Remove owner" else "Make owner",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
+                                        color = palette.accent,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier
-                                            .clickable(enabled = !ownerActionBusy) {
-                                                // Fix 155 (Round 10
-                                                // L2-P3-1): no direct
-                                                // promote/demote — ask
-                                                // first, so one accidental
-                                                // tap cannot change owners.
-                                                pendingOwnerAction = PendingOwnerAction(
-                                                    memberUserId = member.userId,
-                                                    displayName = member.displayName,
-                                                    isRemove = memberIsOwner
-                                                )
+                                            .clickable {
+                                                if (memberIsOwner) {
+                                                    onRemoveGroupOwner(group.id, member.userId, member.displayName)
+                                                } else {
+                                                    onAddGroupOwner(group.id, member.userId, member.displayName)
+                                                }
                                             }
                                             .testTag(if (memberIsOwner) "group_remove_owner_${member.userId}" else "group_make_owner_${member.userId}")
                                     )
@@ -1150,59 +1072,6 @@ fun GroupDetailScreen(
                 TextButton(
                     onClick = { showLeaveConfirm = false },
                     modifier = Modifier.testTag("group_leave_cancel_button")
-                ) {
-                    Text("Cancel", color = palette.onCardSubtext)
-                }
-            }
-        )
-    }
-
-    // Fix 155 (Round 10 L2-P3-1): confirm before promoting or demoting
-    // an owner — one accidental tap used to change owners with no undo
-    // signal. Same AlertDialog pattern as the leave confirmation.
-    if (pendingOwnerAction != null && group != null) {
-        val action = pendingOwnerAction!!
-        AlertDialog(
-            onDismissRequest = { pendingOwnerAction = null },
-            containerColor = palette.cardSurface,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .border(1.dp, palette.strongBorder, RoundedCornerShape(16.dp))
-                .testTag("group_owner_confirm_dialog"),
-            title = {
-                Text(
-                    text = if (action.isRemove) "Remove ${action.displayName} as owner?" else "Make ${action.displayName} an owner?",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.onCard,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.testTag("group_owner_dialog_title")
-                )
-            },
-            text = {
-                Text(
-                    if (action.isRemove) "${action.displayName} will stay a member of ${group.name} but will no longer be able to manage owners." else "${action.displayName} will be able to manage owners of ${group.name} (up to $MAX_GROUP_OWNERS owners).",
-                    color = palette.onCardSubtext
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingOwnerAction = null
-                        if (action.isRemove) {
-                            onRemoveGroupOwner(group.id, action.memberUserId, action.displayName)
-                        } else {
-                            onAddGroupOwner(group.id, action.memberUserId, action.displayName)
-                        }
-                    },
-                    modifier = Modifier.testTag("group_owner_confirm_button")
-                ) {
-                    Text(if (action.isRemove) "Remove owner" else "Make owner", color = palette.accent, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { pendingOwnerAction = null },
-                    modifier = Modifier.testTag("group_owner_cancel_button")
                 ) {
                     Text("Cancel", color = palette.onCardSubtext)
                 }

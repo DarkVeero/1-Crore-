@@ -19,9 +19,6 @@ class OneCroreApp : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
-        // Fix 196 (diagnostic, temporary): watch Main for the post-sign-in
-        // freeze and log its exact stack to logcat when it sticks.
-        MainWatchdog.start()
         ReminderScheduler.ensureNotificationChannel(this)
         AnnouncementNotificationHelper.ensureNotificationChannel(this)
         // Fix R5-A-P3-7 (Round 5): the owner's saved daily announcement
@@ -65,17 +62,6 @@ class OneCroreApp : Application(), Configuration.Provider {
                 )
                 repo.retryPendingAnnouncementCloudWrites(this@OneCroreApp)
             }
-            // Fix 192: warm the NAMED Firestore instance here (IO), not on
-            // the main thread during the first sign-in. The ViewModel
-            // factory calls getInstance(namedDb) while composing the first
-            // home frame; if that first init is slow it blocks the frame.
-            // Warming it at startup (while the user is on the sign-up
-            // page) makes the factory's call return the cached instance.
-            // Last in the block, so a hang here starves nothing above.
-            runCatching {
-                val namedDb = getString(com.example.R.string.firestore_database_id)
-                com.google.firebase.firestore.FirebaseFirestore.getInstance(namedDb)
-            }.onFailure { Log.w(TAG, "Startup: named Firestore warm-up failed", it) }
         }
     }
 

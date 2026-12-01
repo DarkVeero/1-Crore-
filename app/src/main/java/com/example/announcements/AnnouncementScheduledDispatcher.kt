@@ -52,16 +52,6 @@ object AnnouncementScheduledDispatcher {
     // Fix 135 (Round 9 A3): serialize dispatch runs — see dispatchDueAnnouncements.
     private val dispatchMutex = Mutex()
 
-    // Fix 168 (Round 10 L4-P3-2): the FCM path's check-then-mark
-    // (wasPushDispatched → post → markPushDispatched) must be
-    // serialized against the dispatcher's runs by the SAME mutex, or a
-    // concurrent FCM redelivery can double-post. The FCM handler runs
-    // in AnnouncementNotificationHelper, which cannot see the private
-    // mutex — this is its (only) way in. The block's result is
-    // returned; use value returns inside the block, not bare returns.
-    suspend fun <T> withDispatchLock(block: suspend () -> T): T =
-        dispatchMutex.withLock { block() }
-
     private val _dueAnnouncementEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val dueAnnouncementEvents: SharedFlow<String> = _dueAnnouncementEvents.asSharedFlow()
 

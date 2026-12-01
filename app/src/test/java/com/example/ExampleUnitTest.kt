@@ -1,7 +1,6 @@
 package com.example
 
 import com.example.data.DuroodRepository
-import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
 import com.example.data.local.UserProfileEntity
 import com.example.ui.MainUiState
@@ -726,84 +725,6 @@ class ExampleUnitTest {
         )
         assertEquals(3_000L, resolvedPastCloudHigher.count)
         assertEquals(false, resolvedPastCloudHigher.pendingSync)
-    }
-
-    @Test
-    fun customCounterConflictRules_deltaSyncKeepsUnsyncedTaps() {
-        val tLocal = 1_794_800_000_000L
-        val tCloud = 1_794_800_500_000L
-
-        // 1. The Fix 186 case: this phone holds taps it never pushed
-        // (local 130 > baseline 100) while the other phone pushed the
-        // cloud past it (150). The old maxOf merge adopted 150, cleared
-        // pending, and the 30 taps vanished. Now the local count + pending
-        // flag survive, and the push step sends only the delta (30).
-        val unsyncedBelowCloud = CustomCounterEntity(
-            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
-            currentCount = 130L, pendingSync = false, updatedAtMillis = tLocal,
-            lastSyncedCount = 100L
-        )
-        val kept = DuroodRepository.resolveCustomCounterCount(
-            local = unsyncedBelowCloud, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
-        )
-        assertEquals(130L, kept.count)
-        assertTrue(kept.pendingSync)
-        assertEquals(100L, kept.lastSyncedCount)
-
-        // 2. Fully synced before (local == baseline): the cloud moved on
-        // the other phone -> adopt it, baseline follows.
-        val syncedLower = CustomCounterEntity(
-            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
-            currentCount = 100L, pendingSync = false, updatedAtMillis = tLocal,
-            lastSyncedCount = 100L
-        )
-        val adopted = DuroodRepository.resolveCustomCounterCount(
-            local = syncedLower, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
-        )
-        assertEquals(150L, adopted.count)
-        assertFalse(adopted.pendingSync)
-        assertEquals(150L, adopted.lastSyncedCount)
-
-        // 3. Local higher than cloud -> keep local, queued to upload.
-        val localHigher = CustomCounterEntity(
-            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
-            currentCount = 180L, pendingSync = false, updatedAtMillis = tLocal,
-            lastSyncedCount = 100L
-        )
-        val keptHigher = DuroodRepository.resolveCustomCounterCount(
-            local = localHigher, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
-        )
-        assertEquals(180L, keptHigher.count)
-        assertTrue(keptHigher.pendingSync)
-
-        // 4. Equal counts on a migration row (baseline unknown, -1) ->
-        // synced, baseline recorded so the next push sends no delta.
-        val equalMigration = CustomCounterEntity(
-            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
-            currentCount = 150L, pendingSync = true, updatedAtMillis = tLocal,
-            lastSyncedCount = -1L
-        )
-        val equalResolved = DuroodRepository.resolveCustomCounterCount(
-            local = equalMigration, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
-        )
-        assertEquals(150L, equalResolved.count)
-        assertFalse(equalResolved.pendingSync)
-        assertEquals(150L, equalResolved.lastSyncedCount)
-
-        // 5. A manual correction on another phone wins even when smaller,
-        // when its flag is newer than this row's last change.
-        val localOlder = CustomCounterEntity(
-            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
-            currentCount = 500L, pendingSync = false, updatedAtMillis = tLocal,
-            lastSyncedCount = 500L
-        )
-        val corrected = DuroodRepository.resolveCustomCounterCount(
-            local = localOlder, cloudCount = 400L, cloudUpdatedAtMillis = tCloud,
-            cloudManualEditAtMillis = tLocal + 1_000L
-        )
-        assertEquals(400L, corrected.count)
-        assertFalse(corrected.pendingSync)
-        assertEquals(400L, corrected.lastSyncedCount)
     }
 
     @Test
@@ -1565,75 +1486,6 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun fix151_groupFirestoreRoundTrip_isIdentityForUnchangedMembers() {
-        // Fix 151 (Round 10 L1-P2-3b): the stats transaction is allowed
-        // only if exactly one member entry changes (rules
-        // groupMemberStatsUpdate) — so toFirestoreMap(parse(doc)) must be
-        // the identity for unchanged members, in the same order, or every
-        // push is a PERMISSION_DENIED. Mirrors the live Sixth Year group
-        // shape: 4 members, owner first, total 80.
-        val members = listOf(
-            com.example.groups.GroupMemberProgress(
-                userId = "u_owner", displayName = "Rza",
-                todayCount = 0L, todayDateKey = "2026-12-01",
-                lifetimeTotalCount = 0L, weeklyCount = 0L, weeklyDateKey = "2026-W48",
-                updatedAtMillis = 1_794_800_000_000L
-            ),
-            com.example.groups.GroupMemberProgress(
-                userId = "u_sia", displayName = "Sia",
-                todayCount = 66L, todayDateKey = "2026-12-01",
-                lifetimeTotalCount = 66L, weeklyCount = 66L, weeklyDateKey = "2026-W48",
-                updatedAtMillis = 1_794_800_000_000L
-            ),
-            com.example.groups.GroupMemberProgress(
-                userId = "u_crore", displayName = "1 Crore",
-                todayCount = 10L, todayDateKey = "2026-12-01",
-                lifetimeTotalCount = 10L, weeklyCount = 10L, weeklyDateKey = "2026-W48",
-                updatedAtMillis = 1_794_800_000_000L
-            ),
-            com.example.groups.GroupMemberProgress(
-                userId = "u_shah", displayName = "Shahzaib",
-                todayCount = 4L, todayDateKey = "2026-12-01",
-                lifetimeTotalCount = 4L, weeklyCount = 4L, weeklyDateKey = "2026-W48",
-                updatedAtMillis = 1_794_800_000_000L
-            )
-        )
-        val group = com.example.groups.GroupItem(
-            id = "grp_fix151",
-            name = "Sixth Year",
-            inviteCode = "ABC123",
-            type = com.example.groups.GroupType.MAIN_DUROOD,
-            creatorUserId = "u_owner",
-            ownerUserIds = listOf("u_owner"),
-            members = members,
-            serverTotalCount = 80L,
-            createdAtMillis = 1_794_790_000_000L,
-            updatedAtMillis = 1_794_800_000_000L
-        )
-        val parsed = com.example.groups.GroupManager.parseFirestoreGroupDocForTest(
-            group.id,
-            com.example.groups.GroupManager.groupFirestoreMapForTest(group)
-        )
-        assertNotNull(parsed)
-        // Identity: the parsed group is the group that was written.
-        assertEquals(group, parsed)
-        // The rules-relevant shape: same members, same order, same
-        // memberIds — a reorder alone would deny the transaction.
-        assertEquals(
-            group.members.map { it.userId },
-            parsed?.members?.map { it.userId }
-        )
-        assertEquals(group.members, parsed?.members)
-        assertEquals(group.effectiveOwnerUserIds(), parsed?.effectiveOwnerUserIds())
-        assertEquals(group.serverTotalCount, parsed?.serverTotalCount)
-        // And the second serialisation is stable — no drift on re-write.
-        assertEquals(
-            com.example.groups.GroupManager.groupFirestoreMapForTest(group),
-            com.example.groups.GroupManager.groupFirestoreMapForTest(parsed!!)
-        )
-    }
-
-    @Test
     fun run9Task2_milestoneBadges_defines200BadgesEvery50kUpTo1CroreAndProgressMath() {
         assertEquals(50_000L, com.example.badges.MilestoneBadgeManager.BADGE_STEP)
         assertEquals(200, com.example.badges.MilestoneBadgeManager.TOTAL_BADGES)
@@ -1903,57 +1755,6 @@ class ExampleUnitTest {
         )
         assertEquals("Halqa Friday", merged.name)
         assertEquals(2_000L, merged.updatedAtMillis)
-    }
-
-    @Test
-    fun fix188_dirtyGroupMergePreservesLocalMember_overNewerRemote() {
-        // Two phones, one account: this phone tapped +10 (local 110,
-        // older stamp) and the other phone's push (105, newer stamp)
-        // arrived first. Without the preserve guard the merge adopts
-        // 105 and the next delta is computed from it — the +10 is
-        // lost. With the guard (dirty group) the local 110 survives.
-        val localMember = com.example.groups.GroupMemberProgress(
-            userId = "u_self",
-            displayName = "Me",
-            todayCount = 10L,
-            todayDateKey = "2026-12-01",
-            lifetimeTotalCount = 110L,
-            weeklyCount = 10L,
-            weeklyDateKey = "2026-W49",
-            updatedAtMillis = 1_000L
-        )
-        val remoteMember = localMember.copy(
-            todayCount = 5L,
-            lifetimeTotalCount = 105L,
-            weeklyCount = 5L,
-            updatedAtMillis = 2_000L
-        )
-        val localGroup = com.example.groups.GroupItem(
-            id = "grp_fix187",
-            name = "Sixth Year",
-            inviteCode = "GV2HH8",
-            type = com.example.groups.GroupType.MAIN_DUROOD,
-            creatorUserId = "u_self",
-            members = listOf(localMember),
-            updatedAtMillis = 1_000L
-        )
-        val remoteGroup = localGroup.copy(
-            members = listOf(remoteMember),
-            serverTotalCount = 105L,
-            updatedAtMillis = 2_000L
-        )
-        val unguarded = com.example.groups.GroupRepository.mergeRemoteAndLocalGroup(
-            local = localGroup,
-            remote = remoteGroup
-        )
-        assertEquals(105L, unguarded.members.first().lifetimeTotalCount)
-        val guarded = com.example.groups.GroupRepository.mergeRemoteAndLocalGroup(
-            local = localGroup,
-            remote = remoteGroup,
-            preserveLocalMemberUserId = "u_self"
-        )
-        assertEquals(110L, guarded.members.first().lifetimeTotalCount)
-        assertEquals(110L, guarded.serverTotalCount)
     }
 
     @Test

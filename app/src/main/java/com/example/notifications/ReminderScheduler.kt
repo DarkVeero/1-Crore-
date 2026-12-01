@@ -33,11 +33,9 @@ import com.example.data.local.AppDatabase
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 import java.time.Duration
 import java.time.LocalDate
@@ -330,12 +328,7 @@ object ReminderScheduler {
         return triggerMillis
     }
 
-    // Fix 191: WorkManager.getInstance() does its first init synchronously on
-    // the calling thread (opens the WorkDatabase). It used to run on Main
-    // during the first composition after sign-in, and a slow init froze the
-    // app on "Signing in..." / white screen on reopen. Run it on IO so the
-    // first frame can never be blocked by it.
-    private suspend fun scheduleWorkManagerBackup(
+    private fun scheduleWorkManagerBackup(
         context: Context,
         slot: Int,
         triggerMillis: Long,
@@ -348,32 +341,27 @@ object ReminderScheduler {
                 .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
                 .setInputData(workDataOf(EXTRA_SLOT to slot))
                 .build()
-            withContext(Dispatchers.IO) {
-                WorkManager.getInstance(context).enqueueUniqueWork(
-                    workName,
-                    ExistingWorkPolicy.REPLACE,
-                    request
-                )
-            }
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                workName,
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
         } catch (_: Exception) {
             // Safe no-op in tests where WorkManager is not initialized
         }
     }
 
-    // Fix 191: see scheduleWorkManagerBackup — same synchronous-init hazard.
-    private suspend fun ensurePeriodicSafeguardWork(context: Context) {
+    private fun ensurePeriodicSafeguardWork(context: Context) {
         try {
             val request = PeriodicWorkRequestBuilder<ReminderCheckWorker>(
                 30,
                 TimeUnit.MINUTES
             ).build()
-            withContext(Dispatchers.IO) {
-                WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                    WORK_PERIODIC_SAFEGUARD,
-                    ExistingPeriodicWorkPolicy.KEEP,
-                    request
-                )
-            }
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                WORK_PERIODIC_SAFEGUARD,
+                ExistingPeriodicWorkPolicy.KEEP,
+                request
+            )
         } catch (_: Exception) {
         }
     }
@@ -481,14 +469,7 @@ object ReminderScheduler {
         val savedCfg = getSavedScheduleConfig(appContext)
 
         val enabled = profile?.remindersEnabled ?: savedCfg?.enabled ?: false
-        // Fix 178 (Round 10 L5-P3-8): the old fallback treated ANY saved
-        // schedule config as "setup completed" — a config saved by a
-        // previous account on this phone made reminders fire for a user who
-        // never completed setup. The fallback now counts only when the saved
-        // config belongs to the current user (its stored userId matches the
-        // resolved uid); a previous account's config no longer qualifies.
-        val setupCompleted = (profile?.setupCompleted == true) ||
-            (savedCfg?.userId != null && savedCfg.userId == uid)
+        val setupCompleted = (profile?.setupCompleted == true) || (savedCfg != null)
         val r1H = profile?.reminder1Hour ?: savedCfg?.r1Hour ?: 18
         val r1M = profile?.reminder1Minute ?: savedCfg?.r1Minute ?: 0
         val r2H = profile?.reminder2Hour ?: savedCfg?.r2Hour ?: 21

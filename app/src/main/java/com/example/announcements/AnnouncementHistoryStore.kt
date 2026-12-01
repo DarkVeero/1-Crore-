@@ -51,30 +51,6 @@ object AnnouncementHistoryStore {
         return "history_items_$safeUser"
     }
 
-    // Fix 147 (Round 9 L4-P1-4): local tombstones for deleted
-    // announcements. The merge re-adds cloud-only entries, so without a
-    // persistent tombstone a deleted announcement reappeared in history
-    // on the next cloud refresh (and an expired one on the next app
-    // start, from the stale persisted list). Tombstones are NEVER
-    // cleared — the poller's 30-day doc hard-delete is separate, and a
-    // re-created announcement gets a new id, so a tombstoned id is dead
-    // forever.
-    private fun tombstoneKey(userId: String): String {
-        val safeUser = userId.trim().ifBlank { "default" }
-        return "history_tombstones_$safeUser"
-    }
-
-    fun getTombstonedIds(context: Context, userId: String): Set<String> {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getStringSet(tombstoneKey(userId), emptySet())?.toSet() ?: emptySet()
-    }
-
-    private fun addTombstone(context: Context, userId: String, announcementId: String) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = getTombstonedIds(context, userId) + announcementId
-        prefs.edit().putStringSet(tombstoneKey(userId), updated).apply()
-    }
-
     fun recordAnnouncement(
         context: Context,
         userId: String,
@@ -83,10 +59,6 @@ object AnnouncementHistoryStore {
         recordedAtMillis: Long = System.currentTimeMillis()
     ) {
         if (announcement.id.isBlank()) return
-        // Fix 147 (Round 9 L4-P1-4): never re-record a tombstoned id —
-        // a late FCM/scheduled delivery of a deleted announcement must
-        // not resurrect it in history.
-        if (announcement.id in getTombstonedIds(context, userId)) return
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = getHistoryNewestFirst(appContext, userId)
@@ -139,13 +111,6 @@ object AnnouncementHistoryStore {
         // dismissed the popup. The ViewModel collector only clears the
         // on-screen item on an id match, so an extra emit is harmless.
         _deletedAnnouncementIds.tryEmit(announcementId)
-        // Fix 147 (Round 9 L4-P1-4): tombstone the id — every caller of
-        // this function is a genuine delete/expired purge (owner delete,
-        // server-marked deletedIds, FCM delete push, tray-tap rescue),
-        // never a plain dismiss, so the id must never come back. Record
-        // it even when no local entry exists (early return below) — the
-        // entry may arrive from the cloud afterwards.
-        addTombstone(context, userId, announcementId)
         val current = getHistoryNewestFirst(context, userId)
         val kept = current.filterNot { it.announcement.id == announcementId }
         if (kept.size == current.size) return
@@ -195,54 +160,13 @@ object AnnouncementHistoryStore {
         }
     }
 
-    // Fix 147 (Round 9 L4-P1-4): persist a merged (pruned) history.
-    // The merge used to live in memory only — expired/deleted entries
-    // it dropped came back on the next app start, because the persisted
-    // list still held them. The ViewModel calls this after every merge.
-    fun saveHistory(context: Context, userId: String, entries: List<AnnouncementHistoryEntry>) {
-        val appContext = context.applicationContext
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = JSONArray()
-        entries
-            .sortedWith(
-                compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
-                    .thenBy { it.announcement.id }
-            )
-            .take(MAX_HISTORY_ITEMS)
-            .forEach { entry ->
-                val obj = JSONObject().apply {
-                    put("announcement", entry.announcement.toJsonObject())
-                    put("recordedAtMillis", entry.recordedAtMillis)
-                    put("status", entry.status)
-                }
-                arr.put(obj)
-            }
-        prefs.edit().putString(historyKey(userId), arr.toString()).apply()
-        _historyUpdates.tryEmit(userId)
-    }
-
     fun mergeWithCloudAnnouncements(
         localEntries: List<AnnouncementHistoryEntry>,
         cloudAnnouncements: List<AnnouncementItem>?,
-        tombstonedIds: Set<String> = emptySet(),
         nowMillis: Long = System.currentTimeMillis()
     ): List<AnnouncementHistoryEntry> {
         if (cloudAnnouncements == null) {
-            // Fix 147 (Round 9 L4-P1-4): even with no cloud data, an
-            // offline refresh must prune tombstoned ids and expired
-            // non-milestone entries — otherwise a deleted announcement
-            // resurfaces offline from the stale persisted list. (An entry
-            // pruned here on a stale local end date comes back as
-            // RECEIVED on the next successful cloud fetch, if the cloud
-            // window was actually extended.)
             return localEntries
-                .filterNot { entry ->
-                    val id = entry.announcement.id
-                    id in tombstonedIds ||
-                        (!MilestoneAnnouncementManager.isMilestoneAnnouncementId(id) &&
-                            entry.announcement.endAtMillis > 0L &&
-                            nowMillis > entry.announcement.endAtMillis)
-                }
                 .sortedWith(
                     compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
                         .thenBy { it.announcement.id }
@@ -265,10 +189,6 @@ object AnnouncementHistoryStore {
             localEntries.forEach { entry ->
                 val id = entry.announcement.id
                 if (id.isBlank() || !seenLocalIds.add(id)) return@forEach
-                // Fix 147 (Round 9 L4-P1-4): a tombstoned id never stays,
-                // even if it is still in the cloud list (a delete push
-                // may arrive after the cloud fetch that listed it).
-                if (id in tombstonedIds) return@forEach
                 val isMilestone = MilestoneAnnouncementManager.isMilestoneAnnouncementId(id)
                 if (isMilestone) {
                     add(entry)
@@ -293,10 +213,6 @@ object AnnouncementHistoryStore {
 
         val cloudOnlyEntries = distinctCloud
             .filter { it.id !in keptIds }
-            // Fix 147 (Round 9 L4-P1-4): a tombstoned id is never re-added
-            // from the cloud — the merge used to resurrect deleted
-            // announcements on the next refresh.
-            .filter { it.id !in tombstonedIds }
             // Fix 128 (Round 8 A-P3-3): an expired announcement must not
             // appear in history as RECEIVED either — the timer deletes it
             // from EVERYWHERE. Milestones are exempt (no timer).
@@ -304,21 +220,13 @@ object AnnouncementHistoryStore {
             .map { item ->
                 AnnouncementHistoryEntry(
                     announcement = item,
-                    // Fix 169 (Round 10 L4-P3-3): stamp ARRIVAL time
-                    // (nowMillis — when this phone first learned of the
-                    // announcement), not the announcement's start date.
-                    // The old startAtMillis stamp was there only because
-                    // the merge lived in memory only: stamping "now"
-                    // would have re-stamped on every refresh and the
-                    // entry would never age. Fix 147 (Round 9 L4-P1-4)
-                    // persists the merged list via saveHistory(), so a
-                    // cloud-only entry is stamped exactly once — on its
-                    // first merge — and later merges keep it as a local
-                    // entry with its recorded time intact. A cloud-only
-                    // entry now sorts newest-first by arrival, instead
-                    // of being buried under entries that merely started
-                    // earlier.
-                    recordedAtMillis = nowMillis,
+                    // A-P3-4: this phone has never shown this announcement —
+                    // mark it received, not shown. recordedAtMillis stays the
+                    // announcement's start date on purpose: the merge is
+                    // in-memory only, so stamping "now" would re-stamp on
+                    // every refresh and the entry would never age. The status
+                    // now carries the unseen distinction.
+                    recordedAtMillis = item.startAtMillis,
                     status = STATUS_RECEIVED
                 )
             }

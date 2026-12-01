@@ -349,92 +349,71 @@ object AnnouncementNotificationHelper {
             dbUserId to (audienceContextOverride ?: dbAudience)
         }
 
-        // Fix 168 (Round 10 L4-P3-2): the whole check-then-mark sequence
-        // below runs under the dispatcher's mutex (withDispatchLock).
-        // Before this, dispatchMutex guarded only the dispatcher runs,
-        // and this FCM path ran unguarded — two concurrent redeliveries
-        // could both pass wasPushDispatched, both post, and both mark.
-        // The audience resolution above stays outside the lock (a
-        // snapshot read, no shared-state mutation); everything from the
-        // milestone check to the mark is atomic against dispatcher runs.
-        // Value returns inside the block (bare `return` is not allowed
-        // in the lock lambda).
-        return AnnouncementScheduledDispatcher.withDispatchLock {
-            if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(item.id) &&
-                (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id) ||
-                    MilestoneAnnouncementManager.isMilestoneCompletedForUser(appContext, resolvedUserId, item.id))
-            ) {
-                false
-            } else if (!AnnouncementFrequencyStore.isEligibleForPush(
-                    context = appContext,
-                    userId = resolvedUserId,
-                    announcement = item,
-                    nowMillis = nowMillis,
-                    audienceContext = resolvedAudience
-                )
-            ) {
-                // R3-P2-38: do NOT mark dispatched on eligibility failure — the
-                // reason is often transient (daily cap, 10-min gap). Marking here
-                // lost the push forever when notification permission was later
-                // granted or the cap reset. (Fix 165 below saves the item
-                // instead, so the dispatcher — which re-checks eligibility —
-                // can retry it when the cap resets.)
-                // Fix 165 (Round 10 L4-P2-1): the item MUST be in the
-                // store, or "not marked dispatched" is still "lost forever":
-                // the poller already marked this version sent, so no
-                // redelivery is coming. Save it (without overwriting a
-                // pending local edit) so the dispatcher re-evaluates it when
-                // the cap/gap resets — dispatchDueAnnouncements re-checks
-                // eligibility on every run, so a still-ineligible item never
-                // posts spuriously. An acted-on version is the one permanent
-                // suppression: saving that would only linger until expiry.
-                if (!AnnouncementFrequencyStore.hasActedOnVersion(appContext, resolvedUserId, item)) {
-                    AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
-                }
-                false
-            } else if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis)) {
-                // Fix R5-A-P3-8 (Round 5): the immediate FCM path never checked
-                // wasPushDispatched, so a redelivered push could show the same
-                // announcement twice. The milestone branch above already checks
-                // it; this covers every other announcement. A failed post does
-                // not mark dispatched (R3-P2-38), so a genuine retry still works.
-                // Fix 119 (Round 7 A-P2-1): version-aware — a re-push of a newer
-                // version (an edit, or an unpause) must flow.
-                false
-            } else {
-                // R4-D6: only now — the announcement passed every check and is about
-                // to be shown — does it belong in the store.
-                // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
-                // local edit of the same announcement.
-                AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
-                val shown = showAnnouncementPushNotification(
-                    context = appContext,
-                    title = item.title,
-                    body = item.body,
-                    announcementId = item.id,
-                    url = item.buttonUrl,
-                    isUrgent = item.isUrgent
-                )
-                if (shown) {
-                    // R3-P2-38: mark dispatched only once the push was actually
-                    // posted — a failed post (e.g. permission denied) must not
-                    // consume the announcement. Fix 119 (Round 7 A-P2-1): stamp
-                    // the version, so a later re-push of a newer version flows.
-                    AnnouncementScheduleStore.markPushDispatched(appContext, item.id, item.updatedAtMillis)
-                    // Fix 73: record the push as a show of THIS announcement too,
-                    // so maxShowsPerDay counts pushes (not just popups).
-                    AnnouncementFrequencyStore.recordPushShown(appContext, resolvedUserId, item, nowMillis)
-                    AnnouncementHistoryStore.recordAnnouncement(
-                        context = appContext,
-                        userId = resolvedUserId,
-                        announcement = item,
-                        status = AnnouncementHistoryStore.STATUS_PUSHED,
-                        recordedAtMillis = nowMillis
-                    )
-                }
-                shown
-            }
+        if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(item.id) &&
+            (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id) ||
+                MilestoneAnnouncementManager.isMilestoneCompletedForUser(appContext, resolvedUserId, item.id))
+        ) {
+            return false
         }
+
+        if (!AnnouncementFrequencyStore.isEligibleForPush(
+                context = appContext,
+                userId = resolvedUserId,
+                announcement = item,
+                nowMillis = nowMillis,
+                audienceContext = resolvedAudience
+            )
+        ) {
+            // R3-P2-38: do NOT mark dispatched on eligibility failure — the
+            // reason is often transient (daily cap, 10-min gap). Marking here
+            // lost the push forever when notification permission was later
+            // granted or the cap reset. The item is not in the store on this
+            // path, so nothing re-dispatches it spuriously.
+            return false
+        }
+
+        // Fix R5-A-P3-8 (Round 5): the immediate FCM path never checked
+        // wasPushDispatched, so a redelivered push could show the same
+        // announcement twice. The milestone branch above already checks
+        // it; this covers every other announcement. A failed post does
+        // not mark dispatched (R3-P2-38), so a genuine retry still works.
+        // Fix 119 (Round 7 A-P2-1): version-aware — a re-push of a newer
+        // version (an edit, or an unpause) must flow.
+        if (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis)) {
+            return false
+        }
+
+        // R4-D6: only now — the announcement passed every check and is about
+        // to be shown — does it belong in the store.
+        // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
+        // local edit of the same announcement.
+        AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
+        val shown = showAnnouncementPushNotification(
+            context = appContext,
+            title = item.title,
+            body = item.body,
+            announcementId = item.id,
+            url = item.buttonUrl,
+            isUrgent = item.isUrgent
+        )
+        if (shown) {
+            // R3-P2-38: mark dispatched only once the push was actually
+            // posted — a failed post (e.g. permission denied) must not
+            // consume the announcement. Fix 119 (Round 7 A-P2-1): stamp
+            // the version, so a later re-push of a newer version flows.
+            AnnouncementScheduleStore.markPushDispatched(appContext, item.id, item.updatedAtMillis)
+            // Fix 73: record the push as a show of THIS announcement too,
+            // so maxShowsPerDay counts pushes (not just popups).
+            AnnouncementFrequencyStore.recordPushShown(appContext, resolvedUserId, item, nowMillis)
+            AnnouncementHistoryStore.recordAnnouncement(
+                context = appContext,
+                userId = resolvedUserId,
+                announcement = item,
+                status = AnnouncementHistoryStore.STATUS_PUSHED,
+                recordedAtMillis = nowMillis
+            )
+        }
+        return shown
     }
 
     fun resetForTest(context: Context) {

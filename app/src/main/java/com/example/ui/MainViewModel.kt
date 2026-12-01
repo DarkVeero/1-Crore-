@@ -38,7 +38,6 @@ import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
 import com.example.ui.auth.AuthFlowStore
-import com.example.ui.auth.SignInDiag
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.ThemePreferenceStore
 import com.example.update.ApkDownloadState
@@ -212,10 +211,6 @@ data class MainUiState(
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
-    // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
-    // is in flight — the detail screen disables that row's tap target
-    // while the cloud write runs, instead of looking dead.
-    val groupOwnerActionUserId: String? = null,
     val themeMode: AppThemeMode = AppThemeMode.BLACK_AND_WHITE
 ) {
     // S2(c) → Fix 122 (Round 7 U-P2-1): these five used to be constructor
@@ -341,40 +336,13 @@ class MainViewModel(
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
     private val isJoiningGroupFlow = MutableStateFlow(false)
-    // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
-    // is in flight (null when idle).
-    private val groupOwnerActionUserIdFlow = MutableStateFlow<String?>(null)
     private var isCurrentAnnouncementShownRecorded: Boolean = false
     // Fix 135 (Round 9 A2): a direct (tray-tap) announcement is recorded
     // SHOWN only once the live fetch confirms the doc — an offline tap
     // shows the optimistic local/fallback copy, and recording it would
     // leave a SHOWN row for a deleted/paused/expired announcement.
     private var isDirectAnnouncementLiveConfirmed: Boolean = false
-    // Fix 163 (Round 10 L3-P3-3): the 100-tap batch counter is persisted,
-    // not in-memory — a process kill used to reset the countdown (delay
-    // only, not loss; pending rows still sync via the 5-min loop /
-    // SyncWorker). It lives in the same SharedPreferences the
-    // widget/floating bridge uses, so app taps and widget/floating taps
-    // share ONE countdown that survives a kill. Reads/resets go through
-    // the bridge's public helpers; the increment writes the same file
-    // (the bridge's name/key are private there — see the companion
-    // constants, which must match). A lost increment in a read/write race
-    // between the Main-thread tap path and the bridge's IO scope only
-    // delays the flush by one tap.
-    private fun getPersistedUnsyncedTapCount(): Int =
-        WidgetAndFloatingBridge.getUnsyncedTapCount(appContext).toInt().coerceAtLeast(0)
-
-    private fun incrementPersistedUnsyncedTapCount(): Int {
-        val next = getPersistedUnsyncedTapCount() + 1
-        appContext.getSharedPreferences(BATCH_SYNC_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putLong(KEY_BATCH_UNSYNCED_TAP_COUNT, next.toLong()).apply()
-        return next
-    }
-
-    private fun resetPersistedUnsyncedTapCount() {
-        WidgetAndFloatingBridge.resetUnsyncedTapCount(appContext)
-    }
-
+    private var unsyncedTapCount: Int = 0
     private var initialLoadJob: Job? = null
     private var globalStatsRefreshJob: Job? = null
     private var globalStatsRetryJob: Job? = null
@@ -508,25 +476,19 @@ class MainViewModel(
         )
     }
 
-    // Fix 142 (Round 9 L2-P1-2): six flows — the typed combine overloads
-    // only go up to five (see Fix 129b), so this uses the vararg/array
-    // form like extraUiFlow.
     private val groupUiStateFlow = combine(
         userGroupsFlow,
         userGroupsLoadedFlow,
         pendingGroupCelebrationFlow,
         isGroupRefreshingFlow,
-        isJoiningGroupFlow,
-        groupOwnerActionUserIdFlow
-    ) { args ->
-        @Suppress("UNCHECKED_CAST")
+        isJoiningGroupFlow
+    ) { groups, groupsLoaded, pendingGroupCelebration, isRefreshing, isJoining ->
         GroupUiTuple(
-            userGroups = args[0] as List<GroupItem>,
-            userGroupsLoaded = args[1] as Boolean,
-            pendingGroupCelebration = args[2] as GroupCelebrationNotice?,
-            isGroupRefreshing = args[3] as Boolean,
-            isJoiningGroup = args[4] as Boolean,
-            groupOwnerActionUserId = args[5] as String?
+            userGroups = groups,
+            userGroupsLoaded = groupsLoaded,
+            pendingGroupCelebration = pendingGroupCelebration,
+            isGroupRefreshing = isRefreshing,
+            isJoiningGroup = isJoining
         )
     }
 
@@ -547,8 +509,7 @@ class MainViewModel(
             userGroupsLoaded = groupState.userGroupsLoaded,
             pendingGroupCelebration = groupState.pendingGroupCelebration,
             isGroupRefreshing = groupState.isGroupRefreshing,
-            isJoiningGroup = groupState.isJoiningGroup,
-            groupOwnerActionUserId = groupState.groupOwnerActionUserId
+            isJoiningGroup = groupState.isJoiningGroup
         )
     }
 
@@ -604,8 +565,7 @@ class MainViewModel(
             userGroupsLoaded = badgeAndGroup.userGroupsLoaded,
             pendingGroupCelebration = badgeAndGroup.pendingGroupCelebration,
             isGroupRefreshing = badgeAndGroup.isGroupRefreshing,
-            isJoiningGroup = badgeAndGroup.isJoiningGroup,
-            groupOwnerActionUserId = badgeAndGroup.groupOwnerActionUserId
+            isJoiningGroup = badgeAndGroup.isJoiningGroup
         )
     }
 
@@ -674,7 +634,6 @@ class MainViewModel(
             pendingGroupCelebration = base.pendingGroupCelebration,
             isGroupRefreshing = base.isGroupRefreshing,
             isJoiningGroup = base.isJoiningGroup,
-            groupOwnerActionUserId = base.groupOwnerActionUserId,
             themeMode = statusAndTheme.themeMode
         )
     }.stateIn(
@@ -687,14 +646,6 @@ class MainViewModel(
     )
 
     init {
-        // Fix 193 (diagnostic): the freeze is after Firebase sign-in,
-        // inside ViewModel creation / first authenticated composition —
-        // record it on screen so the owner can read where it stops.
-        SignInDiag.set("ViewModel ban raha hai")
-        // Fix 195 (diagnostic): log the exact step — the on-screen step
-        // cannot update once Main stops drawing, but log lines do not
-        // depend on the UI thread, so the last line names the block.
-        Log.d("SignInTrace", "VM init start")
         // Fix 118 (Round 6 S6-P3-4): restore the last sync error from
         // storage — the old comment said it was recorded "persistently"
         // but the flow died with the process, so Settings showed no error
@@ -714,12 +665,7 @@ class MainViewModel(
             // login/app start, like the main Durood counts — clear data must
             // not strand the user with an empty hub. Silent no-op when
             // offline or denied; the hub-open refresh remains the fallback.
-            // Fix 190 (Lane C audit, 1 Dec 2026): this launch feeds the
-            // app-start path — a surprise throw here used to kill the
-            // launch before the reload line below ran. The refresh owns
-            // its own errors, so this is belt-and-braces only.
-            runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
-                .onFailure { Log.w("MainViewModel", "Groups restore on start failed", it) }
+            GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
             userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
         }
         val dateFilter = IntentFilter().apply {
@@ -880,17 +826,6 @@ class MainViewModel(
                         triggerSync(silent = true)
                         refreshGlobalStats()
                     }
-                    // Fix 149 (Round 10 L1-P2-1): a reconnect must upload
-                    // dirty group counts too — triggerSync above can no-op
-                    // when a sync is already in flight, and
-                    // retryInitialLoad's fresh-install branch never calls
-                    // it, so a reconnect alone never flushed dirty groups.
-                    // Fire-and-forget (same pattern as the close-screen
-                    // flush): the durable flush is a no-op when nothing is
-                    // dirty, and flags clear only on success.
-                    viewModelScope.launch {
-                        GroupRepository.flushDirtyGroupsToCloud(appContext, currentUserId)
-                    }
                     val activeGroupId = openGroupIdFlow.value
                     if (activeGroupId != null) {
                         refreshOpenGroupDetailNow(activeGroupId)
@@ -942,8 +877,6 @@ class MainViewModel(
 
     fun retryInitialLoad() {
         loadInitialUserSession()
-        // Fix 195 (diagnostic): ViewModel init returned.
-        Log.d("SignInTrace", "VM init end")
     }
 
     private fun loadInitialUserSession() {
@@ -952,12 +885,6 @@ class MainViewModel(
             initializedFlow.value = false
             initialLoadOfflineErrorFlow.value = false
 
-            // Fix 180 (emergency): the loading gate MUST always resolve.
-            // Any exception below (Room, Firestore, sync) used to kill
-            // this coroutine before initializedFlow was set, stranding the
-            // app on the loading screen forever (white screen). Catch it,
-            // show the offline error, and always clear the gate.
-            try {
             val signupName = AuthFlowStore.getSignupDisplayName(appContext, currentUserId)
             val effectiveFallbackName = signupName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
 
@@ -985,13 +912,6 @@ class MainViewModel(
                 isSyncingFlow.value = true
                 val hadPendingSyncBefore = repository.getProfileOnce(currentUserId)?.pendingSync == true
                 val syncResult = try {
-                    // Fix 180 (emergency, reverts Fix 157): the 2 s
-                    // fail-fast bound is BACK on the loading gate only.
-                    // syncWithCloud keeps its own 10 s timeout and the
-                    // sync itself continues in the background
-                    // (triggerSync + SyncWorker) when the gate times out,
-                    // so a slow first sync can never strand the app on
-                    // the loading screen.
                     withTimeoutOrNull(INITIAL_CLOUD_SYNC_TIMEOUT_MS) {
                         repository.syncWithCloud()
                     }
@@ -1052,27 +972,15 @@ class MainViewModel(
                 initialLoadOfflineErrorFlow.value = true
             }
 
+            initializedFlow.value = true
             refreshGlobalStats()
             refreshAnnouncements()
             ensureRemindersScheduled()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e("MainViewModel", "Initial load failed", e)
-                initialLoadOfflineErrorFlow.value = true
-            } finally {
-                initializedFlow.value = true
-                // Fix 195 (diagnostic): the loading gate resolved.
-                Log.d("SignInTrace", "Initial load done, initialized=true")
-            }
         }
     }
 
     fun ensureRemindersScheduled() {
-        // Fix 191: this whole chain (Room read + AlarmManager + WorkManager)
-        // has no UI work in it — run it on IO, never on Main, so a slow
-        // WorkManager init can never freeze the first frame after sign-in.
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             val profile = repository.getProfileOnce(currentUserId)
             if (profile != null && profile.setupCompleted) {
                 ReminderScheduler.scheduleReminders(
@@ -1121,7 +1029,7 @@ class MainViewModel(
         statusMessageFlow.value = null
     }
 
-    fun getUnsyncedTapCountForTest(): Int = getPersistedUnsyncedTapCount()
+    fun getUnsyncedTapCountForTest(): Int = unsyncedTapCount
 
     fun onTapPlusOne() {
         // C-P3-1: snapshot the persisted base only when no tap is pending;
@@ -1144,8 +1052,9 @@ class MainViewModel(
         }
              
             SyncWorker.enqueueWhenOnline(appContext)
-            if (incrementPersistedUnsyncedTapCount() >= BATCH_SYNC_TAP_THRESHOLD) {
-                resetPersistedUnsyncedTapCount()
+            unsyncedTapCount++
+            if (unsyncedTapCount >= BATCH_SYNC_TAP_THRESHOLD) {
+                unsyncedTapCount = 0
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     triggerSync(silent = true)
                 }
@@ -1206,8 +1115,9 @@ class MainViewModel(
         launchSafe {
             repository.incrementCustomCounter(currentUserId, counterId, 1L)
             SyncWorker.enqueueWhenOnline(appContext)
-            if (incrementPersistedUnsyncedTapCount() >= BATCH_SYNC_TAP_THRESHOLD) {
-                resetPersistedUnsyncedTapCount()
+            unsyncedTapCount++
+            if (unsyncedTapCount >= BATCH_SYNC_TAP_THRESHOLD) {
+                unsyncedTapCount = 0
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     triggerSync(silent = true)
                 }
@@ -1431,11 +1341,9 @@ class MainViewModel(
                     // R3-P2-33: reset the batch counters only on a successful
                     // sync — resetting on attempt meant a failed/offline sync
                     // wiped the counter and the next batch sync needed 100
-                    // fresh taps. Fix 163 (Round 10 L3-P3-3): one call now
-                    // resets the single shared persisted counter (the two
-                    // lines used to reset an in-memory var + the bridge's
-                    // persisted one separately).
-                    resetPersistedUnsyncedTapCount()
+                    // fresh taps.
+                    unsyncedTapCount = 0
+                    WidgetAndFloatingBridge.resetUnsyncedTapCount(appContext)
                     val profile = repository.getProfileOnce(currentUserId)
                     if (profile != null && !hadPendingSyncBefore && !profile.pendingSync) {
                         ThemePreferenceStore.setThemeMode(
@@ -1454,14 +1362,8 @@ class MainViewModel(
                             userId = currentUserId
                         )
                     }
+                    pushDirtyGroupStatsDuringBatchSync()
                 }
-                // Fix 140 (Round 9 L1-P1-4): the group push runs
-                // independently of the personal sync result — the old code
-                // only pushed group stats inside `if (result.isSuccess)`,
-                // so a personal-sync failure skipped the group upload
-                // entirely with no error shown. Its result drives the
-                // status message below.
-                val groupPushOk = pushDirtyGroupStatsDuringBatchSync()
                 // R1 sync-error surfacing: record the failure persistently
                 // (silent or not). Cleared on the next success. A sync that
                 // failed only because another sync is already running is not
@@ -1482,14 +1384,7 @@ class MainViewModel(
                     }
                 }
                 if (!silent) {
-                    // Fix 140 (Round 9 L1-P1-4): a failed group push has
-                    // its own status — the old code reported "Synced with
-                    // cloud" whenever the personal sync succeeded, even
-                    // when the group counts never left the phone.
-                    statusMessageFlow.value = if (!groupPushOk) {
-                        GroupRepository.lastMemberStatsError
-                            ?: "Group sync failed — will retry"
-                    } else if (result.isSuccess) {
+                    statusMessageFlow.value = if (result.isSuccess) {
                         "Synced with cloud"
                     } else if (mappedError == DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) {
                         // Fix 120 (Round 7 S-P3-1): a deleted account can
@@ -1498,19 +1393,6 @@ class MainViewModel(
                     } else {
                         "Sync queued — will retry automatically"
                     }
-                }
-                // Fix 162 (Round 10 L3-P3-2): a manual day edit whose
-                // cloud count moved on another device was NOT uploaded
-                // this sync — say so, instead of reporting "Synced with
-                // cloud" while the edit sits un-uploaded on this phone.
-                // Exactly once per detection (takeNew... drains); the row
-                // stays blocked until the user edits that day again.
-                val newConflicts = repository.takeNewManualEditConflicts()
-                if (newConflicts.isNotEmpty()) {
-                    val days = newConflicts.take(2).joinToString(", ") { it.dateKey }
-                    val more = if (newConflicts.size > 2) " and ${newConflicts.size - 2} more" else ""
-                    statusMessageFlow.value =
-                        "Change to $days$more not uploaded — the count changed on another device. Edit that day again to apply your change."
                 }
                 refreshGlobalStats()
             } finally {
@@ -1994,17 +1876,10 @@ class MainViewModel(
             appContext,
             currentUserId
         )
-        val merged = AnnouncementHistoryStore.mergeWithCloudAnnouncements(
+        announcementHistoryFlow.value = AnnouncementHistoryStore.mergeWithCloudAnnouncements(
             localEntries = localHistory,
-            cloudAnnouncements = cloudAnnouncements,
-            tombstonedIds = AnnouncementHistoryStore.getTombstonedIds(appContext, currentUserId)
+            cloudAnnouncements = cloudAnnouncements
         )
-        announcementHistoryFlow.value = merged
-        // Fix 147 (Round 9 L4-P1-4): persist the pruned merge — the merge
-        // used to live in memory only, so expired/deleted entries it
-        // dropped came back on the next app start from the stale
-        // persisted list. Saving the merged list makes the prune stick.
-        AnnouncementHistoryStore.saveHistory(appContext, currentUserId, merged)
     }
 
     fun refreshAnnouncementHistory() {
@@ -3378,13 +3253,8 @@ class MainViewModel(
     fun closeGroupDetail(groupId: String) {
         if (openGroupListenerGroupId == groupId || openGroupIdFlow.value == groupId) {
             openGroupIdFlow.value = null
-            // Fix 139 (Round 9 L1-P1-3): do NOT cancel the debounced
-            // flush on close — the old cancel threw away taps made just
-            // before leaving the screen, and the close flush below ran
-            // with forceCloudFlush=false so it only flushed the
-            // in-memory flag. Leaving the screen must never lose counts:
-            // the debounced job still fires (its guard is dirty-flag
-            // based now) and the close flush forces the push.
+            openGroupFlushJob?.cancel()
+            openGroupFlushJob = null
             openGroupRefreshJob?.cancel()
             openGroupRefreshJob = null
             isGroupRefreshingFlow.value = false
@@ -3392,7 +3262,7 @@ class MainViewModel(
             openGroupListenerRemover = null
             openGroupListenerGroupId = null
             viewModelScope.launch {
-                flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = true)
+                flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = false)
             }
         }
     }
@@ -3415,13 +3285,7 @@ class MainViewModel(
      */
     fun refreshGroupsHubOnce() {
         viewModelScope.launch {
-            runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
-                .onFailure { Log.w("MainViewModel", "Groups hub refresh failed", it) }
-            // Fix 190 (Lane C audit, 1 Dec 2026): a failed hub query used
-            // to die silently — surface the reason in the hub banner the
-            // way the detail screen does (Fix 150), instead of showing
-            // the saved copy as if it were fresh.
-            GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
+            GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
             reloadUserGroupsAndCelebrations()
         }
     }
@@ -3446,11 +3310,7 @@ class MainViewModel(
                 },
                 onDeleted = {
                     reloadUserGroupsAndCelebrations()
-                },
-                // Fix 150 (Round 10 L1-P2-2): a dead listener used to
-                // leave stale data on screen with no hint — surface the
-                // reason in the detail-screen status banner.
-                onError = { statusMessageFlow.value = it }
+                }
             )
         }
         if (remover != null) {
@@ -3476,11 +3336,6 @@ class MainViewModel(
                 }
             } else {
                 GroupRepository.refreshSingleGroupFromServer(appContext, groupId)
-                // Fix 150 (Round 10 L1-P2-2): a failed server get() used
-                // to silently serve the local copy — surface the reason
-                // in the detail-screen status banner instead of
-                // presenting stale data as fresh.
-                GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
             }
             reloadUserGroupsAndCelebrations()
         } finally {
@@ -3492,16 +3347,13 @@ class MainViewModel(
         openGroupFlushJob?.cancel()
         openGroupFlushJob = viewModelScope.launch {
             delay(groupFlushDebounceMillis)
-            // Fix 139 (Round 9 L1-P1-3): no open-screen guard — a flush
-            // for a dirty group is still useful after leaving the screen
-            // (that is the whole point: counts must reach the cloud
-            // without the user staying on the page). The flush itself is
-            // a no-op when nothing is dirty.
-            flushPendingCountsForGroup(
-                groupId = groupId,
-                reason = "debounced_open_flush",
-                forceCloudFlush = false
-            )
+            if (openGroupIdFlow.value == groupId) {
+                flushPendingCountsForGroup(
+                    groupId = groupId,
+                    reason = "debounced_open_flush",
+                    forceCloudFlush = false
+                )
+            }
         }
     }
 
@@ -3511,13 +3363,7 @@ class MainViewModel(
         forceCloudFlush: Boolean
     ) {
         val group = GroupRepository.getGroupById(appContext, groupId)
-        // Fix 139 (Round 9 L1-P1-3): flush-on-open must be unconditional
-        // for persistently-dirty groups — the old check read only the
-        // in-memory set, so after a process restart the open refresh
-        // skipped the flush entirely and only a manual Refresh could
-        // push. The persistent set (Fix 137) survives restarts.
-        val hasDirtyGroup = groupId in dirtyGroupSyncIds ||
-            groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+        val hasDirtyGroup = groupId in dirtyGroupSyncIds
         val shouldFlush = forceCloudFlush || hasDirtyGroup
         if (!shouldFlush) return
 
@@ -3537,65 +3383,23 @@ class MainViewModel(
         if (!online) return
 
         if (group != null) {
-            // Fix 138 (Round 9 L1-P1-2): the old code cleared the flag
-            // BEFORE the push and ignored its Boolean, so one failed
-            // transaction orphaned the contribution permanently and
-            // silently. Clear only on success; on failure keep both the
-            // in-memory flag and the persistent dirty flag, and say WHY
-            // (timeout / rejected / conflict / offline) so the failure is
-            // visible instead of silent.
-            // Fix 187 (Lane C audit): PUSHED_STALE means the push landed
-            // but a newer tap is already waiting — keep both flags and
-            // let the next flush carry it. No error: nothing failed.
-            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)) {
-                GroupRepository.GroupStatsPushOutcome.SYNCED -> {
-                    dirtyGroupSyncIds.remove(groupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, groupId)
-                }
-                GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, groupId)
-                    SyncWorker.enqueueWhenOnline(appContext)
-                }
-                GroupRepository.GroupStatsPushOutcome.FAILED -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, groupId)
-                    statusMessageFlow.value = GroupRepository.lastMemberStatsError
-                        ?: "Group sync failed — will retry"
-                }
-            }
+            dirtyGroupSyncIds.remove(groupId)
+            GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)
         }
     }
 
-    // Fix 140 (Round 9 L1-P1-4): reports whether every dirty group
-    // pushed — the caller surfaces a group failure with its own status
-    // instead of hiding it behind the personal sync's "Synced" message.
-    // True when nothing was dirty or every push landed.
-    private suspend fun pushDirtyGroupStatsDuringBatchSync(): Boolean {
+    private suspend fun pushDirtyGroupStatsDuringBatchSync() {
         val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext)).distinct()
-        var allPushed = true
         groupIds.forEach { dirtyGroupId ->
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
             // The old code cleared before pushing and discarded the result, so
             // a failed stats push was never retried via the dirty set.
-            // Fix 187 (Lane C audit): PUSHED_STALE means the push landed
-            // but a newer tap is already waiting — keep the flag, but the
-            // batch itself did not fail, so it must not report
-            // "Group sync failed".
-            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, dirtyGroupId)) {
-                GroupRepository.GroupStatsPushOutcome.SYNCED -> {
-                    dirtyGroupSyncIds.remove(dirtyGroupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
-                }
-                GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
-                    SyncWorker.enqueueWhenOnline(appContext)
-                }
-                GroupRepository.GroupStatsPushOutcome.FAILED -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
-                    allPushed = false
-                }
+            val pushed = GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, dirtyGroupId)
+            if (pushed) {
+                dirtyGroupSyncIds.remove(dirtyGroupId)
+                GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
             }
         }
-        return allPushed
     }
 
     private fun reloadUserGroupsAndCelebrations() {
@@ -3758,47 +3562,33 @@ class MainViewModel(
 
     fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         viewModelScope.launch {
-            // Fix 142 (Round 9 L2-P1-2): the row's tap target is disabled
-            // while the cloud write runs — a tap with no visible effect
-            // ("nothing happens") is replaced by a busy row.
-            groupOwnerActionUserIdFlow.value = memberUserId
-            try {
-                val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
-                result.fold(
-                    onSuccess = {
-                        reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
-                        statusMessageFlow.value = "$name is now a group owner"
-                    },
-                    onFailure = { err ->
-                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
-                    }
-                )
-            } finally {
-                groupOwnerActionUserIdFlow.value = null
-            }
+            val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                    statusMessageFlow.value = "$name is now a group owner"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not add owner."
+                }
+            )
         }
     }
 
     fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         viewModelScope.launch {
-            // Fix 142 (Round 9 L2-P1-2): same busy-row rule as add.
-            groupOwnerActionUserIdFlow.value = memberUserId
-            try {
-                val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
-                result.fold(
-                    onSuccess = {
-                        reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
-                        statusMessageFlow.value = "$name is no longer a group owner"
-                    },
-                    onFailure = { err ->
-                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
-                    }
-                )
-            } finally {
-                groupOwnerActionUserIdFlow.value = null
-            }
+            val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                    statusMessageFlow.value = "$name is no longer a group owner"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove owner."
+                }
+            )
         }
     }
 
@@ -3954,8 +3744,7 @@ class MainViewModel(
         val userGroupsLoaded: Boolean,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean,
-        val isJoiningGroup: Boolean,
-        val groupOwnerActionUserId: String? = null
+        val isJoiningGroup: Boolean
     )
 
     private data class BadgeAndGroupUiState(
@@ -3965,8 +3754,7 @@ class MainViewModel(
         val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
-        val isJoiningGroup: Boolean = false,
-        val groupOwnerActionUserId: String? = null
+        val isJoiningGroup: Boolean = false
     )
 
     private data class ExtraUiState(
@@ -4009,28 +3797,17 @@ class MainViewModel(
         val userGroupsLoaded: Boolean = false,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
-        val isJoiningGroup: Boolean = false,
-        val groupOwnerActionUserId: String? = null
+        val isJoiningGroup: Boolean = false
     )
 
     companion object {
         const val BATCH_SYNC_TAP_THRESHOLD = 100
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
-        // Fix 180 (emergency): 2 s fail-fast bound on the loading gate
-        // (reverts Fix 157) — the gate must resolve in <= 2 s; the sync
-        // itself continues in the background.
         const val INITIAL_CLOUD_SYNC_TIMEOUT_MS = 2_000L
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"
         private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
-        // Fix 163 (Round 10 L3-P3-3): MUST match WidgetAndFloatingBridge's
-        // private PREFS_NAME / KEY_UNSYNCED_TAP_COUNT — the app taps and
-        // the widget/floating taps share one persisted 100-tap countdown
-        // in that file. If the bridge ever renames them, this breaks
-        // silently (two counters), so keep the names in sync.
-        private const val BATCH_SYNC_PREFS_NAME = "one_crore_widget_floating_prefs"
-        private const val KEY_BATCH_UNSYNCED_TAP_COUNT = "unsynced_tap_count"
     }
 }

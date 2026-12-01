@@ -459,13 +459,8 @@ object FloatingCounterManager {
         }
     }
 
-    // Fix 172 (Round 10 L5-P2-2): the Home row used to check Main-only
-    // (isMainRunning) — while a GROUP pill ran, Home showed OFF and this
-    // toggle started MAIN, silently retargeting later taps from the group
-    // to Main Durood. Mirror the widget ("any pill running"): if anything
-    // runs, a tap stops it; Main starts only when nothing runs.
     fun toggleFloatingButton(context: Context): Boolean {
-        return if (isRunning(context)) {
+        return if (isMainRunning(context)) {
             stopFloatingButton(context)
             false
         } else {
