@@ -554,6 +554,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             withTimeoutOrNull(timeoutMs) {
                 performSyncWithCloud()
             } ?: Result.failure(TimeoutException("syncWithCloud timed out after ${timeoutMs}ms"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Fix 181 (emergency): syncWithCloud's contract is
+            // Result<Unit> — it must NEVER throw. performSyncWithCloud
+            // rethrows Firestore errors at ~20 sites; convert them to a
+            // failure here so no caller (esp. the initial-load gate) can
+            // ever be killed by a sync.
+            Result.failure(e)
         } finally {
             syncMutex.unlock()
         }
