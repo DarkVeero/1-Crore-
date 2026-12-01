@@ -936,6 +936,12 @@ class MainViewModel(
             initializedFlow.value = false
             initialLoadOfflineErrorFlow.value = false
 
+            // Fix 180 (emergency): the loading gate MUST always resolve.
+            // Any exception below (Room, Firestore, sync) used to kill
+            // this coroutine before initializedFlow was set, stranding the
+            // app on the loading screen forever (white screen). Catch it,
+            // show the offline error, and always clear the gate.
+            try {
             val signupName = AuthFlowStore.getSignupDisplayName(appContext, currentUserId)
             val effectiveFallbackName = signupName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
 
@@ -963,15 +969,16 @@ class MainViewModel(
                 isSyncingFlow.value = true
                 val hadPendingSyncBefore = repository.getProfileOnce(currentUserId)?.pendingSync == true
                 val syncResult = try {
-                    // Fix 157 (Round 10 L3-P2-1): NO outer timeout here —
-                    // syncWithCloud already bounds itself with its own
-                    // 10 s timeout (CLOUD_SYNC_TIMEOUT_MS) and returns a
-                    // failure instead of null. The old 2 s wrapper aborted
-                    // a fresh install's first sync mid-flight (profile +
-                    // all days + custom counters) on mobile data and left a
-                    // half-merged state. triggerSync already dropped its
-                    // own wrapper for the same reason (R5-S-P3-4).
-                    repository.syncWithCloud()
+                    // Fix 180 (emergency, reverts Fix 157): the 2 s
+                    // fail-fast bound is BACK on the loading gate only.
+                    // syncWithCloud keeps its own 10 s timeout and the
+                    // sync itself continues in the background
+                    // (triggerSync + SyncWorker) when the gate times out,
+                    // so a slow first sync can never strand the app on
+                    // the loading screen.
+                    withTimeoutOrNull(INITIAL_CLOUD_SYNC_TIMEOUT_MS) {
+                        repository.syncWithCloud()
+                    }
                 } finally {
                     isSyncingFlow.value = false
                 }
@@ -983,7 +990,7 @@ class MainViewModel(
                         fallbackName = effectiveFallbackName,
                         accountCreatedAtMillis = accountCreatedAtMillis
                     )
-                    if (!hadPendingSyncBefore && syncResult.isSuccess == true) {
+                    if (!hadPendingSyncBefore && syncResult?.isSuccess == true) {
                         val syncedProfile = repository.getProfileOnce(currentUserId)
                         if (syncedProfile != null && !syncedProfile.pendingSync) {
                             ThemePreferenceStore.setThemeMode(
@@ -993,14 +1000,15 @@ class MainViewModel(
                         }
                     }
                     AuthFlowStore.clearNewEmailSignup(appContext, currentUserId)
-                    if (syncResult.isFailure && syncResult.exceptionOrNull() is TimeoutException) {
-                        // Fix 157 (Round 10 L3-P2-1): the repo-owned 10 s
-                        // timeout fired (or another sync was already in
-                        // flight). Local data exists, so keep syncing in
-                        // the background instead of showing an error.
+                    if (syncResult == null) {
                         triggerSync(silent = true)
                         SyncWorker.enqueueWhenOnline(appContext)
                     }
+                } else if (syncResult == null) {
+                    // Initial cloud sync timed out: proceed without setting offline error and
+                    // keep syncing in the background so cloud data still arrives.
+                    triggerSync(silent = true)
+                    SyncWorker.enqueueWhenOnline(appContext)
                 } else if (syncResult.isFailure) {
                     if (syncResult.exceptionOrNull() is TimeoutException) {
                         // S-P2-2: the cloud sync timed out, or another sync was
@@ -1028,10 +1036,17 @@ class MainViewModel(
                 initialLoadOfflineErrorFlow.value = true
             }
 
-            initializedFlow.value = true
             refreshGlobalStats()
             refreshAnnouncements()
             ensureRemindersScheduled()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Initial load failed", e)
+                initialLoadOfflineErrorFlow.value = true
+            } finally {
+                initializedFlow.value = true
+            }
         }
     }
 
@@ -3956,8 +3971,10 @@ class MainViewModel(
         const val BATCH_SYNC_TAP_THRESHOLD = 100
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
-        // Fix 157 (Round 10 L3-P2-1): INITIAL_CLOUD_SYNC_TIMEOUT_MS
-        // (2 s) removed — syncWithCloud owns the 10 s timeout.
+        // Fix 180 (emergency): 2 s fail-fast bound on the loading gate
+        // (reverts Fix 157) — the gate must resolve in <= 2 s; the sync
+        // itself continues in the background.
+        const val INITIAL_CLOUD_SYNC_TIMEOUT_MS = 2_000L
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"
