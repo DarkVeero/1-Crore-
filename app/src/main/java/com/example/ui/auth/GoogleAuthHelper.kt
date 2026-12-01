@@ -55,6 +55,14 @@ internal const val EMAIL_AUTH_TIMEOUT_MS = 15_000L
 // (auto sign-in, re-auth), where no user is waiting on a sheet.
 internal const val GOOGLE_INTERACTIVE_CREDENTIAL_TIMEOUT_MS = 120_000L
 
+// Fix 182 (emergency): the retry phase gets its own budget. One tap
+// could previously spin silently for up to ~10 min (primary + fallback
+// + 2 retries x (120 s credential + 30 s Firebase)). Retries only cover
+// the transient Play Services warm-up case, so they use a 30 s credential
+// timeout and stop once the shared 60 s budget is spent.
+internal const val GOOGLE_SIGN_IN_RETRY_BUDGET_MS = 60_000L
+internal const val GOOGLE_RETRY_CREDENTIAL_TIMEOUT_MS = 30_000L
+
 /**
  * Runs a Firebase Auth call with a timeout. Round 1 A-P2-3: bare .await()
  * calls hung forever on a dead network (no timeout, no cancel), leaving the
@@ -271,15 +279,22 @@ internal suspend fun executeInteractiveGoogleCredentialFlow(
         )
     }
 
-    suspend fun completeWithRequest(request: GetCredentialRequest): GoogleSignInAttemptResult {
-        val credential = withTimeoutOrNull(credentialTimeoutMillis) {
+    // Fix 182: retry budget clock starts here.
+    val flowStartMillis = System.currentTimeMillis()
+
+    suspend fun completeWithRequest(
+        request: GetCredentialRequest,
+        credentialTimeout: Long = credentialTimeoutMillis,
+        firebaseTimeout: Long = firebaseSignInTimeoutMillis
+    ): GoogleSignInAttemptResult {
+        val credential = withTimeoutOrNull(credentialTimeout) {
             fetchCredential(request)
         } ?: return GoogleSignInAttemptResult.Error(
             message = GOOGLE_CREDENTIAL_TIMEOUT_MESSAGE
         )
         val googleIdToken = extractIdToken(credential)
             ?: return GoogleSignInAttemptResult.Error("Unexpected credential type returned.")
-        val signInCompleted = withTimeoutOrNull(firebaseSignInTimeoutMillis) {
+        val signInCompleted = withTimeoutOrNull(firebaseTimeout) {
             signInWithIdToken(googleIdToken)
             true
         }
@@ -342,9 +357,14 @@ internal suspend fun executeInteractiveGoogleCredentialFlow(
                     isConfigurationIssue = false
                 )
                 for (attempt in 1..2) {
+                    // Fix 182: stop retrying once the retry budget is spent.
+                    if (System.currentTimeMillis() - flowStartMillis > GOOGLE_SIGN_IN_RETRY_BUDGET_MS) break
                     delay(1_500L)
                     val retryResult = try {
-                        completeWithRequest(buildSignInWithGoogleRequest(serverClientId))
+                        completeWithRequest(
+                            buildSignInWithGoogleRequest(serverClientId),
+                            credentialTimeout = GOOGLE_RETRY_CREDENTIAL_TIMEOUT_MS
+                        )
                     } catch (retryError: Throwable) {
                         if (retryError is CancellationException) throw retryError
                         val retryFailure = classifyGoogleSignInException(retryError)
