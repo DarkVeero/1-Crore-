@@ -26,6 +26,7 @@ import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
@@ -1549,7 +1550,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 throw e
             }
 
-            for ((dateKey, finalCount) in finalCounts) {
+            // Fix 185 (Lane B audit, 1 Dec): the reconciliation below runs
+            // in NonCancellable. The 10 s sync timeout (withTimeoutOrNull
+            // in syncWithCloud) can fire between the transaction commit
+            // above and the baseline writes here — the commit already
+            // landed, but the baseline never moved, so the next sync
+            // re-sent the same delta and DOUBLE-counted those taps.
+            // Cancellation mid-transaction is safe (the commit either
+            // happened or not, and the row stays pending either way);
+            // cancellation after the commit returns is the hole, and
+            // these few Room writes must complete. Process death in the
+            // same window (milliseconds per day) still leaves the
+            // baseline stale — that residual is unavoidable without a
+            // two-system journal, and is bounded to one delta re-send.
+            val finalCountsSnapshot = finalCounts
+            withContext(NonCancellable) {
+            for ((dateKey, finalCount) in finalCountsSnapshot) {
                 val localAfter = dailyDao.getDay(uid, dateKey) ?: continue
                 if (localAfter.count > finalCount && !localAfter.isManualEdit) {
                     // Fix 144 (Round 9 L3-P1-1): still pending, but the
@@ -1595,6 +1611,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
             }
+            } // Fix 185: end NonCancellable reconciliation
         }
     }
 
