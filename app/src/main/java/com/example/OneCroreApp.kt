@@ -19,6 +19,9 @@ class OneCroreApp : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        // Fix 196 (diagnostic, temporary): watch Main for the post-sign-in
+        // freeze and log its exact stack to logcat when it sticks.
+        MainWatchdog.start()
         ReminderScheduler.ensureNotificationChannel(this)
         AnnouncementNotificationHelper.ensureNotificationChannel(this)
         // Fix R5-A-P3-7 (Round 5): the owner's saved daily announcement
