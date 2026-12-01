@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.DuroodRepository
+import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
 import com.example.data.local.UserProfileEntity
 import com.example.ui.MainUiState
@@ -725,6 +726,84 @@ class ExampleUnitTest {
         )
         assertEquals(3_000L, resolvedPastCloudHigher.count)
         assertEquals(false, resolvedPastCloudHigher.pendingSync)
+    }
+
+    @Test
+    fun customCounterConflictRules_deltaSyncKeepsUnsyncedTaps() {
+        val tLocal = 1_794_800_000_000L
+        val tCloud = 1_794_800_500_000L
+
+        // 1. The Fix 186 case: this phone holds taps it never pushed
+        // (local 130 > baseline 100) while the other phone pushed the
+        // cloud past it (150). The old maxOf merge adopted 150, cleared
+        // pending, and the 30 taps vanished. Now the local count + pending
+        // flag survive, and the push step sends only the delta (30).
+        val unsyncedBelowCloud = CustomCounterEntity(
+            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+            currentCount = 130L, pendingSync = false, updatedAtMillis = tLocal,
+            lastSyncedCount = 100L
+        )
+        val kept = DuroodRepository.resolveCustomCounterCount(
+            local = unsyncedBelowCloud, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
+        )
+        assertEquals(130L, kept.count)
+        assertTrue(kept.pendingSync)
+        assertEquals(100L, kept.lastSyncedCount)
+
+        // 2. Fully synced before (local == baseline): the cloud moved on
+        // the other phone -> adopt it, baseline follows.
+        val syncedLower = CustomCounterEntity(
+            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+            currentCount = 100L, pendingSync = false, updatedAtMillis = tLocal,
+            lastSyncedCount = 100L
+        )
+        val adopted = DuroodRepository.resolveCustomCounterCount(
+            local = syncedLower, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
+        )
+        assertEquals(150L, adopted.count)
+        assertFalse(adopted.pendingSync)
+        assertEquals(150L, adopted.lastSyncedCount)
+
+        // 3. Local higher than cloud -> keep local, queued to upload.
+        val localHigher = CustomCounterEntity(
+            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+            currentCount = 180L, pendingSync = false, updatedAtMillis = tLocal,
+            lastSyncedCount = 100L
+        )
+        val keptHigher = DuroodRepository.resolveCustomCounterCount(
+            local = localHigher, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
+        )
+        assertEquals(180L, keptHigher.count)
+        assertTrue(keptHigher.pendingSync)
+
+        // 4. Equal counts on a migration row (baseline unknown, -1) ->
+        // synced, baseline recorded so the next push sends no delta.
+        val equalMigration = CustomCounterEntity(
+            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+            currentCount = 150L, pendingSync = true, updatedAtMillis = tLocal,
+            lastSyncedCount = -1L
+        )
+        val equalResolved = DuroodRepository.resolveCustomCounterCount(
+            local = equalMigration, cloudCount = 150L, cloudUpdatedAtMillis = tCloud
+        )
+        assertEquals(150L, equalResolved.count)
+        assertFalse(equalResolved.pendingSync)
+        assertEquals(150L, equalResolved.lastSyncedCount)
+
+        // 5. A manual correction on another phone wins even when smaller,
+        // when its flag is newer than this row's last change.
+        val localOlder = CustomCounterEntity(
+            id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+            currentCount = 500L, pendingSync = false, updatedAtMillis = tLocal,
+            lastSyncedCount = 500L
+        )
+        val corrected = DuroodRepository.resolveCustomCounterCount(
+            local = localOlder, cloudCount = 400L, cloudUpdatedAtMillis = tCloud,
+            cloudManualEditAtMillis = tLocal + 1_000L
+        )
+        assertEquals(400L, corrected.count)
+        assertFalse(corrected.pendingSync)
+        assertEquals(400L, corrected.lastSyncedCount)
     }
 
     @Test

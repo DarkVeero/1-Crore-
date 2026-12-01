@@ -962,19 +962,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // drop the local row instead of pushing it.
                         customDao.hardDeleteCounter(local.id)
                     } else {
-                        pushCustomCounterToCloud(uid, local, cloudCustomById.containsKey(local.id), customCollection.path, isManualEdit = true)
-                        // Fix 120 (Round 7 S-P2-3): only clear if the row
-                        // is unchanged since it was read for the push — a
-                        // reduction landing during the await must stay
-                        // pending. The id stays in pushedManualCustomIds
-                        // either way: a changed manual row must NOT go
-                        // through the merge loop below (its maxOf would
-                        // revert the new reduction); it waits for the next
+                        val finalCount = pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
+                        // Fix 186 (Lane B audit, 1 Dec): three-way
+                        // reconciliation — a reduction landing during the
+                        // await stays pending (never cleared unpushed).
+                        // The id stays in pushedManualCustomIds either
+                        // way: a changed manual row must NOT go through
+                        // the merge loop below (its maxOf would revert
+                        // the new reduction); it waits for the next
                         // sync's manual push.
-                        val afterPush = customDao.getCounter(local.id)
-                        if (afterPush != null && afterPush.currentCount == local.currentCount && afterPush.updatedAtMillis == local.updatedAtMillis) {
-                            customDao.markCounterSynced(local.id)
-                        }
+                        reconcilePushedCounter(local, finalCount)
                         pushedManualCustomIds.add(local.id)
                     }
                 }
@@ -1019,7 +1016,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         isManualEdit = false,
                         isDeleted = false,
                         createdAtMillis = cloudUpdatedMillis,
-                        updatedAtMillis = cloudUpdatedMillis
+                        updatedAtMillis = cloudUpdatedMillis,
+                        // Fix 186: a pulled-down counter is fully synced
+                        // — its baseline is the cloud count.
+                        lastSyncedCount = cloudCounter.currentCount.coerceAtLeast(0L)
                     )
                     customDao.upsertCounter(inserted)
                     localCustomMap[counterId] = inserted
@@ -1041,23 +1041,31 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         cloudUpdatedMillis > lastSyncedAtMillis
                     val resolvedName = if (preferCloudMetadata) cloudName else local.name
                     val resolvedTarget = if (preferCloudMetadata) cloudTarget else local.targetCount
-                    // Fix 120 (Round 7 S-P2-1): same manual-wins rule as
-                    // days — a manual correction on another phone wins over
-                    // this phone's older count, even when smaller. The flag
-                    // is the correction's client time; it only wins when it
-                    // is newer than this row's last change and this row is
-                    // not itself a newer manual edit.
-                    val cloudManualWins = cloudCounter.manualEditAtMillis > 0L &&
-                        cloudCounter.manualEditAtMillis > local.updatedAtMillis &&
-                        !(local.isManualEdit && local.updatedAtMillis > cloudCounter.manualEditAtMillis)
-                    val resolvedCount = if (cloudManualWins) cloudCount else maxOf(local.currentCount, cloudCount)
-                    val resolvedUpdatedMillis = if (cloudManualWins) {
-                        maxOf(local.updatedAtMillis, cloudCounter.manualEditAtMillis)
-                    } else {
-                        maxOf(local.updatedAtMillis, cloudUpdatedMillis)
-                    }
+                    // Fix 186 (Lane B audit, 1 Dec): count resolution
+                    // lives in resolveCustomCounterCount (same three rules
+                    // as days) — a manual correction on another phone wins
+                    // when its flag is newer; a row holding taps this
+                    // device never pushed keeps its local count + pending
+                    // flag instead of being overwritten by maxOf (the old
+                    // code lost the second phone's taps here); otherwise
+                    // the larger count wins.
+                    val resolved = resolveCustomCounterCount(
+                        local = local,
+                        cloudCount = cloudCount,
+                        cloudUpdatedAtMillis = cloudUpdatedMillis,
+                        cloudManualEditAtMillis = cloudCounter.manualEditAtMillis
+                    )
+                    val resolvedCount = resolved.count
+                    val resolvedUpdatedMillis = resolved.updatedAtMillis
 
-                    val needsUploadToCloud = resolvedCount > cloudCount ||
+                    // Fix 186: the pending flag comes from the resolver,
+                    // not from resolvedCount > cloudCount — a row holding
+                    // unsynced taps while sitting BELOW the cloud total
+                    // (local > baseline, local < cloud: the other phone
+                    // pushed past it) must stay pending, or its delta
+                    // would never be pushed and the taps would sit
+                    // un-uploaded forever. Metadata diffs upload too.
+                    val needsUploadToCloud = resolved.pendingSync ||
                         resolvedName != cloudCounter.name ||
                         resolvedTarget != cloudTarget
 
@@ -1065,14 +1073,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         resolvedTarget != local.targetCount ||
                         resolvedCount != local.currentCount
 
-                    if (localFieldsChanged || local.pendingSync != needsUploadToCloud || local.isManualEdit) {
+                    if (localFieldsChanged || local.pendingSync != needsUploadToCloud || local.isManualEdit || resolved.lastSyncedCount != local.lastSyncedCount) {
                         val updated = local.copy(
                             name = resolvedName,
                             targetCount = resolvedTarget,
                             currentCount = resolvedCount,
                             pendingSync = needsUploadToCloud,
                             isManualEdit = false,
-                            updatedAtMillis = resolvedUpdatedMillis
+                            updatedAtMillis = resolvedUpdatedMillis,
+                            lastSyncedCount = resolved.lastSyncedCount
                         )
                         customDao.upsertCounter(updated)
                         localCustomMap[counterId] = updated
@@ -1097,14 +1106,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // WITH the flag, or the other phone's merge reverts the
                 // reduction via maxOf. (The manual loop above already passes
                 // isManualEdit = true; this loop used to drop it.)
-                pushCustomCounterToCloud(uid, pending, cloudCustomById.containsKey(pending.id), customCollection.path, isManualEdit = pending.isManualEdit)
-                // Fix 120 (Round 7 S-P2-3): only clear if the row is
-                // unchanged since it was read for the push — an edit
-                // landing during the await must stay pending.
-                val afterPush = customDao.getCounter(pending.id)
-                if (afterPush != null && afterPush.currentCount == pending.currentCount && afterPush.updatedAtMillis == pending.updatedAtMillis) {
-                    customDao.markCounterSynced(pending.id)
-                }
+                val finalCount = pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
+                // Fix 186 (Lane B audit, 1 Dec): three-way
+                // reconciliation — an edit landing during the await stays
+                // pending; a row the cloud overtook adopts the cloud
+                // count instead of being marked synced below it.
+                reconcilePushedCounter(pending, finalCount)
                 // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
                 // The Fix-79 purge below runs against the pre-push snapshot
                 // (cloudCustomById) and checks pendingSync AFTER this loop
@@ -1120,11 +1127,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // have their own push path and stay pending until it uploads them.
             for ((counterId, cloudCounter) in cloudCustomById) {
                 val currentLocal = customDao.getCounter(counterId)
-                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.currentCount <= cloudCounter.currentCount.coerceAtLeast(0L)) {
+                // Fix 186 (Lane B audit, 1 Dec): only clear a row with no
+                // unsynced delta — mirroring the days ensure loop (Fix
+                // 144). A row can sit below the cloud total while still
+                // holding taps this device never pushed; clearing it
+                // would lose those taps.
+                val cloudCount = cloudCounter.currentCount.coerceAtLeast(0L)
+                val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
+                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.currentCount <= cloudCount && currentLocal.currentCount <= baseline) {
                     // Fix 135 (Round 9 B1): atomic compare-and-clear, same
                     // as the days loop above — a rename or count reduction
                     // landing between the read and the clear stays pending.
-                    customDao.markCounterSyncedIfUnchanged(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis)
+                    customDao.markCounterSyncedIfUnchangedWithBaseline(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis, cloudCount)
                 }
             }
 
@@ -1615,56 +1629,131 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
     }
 
+    /**
+     * Fix 186 (Lane B audit, 1 Dec): custom counters push DELTAS, not
+     * absolute counts — mirroring Fix 144 for daily counts. Two phones
+     * counting the same custom zikr on one account used to lose taps:
+     * the old code absolute-set currentCount and the merge took maxOf,
+     * so the second phone's taps vanished. Now a normal push sends only
+     * (currentCount - lastSyncedCount) via FieldValue.increment inside
+     * one transaction that reads the fresh cloud count first — the
+     * transaction's read is what makes the post-push count exact, so
+     * the caller's reconciliation can re-baseline the row instead of
+     * re-sending the delta. Manual edits keep the absolute-set
+     * semantics (Fix 118/120). Returns the cloud count after the push
+     * (the caller's new baseline); a delta <= 0 writes nothing and
+     * returns the cloud count as read.
+     */
     private suspend fun pushCustomCounterToCloud(
         uid: String,
         counter: CustomCounterEntity,
-        existsInCloud: Boolean,
         collectionPath: String,
         // Fix 120 (Round 7 S-P2-1): a manual edit stamps the correction
         // flag (its client time) so the other phone's merge adopts it.
         // Normal pushes leave the flag untouched — it is the last manual
         // correction's time, not this push's time.
         isManualEdit: Boolean = false
-    ) {
+    ): Long {
         val docRef = firestore.collection("users").document(uid)
             .collection("custom_counters").document(counter.id)
 
-        if (existsInCloud) {
-            val updatePayload = mutableMapOf<String, Any>(
-                "name" to counter.name,
-                "targetCount" to counter.targetCount,
-                "currentCount" to counter.currentCount,
-                "clientUpdatedAt" to counter.updatedAtMillis,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (isManualEdit) updatePayload["manualEditAtMillis"] = counter.updatedAtMillis
-            try {
-                docRef.update(updatePayload).await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.UPDATE, "$collectionPath/${counter.id}", auth)
-                throw e
+        return try {
+            firestore.runTransaction { tx ->
+                val snap = tx.get(docRef)
+                if (!snap.exists()) {
+                    val createPayload = mutableMapOf<String, Any>(
+                        "userId" to uid,
+                        "name" to counter.name,
+                        "targetCount" to counter.targetCount,
+                        "currentCount" to counter.currentCount,
+                        "clientUpdatedAt" to counter.updatedAtMillis,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (isManualEdit) createPayload["manualEditAtMillis"] = counter.updatedAtMillis
+                    tx.set(docRef, createPayload)
+                    counter.currentCount
+                } else {
+                    val cloudCount = (snap.getLong("currentCount") ?: 0L).coerceAtLeast(0L)
+                    if (isManualEdit) {
+                        // Manual edits keep the absolute-set semantics
+                        // (Fix 118/120) — a correction is authoritative,
+                        // not a delta. The write is unconditional: it
+                        // stamps the correction flag even when the count
+                        // is unchanged, so the other phone adopts it.
+                        val updatePayload = mutableMapOf<String, Any>(
+                            "name" to counter.name,
+                            "targetCount" to counter.targetCount,
+                            "currentCount" to counter.currentCount,
+                            "clientUpdatedAt" to counter.updatedAtMillis,
+                            "manualEditAtMillis" to counter.updatedAtMillis,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        tx.update(docRef, updatePayload)
+                        counter.currentCount
+                    } else {
+                        // Fix 186: delta sync. The baseline is
+                        // lastSyncedCount, or the current cloud count on
+                        // first run (migration: -1). A non-positive delta
+                        // means nothing new to send.
+                        val baseline = if (counter.lastSyncedCount >= 0L) counter.lastSyncedCount else cloudCount
+                        val delta = counter.currentCount - baseline
+                        if (delta > 0L) {
+                            val updatePayload = mutableMapOf<String, Any>(
+                                "name" to counter.name,
+                                "targetCount" to counter.targetCount,
+                                "currentCount" to FieldValue.increment(delta),
+                                "clientUpdatedAt" to counter.updatedAtMillis,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                            tx.update(docRef, updatePayload)
+                            cloudCount + delta
+                        } else {
+                            cloudCount
+                        }
+                    }
+                }
+            }.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "$collectionPath/${counter.id}", auth)
+            throw e
+        }
+    }
+
+    /**
+     * Fix 186: three-way reconciliation after a custom-counter push,
+     * mirroring pushPendingDaysRaceSafeBatch's reconciliation. A row
+     * that grew past the pushed cloud count keeps its taps pending but
+     * re-baselines to the pushed count (next push sends only the
+     * remainder); a row the cloud overtook adopts the cloud count; any
+     * other unchanged row is marked synced to the pushed count. A row
+     * that changed since the push snapshot stays pending for its own
+     * push — never cleared unpushed.
+     */
+    private suspend fun reconcilePushedCounter(snapshot: CustomCounterEntity, finalCount: Long) {
+        val localAfter = customDao.getCounter(snapshot.id) ?: return
+        if (localAfter.currentCount > finalCount && !localAfter.isManualEdit) {
+            customDao.updateCounterLastSyncedCount(snapshot.id, finalCount)
+            return
+        }
+        if (finalCount > localAfter.currentCount && !localAfter.isManualEdit) {
+            if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
+                customDao.upsertCounter(
+                    localAfter.copy(
+                        currentCount = finalCount,
+                        pendingSync = false,
+                        isManualEdit = false,
+                        updatedAtMillis = maxOf(localAfter.updatedAtMillis, System.currentTimeMillis()),
+                        lastSyncedCount = finalCount
+                    )
+                )
             }
-        } else {
-            val createPayload = mutableMapOf<String, Any>(
-                "userId" to uid,
-                "name" to counter.name,
-                "targetCount" to counter.targetCount,
-                "currentCount" to counter.currentCount,
-                "clientUpdatedAt" to counter.updatedAtMillis,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (isManualEdit) createPayload["manualEditAtMillis"] = counter.updatedAtMillis
-            try {
-                docRef.set(createPayload).await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.CREATE, "$collectionPath/${counter.id}", auth)
-                throw e
-            }
+            return
+        }
+        if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
+            customDao.markCounterSyncedWithBaseline(snapshot.id, finalCount)
         }
     }
 
@@ -3231,6 +3320,79 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         lastSyncedCount = local.count
                     )
                 }
+            }
+        }
+
+        /**
+         * Fix 186 (Lane B audit, 1 Dec): pure count resolution for a
+         * custom counter, mirroring resolveDailyCountConflict — same
+         * three rules, no name/target metadata (the merge loop owns
+         * those). A manual correction on another phone wins when its
+         * flag is newer than this row's last change; otherwise a row
+         * holding taps this device never pushed keeps its local count +
+         * pending flag (the push step sends only the delta), and in all
+         * other cases the larger count wins and the cloud never
+         * overwrites local with a smaller number.
+         */
+        data class ResolvedCustomCounterCount(
+            val count: Long,
+            val pendingSync: Boolean,
+            val updatedAtMillis: Long,
+            val lastSyncedCount: Long
+        )
+
+        fun resolveCustomCounterCount(
+            local: CustomCounterEntity,
+            cloudCount: Long,
+            cloudUpdatedAtMillis: Long,
+            cloudManualEditAtMillis: Long = 0L
+        ): ResolvedCustomCounterCount {
+            val safeCloudCount = cloudCount.coerceAtLeast(0L)
+            // Fix 120 (Round 7 S-P2-1), same rule as days: a manual
+            // correction on another phone wins over this row's older
+            // count, even when smaller.
+            if (cloudManualEditAtMillis > 0L &&
+                cloudManualEditAtMillis > local.updatedAtMillis &&
+                !(local.isManualEdit && local.updatedAtMillis > cloudManualEditAtMillis)
+            ) {
+                return ResolvedCustomCounterCount(
+                    count = safeCloudCount,
+                    pendingSync = false,
+                    updatedAtMillis = maxOf(local.updatedAtMillis, cloudManualEditAtMillis),
+                    lastSyncedCount = safeCloudCount
+                )
+            }
+            // Fix 186: same guard as Fix 144's merge branch — a row
+            // holding unsynced taps must never be overwritten by the
+            // cloud count; the push step sends only the delta.
+            val baseline = if (local.lastSyncedCount >= 0L) local.lastSyncedCount else safeCloudCount
+            if (!local.isManualEdit && local.currentCount > baseline) {
+                return ResolvedCustomCounterCount(
+                    count = local.currentCount,
+                    pendingSync = true,
+                    updatedAtMillis = local.updatedAtMillis,
+                    lastSyncedCount = local.lastSyncedCount
+                )
+            }
+            return when {
+                safeCloudCount > local.currentCount -> ResolvedCustomCounterCount(
+                    count = safeCloudCount,
+                    pendingSync = false,
+                    updatedAtMillis = maxOf(local.updatedAtMillis, cloudUpdatedAtMillis),
+                    lastSyncedCount = safeCloudCount
+                )
+                local.currentCount > safeCloudCount -> ResolvedCustomCounterCount(
+                    count = local.currentCount,
+                    pendingSync = true,
+                    updatedAtMillis = local.updatedAtMillis,
+                    lastSyncedCount = local.lastSyncedCount
+                )
+                else -> ResolvedCustomCounterCount(
+                    count = local.currentCount,
+                    pendingSync = false,
+                    updatedAtMillis = local.updatedAtMillis,
+                    lastSyncedCount = local.currentCount
+                )
             }
         }
     }
