@@ -731,6 +731,7 @@ fun AskQuestionDialog(
                                     answerText = answerText(entry),
                                     referenceText = referenceText(entry),
                                     isMainAnswer = page == 0 && index == 0,
+                                    shareLabel = qaConfig.shareLabel,
                                     onCopy = { copyAnswer(entry) },
                                     onShare = { shareAnswer(entry) }
                                 )
@@ -785,6 +786,7 @@ private fun QaAnswerCard(
     answerText: String,
     referenceText: String,
     isMainAnswer: Boolean,
+    shareLabel: String,
     onCopy: () -> Unit,
     onShare: () -> Unit
 ) {
@@ -843,7 +845,7 @@ private fun QaAnswerCard(
                     modifier = Modifier.testTag("ask_answer_copy_button")
                 )
                 BlackPillButton(
-                    text = qaConfig.shareLabel,
+                    text = shareLabel,
                     onClick = onShare,
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(
                         horizontal = 14.dp,
