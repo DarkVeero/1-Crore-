@@ -1316,7 +1316,6 @@ fun FloatingButtonHomeToggleRow(
     }
 }
 
-@Composable
 // Fix 255 (AK Qurbat brand): WhatsApp order link for the Home brand card.
 // Pre-filled salaam, so the user only has to press Send.
 private const val AK_QURBAT_ORDER_URL =
@@ -1332,6 +1331,37 @@ private fun AkQurbatBrandCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    // Fix 255b: "First try, then fly" loops the Ask-button typewriter so
+    // attention keeps landing on it (static full text when reduce-motion).
+    val flyLabel = "First try, then fly"
+    var flyVisibleChars by remember(reduceMotion) {
+        mutableIntStateOf(if (reduceMotion) flyLabel.length else 0)
+    }
+    val flyAlpha = remember(reduceMotion) { Animatable(1f) }
+
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) {
+            flyAlpha.snapTo(1f)
+            flyVisibleChars = flyLabel.length
+            return@LaunchedEffect
+        }
+        while (true) {
+            flyAlpha.snapTo(1f)
+            flyVisibleChars = 0
+            delay(300L)
+            for (count in 1..flyLabel.length) {
+                flyVisibleChars = count
+                delay(90L)
+            }
+            delay(1800L)
+            flyAlpha.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 400, easing = FastOutSlowInEasing)
+            )
+            flyVisibleChars = 0
+            delay(300L)
+        }
+    }
     Surface(
         color = PureBlack,
         shape = RoundedCornerShape(16.dp),
@@ -1364,9 +1394,10 @@ private fun AkQurbatBrandCard(
                         color = Color.White.copy(alpha = 0.75f)
                     )
                     Text(
-                        text = "First try, then fly",
+                        text = flyLabel.substring(0, flyVisibleChars),
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.6f)
+                        color = Color.White.copy(alpha = 0.6f),
+                        modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
                     )
                 }
             }
@@ -1396,6 +1427,7 @@ private fun AkQurbatBrandCard(
     }
 }
 
+@Composable
 private fun HomeMetricCell(
     label: String,
     value: String,
