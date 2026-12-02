@@ -1,17 +1,22 @@
 package com.example.ui.components
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,21 +46,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.announcements.AnnouncementAction
 import com.example.announcements.AnnouncementAudience
 import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementItem
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.appOutlinedTextFieldColors
+import com.google.firebase.Firebase
+import com.google.firebase.storage.storage
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -68,6 +79,8 @@ import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -125,6 +138,32 @@ fun ScheduleAnnouncementDialog(
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    // Fix 256: upload a banner straight from the gallery — Firebase
+    // Storage hosts it and the URL field fills itself in. The URL
+    // field above still works for pasting a link.
+    val scope = rememberCoroutineScope()
+    var isUploadingImage by remember { mutableStateOf(false) }
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        isUploadingImage = true
+        validationError = null
+        scope.launch {
+            runCatching {
+                val storageRef = Firebase.storage.reference
+                    .child("announcement-images/${System.currentTimeMillis()}.jpg")
+                storageRef.putFile(uri).await()
+                storageRef.downloadUrl.await().toString()
+            }.onSuccess { url ->
+                imageUrl = url
+            }.onFailure {
+                validationError = "Image upload failed — please try again or paste a link."
+            }
+            isUploadingImage = false
+        }
+    }
 
     val dateFormatter = remember { DateTimeFormatter.ofPattern("EEE, dd MMM yyyy", Locale.US) }
     val scheduledDateTime = remember(selectedDate, selectedHour, selectedMinute) {
@@ -291,6 +330,36 @@ fun ScheduleAnnouncementDialog(
                         .fillMaxWidth()
                         .testTag("schedule_announcement_image_url_input")
                 )
+
+                // Fix 256: gallery upload + preview, next to the URL field.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (imageUrl.isNotBlank()) {
+                        AsyncImage(
+                            model = imageUrl,
+                            contentDescription = "Banner preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .testTag("schedule_announcement_image_preview")
+                        )
+                    }
+                    BlackPillButton(
+                        text = if (isUploadingImage) "Uploading…" else "Choose image",
+                        onClick = {
+                            imagePickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        enabled = !isUploadingImage,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier.testTag("schedule_announcement_image_upload_button")
+                    )
+                }
 
                 HorizontalDivider(color = palette.hairline)
 

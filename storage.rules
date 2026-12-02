@@ -1,0 +1,18 @@
+rules_version = '2';
+
+// Fix 256 (2 Dec 2026): announcement banner images. Only the two owner
+// emails may upload (the app's announcement form uploads straight from
+// the gallery); anyone may read — the URLs are the public download links
+// shown in the popup and in the notification. Everything else is denied.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /announcement-images/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

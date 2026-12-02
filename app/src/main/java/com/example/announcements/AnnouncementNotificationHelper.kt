@@ -28,7 +28,9 @@ data class AnnouncementLaunchRequest(
     val fallbackTitle: String? = null,
     val fallbackBody: String? = null,
     val fallbackUrl: String? = null,
-    val fallbackIsUrgent: Boolean = false
+    val fallbackIsUrgent: Boolean = false,
+    // Fix 256: banner for the offline fallback popup (tap with no live doc).
+    val fallbackImageUrl: String? = null
 )
 
 object AnnouncementNotificationHelper {
@@ -40,6 +42,9 @@ object AnnouncementNotificationHelper {
     const val EXTRA_ANNOUNCEMENT_BODY = "extra_announcement_body"
     const val EXTRA_ANNOUNCEMENT_URL = "extra_announcement_url"
     const val EXTRA_ANNOUNCEMENT_URGENT = "extra_announcement_urgent"
+    // Fix 256: banner URL carried on the tap intent, so the offline
+    // fallback popup shows the picture too.
+    const val EXTRA_ANNOUNCEMENT_IMAGE_URL = "extra_announcement_image_url"
 
     private const val PREFS_NAME = "one_crore_announcement_push_prefs"
     private const val KEY_TOPIC_SUBSCRIBED = "topic_announcements_subscribed"
@@ -237,6 +242,14 @@ object AnnouncementNotificationHelper {
             extras.getString("isUrgent")?.trim()?.equals("true", ignoreCase = true) == true ||
             extras.getString("urgent")?.trim()?.equals("true", ignoreCase = true) == true
 
+        val imageUrl = (
+            extras.getString(EXTRA_ANNOUNCEMENT_IMAGE_URL)
+                ?: extras.getString("imageUrl")
+            )?.trim()?.takeIf {
+                it.startsWith("https://", ignoreCase = true) ||
+                    it.startsWith("http://", ignoreCase = true)
+            }
+
         val isAnnouncementType = type.equals("announcement", ignoreCase = true)
         if (!fromExtraFlag && !isAnnouncementType && rawId == null) {
             return null
@@ -252,7 +265,8 @@ object AnnouncementNotificationHelper {
             fallbackTitle = title,
             fallbackBody = body,
             fallbackUrl = url,
-            fallbackIsUrgent = isUrgentRaw
+            fallbackIsUrgent = isUrgentRaw,
+            fallbackImageUrl = imageUrl
         )
     }
 
@@ -262,7 +276,8 @@ object AnnouncementNotificationHelper {
         title: String? = null,
         body: String? = null,
         url: String? = null,
-        isUrgent: Boolean = false
+        isUrgent: Boolean = false,
+        imageUrl: String? = null
     ): PendingIntent {
         val appContext = context.applicationContext
         val intent = Intent(appContext, MainActivity::class.java).apply {
@@ -281,6 +296,9 @@ object AnnouncementNotificationHelper {
             }
             if (!url.isNullOrBlank()) {
                 putExtra(EXTRA_ANNOUNCEMENT_URL, url)
+            }
+            if (!imageUrl.isNullOrBlank()) {
+                putExtra(EXTRA_ANNOUNCEMENT_IMAGE_URL, imageUrl)
             }
             if (isUrgent) {
                 putExtra(EXTRA_ANNOUNCEMENT_URGENT, true)
@@ -302,7 +320,8 @@ object AnnouncementNotificationHelper {
         body: String,
         announcementId: String? = null,
         url: String? = null,
-        isUrgent: Boolean = false
+        isUrgent: Boolean = false,
+        imageUrl: String? = null
     ): Boolean {
         val cleanTitle = title.trim().ifBlank { context.getString(R.string.app_name) }
         val cleanBody = body.trim()
@@ -317,17 +336,31 @@ object AnnouncementNotificationHelper {
             title = cleanTitle,
             body = cleanBody,
             url = url,
-            isUrgent = isUrgent
+            isUrgent = isUrgent,
+            imageUrl = imageUrl
         )
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        // Fix 256: with a banner, the tray notification shows the picture
+        // (BigPictureStyle); without one — or when the download fails —
+        // it falls back to the text-only style exactly as before.
+        val picture = downloadNotificationPicture(imageUrl)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(cleanTitle)
             .setContentText(cleanBody)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(cleanBody))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .build()
+        if (picture != null) {
+            builder.setStyle(
+                NotificationCompat.BigPictureStyle()
+                    .bigPicture(picture)
+                    .setBigContentTitle(cleanTitle)
+                    .setSummaryText(cleanBody)
+            )
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(cleanBody))
+        }
+        val notification = builder.build()
 
         // Fix 117 (Round 6 A-P3-6): full hash, not the 28-bit mask — two
         // announcements hashing to the same 28 bits overwrote each other
@@ -340,6 +373,47 @@ object AnnouncementNotificationHelper {
         } catch (_: SecurityException) {
             false
         }
+    }
+
+    // Fix 256: fetch the announcement banner for the tray notification.
+    // Runs on the caller's background thread — never on main (guarded).
+    // The bytes are capped and downscaled to 1024px so a phone photo
+    // cannot blow up the notification path. Any failure (offline, bad
+    // URL, slow host, oversized) returns null and the notification
+    // falls back to the text-only style.
+    private fun downloadNotificationPicture(imageUrl: String?): android.graphics.Bitmap? {
+        val url = imageUrl?.trim()?.takeIf {
+            it.startsWith("https://", ignoreCase = true)
+        } ?: return null
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
+        return runCatching {
+            val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            connection.connectTimeout = 5000
+            connection.readTimeout = 8000
+            connection.doInput = true
+            connection.connect()
+            if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) return null
+            val bytes = connection.inputStream.use { stream ->
+                val buffer = ByteArray(8192)
+                val out = java.io.ByteArrayOutputStream()
+                var read: Int
+                var total = 0
+                while (stream.read(buffer).also { read = it } != -1) {
+                    total += read
+                    if (total > 4 * 1024 * 1024) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            var sampleSize = 1
+            while (longest / sampleSize > 1024) sampleSize *= 2
+            val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        }.getOrNull()
     }
 
     suspend fun handleIncomingFcmAnnouncement(
@@ -439,7 +513,8 @@ object AnnouncementNotificationHelper {
                     body = item.body,
                     announcementId = item.id,
                     url = item.buttonUrl,
-                    isUrgent = item.isUrgent
+                    isUrgent = item.isUrgent,
+                    imageUrl = item.imageUrl
                 )
                 if (shown) {
                     // R3-P2-38: mark dispatched only once the push was actually

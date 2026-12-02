@@ -345,7 +345,8 @@ object AnnouncementScheduledDispatcher {
                 body = item.body,
                 announcementId = item.id,
                 url = item.buttonUrl,
-                isUrgent = item.isUrgent
+                isUrgent = item.isUrgent,
+                imageUrl = item.imageUrl
             )
             if (posted) {
                 // R3-P2-38: mark dispatched only once the push was actually

@@ -2456,6 +2456,7 @@ class MainViewModel(
                     buttonText = if (fallbackUrl != null) "Join" else null,
                     buttonAction = if (fallbackUrl != null) AnnouncementAction.LINK else AnnouncementAction.NONE,
                     buttonUrl = fallbackUrl,
+                    imageUrl = request.fallbackImageUrl,
                     isUrgent = request.fallbackIsUrgent
                 )
                 isDirectAnnouncementFlow.value = true
