@@ -94,6 +94,51 @@ service cloud.firestore {
       allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
+    // Fix 247 (Ask Any Question, 2 Dec 2026): cloud Q&A knowledge.
+    // Answers live here — never inside the app — so new knowledge reaches
+    // every user with no app update and the APK size never grows.
+    // Reads: any signed-in user. Writes: owner emails only.
+    function isValidQaEntry(data) {
+      return data.question is string && data.question.size() >= 1 && data.question.size() <= 500 &&
+             data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 8000 &&
+             data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
+             data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 1000 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+             data.keywords is list && data.keywords.size() >= 1 && data.keywords.size() <= 30 &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /qa_knowledge/{qaId} {
+      allow get: if isSignedIn() && isValidId(qaId);
+      allow list: if isSignedIn();
+      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'] && isValidQaEntry(incoming());
+      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+    }
+
+    // Fix 247: unanswered-question log — users log the question text only
+    // (no identity). Owners read the log to decide what to add next.
+    match /qa_unanswered/{logId} {
+      allow get: if false;
+      allow list: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow create: if isSignedIn() && isValidId(logId) &&
+                       incoming().keys().hasOnly(['questionText', 'askedAtMillis']) &&
+                       incoming().questionText is string && incoming().questionText.size() >= 1 && incoming().questionText.size() <= 500 &&
+                       incoming().askedAtMillis is int && incoming().askedAtMillis >= 0;
+      allow update, delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+    }
+
+    // Fix 247: Ask feature config — on/off switch + messages. Public read,
+    // owner-only write. The app reads this on start so the feature can be
+    // controlled with no app update.
+    match /qa_config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if isSignedIn();
+      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+    }
+
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 

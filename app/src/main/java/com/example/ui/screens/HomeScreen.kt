@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -99,6 +100,8 @@ import com.example.ui.components.formatSyncTime
 import com.example.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.example.qa.QaRepository
+import com.example.ui.components.AskQuestionDialog
 import com.example.ui.theme.AppThemeColors
 import com.example.update.AppUpdateInfo
 import com.example.update.AppUpdateManager
@@ -162,6 +165,10 @@ fun HomeScreen(
     val reduceMotion = rememberReduceMotion()
     val palette = AppThemeColors.palette
     var showCustomDialog by remember { mutableStateOf(initialShowCustomDialog) }
+    var showAskDialog by remember { mutableStateOf(false) }
+    // Fix 247 (Ask Any Question): cloud Q&A search — repository is cheap to
+    // hold here; the dialog owns all of its own search state.
+    val qaRepository = remember { QaRepository(context) }
 
     LaunchedEffect(initialShowCustomDialog) {
         if (initialShowCustomDialog) {
@@ -307,12 +314,24 @@ fun HomeScreen(
                             )
                         }
                     }
-                    if (uiState.availableUpdate != null) {
-                        UpdateBadgeIconButton(
-                            onClick = onOpenUpdateDialog,
-                            isDownloading = uiState.isDownloadingUpdate,
-                            downloadProgress = uiState.updateDownloadProgress
+                    // Fix 247 (Ask Any Question): the Ask button fills the
+                    // dead space on the right of the welcome row. "Ask" only
+                    // — the full words live in the popup's search field.
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AskButton(
+                            onClick = { showAskDialog = true },
+                            reduceMotion = reduceMotion
                         )
+                        if (uiState.availableUpdate != null) {
+                            UpdateBadgeIconButton(
+                                onClick = onOpenUpdateDialog,
+                                isDownloading = uiState.isDownloadingUpdate,
+                                downloadProgress = uiState.updateDownloadProgress
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
@@ -585,6 +604,15 @@ fun HomeScreen(
         )
     }
 
+    // Fix 247 (Ask Any Question): the question popup.
+    if (showAskDialog) {
+        AskQuestionDialog(
+            qaRepository = qaRepository,
+            isOnline = uiState.isOnline,
+            onDismiss = { showAskDialog = false }
+        )
+    }
+
     val availableUpdate = uiState.availableUpdate
     val isUpdateDialogVisible = canPresentPopups && uiState.showUpdateDialog && availableUpdate != null
     val isAnnouncementVisible = canPresentPopups &&
@@ -760,6 +788,78 @@ private fun UpdateBadgeIconButton(
 }
 
 @Composable
+// Fix 247 (Ask Any Question): the "Ask" button. Black pill in the same
+// style as Open Counter, with a magnifier icon. The word types itself out
+// again and again — the same looping reveal as the Arabic greeting above —
+// so the eye is drawn to it and people notice they can ask anything here.
+// Static "Ask" when reduce-motion is on.
+@Composable
+private fun AskButton(
+    onClick: () -> Unit,
+    reduceMotion: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val palette = AppThemeColors.palette
+    val label = "Ask"
+    var visibleChars by remember(reduceMotion) {
+        mutableIntStateOf(if (reduceMotion) label.length else 0)
+    }
+    val labelAlpha = remember(reduceMotion) { Animatable(1f) }
+
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) {
+            labelAlpha.snapTo(1f)
+            visibleChars = label.length
+            return@LaunchedEffect
+        }
+        while (true) {
+            labelAlpha.snapTo(1f)
+            visibleChars = 0
+            delay(300L)
+            for (count in 1..label.length) {
+                visibleChars = count
+                delay(160L)
+            }
+            delay(1800L)
+            labelAlpha.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 400, easing = FastOutSlowInEasing)
+            )
+            visibleChars = 0
+            delay(300L)
+        }
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = palette.accent,
+        contentColor = palette.onAccent,
+        modifier = modifier.testTag("home_ask_button")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Search,
+                contentDescription = null,
+                tint = palette.onAccent,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label.substring(0, visibleChars),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.onAccent,
+                maxLines = 1,
+                modifier = Modifier.graphicsLayer { alpha = labelAlpha.value }
+            )
+        }
+    }
+}
+
 private fun AnimatedArabicGreeting(
     reduceMotion: Boolean,
     modifier: Modifier = Modifier
