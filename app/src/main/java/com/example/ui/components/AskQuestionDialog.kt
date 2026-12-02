@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +43,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -50,6 +55,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.qa.BookEntry
 import com.example.qa.BookRepository
 import com.example.qa.QaEntry
@@ -202,6 +208,9 @@ fun AskQuestionDialog(
     // answers — title first, then the English year, then the size.
     var bookResults by remember { mutableStateOf<List<BookEntry>>(emptyList()) }
     var showBooks by remember { mutableStateOf(false) }
+    // Fix 252: book language filter — which language's books to show.
+    // Defaults to Urdu; "all" shows every language.
+    var bookLangFilter by remember { mutableStateOf("ur") }
     var page by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
@@ -216,8 +225,10 @@ fun AskQuestionDialog(
     val totalPages = if (results.isEmpty()) 0 else (results.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
     val pageEntries = results.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
     // Fix 249: same paging for book results.
-    val bookTotalPages = if (bookResults.isEmpty()) 0 else (bookResults.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
-    val bookPageEntries = bookResults.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
+    // Fix 252: filtered by the language chips above (Urdu by default).
+    val filteredBookResults = if (bookLangFilter == "all") bookResults else bookResults.filter { it.language == bookLangFilter }
+    val bookTotalPages = if (filteredBookResults.isEmpty()) 0 else (filteredBookResults.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
+    val bookPageEntries = filteredBookResults.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
 
     // Fix 251: the answer as shown — in the picked language. An entry
     // without that language's text yet falls back to the exact Urdu answer,
@@ -292,10 +303,9 @@ fun AskQuestionDialog(
         }
     }
 
-    // Fix 249: open a Drive link in the browser. View opens the Drive
-    // preview (see the PDF first, download from Drive if liked);
-    // Download goes straight to the file. No in-app PDF viewer — the app
-    // stays light and Drive handles preview + download.
+    // Fix 249: open a link in the browser. Fix 252: Download only — the
+    // link goes straight to the file. No in-app PDF viewer — the app
+    // stays light and the host handles preview + download.
     fun openLink(url: String) {
         runCatching {
             context.startActivity(
@@ -447,6 +457,7 @@ fun AskQuestionDialog(
                                 searched = false
                                 results = emptyList()
                                 bookResults = emptyList()
+                                bookLangFilter = "ur"
                                 errorMessage = null
                                 page = 0
                             },
@@ -477,6 +488,30 @@ fun AskQuestionDialog(
                                         text = lang.label,
                                         color = if (answerLang == lang) palette.onCard else palette.onCardSubtext,
                                         fontWeight = if (answerLang == lang) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Fix 252: book language filter chips, under the search
+                    // field in book mode — Urdu by default, All shows every
+                    // language. Filters the results, not the query itself.
+                    if (askMode == AskMode.BOOK) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf("all" to "All", "ur" to "اردو", "en" to "English", "ar" to "عربی").forEach { (code, label) ->
+                                TextButton(
+                                    onClick = { bookLangFilter = code; page = 0 },
+                                    modifier = Modifier.testTag("ask_book_lang_$code")
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (bookLangFilter == code) palette.onCard else palette.onCardSubtext,
+                                        fontWeight = if (bookLangFilter == code) FontWeight.Bold else FontWeight.Normal
                                     )
                                 }
                             }
@@ -600,7 +635,7 @@ fun AskQuestionDialog(
 
                     if (searched && !isSearching && errorMessage == null) {
                         if (showBooks) {
-                            if (bookResults.isEmpty()) {
+                            if (filteredBookResults.isEmpty()) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -623,7 +658,6 @@ fun AskQuestionDialog(
                                 bookPageEntries.forEach { entry ->
                                     BookCard(
                                         entry = entry,
-                                        onView = { openLink(entry.driveUrl) },
                                         onDownload = { openLink(entry.downloadUrl) }
                                     )
                                 }
@@ -644,7 +678,7 @@ fun AskQuestionDialog(
                                             Spacer(modifier = Modifier.weight(1f))
                                         }
                                         Text(
-                                            text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + bookPageEntries.size} of ${bookResults.size}",
+                                            text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + bookPageEntries.size} of ${filteredBookResults.size}",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = palette.onCardSubtext
                                         )
@@ -816,12 +850,13 @@ private fun QaAnswerCard(
 // Display order is the owner's: the book's name first, then the year
 // right after it ("Book Name — First year"), then the size, so every
 // student sees at a glance which year the book belongs to and how big
-// the download is. Two buttons, both opening the browser: View shows
-// the Drive preview first; Download goes straight to the file.
+// the download is.
+// Fix 252: View is gone (owner order — Download only, as a black pill);
+// Dawat-e-Islami books show their cover on the left, and every card
+// carries a language badge (اردو / English / عربی).
 @Composable
 private fun BookCard(
     entry: BookEntry,
-    onView: () -> Unit,
     onDownload: () -> Unit
 ) {
     val palette = AppThemeColors.palette
@@ -830,6 +865,7 @@ private fun BookCard(
         "notes" -> "Notes"
         "past_paper" -> "Past Paper"
         "guide" -> "Guide"
+        "audio" -> "Audio"
         else -> "Book"
     }
     val sizeText = when {
@@ -843,6 +879,11 @@ private fun BookCard(
         typeLabel,
         sizeText.ifBlank { null }
     ).joinToString(" • ")
+    val langLabel = when (entry.language) {
+        "ar" -> "عربی"
+        "en" -> "English"
+        else -> "اردو"
+    }
     Surface(
         color = palette.cardSurface,
         shape = RoundedCornerShape(12.dp),
@@ -855,35 +896,67 @@ private fun BookCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = entry.title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = palette.onCard,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.onCardSubtext
-            )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(
-                    onClick = onView,
-                    modifier = Modifier.testTag("ask_book_view_button")
-                ) {
-                    Text(text = "View", color = palette.onCard)
+                if (entry.coverUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = entry.coverUrl,
+                        contentDescription = entry.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.subtleSurface)
+                            .testTag("ask_book_cover")
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
                 }
-                TextButton(
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = entry.title,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = palette.onCard,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = palette.subtleSurface,
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = langLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.onCardSubtext,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                BlackPillButton(
+                    text = "Download",
                     onClick = onDownload,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = 14.dp,
+                        vertical = 8.dp
+                    ),
                     modifier = Modifier.testTag("ask_book_download_button")
-                ) {
-                    Text(text = "Download", color = palette.onCard)
-                }
+                )
             }
         }
     }

@@ -31,9 +31,14 @@ data class BookEntry(
     val id: String = "",
     val title: String = "",
     val type: String = "book",
+    // Fix 252: 'drive' (Jamia Drive, default) or 'dawateislami' (their
+    // server: direct download link + cover image, no Drive involved).
+    val source: String = "drive",
     val driveUrl: String = "",
     // Direct download link — Drive handles the download itself.
     val downloadUrl: String = "",
+    // Fix 252: cover image URL (Dawat-e-Islami books only, their server).
+    val coverUrl: String = "",
     val bookName: String = "",
     val volume: String? = null,
     // English label ("First year" ... "Eighth year",
@@ -196,12 +201,21 @@ class BookRepository(context: Context) {
         return documents.mapNotNull { doc ->
             val data = doc.data ?: return@mapNotNull null
             val fileId = doc.id.removePrefix("qb_")
+            val source = data["source"] as? String ?: "drive"
             val entry = BookEntry(
                 id = doc.id,
                 title = data["title"] as? String ?: "",
                 type = data["type"] as? String ?: "book",
+                source = source,
                 driveUrl = data["driveUrl"] as? String ?: "",
-                downloadUrl = "https://drive.google.com/uc?export=download&id=$fileId",
+                // Fix 252: Dawat-e-Islami books carry their own direct
+                // download link; Drive books keep the uc-built link.
+                downloadUrl = if (source == "dawateislami") {
+                    data["downloadUrl"] as? String ?: ""
+                } else {
+                    "https://drive.google.com/uc?export=download&id=$fileId"
+                },
+                coverUrl = data["coverUrl"] as? String ?: "",
                 bookName = data["bookName"] as? String ?: "",
                 volume = data["volume"] as? String?,
                 year = data["year"] as? String?,
@@ -213,7 +227,10 @@ class BookRepository(context: Context) {
                 keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 active = data["active"] as? Boolean ?: false
             )
-            if (!entry.active || entry.title.isEmpty() || entry.driveUrl.isEmpty()) {
+            // Fix 252: a valid link depends on the source — a Dawat-e-Islami
+            // book needs its downloadUrl, a Drive book needs its driveUrl.
+            val hasLink = if (source == "dawateislami") entry.downloadUrl.isNotEmpty() else entry.driveUrl.isNotEmpty()
+            if (!entry.active || entry.title.isEmpty() || !hasLink) {
                 return@mapNotNull null
             }
             val matched = entry.keywords.count { kw ->
@@ -222,8 +239,15 @@ class BookRepository(context: Context) {
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }.sortedWith(
-            compareBy<Pair<BookEntry, Int>> { (entry, _) -> typeRank(entry.type, requested) }
+            // Fix 252: best match first — a requested type (sharh/notes
+            // asked) still wins, then matched keywords decide, then the
+            // plain type order breaks ties. (Before: type rank decided
+            // first, so a 1-keyword match could outrank the right book.)
+            compareBy<Pair<BookEntry, Int>> { (entry, _) ->
+                if (requested != null && entry.type == requested) 0 else 1
+            }
                 .thenByDescending { (_, matched) -> matched }
+                .thenBy { (entry, _) -> typeRank(entry.type, requested) }
         )
     }
 }

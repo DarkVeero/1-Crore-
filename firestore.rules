@@ -161,9 +161,19 @@ service cloud.firestore {
     // ("عامہ اول" … "تخصص فی الفقہ"). Both may be null when unknown.
     function isValidQaBook(data) {
       return data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
-             data.type is string && data.type in ['book', 'sharh', 'notes', 'past_paper', 'guide'] &&
-             data.driveUrl is string && data.driveUrl.size() >= 30 && data.driveUrl.size() <= 500 &&
-             data.driveUrl.matches('^https://drive.google.com/file/d/') &&
+             data.type is string && data.type in ['book', 'sharh', 'notes', 'past_paper', 'guide', 'audio'] &&
+             // Fix 252: optional source — 'drive' (Jamia Drive, default) or
+             // 'dawateislami' (their server: direct download + cover).
+             (!("source" in data) || data.source == null || (data.source is string && data.source in ['drive', 'dawateislami'])) &&
+             // Drive books: driveUrl required, must be a Drive file link.
+             // Dawat-e-Islami books: downloadUrl required, their server.
+             ((!("source" in data) || data.source == null || data.source == 'drive') ?
+               (data.driveUrl is string && data.driveUrl.size() >= 30 && data.driveUrl.size() <= 500 &&
+                data.driveUrl.matches('^https://drive.google.com/file/d/')) :
+               (data.downloadUrl is string && data.downloadUrl.size() >= 30 && data.downloadUrl.size() <= 500 &&
+                data.downloadUrl.matches('^https://data2.dawateislami.net/'))) &&
+             // Fix 252: optional cover image (https only).
+             (!("coverUrl" in data) || data.coverUrl == null || (data.coverUrl is string && data.coverUrl.size() <= 500 && data.coverUrl.matches('^https://'))) &&
              data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
              (!("volume" in data) || data.volume == null || (data.volume is string && data.volume.size() <= 50)) &&
              (!("year" in data) || data.year == null || (data.year is string && data.year.size() >= 1 && data.year.size() <= 50)) &&
