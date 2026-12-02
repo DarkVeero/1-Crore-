@@ -199,6 +199,20 @@ object AnnouncementHistoryStore {
     // The merge used to live in memory only — expired/deleted entries
     // it dropped came back on the next app start, because the persisted
     // list still held them. The ViewModel calls this after every merge.
+    // Fix 240 (2 Dec 2026): saveHistory used to write + emit on EVERY
+    // call, even when the list had not changed. Fix 147 made the
+    // ViewModel persist the merged history after every refresh, and the
+    // ViewModel's historyUpdates collector answers every emit with
+    // another refresh — so one refresh fed the next forever: merge →
+    // save → emit → refresh → merge → save → emit …, a tight loop on
+    // the main thread that never drew a frame (white screen + ANR after
+    // sign-in; code 42 proved the freeze is inside the P1s). An emit
+    // must mean the history CHANGED: when the serialized list is
+    // identical to the persisted one, skip the write and the emit. The
+    // merge is idempotent (a cloud-only entry is stamped once, later
+    // merges keep its recorded time), so a no-change refresh ends the
+    // loop after one confirming pass, and a real change still persists
+    // + notifies exactly once.
     fun saveHistory(context: Context, userId: String, entries: List<AnnouncementHistoryEntry>) {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -217,7 +231,9 @@ object AnnouncementHistoryStore {
                 }
                 arr.put(obj)
             }
-        prefs.edit().putString(historyKey(userId), arr.toString()).apply()
+        val newRaw = arr.toString()
+        if (prefs.getString(historyKey(userId), null) == newRaw) return
+        prefs.edit().putString(historyKey(userId), newRaw).apply()
         _historyUpdates.tryEmit(userId)
     }
 
