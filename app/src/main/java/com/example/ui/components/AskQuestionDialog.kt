@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -41,6 +42,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -50,7 +54,6 @@ import com.example.qa.BookEntry
 import com.example.qa.BookRepository
 import com.example.qa.QaEntry
 import com.example.qa.QaRepository
-import com.example.qa.isBookRequest
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -65,30 +68,118 @@ import kotlinx.coroutines.launch
 // question and its answer are both fully clear, the best match stands
 // alone at the top and the rest are related extras. No match at all
 // shows "Not available yet" in English.
+// Fix 251 (2 Dec 2026): the popup opens with a mode chooser — Question
+// (answers) or Book (PDFs). Languages are Urdu / English / Arabic
+// (Roman Urdu removed); the reference follows the picked language;
+// answers carry a title and **bold** main lines; Copy / "Share to your
+// bro" are black pill buttons; every search is saved to this phone's
+// history (tap re-runs it, × deletes one, Clear all empties it).
 
 private const val QA_PAGE_SIZE = 3
 
-// Fix 248 (2 Dec 2026): answers in 3 languages — Urdu (exact book text),
-// English, Roman Urdu. Arabic quotes inside an answer stay Arabic in
-// every language; only the rest is translated.
+// Fix 251 (2 Dec 2026): answers in 3 languages — Urdu (exact book text),
+// English, Arabic. Roman Urdu removed by owner order — a Roman Urdu
+// question still works (keywords match), but the answer shows in Urdu
+// by default. Arabic quotes inside an answer stay Arabic in every
+// language; only the rest is translated.
 private enum class QaAnswerLang(val label: String) {
     URDU("Urdu"),
     ENGLISH("English"),
-    ROMAN("Roman Urdu")
+    ARABIC("Arabic")
 }
+
+// Fix 251: the popup opens with a mode chooser — Question (answers) or
+// Book (PDFs). The mode decides which cloud collection is searched.
+private enum class AskMode {
+    NONE,
+    QUESTION,
+    BOOK
+}
+
+// Fix 251: Ask history — local only (SharedPreferences, never the cloud).
+// Every search is saved, newest first, max 20, deduped. Tap re-runs it.
+private data class AskHistoryItem(val mode: AskMode, val query: String)
+
+private object AskHistoryStore {
+    private const val PREFS_NAME = "ask_history_prefs"
+    private const val KEY_HISTORY = "history_v1"
+    private const val MAX_HISTORY = 20
+
+    fun load(context: Context): List<AskHistoryItem> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HISTORY, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return raw.split("\n").mapNotNull { line ->
+            val parts = line.split("\u0001", limit = 2)
+            if (parts.size != 2) return@mapNotNull null
+            val mode = when (parts[0]) {
+                "Q" -> AskMode.QUESTION
+                "B" -> AskMode.BOOK
+                else -> return@mapNotNull null
+            }
+            val query = parts[1].trim()
+            if (query.isEmpty()) null else AskHistoryItem(mode, query)
+        }
+    }
+
+    private fun persist(context: Context, items: List<AskHistoryItem>) {
+        val raw = items.joinToString("\n") { item ->
+            "${if (item.mode == AskMode.QUESTION) "Q" else "B"}\u0001${item.query}"
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_HISTORY, raw).apply()
+    }
+
+    fun save(context: Context, mode: AskMode, query: String): List<AskHistoryItem> {
+        val clean = query.trim()
+        if (clean.isEmpty() || mode == AskMode.NONE) return load(context)
+        val items = (listOf(AskHistoryItem(mode, clean)) + load(context))
+            .distinctBy { it.mode to it.query }
+            .take(MAX_HISTORY)
+        persist(context, items)
+        return items
+    }
+
+    fun delete(context: Context, item: AskHistoryItem): List<AskHistoryItem> {
+        val items = load(context).filterNot { it == item }
+        persist(context, items)
+        return items
+    }
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().remove(KEY_HISTORY).apply()
+    }
+}
+
+// Fix 251: **bold** markers in an answer render bold; share/copy text
+// strips the markers so the sent text stays plain.
+private fun parseBold(text: String): AnnotatedString {
+    val parts = text.split("**")
+    return buildAnnotatedString {
+        parts.forEachIndexed { index, part ->
+            if (index % 2 == 1) {
+                pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+                append(part)
+                pop()
+            } else {
+                append(part)
+            }
+        }
+    }
+}
+
+private fun stripBoldMarkers(text: String): String = text.replace("**", "")
 
 // Signal words for auto-detecting the question's language. Neutral
 // loanwords (durood, namaz, salah, wuzu, roza) are in neither set —
-// they appear in both English and Roman Urdu questions.
+// they appear in both English and Roman Urdu questions. Fix 251: any
+// Latin-script question with an English signal word gets English;
+// every other Latin-script question (including Roman Urdu) gets Urdu.
 private val ENGLISH_SIGNAL_WORDS = setOf(
     "what", "is", "the", "how", "why", "when", "where", "reward", "benefit",
     "pray", "read", "recite", "prophet", "should", "can", "does", "please",
     "tell", "about", "meaning", "virtue", "blessing", "fasting", "ablution"
-)
-private val ROMAN_SIGNAL_WORDS = setOf(
-    "kya", "hai", "ka", "ki", "ke", "ko", "se", "mein", "aur", "ya",
-    "sawab", "fazilat", "parhne", "parhna", "kaisa", "kaise", "kab",
-    "kahan", "batao", "bataein", "matlab", "hukm", "masla"
 )
 
 @Composable
@@ -116,6 +207,11 @@ fun AskQuestionDialog(
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
     // book text); the question's language picks it automatically below.
     var answerLang by remember { mutableStateOf(QaAnswerLang.URDU) }
+    // Fix 251: which half of the popup is open — nothing until the user
+    // picks Question or Book on the chooser.
+    var askMode by remember { mutableStateOf(AskMode.NONE) }
+    // Fix 251: this phone's Ask history, loaded once.
+    var history by remember { mutableStateOf(AskHistoryStore.load(context)) }
 
     val totalPages = if (results.isEmpty()) 0 else (results.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
     val pageEntries = results.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
@@ -123,32 +219,48 @@ fun AskQuestionDialog(
     val bookTotalPages = if (bookResults.isEmpty()) 0 else (bookResults.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
     val bookPageEntries = bookResults.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
 
-    // Fix 248: the answer as shown — in the picked language. An entry
+    // Fix 251: the answer as shown — in the picked language. An entry
     // without that language's text yet falls back to the exact Urdu answer,
     // never to an empty card.
     fun answerText(entry: QaEntry): String = when (answerLang) {
         QaAnswerLang.ENGLISH -> entry.answerEn.ifBlank { entry.answer }
-        QaAnswerLang.ROMAN -> entry.answerRoman.ifBlank { entry.answer }
+        QaAnswerLang.ARABIC -> entry.answerAr.ifBlank { entry.answer }
         QaAnswerLang.URDU -> entry.answer
     }
 
-    // Fix 248: pick the answer language from the question itself. No Latin
-    // letters at all means Urdu script — Urdu answer. Latin script with
-    // more English signal words than Roman Urdu ones means English; any
-    // other Latin-script question means Roman Urdu. One tap on the picker
-    // overrides this for the whole popup.
+    // Fix 251: the reference (hawala) follows the picked language too —
+    // never Roman. Falls back to the Urdu reference when the picked
+    // language's reference is not seeded yet.
+    fun referenceText(entry: QaEntry): String = when (answerLang) {
+        QaAnswerLang.ENGLISH -> entry.referenceEn.ifBlank { entry.reference }
+        QaAnswerLang.ARABIC -> entry.referenceAr.ifBlank { entry.reference }
+        QaAnswerLang.URDU -> entry.reference
+    }
+
+    // Fix 251: the question as shown, in the picked language when seeded.
+    fun questionText(entry: QaEntry): String = when (answerLang) {
+        QaAnswerLang.ENGLISH -> entry.questionEn.ifBlank { entry.question }
+        QaAnswerLang.ARABIC -> entry.questionAr.ifBlank { entry.question }
+        QaAnswerLang.URDU -> entry.question
+    }
+
+    // Fix 251: pick the answer language from the question itself. No Latin
+    // letters at all means Urdu script — Urdu answer. Latin script with an
+    // English signal word means English; any other Latin-script question
+    // (including Roman Urdu) means Urdu, the default. One tap on the
+    // picker overrides this for the whole popup.
     fun detectLang(question: String): QaAnswerLang {
         if (question.none { it in 'A'..'Z' || it in 'a'..'z' }) return QaAnswerLang.URDU
         val tokens = question.lowercase().split(Regex("[^a-z]+")).filter { it.length >= 2 }
         val englishHits = tokens.count { it in ENGLISH_SIGNAL_WORDS }
-        val romanHits = tokens.count { it in ROMAN_SIGNAL_WORDS }
-        return if (englishHits > romanHits) QaAnswerLang.ENGLISH else QaAnswerLang.ROMAN
+        return if (englishHits > 0) QaAnswerLang.ENGLISH else QaAnswerLang.URDU
     }
 
     fun formatAnswerText(entry: QaEntry): String {
-        // Fix 248: the shared text is the answer as shown (picked language)
-        // plus a small app link below it — the DRIVE link, never GitHub.
-        return "Q: ${entry.question}\n\n${answerText(entry)}\n\nSource: ${entry.bookName} — ${entry.reference}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
+        // Fix 251: the shared text is the question + answer + reference,
+        // all in the picked language (bold markers stripped), plus a small
+        // app link below it — the DRIVE link, never GitHub.
+        return "Q: ${questionText(entry)}\n\n${stripBoldMarkers(answerText(entry))}\n\nSource: ${entry.bookName} — ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
     }
 
     fun copyAnswer(entry: QaEntry) {
@@ -194,8 +306,12 @@ fun AskQuestionDialog(
         }
     }
 
-    fun runSearch() {
-        val question = queryText.trim()
+    // Fix 251: search in the picked mode only — Question searches answers,
+    // Book searches PDFs. The old auto-routing (book words in the question)
+    // is gone; the mode chooser decides. Every search is saved to the
+    // phone's history.
+    fun runSearch(queryOverride: String? = null) {
+        val question = (queryOverride ?: queryText).trim()
         if (question.isEmpty() || isSearching) return
         if (!isOnline) {
             errorMessage = "Internet needed to search answers."
@@ -203,15 +319,10 @@ fun AskQuestionDialog(
         }
         errorMessage = null
         isSearching = true
-        answerLang = detectLang(question)
+        if (askMode == AskMode.QUESTION) answerLang = detectLang(question)
         scope.launch {
             try {
-                // Fix 249: routing. A book word (pdf / kitab / sharh /
-                // notes / download, any language) means the user wants the
-                // BOOK — show its Drive links. Otherwise search answers;
-                // when no answer matches, fall back to books, so a plain
-                // name like "Bahar-e-Shari'at" still finds its PDF.
-                if (isBookRequest(question)) {
+                if (askMode == AskMode.BOOK) {
                     val books = bookRepository.search(question)
                     bookResults = books.entries
                     results = emptyList()
@@ -229,15 +340,10 @@ fun AskQuestionDialog(
                     page = 0
                     searched = true
                     if (outcome.entries.isEmpty()) {
-                        val books = bookRepository.search(question)
-                        if (books.entries.isNotEmpty()) {
-                            bookResults = books.entries
-                            showBooks = true
-                        } else {
-                            qaRepository.logUnanswered(question)
-                        }
+                        qaRepository.logUnanswered(question)
                     }
                 }
+                history = AskHistoryStore.save(context, askMode, question)
             } catch (e: Exception) {
                 errorMessage = "Could not search right now. Please try again."
             } finally {
@@ -298,75 +404,264 @@ fun AskQuestionDialog(
                     modifier = Modifier.testTag("ask_dialog_ai_note")
                 )
 
-                // Fix 248: language picker above the search field — Urdu /
-                // English / Roman Urdu. The picked language is bold; the
-                // others are muted. One tap switches every shown answer.
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    QaAnswerLang.values().forEach { lang ->
+                // Fix 251: mode chooser — the popup opens with two buttons.
+                // Nothing else shows until the user picks one.
+                if (askMode == AskMode.NONE) {
+                    BlackPillButton(
+                        text = "Sawal poochein",
+                        onClick = { askMode = AskMode.QUESTION },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 20.dp,
+                            vertical = 12.dp
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ask_mode_question_button")
+                    )
+                    WhiteBorderPillButton(
+                        text = "Kitab / PDF",
+                        onClick = { askMode = AskMode.BOOK },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 20.dp,
+                            vertical = 12.dp
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ask_mode_book_button")
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (askMode == AskMode.QUESTION) "Sawal poochein" else "Kitab / PDF",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.onCard,
+                            fontWeight = FontWeight.SemiBold
+                        )
                         TextButton(
-                            onClick = { answerLang = lang },
-                            modifier = Modifier.testTag("ask_lang_${lang.name.lowercase()}")
+                            onClick = {
+                                askMode = AskMode.NONE
+                                searched = false
+                                results = emptyList()
+                                bookResults = emptyList()
+                                errorMessage = null
+                                page = 0
+                            },
+                            modifier = Modifier.testTag("ask_mode_change_button")
                         ) {
-                            Text(
-                                text = lang.label,
-                                color = if (answerLang == lang) palette.onCard else palette.onCardSubtext,
-                                fontWeight = if (answerLang == lang) FontWeight.Bold else FontWeight.Normal
-                            )
+                            Text(text = "Change", color = palette.onCardSubtext)
                         }
                     }
                 }
 
-                OutlinedTextField(
-                    value = queryText,
-                    onValueChange = { queryText = it },
-                    placeholder = { Text(text = "Ask any question…") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { runSearch() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("ask_dialog_search_field")
-                )
+                if (askMode != AskMode.NONE) {
+                    // Fix 251: language picker above the search field —
+                    // Urdu / English / Arabic, question mode only. The
+                    // picked language is bold; the others are muted. One
+                    // tap switches every shown answer.
+                    if (askMode == AskMode.QUESTION) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            QaAnswerLang.values().forEach { lang ->
+                                TextButton(
+                                    onClick = { answerLang = lang },
+                                    modifier = Modifier.testTag("ask_lang_${lang.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = lang.label,
+                                        color = if (answerLang == lang) palette.onCard else palette.onCardSubtext,
+                                        fontWeight = if (answerLang == lang) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
 
-                BlackPillButton(
-                    text = if (isSearching) "Searching…" else "Search",
-                    onClick = { runSearch() },
-                    enabled = !isSearching && queryText.trim().isNotEmpty(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                        horizontal = 20.dp,
-                        vertical = 10.dp
-                    ),
-                    modifier = Modifier.testTag("ask_dialog_search_button")
-                )
+                    OutlinedTextField(
+                        value = queryText,
+                        onValueChange = { queryText = it },
+                        placeholder = {
+                            Text(
+                                text = if (askMode == AskMode.BOOK) "Search a book…" else "Ask any question…"
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ask_dialog_search_field")
+                    )
 
-                if (isSearching) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        CircularProgressIndicator(
+                    BlackPillButton(
+                        text = if (isSearching) "Searching…" else "Search",
+                        onClick = { runSearch() },
+                        enabled = !isSearching && queryText.trim().isNotEmpty(),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 20.dp,
+                            vertical = 10.dp
+                        ),
+                        modifier = Modifier.testTag("ask_dialog_search_button")
+                    )
+
+                    // Fix 251: this mode's history, under the search field
+                    // until a search runs. Tap re-runs that search, ×
+                    // deletes one item, Clear all empties the list.
+                    if (!searched) {
+                        val modeHistory = history.filter { it.mode == askMode }
+                        if (modeHistory.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Recent",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.onCardSubtext,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            AskHistoryStore.clear(context)
+                                            history = emptyList()
+                                        },
+                                        modifier = Modifier.testTag("ask_history_clear_all")
+                                    ) {
+                                        Text(text = "Clear all", color = palette.onCardSubtext)
+                                    }
+                                }
+                                modeHistory.forEach { item ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                queryText = item.query
+                                                runSearch(item.query)
+                                            },
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = item.query,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.onCard,
+                                            maxLines = 1,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                history = AskHistoryStore.delete(context, item)
+                                            },
+                                            modifier = Modifier.testTag("ask_history_delete_item")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Close,
+                                                contentDescription = "Delete",
+                                                tint = palette.onCardSubtext
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (isSearching) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = palette.onCard,
+                                modifier = Modifier.testTag("ask_dialog_loading")
+                            )
+                        }
+                    }
+
+                    errorMessage?.let { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium,
                             color = palette.onCard,
-                            modifier = Modifier.testTag("ask_dialog_loading")
+                            modifier = Modifier.testTag("ask_dialog_error")
                         )
                     }
-                }
 
-                errorMessage?.let { message ->
-                    Text(
-                        text = message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.onCard,
-                        modifier = Modifier.testTag("ask_dialog_error")
-                    )
-                }
-
-                if (searched && !isSearching && errorMessage == null) {
-                    if (showBooks) {
-                        if (bookResults.isEmpty()) {
+                    if (searched && !isSearching && errorMessage == null) {
+                        if (showBooks) {
+                            if (bookResults.isEmpty()) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Not available yet",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.onCard,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.testTag("ask_dialog_not_available")
+                                    )
+                                    Text(
+                                        text = "We will add this book soon, اِنْ شَاءَ اللّٰہ.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.onCardSubtext
+                                    )
+                                }
+                            } else {
+                                bookPageEntries.forEach { entry ->
+                                    BookCard(
+                                        entry = entry,
+                                        onView = { openLink(entry.driveUrl) },
+                                        onDownload = { openLink(entry.downloadUrl) }
+                                    )
+                                }
+                                if (bookTotalPages > 1) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (page > 0) {
+                                            TextButton(
+                                                onClick = { page-- },
+                                                modifier = Modifier.testTag("ask_book_back_button")
+                                            ) {
+                                                Text(text = "Back", color = palette.onCard)
+                                            }
+                                        } else {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                        Text(
+                                            text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + bookPageEntries.size} of ${bookResults.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.onCardSubtext
+                                        )
+                                        if (page < bookTotalPages - 1) {
+                                            TextButton(
+                                                onClick = { page++ },
+                                                modifier = Modifier.testTag("ask_book_next_button")
+                                            ) {
+                                                Text(text = "Next", color = palette.onCard)
+                                            }
+                                        } else {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (results.isEmpty()) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -380,20 +675,23 @@ fun AskQuestionDialog(
                                     modifier = Modifier.testTag("ask_dialog_not_available")
                                 )
                                 Text(
-                                    text = "We will add this book soon, In Sha Allah.",
+                                    text = "We will add this answer soon, اِنْ شَاءَ اللّٰہ.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.onCardSubtext
                                 )
                             }
                         } else {
-                            bookPageEntries.forEach { entry ->
-                                BookCard(
+                            pageEntries.forEachIndexed { index, entry ->
+                                QaAnswerCard(
                                     entry = entry,
-                                    onView = { openLink(entry.driveUrl) },
-                                    onDownload = { openLink(entry.downloadUrl) }
+                                    answerText = answerText(entry),
+                                    referenceText = referenceText(entry),
+                                    isMainAnswer = page == 0 && index == 0,
+                                    onCopy = { copyAnswer(entry) },
+                                    onShare = { shareAnswer(entry) }
                                 )
                             }
-                            if (bookTotalPages > 1) {
+                            if (totalPages > 1) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -402,7 +700,7 @@ fun AskQuestionDialog(
                                     if (page > 0) {
                                         TextButton(
                                             onClick = { page-- },
-                                            modifier = Modifier.testTag("ask_book_back_button")
+                                            modifier = Modifier.testTag("ask_dialog_back_button")
                                         ) {
                                             Text(text = "Back", color = palette.onCard)
                                         }
@@ -410,82 +708,20 @@ fun AskQuestionDialog(
                                         Spacer(modifier = Modifier.weight(1f))
                                     }
                                     Text(
-                                        text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + bookPageEntries.size} of ${bookResults.size}",
+                                        text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + pageEntries.size} of ${results.size}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = palette.onCardSubtext
                                     )
-                                    if (page < bookTotalPages - 1) {
+                                    if (page < totalPages - 1) {
                                         TextButton(
                                             onClick = { page++ },
-                                            modifier = Modifier.testTag("ask_book_next_button")
+                                            modifier = Modifier.testTag("ask_dialog_next_button")
                                         ) {
                                             Text(text = "Next", color = palette.onCard)
                                         }
                                     } else {
                                         Spacer(modifier = Modifier.weight(1f))
                                     }
-                                }
-                            }
-                        }
-                    } else if (results.isEmpty()) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "Not available yet",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.onCard,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.testTag("ask_dialog_not_available")
-                            )
-                            Text(
-                                text = "We will add this answer soon, In Sha Allah.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.onCardSubtext
-                            )
-                        }
-                    } else {
-                        pageEntries.forEachIndexed { index, entry ->
-                            QaAnswerCard(
-                                entry = entry,
-                                answerText = answerText(entry),
-                                isMainAnswer = page == 0 && index == 0,
-                                onCopy = { copyAnswer(entry) },
-                                onShare = { shareAnswer(entry) }
-                            )
-                        }
-                        if (totalPages > 1) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (page > 0) {
-                                    TextButton(
-                                        onClick = { page-- },
-                                        modifier = Modifier.testTag("ask_dialog_back_button")
-                                    ) {
-                                        Text(text = "Back", color = palette.onCard)
-                                    }
-                                } else {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                                Text(
-                                    text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + pageEntries.size} of ${results.size}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.onCardSubtext
-                                )
-                                if (page < totalPages - 1) {
-                                    TextButton(
-                                        onClick = { page++ },
-                                        modifier = Modifier.testTag("ask_dialog_next_button")
-                                    ) {
-                                        Text(text = "Next", color = palette.onCard)
-                                    }
-                                } else {
-                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
@@ -496,10 +732,14 @@ fun AskQuestionDialog(
     }
 }
 
+// Fix 251: answer card — the entry's title on top (when seeded), the
+// answer with **bold** main lines, the reference in the picked language,
+// and Copy / "Share to your bro" as small black pill buttons.
 @Composable
 private fun QaAnswerCard(
     entry: QaEntry,
     answerText: String,
+    referenceText: String,
     isMainAnswer: Boolean,
     onCopy: () -> Unit,
     onShare: () -> Unit
@@ -519,6 +759,14 @@ private fun QaAnswerCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (entry.title.isNotBlank()) {
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.Bold
+                )
+            }
             if (isMainAnswer) {
                 Text(
                     text = "BEST ANSWER",
@@ -528,25 +776,37 @@ private fun QaAnswerCard(
                 )
             }
             Text(
-                text = answerText,
+                text = parseBold(answerText),
                 style = MaterialTheme.typography.bodyLarge,
                 color = palette.onCard
             )
             Text(
-                text = "Source: ${entry.bookName} — ${entry.reference}",
+                text = "Source: ${entry.bookName} — $referenceText",
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.onCardSubtext
             )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(onClick = onCopy) {
-                    Text(text = "Copy", color = palette.onCard)
-                }
-                TextButton(onClick = onShare) {
-                    Text(text = "Share on WhatsApp", color = palette.onCard)
-                }
+                BlackPillButton(
+                    text = "Copy",
+                    onClick = onCopy,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = 14.dp,
+                        vertical = 8.dp
+                    ),
+                    modifier = Modifier.testTag("ask_answer_copy_button")
+                )
+                BlackPillButton(
+                    text = "Share to your bro",
+                    onClick = onShare,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = 14.dp,
+                        vertical = 8.dp
+                    ),
+                    modifier = Modifier.testTag("ask_answer_share_button")
+                )
             }
         }
     }

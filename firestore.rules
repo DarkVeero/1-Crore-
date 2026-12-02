@@ -101,11 +101,18 @@ service cloud.firestore {
     function isValidQaEntry(data) {
       return data.question is string && data.question.size() >= 1 && data.question.size() <= 500 &&
              data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 8000 &&
-             // Fix 248: optional translations — English + Roman Urdu. The
-             // Urdu `answer` stays the exact book text; Arabic quotes inside
-             // any language version stay Arabic, never translated.
+             // Fix 251: optional translations — English + Arabic (Roman Urdu
+             // removed by owner order). The Urdu `answer` stays the exact
+             // book text; Arabic quotes inside any language version stay
+             // Arabic, never translated.
              (!("answerEn" in data) || (data.answerEn is string && data.answerEn.size() <= 8000)) &&
-             (!("answerRoman" in data) || (data.answerRoman is string && data.answerRoman.size() <= 8000)) &&
+             (!("answerAr" in data) || (data.answerAr is string && data.answerAr.size() <= 8000)) &&
+             // Fix 251: per-language question + reference, and a card title.
+             (!("questionEn" in data) || (data.questionEn is string && data.questionEn.size() <= 500)) &&
+             (!("questionAr" in data) || (data.questionAr is string && data.questionAr.size() <= 500)) &&
+             (!("referenceEn" in data) || (data.referenceEn is string && data.referenceEn.size() <= 1000)) &&
+             (!("referenceAr" in data) || (data.referenceAr is string && data.referenceAr.size() <= 1000)) &&
+             (!("title" in data) || (data.title is string && data.title.size() <= 200)) &&
              data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
              data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 1000 &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&

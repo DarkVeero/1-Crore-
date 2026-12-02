@@ -16,13 +16,18 @@ import kotlinx.coroutines.tasks.await
 data class QaEntry(
     val id: String = "",
     val question: String = "",
-    // Fix 248 (2 Dec 2026): the answer in 3 languages. `answer` is the
-    // exact Urdu book text (primary). `answerEn` / `answerRoman` are
-    // translations of the REST of the answer only — Arabic quotes inside
-    // stay Arabic in every language, never translated.
+    // Fix 251 (2 Dec 2026): the answer in 3 languages — Urdu (exact book
+    // text, primary), English, Arabic. Roman Urdu removed by owner order.
+    // Arabic quotes inside any language version stay Arabic, never translated.
     val answer: String = "",
     val answerEn: String = "",
-    val answerRoman: String = "",
+    val answerAr: String = "",
+    // Fix 251: per-language question + reference, and a card title.
+    val questionEn: String = "",
+    val questionAr: String = "",
+    val referenceEn: String = "",
+    val referenceAr: String = "",
+    val title: String = "",
     val bookName: String = "",
     val reference: String = "",
     val category: String = "",
@@ -93,7 +98,12 @@ class QaRepository(context: Context) {
                 question = data["question"] as? String ?: "",
                 answer = data["answer"] as? String ?: "",
                 answerEn = data["answerEn"] as? String ?: "",
-                answerRoman = data["answerRoman"] as? String ?: "",
+                answerAr = data["answerAr"] as? String ?: "",
+                questionEn = data["questionEn"] as? String ?: "",
+                questionAr = data["questionAr"] as? String ?: "",
+                referenceEn = data["referenceEn"] as? String ?: "",
+                referenceAr = data["referenceAr"] as? String ?: "",
+                title = data["title"] as? String ?: "",
                 bookName = data["bookName"] as? String ?: "",
                 reference = data["reference"] as? String ?: "",
                 category = data["category"] as? String ?: "",
