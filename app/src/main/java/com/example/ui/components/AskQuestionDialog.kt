@@ -46,8 +46,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.qa.BookEntry
+import com.example.qa.BookRepository
 import com.example.qa.QaEntry
 import com.example.qa.QaRepository
+import com.example.qa.isBookRequest
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -91,6 +94,7 @@ private val ROMAN_SIGNAL_WORDS = setOf(
 @Composable
 fun AskQuestionDialog(
     qaRepository: QaRepository,
+    bookRepository: BookRepository,
     isOnline: Boolean,
     onDismiss: () -> Unit
 ) {
@@ -102,6 +106,11 @@ fun AskQuestionDialog(
     var isSearching by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<QaEntry>>(emptyList()) }
+    // Fix 249: book results. When the user asks for a book (or a plain
+    // name finds no answer), the popup shows book cards instead of
+    // answers — title first, then the English year, then the size.
+    var bookResults by remember { mutableStateOf<List<BookEntry>>(emptyList()) }
+    var showBooks by remember { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
@@ -110,6 +119,9 @@ fun AskQuestionDialog(
 
     val totalPages = if (results.isEmpty()) 0 else (results.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
     val pageEntries = results.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
+    // Fix 249: same paging for book results.
+    val bookTotalPages = if (bookResults.isEmpty()) 0 else (bookResults.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
+    val bookPageEntries = bookResults.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
 
     // Fix 248: the answer as shown — in the picked language. An entry
     // without that language's text yet falls back to the exact Urdu answer,
@@ -168,6 +180,20 @@ fun AskQuestionDialog(
         }
     }
 
+    // Fix 249: open a Drive link in the browser. View opens the Drive
+    // preview (see the PDF first, download from Drive if liked);
+    // Download goes straight to the file. No in-app PDF viewer — the app
+    // stays light and Drive handles preview + download.
+    fun openLink(url: String) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }
+    }
+
     fun runSearch() {
         val question = queryText.trim()
         if (question.isEmpty() || isSearching) return
@@ -180,12 +206,37 @@ fun AskQuestionDialog(
         answerLang = detectLang(question)
         scope.launch {
             try {
-                val outcome = qaRepository.search(question)
-                results = outcome.entries
-                page = 0
-                searched = true
-                if (outcome.entries.isEmpty()) {
-                    qaRepository.logUnanswered(question)
+                // Fix 249: routing. A book word (pdf / kitab / sharh /
+                // notes / download, any language) means the user wants the
+                // BOOK — show its Drive links. Otherwise search answers;
+                // when no answer matches, fall back to books, so a plain
+                // name like "Bahar-e-Shari'at" still finds its PDF.
+                if (isBookRequest(question)) {
+                    val books = bookRepository.search(question)
+                    bookResults = books.entries
+                    results = emptyList()
+                    showBooks = true
+                    page = 0
+                    searched = true
+                    if (books.entries.isEmpty()) {
+                        qaRepository.logUnanswered(question)
+                    }
+                } else {
+                    val outcome = qaRepository.search(question)
+                    results = outcome.entries
+                    bookResults = emptyList()
+                    showBooks = false
+                    page = 0
+                    searched = true
+                    if (outcome.entries.isEmpty()) {
+                        val books = bookRepository.search(question)
+                        if (books.entries.isNotEmpty()) {
+                            bookResults = books.entries
+                            showBooks = true
+                        } else {
+                            qaRepository.logUnanswered(question)
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 errorMessage = "Could not search right now. Please try again."
@@ -314,7 +365,69 @@ fun AskQuestionDialog(
                 }
 
                 if (searched && !isSearching && errorMessage == null) {
-                    if (results.isEmpty()) {
+                    if (showBooks) {
+                        if (bookResults.isEmpty()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Not available yet",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.testTag("ask_dialog_not_available")
+                                )
+                                Text(
+                                    text = "We will add this book soon, In Sha Allah.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.onCardSubtext
+                                )
+                            }
+                        } else {
+                            bookPageEntries.forEach { entry ->
+                                BookCard(
+                                    entry = entry,
+                                    onView = { openLink(entry.driveUrl) },
+                                    onDownload = { openLink(entry.downloadUrl) }
+                                )
+                            }
+                            if (bookTotalPages > 1) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (page > 0) {
+                                        TextButton(
+                                            onClick = { page-- },
+                                            modifier = Modifier.testTag("ask_book_back_button")
+                                        ) {
+                                            Text(text = "Back", color = palette.onCard)
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                    Text(
+                                        text = "Showing ${page * QA_PAGE_SIZE + 1}–${page * QA_PAGE_SIZE + bookPageEntries.size} of ${bookResults.size}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.onCardSubtext
+                                    )
+                                    if (page < bookTotalPages - 1) {
+                                        TextButton(
+                                            onClick = { page++ },
+                                            modifier = Modifier.testTag("ask_book_next_button")
+                                        ) {
+                                            Text(text = "Next", color = palette.onCard)
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else if (results.isEmpty()) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -433,6 +546,83 @@ private fun QaAnswerCard(
                 }
                 TextButton(onClick = onShare) {
                     Text(text = "Share on WhatsApp", color = palette.onCard)
+                }
+            }
+        }
+    }
+}
+
+// Fix 249 (Book PDF Finder, 2 Dec 2026): one book result card.
+// Display order is the owner's: the book's name first, then the year
+// right after it ("Book Name — First year"), then the size, so every
+// student sees at a glance which year the book belongs to and how big
+// the download is. Two buttons, both opening the browser: View shows
+// the Drive preview first; Download goes straight to the file.
+@Composable
+private fun BookCard(
+    entry: BookEntry,
+    onView: () -> Unit,
+    onDownload: () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    val typeLabel = when (entry.type) {
+        "sharh" -> "Sharh"
+        "notes" -> "Notes"
+        "past_paper" -> "Past Paper"
+        "guide" -> "Guide"
+        else -> "Book"
+    }
+    val sizeText = when {
+        entry.sizeMB >= 1.0 -> "%.1f MB".format(entry.sizeMB)
+        entry.sizeBytes > 0 -> "${entry.sizeBytes / 1024} KB"
+        else -> ""
+    }
+    // Title first, then the English year right after it.
+    val subtitle = listOfNotNull(
+        entry.year,
+        typeLabel,
+        sizeText.ifBlank { null }
+    ).joinToString(" • ")
+    Surface(
+        color = palette.cardSurface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+            .testTag("ask_book_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = entry.title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = palette.onCard,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCardSubtext
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onView,
+                    modifier = Modifier.testTag("ask_book_view_button")
+                ) {
+                    Text(text = "View", color = palette.onCard)
+                }
+                TextButton(
+                    onClick = onDownload,
+                    modifier = Modifier.testTag("ask_book_download_button")
+                ) {
+                    Text(text = "Download", color = palette.onCard)
                 }
             }
         }

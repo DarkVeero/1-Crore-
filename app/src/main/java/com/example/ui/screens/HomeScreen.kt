@@ -100,6 +100,7 @@ import com.example.ui.components.formatSyncTime
 import com.example.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.example.qa.BookRepository
 import com.example.qa.QaRepository
 import com.example.ui.components.AskQuestionDialog
 import com.example.ui.theme.AppThemeColors
@@ -169,6 +170,8 @@ fun HomeScreen(
     // Fix 247 (Ask Any Question): cloud Q&A search — repository is cheap to
     // hold here; the dialog owns all of its own search state.
     val qaRepository = remember { QaRepository(context) }
+    // Fix 249 (Book PDF Finder): cloud book search, same pattern.
+    val bookRepository = remember { BookRepository(context) }
 
     LaunchedEffect(initialShowCustomDialog) {
         if (initialShowCustomDialog) {
@@ -608,6 +611,7 @@ fun HomeScreen(
     if (showAskDialog) {
         AskQuestionDialog(
             qaRepository = qaRepository,
+            bookRepository = bookRepository,
             isOnline = uiState.isOnline,
             onDismiss = { showAskDialog = false }
         )

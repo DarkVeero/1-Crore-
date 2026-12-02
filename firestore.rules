@@ -144,6 +144,41 @@ service cloud.firestore {
       allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
+    // Book PDF Finder (2 Dec 2026): the Dars-e-Nizami book index.
+    // Tiny text records only (title + Drive link + type + keywords +
+    // size) — the PDFs themselves stay on Drive, never in Firestore,
+    // so the index costs almost nothing and new books need no app update.
+    // Reads: any signed-in user. Writes: owner emails only.
+    // year is the English label ("First year" … "Eighth year",
+    // "Specialization in Fiqh"); yearUr keeps the Urdu year
+    // ("عامہ اول" … "تخصص فی الفقہ"). Both may be null when unknown.
+    function isValidQaBook(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.type is string && data.type in ['book', 'sharh', 'notes', 'past_paper', 'guide'] &&
+             data.driveUrl is string && data.driveUrl.size() >= 30 && data.driveUrl.size() <= 500 &&
+             data.driveUrl.matches('^https://drive.google.com/file/d/') &&
+             data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
+             (!("volume" in data) || data.volume == null || (data.volume is string && data.volume.size() <= 50)) &&
+             (!("year" in data) || data.year == null || (data.year is string && data.year.size() >= 1 && data.year.size() <= 50)) &&
+             (!("yearUr" in data) || data.yearUr == null || (data.yearUr is string && data.yearUr.size() >= 1 && data.yearUr.size() <= 50)) &&
+             (!("audience" in data) || data.audience == null || (data.audience is string && data.audience in ['boys', 'girls'])) &&
+             data.language is string && data.language in ['ur', 'ar', 'en'] &&
+             data.sizeBytes is int && data.sizeBytes >= 0 &&
+             data.sizeMB is number && data.sizeMB >= 0 &&
+             data.keywords is list && data.keywords.size() >= 1 && data.keywords.size() <= 30 &&
+             (!("drivePath" in data) || data.drivePath is string) &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /qa_books/{bookId} {
+      allow get: if isSignedIn() && isValidId(bookId);
+      allow list: if isSignedIn();
+      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'] && isValidQaBook(incoming());
+      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+    }
+
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 
