@@ -1,0 +1,106 @@
+package com.example.qa
+
+import com.example.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+// Fix 250 (Book PDF Finder AI backup, 2 Dec 2026): when the keyword
+// search finds NOTHING, ask Gemini to name the most likely Dars-e-Nizami
+// book title(s) for the query, then look those titles up in qa_books.
+// Keyword search always runs first (free, instant, no API call); Gemini
+// only runs on a miss, so quota stays tiny. Gemini NEVER writes answers —
+// it only names BOOKS, and the app shows only real Drive links from the
+// index. If the key is missing/blank, or Gemini fails, this returns
+// empty and the caller shows "Not available yet".
+//
+// The key comes from BuildConfig (Secrets plugin, .env). It is NEVER
+// committed: CI writes it into .env from the GEMINI_API_KEY secret, and
+// the key itself is restricted in Cloud Console to this app (package
+// com.aistudio.onecrore.xkmqzp + release SHA-1) and to the Generative
+// Language API only — a leaked key cannot be used from anywhere else.
+
+private const val GEMINI_MODEL = "gemini-3-flash-preview"
+private const val GEMINI_ENDPOINT =
+    "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
+private const val MAX_SUGGESTED_TITLES = 3
+
+object GeminiBookSuggest {
+
+    fun isAvailable(): Boolean = BuildConfig.GEMINI_API_KEY.isNotBlank()
+
+    /**
+     * Asks Gemini for the most likely Dars-e-Nizami book titles for
+     * [query]. Returns the titles in best-first order, or empty on any
+     * failure (no key, network error, bad reply, no confident title).
+     */
+    suspend fun suggestTitles(query: String): List<String> {
+        val apiKey = BuildConfig.GEMINI_API_KEY
+        if (apiKey.isBlank()) return emptyList()
+        val prompt = "You help students of the 8-year Dars-e-Nizami course " +
+            "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
+            "The user is looking for a book. User request: \"$query\". " +
+            "Reply with ONLY a JSON array of up to $MAX_SUGGESTED_TITLES exact " +
+            "book titles from the Dars-e-Nizami syllabus (for example " +
+            "Bahar-e-Shari'at, Hidaya, Mishkat, Sahih Bukhari, Tafseer " +
+            "Jalalain, Sharh Jami) most likely to contain what the user " +
+            "wants, best first. If no book fits, reply with []. " +
+            "No explanation, no other text."
+        return try {
+            withContext(Dispatchers.IO) { callGemini(prompt, apiKey) }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun callGemini(prompt: String, apiKey: String): List<String> {
+        val url = URL("$GEMINI_ENDPOINT?key=${URLEncoder.encode(apiKey, "UTF-8")}")
+        val body = JSONObject().apply {
+            put("contents", org.json.JSONArray().put(
+                JSONObject().put("parts", org.json.JSONArray().put(
+                    JSONObject().put("text", prompt)
+                ))
+            ))
+        }.toString()
+        val connection = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json")
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            doOutput = true
+        }
+        try {
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return emptyList()
+            val text = connection.inputStream.bufferedReader().readText()
+            val reply = JSONObject(text)
+                .optJSONArray("candidates")?.optJSONObject(0)
+                ?.optJSONObject("content")?.optJSONArray("parts")
+                ?.optJSONObject(0)?.optString("text").orEmpty()
+            return parseTitles(reply)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    // Pulls the JSON array out of Gemini's reply (it sometimes adds
+    // fences or a short line around the array) and returns the titles.
+    internal fun parseTitles(reply: String): List<String> {
+        val start = reply.indexOf('[')
+        val end = reply.lastIndexOf(']')
+        if (start < 0 || end <= start) return emptyList()
+        val raw = reply.substring(start, end + 1)
+        return try {
+            val array = org.json.JSONArray(raw)
+            (0 until array.length())
+                .mapNotNull { array.optString(it).trim().takeIf { t -> t.isNotEmpty() } }
+                .distinct()
+                .take(MAX_SUGGESTED_TITLES)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+}

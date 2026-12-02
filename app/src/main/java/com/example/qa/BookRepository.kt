@@ -146,6 +146,12 @@ class BookRepository(context: Context) {
      * Score = matched keywords; a keyword also counts when it starts with
      * the query token (or the token starts with it), so half-typed words
      * rank better. The UI shows them 3 per page with a Next button.
+     *
+     * Fix 250: when the keyword search finds NOTHING, Gemini names the
+     * most likely Dars-e-Nizami book title(s) for the query and those
+     * titles are looked up in qa_books. Keyword search always runs
+     * first; Gemini only runs on a miss. Gemini never writes answers —
+     * it only names books, and only real Drive links are shown.
      */
     suspend fun search(query: String): BookSearchOutcome {
         val tokens = tokenize(query)
@@ -159,7 +165,35 @@ class BookRepository(context: Context) {
             .get()
             .await()
         val requested = requestedType(query)
-        val scored = snapshot.documents.mapNotNull { doc ->
+        val scored = scoreDocs(snapshot.documents, tokens, requested)
+        if (scored.isNotEmpty()) {
+            return BookSearchOutcome(entries = scored.map { (entry, _) -> entry })
+        }
+        if (!GeminiBookSuggest.isAvailable()) return BookSearchOutcome()
+        val titles = GeminiBookSuggest.suggestTitles(query)
+        val aiEntries = mutableListOf<BookEntry>()
+        for (title in titles) {
+            val titleTokens = tokenize(title)
+            if (titleTokens.isEmpty()) continue
+            val titleSnapshot = firestore.collection("qa_books")
+                .whereArrayContainsAny("keywords", titleTokens)
+                .limit(MAX_RESULTS.toLong())
+                .get()
+                .await()
+            for ((entry, _) in scoreDocs(titleSnapshot.documents, titleTokens, requestedType(title))) {
+                if (aiEntries.none { it.id == entry.id }) aiEntries.add(entry)
+            }
+            if (aiEntries.size >= MAX_RESULTS) break
+        }
+        return BookSearchOutcome(entries = aiEntries.take(MAX_RESULTS))
+    }
+
+    private fun scoreDocs(
+        documents: List<com.google.firebase.firestore.DocumentSnapshot>,
+        tokens: List<String>,
+        requested: String?
+    ): List<Pair<BookEntry, Int>> {
+        return documents.mapNotNull { doc ->
             val data = doc.data ?: return@mapNotNull null
             val fileId = doc.id.removePrefix("qb_")
             val entry = BookEntry(
@@ -191,6 +225,5 @@ class BookRepository(context: Context) {
             compareBy<Pair<BookEntry, Int>> { (entry, _) -> typeRank(entry.type, requested) }
                 .thenByDescending { (_, matched) -> matched }
         )
-        return BookSearchOutcome(entries = scored.map { (entry, _) -> entry })
     }
 }

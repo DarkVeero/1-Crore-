@@ -63,6 +63,18 @@ jobs:
         env:
           RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
 
+      - name: Write .env with Gemini key (Fix 250 - Book Finder AI backup)
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > app/.env
+            echo "wrote .env with key (length ${#GEMINI_API_KEY})"
+          else
+            echo "no GEMINI_API_KEY secret - AI backup stays disabled, keyword search still works"
+          fi
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v3
         with:
