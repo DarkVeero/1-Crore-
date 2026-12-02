@@ -1094,6 +1094,7 @@ internal fun MainTabScaffold(
                             onRenameGroup = viewModel::onRenameGroup,
                             onAddGroupOwner = viewModel::onAddGroupOwner,
                             onRemoveGroupOwner = viewModel::onRemoveGroupOwner,
+                            onRemoveGroupMember = viewModel::onRemoveGroupMember,
                             onLeaveGroup = { id ->
                                 viewModel.onLeaveGroup(id) {
                                     if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_DETAIL) {

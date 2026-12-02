@@ -1097,6 +1097,85 @@ object GroupRepository {
         return Result.success(updatedGroup)
     }
 
+    // Fix 244 (2 Dec 2026, owner order): an owner removes ANOTHER member.
+    // The old "nobody can be kicked" rule is lifted by the owner for this
+    // case only: the member leaves the group AND their group data is
+    // deleted from the cloud (same transaction + pending-leave retry as a
+    // self-leave, so a failed cloud write keeps retrying instead of
+    // silently resurrecting the member). Only owners can do it, only from
+    // their own group, never themselves (self-removal is Leave Group).
+    suspend fun removeGroupMember(
+        context: Context,
+        ownerUserId: String,
+        groupId: String,
+        targetUserId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<GroupItem> {
+        return groupWriteMutex.withLock {
+            removeGroupMemberLocked(
+                context = context,
+                ownerUserId = ownerUserId,
+                groupId = groupId,
+                targetUserId = targetUserId,
+                nowMillis = nowMillis
+            )
+        }
+    }
+
+    suspend fun removeGroupMemberLocked(
+        context: Context,
+        ownerUserId: String,
+        groupId: String,
+        targetUserId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<GroupItem> {
+        val allGroups = readAllGroups(context)
+        val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
+        if (!group.isOwner(ownerUserId)) {
+            return Result.failure(IllegalStateException("Only a group owner can remove members."))
+        }
+        if (targetUserId == ownerUserId) {
+            return Result.failure(IllegalStateException("Use Leave Group to remove yourself."))
+        }
+        if (group.members.none { it.userId == targetUserId }) {
+            return Result.failure(IllegalStateException("Member not found in this group."))
+        }
+        val remainingMembers = group.members.filterNot { it.userId == targetUserId }
+        if (remainingMembers.isEmpty()) {
+            // Cannot happen (the owner stays), but never strand an empty group.
+            return Result.failure(IllegalStateException("Cannot remove the last member."))
+        }
+        // The caller is an owner and stays, so at least one owner always
+        // remains. Same handover shape as leaveGroupLocked and the cloud
+        // transaction: drop the target from owners, and if they held the
+        // creator slot it passes to the earliest remaining member.
+        val owners = group.effectiveOwnerUserIds()
+        val remainingOwners = owners.filterNot { it == targetUserId }
+        val firstRemaining = remainingMembers.first().userId
+        val (nextOwners, nextCreator) = when {
+            targetUserId !in owners -> owners to group.creatorUserId
+            remainingOwners.isNotEmpty() -> remainingOwners to group.creatorUserId
+            else -> listOf(firstRemaining) to firstRemaining
+        }
+        val updatedGroup = group.copy(
+            members = remainingMembers,
+            creatorUserId = nextCreator,
+            ownerUserIds = nextOwners,
+            serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
+            updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
+        )
+        allGroups[groupId] = updatedGroup
+        clearGroupDirtyForSync(context, groupId)
+        // Fix 188: the member is gone from the cloud copy after this
+        // removal — drop their delta baseline so a later rejoin starts clean
+        // instead of pushing a stale delta.
+        clearLastSyncedMember(context, groupId, targetUserId)
+        writeAllGroups(context, allGroups)
+        markPendingLeaveSync(context, groupId, targetUserId, pending = true)
+        removeMemberInFirestoreTransactionBestEffort(context, groupId, targetUserId, updatedGroup.updatedAtMillis)
+        return Result.success(updatedGroup)
+    }
+
     // Fix 153 (Round 10 L2-P2-1): replace the local owner list with the
     // cloud's. The normal merge cannot do this — it keeps the newer
     // side's owners, and the optimistic local copy carries a newer

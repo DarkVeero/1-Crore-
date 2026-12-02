@@ -210,7 +210,8 @@ service cloud.firestore {
     // never queries groups — it reads group_invites/{CODE} below.
     //
     // Writes are diff-checked: create is the full shape; update is one of
-    // four narrow cases (own stats / self-join / self-leave / owner ops).
+    // five narrow cases (own stats / self-join / self-leave / owner ops /
+    // owner removes a member).
     // Residual (rules cannot iterate a list): a member COULD replace
     // another member's members[] entry in a stats write — it self-heals on
     // that member's next sync, and memberIds (the authoritative membership)
@@ -270,6 +271,25 @@ service cloud.firestore {
              incoming().creatorUserId in incoming().memberIds;
     }
 
+    function groupOwnerRemoveMember() {
+      // Fix 244 (2 Dec 2026, owner order): an owner removes ANOTHER
+      // member — the old no-kick rule is lifted for owners only. Exactly
+      // one member goes (never the requester — self-removal is
+      // groupSelfLeave), their group data goes with them; ownership
+      // hands over if the removed member held the creator slot.
+      return request.auth.uid in existing().ownerUserIds &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 1 &&
+             incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
+             !(request.auth.uid in existing().memberIds.toSet().difference(incoming().memberIds.toSet())) &&
+             incoming().members.size() == existing().members.size() - 1 &&
+             incoming().members.toSet().difference(existing().members.toSet()).size() == 0 &&
+             existing().members.toSet().difference(incoming().members.toSet()).size() == 1 &&
+             incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
+             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
+             incoming().creatorUserId in incoming().memberIds;
+    }
+
     function groupOwnerUpdate() {
       // An owner renames / retargets / changes zikr / adds or removes owners.
       return request.auth.uid in existing().ownerUserIds &&
@@ -307,7 +327,7 @@ service cloud.firestore {
                        incoming().id == existing().id &&
                        incoming().createdAtMillis == existing().createdAtMillis &&
                        incoming().inviteCode == existing().inviteCode &&
-                       (groupMemberStatsUpdate() || groupSelfJoin() || groupSelfLeave() || groupOwnerUpdate());
+                       (groupMemberStatsUpdate() || groupSelfJoin() || groupSelfLeave() || groupOwnerUpdate() || groupOwnerRemoveMember());
 
       allow delete: if isSignedIn() && isValidId(groupId) &&
                        request.auth.uid in existing().ownerUserIds;

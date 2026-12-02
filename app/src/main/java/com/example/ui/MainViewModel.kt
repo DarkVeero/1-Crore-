@@ -3788,6 +3788,31 @@ class MainViewModel(
         }
     }
 
+    fun onRemoveGroupMember(groupId: String, memberUserId: String, memberDisplayName: String) {
+        viewModelScope.launch {
+            // Fix 244: same busy-row rule as the owner actions (Fix 142) —
+            // the row goes busy while the cloud removal runs instead of
+            // looking dead. The owner stays in the group, so unlike Leave
+            // the detail screen stays open and reloads the member list.
+            groupOwnerActionUserIdFlow.value = memberUserId
+            try {
+                val result = GroupRepository.removeGroupMember(appContext, currentUserId, groupId, memberUserId)
+                result.fold(
+                    onSuccess = {
+                        reloadUserGroupsAndCelebrations()
+                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                        statusMessageFlow.value = "$name removed from the group"
+                    },
+                    onFailure = { err ->
+                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not remove member."
+                    }
+                )
+            } finally {
+                groupOwnerActionUserIdFlow.value = null
+            }
+        }
+    }
+
     fun onInviteGroupWhatsApp(group: GroupItem) {
         viewModelScope.launch {
             GroupRepository.launchMergedWhatsAppInvite(appContext, group)

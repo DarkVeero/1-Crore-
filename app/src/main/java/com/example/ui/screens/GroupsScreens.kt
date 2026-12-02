@@ -562,6 +562,14 @@ private data class PendingOwnerAction(
     val isRemove: Boolean
 )
 
+// Fix 244 (2 Dec 2026, owner order): the owner removing a member from the
+// group — confirm first, like the owner actions above; the member leaves
+// the group and all their group data is deleted from the cloud.
+private data class PendingMemberRemoval(
+    val memberUserId: String,
+    val displayName: String
+)
+
 @Composable
 fun GroupDetailScreen(
     group: GroupItem?,
@@ -585,6 +593,7 @@ fun GroupDetailScreen(
     onRenameGroup: (groupId: String, newName: String) -> Unit = { _, _ -> },
     onAddGroupOwner: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
     onRemoveGroupOwner: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
+    onRemoveGroupMember: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
     onLeaveGroup: (String) -> Unit,
     onDeleteGroup: (String) -> Unit = {},
     onAdjustMainGroupCount: (groupId: String, delta: Long) -> Unit = { _, _ -> },
@@ -612,6 +621,8 @@ fun GroupDetailScreen(
     // Fix 155 (Round 10 L2-P3-1): the member whose Make/Remove owner tap
     // is awaiting confirmation (null when no dialog is open).
     var pendingOwnerAction by remember { mutableStateOf<PendingOwnerAction?>(null) }
+    // Fix 244: the member whose removal an owner is confirming.
+    var pendingRemoveMember by remember { mutableStateOf<PendingMemberRemoval?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf("") }
     var showMainCustomDialog by remember { mutableStateOf(false) }
@@ -1012,12 +1023,15 @@ fun GroupDetailScreen(
                             // member list. Kept outside the merged-semantics
                             // leaderboard row so the action stays its own tap
                             // target instead of making the whole row tappable.
-                            if (isOwner && (memberIsOwner || !ownersFull)) {
+                            // Fix 244: owners can also remove a member from
+                            // the group (never themselves — self-removal is
+                            // Leave Group at the bottom).
+                            if (isOwner && ((memberIsOwner || !ownersFull) || member.userId != currentUserId)) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(end = 16.dp, bottom = 8.dp),
-                                    horizontalArrangement = Arrangement.End
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.End)
                                 ) {
                                     // Fix 142 (Round 9 L2-P1-2): while this
                                     // member's owner change is in flight the
@@ -1025,26 +1039,44 @@ fun GroupDetailScreen(
                                     // tap — the old plain Text + clickable
                                     // gave no feedback at all.
                                     val ownerActionBusy = ownerActionBusyUserId == member.userId
-                                    Text(
-                                        text = if (ownerActionBusy) "Saving…" else if (memberIsOwner) "Remove owner" else "Make owner",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier
-                                            .clickable(enabled = !ownerActionBusy) {
-                                                // Fix 155 (Round 10
-                                                // L2-P3-1): no direct
-                                                // promote/demote — ask
-                                                // first, so one accidental
-                                                // tap cannot change owners.
-                                                pendingOwnerAction = PendingOwnerAction(
-                                                    memberUserId = member.userId,
-                                                    displayName = member.displayName,
-                                                    isRemove = memberIsOwner
-                                                )
-                                            }
-                                            .testTag(if (memberIsOwner) "group_remove_owner_${member.userId}" else "group_make_owner_${member.userId}")
-                                    )
+                                    if (member.userId != currentUserId) {
+                                        Text(
+                                            text = if (ownerActionBusy) "Saving…" else "Remove member",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .clickable(enabled = !ownerActionBusy) {
+                                                    pendingRemoveMember = PendingMemberRemoval(
+                                                        memberUserId = member.userId,
+                                                        displayName = member.displayName
+                                                    )
+                                                }
+                                                .testTag("group_remove_member_${member.userId}")
+                                        )
+                                    }
+                                    if (memberIsOwner || !ownersFull) {
+                                        Text(
+                                            text = if (ownerActionBusy) "Saving…" else if (memberIsOwner) "Remove owner" else "Make owner",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .clickable(enabled = !ownerActionBusy) {
+                                                    // Fix 155 (Round 10
+                                                    // L2-P3-1): no direct
+                                                    // promote/demote — ask
+                                                    // first, so one accidental
+                                                    // tap cannot change owners.
+                                                    pendingOwnerAction = PendingOwnerAction(
+                                                        memberUserId = member.userId,
+                                                        displayName = member.displayName,
+                                                        isRemove = memberIsOwner
+                                                    )
+                                                }
+                                                .testTag(if (memberIsOwner) "group_remove_owner_${member.userId}" else "group_make_owner_${member.userId}")
+                                        )
+                                    }
                                 }
                             }
                             if (index < rankedMembers.lastIndex) {
@@ -1203,6 +1235,55 @@ fun GroupDetailScreen(
                 TextButton(
                     onClick = { pendingOwnerAction = null },
                     modifier = Modifier.testTag("group_owner_cancel_button")
+                ) {
+                    Text("Cancel", color = palette.onCardSubtext)
+                }
+            }
+        )
+    }
+
+    // Fix 244: confirm before removing a member — the member leaves the
+    // group and all their group data is deleted from the cloud, with no
+    // undo. Same AlertDialog pattern as the owner confirmation.
+    if (pendingRemoveMember != null && group != null) {
+        val removal = pendingRemoveMember!!
+        AlertDialog(
+            onDismissRequest = { pendingRemoveMember = null },
+            containerColor = palette.cardSurface,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .border(1.dp, palette.strongBorder, RoundedCornerShape(16.dp))
+                .testTag("group_remove_member_dialog"),
+            title = {
+                Text(
+                    text = "Remove ${removal.displayName} from ${group.name}?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("group_remove_member_dialog_title")
+                )
+            },
+            text = {
+                Text(
+                    "${removal.displayName} will leave the group and all their group data will be deleted from the cloud. This cannot be undone.",
+                    color = palette.onCardSubtext
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRemoveMember = null
+                        onRemoveGroupMember(group.id, removal.memberUserId, removal.displayName)
+                    },
+                    modifier = Modifier.testTag("group_remove_member_confirm_button")
+                ) {
+                    Text("Remove", color = palette.accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRemoveMember = null },
+                    modifier = Modifier.testTag("group_remove_member_cancel_button")
                 ) {
                     Text("Cancel", color = palette.onCardSubtext)
                 }
