@@ -1,6 +1,7 @@
 package com.example.announcements
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -157,11 +159,35 @@ object AnnouncementNotificationHelper {
         }
     }
 
+    // Fix 254 (2 Dec 2026): ask on EVERY Home open until granted — the
+    // owner's order ("LAZMI ... ye main cheez hai hamari"). The old
+    // once-only flag is gone as a gate: this now returns true whenever
+    // the permission is still missing. The flag below survives as
+    // "asked at least once", which is what tells a first-time request
+    // apart from a permanently-denied one (see
+    // isNotificationPermissionPermanentlyDenied).
     fun shouldRequestNotificationPermissionOnHomeOpen(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
-        if (canPostNotifications(context)) return false
+        return !canPostNotifications(context)
+    }
+
+    fun hasAskedNotificationPermissionBefore(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return !prefs.getBoolean(KEY_PERMISSION_REQUESTED, false)
+        return prefs.getBoolean(KEY_PERMISSION_REQUESTED, false)
+    }
+
+    // True once the system will no longer show its dialog: the user
+    // denied twice (or "Don't ask again"). Then the app must show its
+    // OWN dialog with a Settings button instead of launching the
+    // system dialog again (which would silently auto-deny).
+    fun isNotificationPermissionPermanentlyDenied(activity: Activity, context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        if (canPostNotifications(context)) return false
+        if (!hasAskedNotificationPermissionBefore(context)) return false
+        return !ActivityCompat.shouldShowRequestPermissionRationale(
+            activity,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
     }
 
     fun markNotificationPermissionRequested(context: Context) {

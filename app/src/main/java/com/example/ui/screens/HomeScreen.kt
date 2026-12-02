@@ -1,11 +1,14 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -39,6 +42,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,10 +55,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -82,6 +88,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.announcements.AnnouncementItem
@@ -186,11 +195,53 @@ fun HomeScreen(
             onConsumedInitialCustomDialog()
         }
     }
+    // Fix 254 (2 Dec 2026): notification permission — ask on EVERY Home
+    // open until granted. The system dialog shows while it still can;
+    // once permanently denied, our own dialog (Settings button) shows
+    // instead. lastNotificationRequestMillis stops the resume right
+    // after answering the system dialog from re-prompting at once.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var showNotificationSettingsDialog by remember { mutableStateOf(false) }
+    var lastNotificationRequestMillis by remember { mutableLongStateOf(0L) }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        // The result just arrived — stamp it so the ON_RESUME right
+        // after does not treat this as a fresh app open.
+        lastNotificationRequestMillis = System.currentTimeMillis()
         if (granted) {
             AnnouncementNotificationHelper.ensureSubscribedToAnnouncementsTopic(context)
+        }
+    }
+
+    fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (!AnnouncementNotificationHelper.shouldRequestNotificationPermissionOnHomeOpen(context)) return
+        val activity = context as? Activity ?: return
+        if (AnnouncementNotificationHelper.isNotificationPermissionPermanentlyDenied(activity, context)) {
+            showNotificationSettingsDialog = true
+            return
+        }
+        if (System.currentTimeMillis() - lastNotificationRequestMillis < 5000L) return
+        lastNotificationRequestMillis = System.currentTimeMillis()
+        AnnouncementNotificationHelper.markNotificationPermissionRequested(context)
+        runCatching {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Fix 254: check on every resume, not just first composition — an
+    // app open after a denial, and a return from Settings, both count.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                maybeRequestNotificationPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -212,14 +263,6 @@ fun HomeScreen(
         onRefreshGlobalStats()
         onRefreshAnnouncements()
         AnnouncementNotificationHelper.ensureSubscribedToAnnouncementsTopic(context)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            AnnouncementNotificationHelper.shouldRequestNotificationPermissionOnHomeOpen(context)
-        ) {
-            AnnouncementNotificationHelper.markNotificationPermissionRequested(context)
-            runCatching {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
     }
 
     LaunchedEffect(uiState.isOnline) {
@@ -233,6 +276,57 @@ fun HomeScreen(
         if (canPresentPopups) {
             onRefreshAnnouncements()
         }
+    }
+
+    // Fix 254: our own dialog when the system one is permanently gone —
+    // "Open Settings" takes the user straight to the app's Settings page.
+    if (showNotificationSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showNotificationSettingsDialog = false },
+            title = {
+                Text(
+                    text = "Turn on notifications",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "Announcements and reminders need notifications. Open Settings to turn them on.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onCardSubtext
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showNotificationSettingsDialog = false
+                        runCatching {
+                            val settingsIntent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                            ).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                            }
+                            context.startActivity(settingsIntent)
+                        }
+                    },
+                    modifier = Modifier.testTag("home_notification_settings_open")
+                ) {
+                    Text(text = "Open Settings", color = palette.onCard)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showNotificationSettingsDialog = false },
+                    modifier = Modifier.testTag("home_notification_settings_later")
+                ) {
+                    Text(text = "Later", color = palette.onCardSubtext)
+                }
+            },
+            containerColor = palette.cardSurface,
+            modifier = Modifier.testTag("home_notification_settings_dialog")
+        )
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
