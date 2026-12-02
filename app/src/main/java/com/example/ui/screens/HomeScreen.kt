@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -8,6 +10,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -60,10 +63,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -78,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementNotificationHelper
 import com.example.data.DuroodRepository
@@ -104,6 +110,7 @@ import com.example.qa.BookRepository
 import com.example.qa.QaRepository
 import com.example.ui.components.AskQuestionDialog
 import com.example.ui.theme.AppThemeColors
+import com.example.ui.theme.PureBlack
 import com.example.update.AppUpdateInfo
 import com.example.update.AppUpdateManager
 import java.time.format.DateTimeFormatter
@@ -355,7 +362,7 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
             ) {
-                Column(modifier = Modifier.padding(22.dp)) {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -374,11 +381,11 @@ fun HomeScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
 
                     RollingNumberText(
                         value = uiState.totalCount,
-                        style = MaterialTheme.typography.displayLarge,
+                        style = MaterialTheme.typography.displayMedium,
                         reduceMotion = reduceMotion,
                         color = palette.onCard
                     )
@@ -390,7 +397,7 @@ fun HomeScreen(
                         color = palette.onCardSubtext
                     )
 
-                    Spacer(modifier = Modifier.height(18.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     Box(
                         modifier = Modifier
@@ -406,7 +413,7 @@ fun HomeScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -494,6 +501,8 @@ fun HomeScreen(
                     }
                 }
             }
+
+            AkQurbatBrandCard(reduceMotion = reduceMotion)
 
             Row(
                 modifier = Modifier
@@ -1308,6 +1317,85 @@ fun FloatingButtonHomeToggleRow(
 }
 
 @Composable
+// Fix 255 (AK Qurbat brand): WhatsApp order link for the Home brand card.
+// Pre-filled salaam, so the user only has to press Send.
+private const val AK_QURBAT_ORDER_URL =
+    "https://wa.me/923277375491?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
+
+// Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats
+// grid and above the counter buttons. Black + gold (brand identity), exact
+// transparent gold monogram — the logo file is used as-is, no changes.
+// "AK Qurbat" bold, Urdu tagline, "First try, then fly", Order Now → WhatsApp.
+@Composable
+private fun AkQurbatBrandCard(
+    reduceMotion: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    Surface(
+        color = PureBlack,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, Color(0xFFC9A227), RoundedCornerShape(16.dp))
+            .testTag("home_ak_qurbat_card")
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ak_qurbat_logo),
+                    contentDescription = "AK Qurbat",
+                    modifier = Modifier.size(48.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "AK Qurbat",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "خوشبو جو دوست کی طرح ساتھ نبھائے",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.75f)
+                    )
+                    Text(
+                        text = "First try, then fly",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.6f)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            WhiteBorderPillButton(
+                text = "Order Now",
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse(AK_QURBAT_ORDER_URL)
+                            ).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }
+                },
+                reduceMotion = reduceMotion,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                maxLines = 1,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_ak_qurbat_order_button")
+            )
+        }
+    }
+}
+
 private fun HomeMetricCell(
     label: String,
     value: String,
@@ -1316,8 +1404,8 @@ private fun HomeMetricCell(
 ) {
     val palette = AppThemeColors.palette
     Column(
-        modifier = modifier.padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        modifier = modifier.padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Text(
             text = label,

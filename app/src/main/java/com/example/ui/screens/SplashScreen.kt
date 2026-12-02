@@ -568,16 +568,10 @@ private fun V11SplashWaveStage(
                         modifier = Modifier.align(Alignment.Center)
                     )
 
-                    // Bottom footer signature ("Rza Mudasir Attari" clearly separated at footer)
+                    // Bottom footer signature ("Rza Mudasir Attari" + "Presented by
+                    // AK Qurbat" — Fix 255: brand line, black, under the name)
                     if (showCredit) {
-                        Text(
-                            text = SplashIntroSpec.CREDIT_NAME,
-                            fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 11.sp,
-                            letterSpacing = 0.4.sp,
-                            color = palette.onCanvasSubtext,
-                            textAlign = TextAlign.Center,
+                        Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .safeDrawingPadding()
@@ -586,9 +580,30 @@ private fun V11SplashWaveStage(
                                 // phase, not during composition.
                                 .graphicsLayer {
                                     alpha = if (showStaticFinal) 1f else ((elapsedMsProvider() - 400f) / 200f).coerceIn(0f, 1f)
-                                }
-                                .testTag("splash_credit_name")
-                        )
+                                },
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = SplashIntroSpec.CREDIT_NAME,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                letterSpacing = 0.4.sp,
+                                color = palette.onCanvasSubtext,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.testTag("splash_credit_name")
+                            )
+                            Text(
+                                text = "Presented by AK Qurbat",
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.4.sp,
+                                color = palette.onCanvas,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.testTag("splash_presented_by")
+                            )
+                        }
                     }
                 }
             }
