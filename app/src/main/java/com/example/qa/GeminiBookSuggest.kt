@@ -43,19 +43,25 @@ object GeminiBookSuggest {
      * Asks Gemini for the most likely Dars-e-Nizami book titles for
      * [query]. Returns the titles in best-first order, or empty on any
      * failure (no key, network error, bad reply, no confident title).
+     * [instruction] overrides the built-in prompt (it comes from
+     * qa_config when present — Fix 253).
      */
-    suspend fun suggestTitles(query: String): List<String> {
+    suspend fun suggestTitles(query: String, instruction: String? = null): List<String> {
         if (!isAvailable()) return emptyList()
         val apiKey = BuildConfig.GEMINI_API_KEY
-        val prompt = "You help students of the 8-year Dars-e-Nizami course " +
-            "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
-            "The user is looking for a book. User request: \"$query\". " +
-            "Reply with ONLY a JSON array of up to $MAX_SUGGESTED_TITLES exact " +
-            "book titles from the Dars-e-Nizami syllabus (for example " +
-            "Bahar-e-Shari'at, Hidaya, Mishkat, Sahih Bukhari, Tafseer " +
-            "Jalalain, Sharh Jami) most likely to contain what the user " +
-            "wants, best first. If no book fits, reply with []. " +
-            "No explanation, no other text."
+        val prompt = if (!instruction.isNullOrBlank()) {
+            "$instruction\n\nUser request: \"$query\"."
+        } else {
+            "You help students of the 8-year Dars-e-Nizami course " +
+                "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
+                "The user is looking for a book. User request: \"$query\". " +
+                "Reply with ONLY a JSON array of up to $MAX_SUGGESTED_TITLES exact " +
+                "book titles from the Dars-e-Nizami syllabus (for example " +
+                "Bahar-e-Shari'at, Hidaya, Mishkat, Sahih Bukhari, Tafseer " +
+                "Jalalain, Sharh Jami) most likely to contain what the user " +
+                "wants, best first. If no book fits, reply with []. " +
+                "No explanation, no other text."
+        }
         return try {
             withContext(Dispatchers.IO) { callGemini(prompt, apiKey) }
         } catch (e: Exception) {
@@ -63,7 +69,35 @@ object GeminiBookSuggest {
         }
     }
 
-    private fun callGemini(prompt: String, apiKey: String): List<String> {
+    /**
+     * Fix 253: AI rerank — orders STORED items best-first for [query].
+     * [items] is a list of (id, text) pairs (answer questions for a
+     * bayan/topic query, book titles for a book search). Returns the IDs
+     * best-first, or empty on any failure. The AI only ORDERS — it never
+     * writes text and never invents an ID; the caller keeps its own
+     * (keyword) order when this returns empty or an unknown ID, and
+     * appends any item the AI left out at the end, in keyword order.
+     */
+    suspend fun rerankIds(
+        query: String,
+        items: List<Pair<String, String>>,
+        instruction: String
+    ): List<String> {
+        if (!isAvailable() || items.size < 2) return emptyList()
+        val apiKey = BuildConfig.GEMINI_API_KEY
+        val knownIds = items.map { it.first }.toSet()
+        val listed = items.joinToString("\n") { (id, text) -> "$id: $text" }
+        val prompt = "$instruction\n\nUser request: \"$query\".\n\nItems:\n$listed"
+        return try {
+            withContext(Dispatchers.IO) { callGemini(prompt, apiKey, items.size) }
+                .filter { it in knownIds }
+                .distinct()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun callGemini(prompt: String, apiKey: String, maxItems: Int = MAX_SUGGESTED_TITLES): List<String> {
         val url = URL("$GEMINI_ENDPOINT?key=${URLEncoder.encode(apiKey, "UTF-8")}")
         val body = JSONObject().apply {
             put("contents", org.json.JSONArray().put(
@@ -87,7 +121,7 @@ object GeminiBookSuggest {
                 .optJSONArray("candidates")?.optJSONObject(0)
                 ?.optJSONObject("content")?.optJSONArray("parts")
                 ?.optJSONObject(0)?.optString("text").orEmpty()
-            return parseTitles(reply)
+            return parseTitles(reply, maxItems)
         } finally {
             connection.disconnect()
         }
@@ -95,7 +129,7 @@ object GeminiBookSuggest {
 
     // Pulls the JSON array out of Gemini's reply (it sometimes adds
     // fences or a short line around the array) and returns the titles.
-    internal fun parseTitles(reply: String): List<String> {
+    internal fun parseTitles(reply: String, maxItems: Int = MAX_SUGGESTED_TITLES): List<String> {
         val start = reply.indexOf('[')
         val end = reply.lastIndexOf(']')
         if (start < 0 || end <= start) return emptyList()
@@ -105,7 +139,7 @@ object GeminiBookSuggest {
             (0 until array.length())
                 .mapNotNull { array.optString(it).trim().takeIf { t -> t.isNotEmpty() } }
                 .distinct()
-                .take(MAX_SUGGESTED_TITLES)
+                .take(maxItems)
         } catch (e: Exception) {
             emptyList()
         }

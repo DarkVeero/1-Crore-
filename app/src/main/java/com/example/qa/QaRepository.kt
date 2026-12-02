@@ -39,7 +39,7 @@ data class QaSearchOutcome(
     val entries: List<QaEntry> = emptyList()
 )
 
-class QaRepository(context: Context) {
+class QaRepository(private val context: Context) {
 
     private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(
         context.applicationContext.getString(R.string.firestore_database_id)
@@ -117,7 +117,29 @@ class QaRepository(context: Context) {
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }.sortedByDescending { (_, matched) -> matched }
-        return QaSearchOutcome(entries = scored.map { (entry, _) -> entry })
+        return QaSearchOutcome(entries = rerankAnswers(question, scored.map { (entry, _) -> entry }))
+    }
+
+    // Fix 253: AI rerank (bayan/topic-pack) — when the AI is on and
+    // available, Gemini orders the stored answers best-first for the
+    // question (best ahadith + waqiat first for a bayan topic). It only
+    // orders stored entries, never writes text. Any failure keeps the
+    // keyword order; items the AI leaves out stay at the end.
+    private suspend fun rerankAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
+        if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        if (!config.aiEnabled) return entries
+        val orderedIds = GeminiBookSuggest.rerankIds(
+            question,
+            entries.map { it.id to it.question },
+            config.aiTopicInstruction
+        )
+        if (orderedIds.isEmpty()) return entries
+        val byId = entries.associateBy { it.id }
+        val ranked = orderedIds.mapNotNull { byId[it] }
+        if (ranked.isEmpty()) return entries
+        val leftOut = entries.filter { it.id !in orderedIds.toSet() }
+        return ranked + leftOut
     }
 
     /**

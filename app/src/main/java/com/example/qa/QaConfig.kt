@@ -1,0 +1,91 @@
+package com.example.qa
+
+import android.content.Context
+import com.example.R
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.tasks.await
+
+// Fix 253 (Ask backend config, 2 Dec 2026): behaviour that used to need
+// an app update now lives in Firestore (qa_config/main) — the owner
+// changes it from the backend and every user gets it with no update.
+// The app reads it once and caches it for an hour; when the doc is
+// missing (or a field is blank) the built-in defaults below apply, so
+// the app never depends on the config existing.
+// Rules (qa_config): signed-in users may read; only the 2 owner emails
+// may write — users can never change the behaviour themselves.
+
+// Built-in fallbacks — used whenever the config doc/field is missing.
+private const val DEFAULT_AI_BOOK_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
+    "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
+    "Reply with ONLY a JSON array of up to 3 exact book titles from the " +
+    "Dars-e-Nizami syllabus most likely to contain what the user wants, " +
+    "best first. If no book fits, reply with []. No explanation, no other text."
+private const val DEFAULT_AI_TOPIC_INSTRUCTION = "You help a student preparing a bayan (speech) or " +
+    "script from Dawat-e-Islami books. The user asks for material on a topic. " +
+    "Below are stored questions (each with an ID). Reply with ONLY a JSON " +
+    "array of the IDs of the entries most useful for this topic, best first. " +
+    "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
+    "No explanation, no other text."
+private const val DEFAULT_EMPTY_STATE_TEXT = "We will add this answer soon, اِنْ شَاءَ اللّٰہ."
+private const val DEFAULT_SHARE_LABEL = "Share to your bro"
+
+data class QaConfig(
+    val aiEnabled: Boolean = true,
+    val aiBookInstruction: String = DEFAULT_AI_BOOK_INSTRUCTION,
+    val aiTopicInstruction: String = DEFAULT_AI_TOPIC_INSTRUCTION,
+    val emptyStateText: String = DEFAULT_EMPTY_STATE_TEXT,
+    val shareLabel: String = DEFAULT_SHARE_LABEL,
+    val languages: List<String> = listOf("ur", "en", "ar")
+)
+
+object QaConfigStore {
+    private const val CONFIG_DOC_ID = "main"
+    private const val CACHE_TTL_MILLIS = 60L * 60L * 1000L // 1 hour
+
+    @Volatile
+    private var cached: QaConfig? = null
+
+    @Volatile
+    private var cachedAtMillis: Long = 0L
+
+    /**
+     * Reads qa_config/main (cached for an hour). Any failure — no doc,
+     * no network, no permission — returns the built-in defaults, never
+     * throws, so the app works exactly as before.
+     */
+    suspend fun fetch(context: Context): QaConfig {
+        val now = System.currentTimeMillis()
+        cached?.let { if (now - cachedAtMillis < CACHE_TTL_MILLIS) return it }
+        val loaded = try {
+            val firestore = FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+            val doc = firestore.collection("qa_config").document(CONFIG_DOC_ID).get().await()
+            val data = doc.data
+            if (data == null) {
+                QaConfig()
+            } else {
+                QaConfig(
+                    aiEnabled = data["aiEnabled"] as? Boolean ?: true,
+                    aiBookInstruction = (data["aiBookInstruction"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_INSTRUCTION,
+                    aiTopicInstruction = (data["aiTopicInstruction"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_TOPIC_INSTRUCTION,
+                    emptyStateText = (data["emptyStateText"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_EMPTY_STATE_TEXT,
+                    shareLabel = (data["shareLabel"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_SHARE_LABEL,
+                    languages = (data["languages"] as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        ?.filter { it.isNotBlank() }
+                        ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar")
+                )
+            }
+        } catch (e: Exception) {
+            QaConfig()
+        }
+        cached = loaded
+        cachedAtMillis = now
+        return loaded
+    }
+}

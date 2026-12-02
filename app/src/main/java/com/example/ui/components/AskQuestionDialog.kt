@@ -35,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +59,8 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.qa.BookEntry
 import com.example.qa.BookRepository
+import com.example.qa.QaConfig
+import com.example.qa.QaConfigStore
 import com.example.qa.QaEntry
 import com.example.qa.QaRepository
 import com.example.ui.theme.AppThemeColors
@@ -198,6 +201,13 @@ fun AskQuestionDialog(
     val palette = AppThemeColors.palette
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // Fix 253: backend config (qa_config) — empty-state text + share label.
+    // Loaded once when the popup opens; built-in defaults apply until then.
+    var qaConfig by remember { mutableStateOf(QaConfig()) }
+    LaunchedEffect(Unit) {
+        qaConfig = QaConfigStore.fetch(context)
+    }
 
     var queryText by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
@@ -709,7 +719,7 @@ fun AskQuestionDialog(
                                     modifier = Modifier.testTag("ask_dialog_not_available")
                                 )
                                 Text(
-                                    text = "We will add this answer soon, اِنْ شَاءَ اللّٰہ.",
+                                    text = qaConfig.emptyStateText,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.onCardSubtext
                                 )
@@ -833,7 +843,7 @@ private fun QaAnswerCard(
                     modifier = Modifier.testTag("ask_answer_copy_button")
                 )
                 BlackPillButton(
-                    text = "Share to your bro",
+                    text = qaConfig.shareLabel,
                     onClick = onShare,
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(
                         horizontal = 14.dp,

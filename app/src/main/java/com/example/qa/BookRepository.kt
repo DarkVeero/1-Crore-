@@ -84,7 +84,7 @@ fun isQuestionText(query: String): Boolean {
         QUESTION_WORDS.any { lower.contains(it) }
 }
 
-class BookRepository(context: Context) {
+class BookRepository(private val context: Context) {
 
     private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(
         context.applicationContext.getString(R.string.firestore_database_id)
@@ -172,10 +172,13 @@ class BookRepository(context: Context) {
         val requested = requestedType(query)
         val scored = scoreDocs(snapshot.documents, tokens, requested)
         if (scored.isNotEmpty()) {
-            return BookSearchOutcome(entries = scored.map { (entry, _) -> entry })
+            return BookSearchOutcome(entries = rerankBooks(query, scored.map { (entry, _) -> entry }))
         }
         if (!GeminiBookSuggest.isAvailable()) return BookSearchOutcome()
-        val titles = GeminiBookSuggest.suggestTitles(query)
+        // Fix 253: the suggest-titles instruction comes from qa_config
+        // when present (owner-editable, no app update needed).
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        val titles = GeminiBookSuggest.suggestTitles(query, config.aiBookInstruction)
         val aiEntries = mutableListOf<BookEntry>()
         for (title in titles) {
             val titleTokens = tokenize(title)
@@ -191,6 +194,27 @@ class BookRepository(context: Context) {
             if (aiEntries.size >= MAX_RESULTS) break
         }
         return BookSearchOutcome(entries = aiEntries.take(MAX_RESULTS))
+    }
+
+    // Fix 253: AI rerank — when the AI is on and available, Gemini
+    // orders the found books best-first for the question (it only orders
+    // stored entries, never writes text). Any failure keeps the keyword
+    // order; items the AI leaves out stay at the end.
+    private suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
+        if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        if (!config.aiEnabled) return entries
+        val orderedIds = GeminiBookSuggest.rerankIds(
+            query,
+            entries.map { it.id to it.title },
+            config.aiBookInstruction
+        )
+        if (orderedIds.isEmpty()) return entries
+        val byId = entries.associateBy { it.id }
+        val ranked = orderedIds.mapNotNull { byId[it] }
+        if (ranked.isEmpty()) return entries
+        val leftOut = entries.filter { it.id !in orderedIds.toSet() }
+        return ranked + leftOut
     }
 
     private fun scoreDocs(
