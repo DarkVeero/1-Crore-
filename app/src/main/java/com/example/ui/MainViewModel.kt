@@ -941,6 +941,13 @@ class MainViewModel(
             initializedFlow.value = false
             initialLoadOfflineErrorFlow.value = false
 
+            // Fix 241 (2 Dec 2026 re-test): the body below had NO catch — any
+            // throw (e.g. a Room read failing) left initializedFlow false
+            // forever, so the app sat on LOGO_LOADING with no retry and no
+            // error. Catch it: show the offline-error screen (with Retry)
+            // instead of stranding the user. Cancellation is rethrown so a
+            // superseded load never flips the flag for the new job.
+            try {
             val signupName = AuthFlowStore.getSignupDisplayName(appContext, currentUserId)
             val effectiveFallbackName = signupName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
 
@@ -1032,6 +1039,13 @@ class MainViewModel(
             refreshGlobalStats()
             refreshAnnouncements()
             ensureRemindersScheduled()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Initial load failed, showing retry screen", e)
+                initialLoadOfflineErrorFlow.value = true
+                initializedFlow.value = true
+            }
         }
     }
 
