@@ -277,6 +277,17 @@ fun HistoryScreen(
     }
 
     val activeEditKey = editingDateKey
+    // Fix 246 (2 Dec 2026): after a date is added or edited, reveal it —
+    // expand its month (and its year, when it belongs to a past year) so
+    // the row is visible instead of landing silently inside a collapsed
+    // group. A no-op when the month is already open.
+    fun revealDate(dateKey: String) {
+        try {
+            val month = YearMonth.from(LocalDate.parse(dateKey))
+            expandedMonths = expandedMonths + month
+            if (month.year != uiState.currentDate.year) expandedYears = expandedYears + month.year
+        } catch (_: Exception) { /* unparseable: renders in the trailing flat rows */ }
+    }
     if (activeEditKey != null) {
         EditDayCountDialog(
             dateKey = activeEditKey,
@@ -297,6 +308,7 @@ fun HistoryScreen(
                     )
                 } else {
                     onEditDayCount(activeEditKey, safeNew, editingInitialCount)
+                    revealDate(activeEditKey)
                     editingDateKey = null
                 }
             }
@@ -324,6 +336,7 @@ fun HistoryScreen(
                     )
                 } else {
                     onEditDayCount(dateKey, safeNew, oldDayCount)
+                    revealDate(dateKey)
                     showAddDateDialog = false
                 }
             }
@@ -363,6 +376,7 @@ fun HistoryScreen(
                         text = "Yes, reduce",
                         onClick = {
                             onEditDayCount(reduction.dateKey, reduction.newCount, reduction.oldCount)
+                            revealDate(reduction.dateKey)
                             pendingReduction = null
                             editingDateKey = null
                             showAddDateDialog = false
