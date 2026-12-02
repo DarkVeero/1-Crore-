@@ -101,6 +101,11 @@ service cloud.firestore {
     function isValidQaEntry(data) {
       return data.question is string && data.question.size() >= 1 && data.question.size() <= 500 &&
              data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 8000 &&
+             // Fix 248: optional translations — English + Roman Urdu. The
+             // Urdu `answer` stays the exact book text; Arabic quotes inside
+             // any language version stay Arabic, never translated.
+             (!("answerEn" in data) || (data.answerEn is string && data.answerEn.size() <= 8000)) &&
+             (!("answerRoman" in data) || (data.answerRoman is string && data.answerRoman.size() <= 8000)) &&
              data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
              data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 1000 &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&

@@ -49,6 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.qa.QaEntry
 import com.example.qa.QaRepository
 import com.example.ui.theme.AppThemeColors
+import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
 
 // Fix 247 (Ask Any Question, 2 Dec 2026): the question popup.
@@ -63,6 +64,29 @@ import kotlinx.coroutines.launch
 // shows "Not available yet" in English.
 
 private const val QA_PAGE_SIZE = 3
+
+// Fix 248 (2 Dec 2026): answers in 3 languages — Urdu (exact book text),
+// English, Roman Urdu. Arabic quotes inside an answer stay Arabic in
+// every language; only the rest is translated.
+private enum class QaAnswerLang(val label: String) {
+    URDU("Urdu"),
+    ENGLISH("English"),
+    ROMAN("Roman Urdu")
+}
+
+// Signal words for auto-detecting the question's language. Neutral
+// loanwords (durood, namaz, salah, wuzu, roza) are in neither set —
+// they appear in both English and Roman Urdu questions.
+private val ENGLISH_SIGNAL_WORDS = setOf(
+    "what", "is", "the", "how", "why", "when", "where", "reward", "benefit",
+    "pray", "read", "recite", "prophet", "should", "can", "does", "please",
+    "tell", "about", "meaning", "virtue", "blessing", "fasting", "ablution"
+)
+private val ROMAN_SIGNAL_WORDS = setOf(
+    "kya", "hai", "ka", "ki", "ke", "ko", "se", "mein", "aur", "ya",
+    "sawab", "fazilat", "parhne", "parhna", "kaisa", "kaise", "kab",
+    "kahan", "batao", "bataein", "matlab", "hukm", "masla"
+)
 
 @Composable
 fun AskQuestionDialog(
@@ -80,12 +104,39 @@ fun AskQuestionDialog(
     var results by remember { mutableStateOf<List<QaEntry>>(emptyList()) }
     var page by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    // Fix 248: the language the answers show in. Defaults to Urdu (exact
+    // book text); the question's language picks it automatically below.
+    var answerLang by remember { mutableStateOf(QaAnswerLang.URDU) }
 
     val totalPages = if (results.isEmpty()) 0 else (results.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
     val pageEntries = results.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
 
+    // Fix 248: the answer as shown — in the picked language. An entry
+    // without that language's text yet falls back to the exact Urdu answer,
+    // never to an empty card.
+    fun answerText(entry: QaEntry): String = when (answerLang) {
+        QaAnswerLang.ENGLISH -> entry.answerEn.ifBlank { entry.answer }
+        QaAnswerLang.ROMAN -> entry.answerRoman.ifBlank { entry.answer }
+        QaAnswerLang.URDU -> entry.answer
+    }
+
+    // Fix 248: pick the answer language from the question itself. No Latin
+    // letters at all means Urdu script — Urdu answer. Latin script with
+    // more English signal words than Roman Urdu ones means English; any
+    // other Latin-script question means Roman Urdu. One tap on the picker
+    // overrides this for the whole popup.
+    fun detectLang(question: String): QaAnswerLang {
+        if (question.none { it in 'A'..'Z' || it in 'a'..'z' }) return QaAnswerLang.URDU
+        val tokens = question.lowercase().split(Regex("[^a-z]+")).filter { it.length >= 2 }
+        val englishHits = tokens.count { it in ENGLISH_SIGNAL_WORDS }
+        val romanHits = tokens.count { it in ROMAN_SIGNAL_WORDS }
+        return if (englishHits > romanHits) QaAnswerLang.ENGLISH else QaAnswerLang.ROMAN
+    }
+
     fun formatAnswerText(entry: QaEntry): String {
-        return "Q: ${entry.question}\n\n${entry.answer}\n\nSource: ${entry.bookName} — ${entry.reference}"
+        // Fix 248: the shared text is the answer as shown (picked language)
+        // plus a small app link below it — the DRIVE link, never GitHub.
+        return "Q: ${entry.question}\n\n${answerText(entry)}\n\nSource: ${entry.bookName} — ${entry.reference}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
     }
 
     fun copyAnswer(entry: QaEntry) {
@@ -126,6 +177,7 @@ fun AskQuestionDialog(
         }
         errorMessage = null
         isSearching = true
+        answerLang = detectLang(question)
         scope.launch {
             try {
                 val outcome = qaRepository.search(question)
@@ -195,6 +247,28 @@ fun AskQuestionDialog(
                     modifier = Modifier.testTag("ask_dialog_ai_note")
                 )
 
+                // Fix 248: language picker above the search field — Urdu /
+                // English / Roman Urdu. The picked language is bold; the
+                // others are muted. One tap switches every shown answer.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    QaAnswerLang.values().forEach { lang ->
+                        TextButton(
+                            onClick = { answerLang = lang },
+                            modifier = Modifier.testTag("ask_lang_${lang.name.lowercase()}")
+                        ) {
+                            Text(
+                                text = lang.label,
+                                color = if (answerLang == lang) palette.onCard else palette.onCardSubtext,
+                                fontWeight = if (answerLang == lang) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = queryText,
                     onValueChange = { queryText = it },
@@ -263,6 +337,7 @@ fun AskQuestionDialog(
                         pageEntries.forEachIndexed { index, entry ->
                             QaAnswerCard(
                                 entry = entry,
+                                answerText = answerText(entry),
                                 isMainAnswer = page == 0 && index == 0,
                                 onCopy = { copyAnswer(entry) },
                                 onShare = { shareAnswer(entry) }
@@ -311,6 +386,7 @@ fun AskQuestionDialog(
 @Composable
 private fun QaAnswerCard(
     entry: QaEntry,
+    answerText: String,
     isMainAnswer: Boolean,
     onCopy: () -> Unit,
     onShare: () -> Unit
@@ -339,7 +415,7 @@ private fun QaAnswerCard(
                 )
             }
             Text(
-                text = entry.answer,
+                text = answerText,
                 style = MaterialTheme.typography.bodyLarge,
                 color = palette.onCard
             )

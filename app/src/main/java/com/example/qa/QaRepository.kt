@@ -16,7 +16,13 @@ import kotlinx.coroutines.tasks.await
 data class QaEntry(
     val id: String = "",
     val question: String = "",
+    // Fix 248 (2 Dec 2026): the answer in 3 languages. `answer` is the
+    // exact Urdu book text (primary). `answerEn` / `answerRoman` are
+    // translations of the REST of the answer only — Arabic quotes inside
+    // stay Arabic in every language, never translated.
     val answer: String = "",
+    val answerEn: String = "",
+    val answerRoman: String = "",
     val bookName: String = "",
     val reference: String = "",
     val category: String = "",
@@ -86,6 +92,8 @@ class QaRepository(context: Context) {
                 id = doc.id,
                 question = data["question"] as? String ?: "",
                 answer = data["answer"] as? String ?: "",
+                answerEn = data["answerEn"] as? String ?: "",
+                answerRoman = data["answerRoman"] as? String ?: "",
                 bookName = data["bookName"] as? String ?: "",
                 reference = data["reference"] as? String ?: "",
                 category = data["category"] as? String ?: "",

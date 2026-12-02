@@ -78,6 +78,12 @@ object UpdateConfig {
         "🤲 آج ہی اپنا سفر شروع کریں — اور اس نیک عمل میں دوسروں کو بھی شریک کریں!"
     const val SHARE_APP_DOWNLOAD_CTA =
         "*📥 ایپ ڈاؤن لوڈ کریں:*"
+    // Fix 248 (user order 2 Dec 15:30 PKT): every SHARE link is this Drive
+    // APK link — NEVER the GitHub link. The in-app UPDATE flow still uses
+    // version.json's downloadUrl (GitHub asset); only shared text carries
+    // the Drive link, so an APK shared by a user always comes from Drive.
+    const val SHARE_APP_DOWNLOAD_URL =
+        "https://drive.google.com/file/d/1y4-ujfC3TNr_QYGh0Hr8wULWEGc5Kc39/view?usp=sharing"
     const val SHARE_APP_TEXT_TITLE =
         "1 Crore — Durood Counter & Daily Target"
 }
@@ -690,8 +696,10 @@ object AppUpdateManager {
         downloadUrlOverride: String? = null
     ) {
         val appContext = context.applicationContext
-        val shareTarget = resolveShareDownloadTarget(appContext)
-        val resolvedUrl = resolveEffectiveShareDownloadUrl(downloadUrlOverride ?: shareTarget.downloadUrl)
+        // Fix 248: the progress card carries the Drive link, never the
+        // version.json/GitHub link. No version.json fetch here any more:
+        // the link is fixed, so sharing never waits on the network.
+        val resolvedUrl = resolveEffectiveShareDownloadUrl(downloadUrlOverride ?: UpdateConfig.SHARE_APP_DOWNLOAD_URL)
         val spec = buildProgressShareCardSpec(
             todayCount = todayCount,
             totalCount = totalCount,
@@ -777,7 +785,10 @@ object AppUpdateManager {
         simpleShareCountForTest.incrementAndGet()
         val appContext = context.applicationContext
         val shareTarget = resolveShareDownloadTarget(appContext)
-        val shareText = buildShareText(shareTarget.downloadUrl, shareTarget.versionName)
+        // Fix 248: the shared text carries the Drive link, never the
+        // version.json/GitHub link. The resolve call stays: its versionName
+        // is kept for signature stability and it warms the update cache.
+        val shareText = buildShareText(UpdateConfig.SHARE_APP_DOWNLOAD_URL, shareTarget.versionName)
         val logoUri = withContext(Dispatchers.IO) {
             prepareShareLogoUri(appContext)
         }
