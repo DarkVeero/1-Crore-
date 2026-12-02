@@ -30,7 +30,14 @@ private const val MAX_SUGGESTED_TITLES = 3
 
 object GeminiBookSuggest {
 
-    fun isAvailable(): Boolean = BuildConfig.GEMINI_API_KEY.isNotBlank()
+    // "DISABLED" is the placeholder in .env.example (an empty value
+    // breaks the Secrets plugin's generated BuildConfig line — CI
+    // run 46883115328 failed on exactly that). A real key comes from
+    // .env (CI secret) or a local .env.
+    fun isAvailable(): Boolean {
+        val key = BuildConfig.GEMINI_API_KEY
+        return key.isNotBlank() && key != "DISABLED"
+    }
 
     /**
      * Asks Gemini for the most likely Dars-e-Nizami book titles for
@@ -38,8 +45,8 @@ object GeminiBookSuggest {
      * failure (no key, network error, bad reply, no confident title).
      */
     suspend fun suggestTitles(query: String): List<String> {
+        if (!isAvailable()) return emptyList()
         val apiKey = BuildConfig.GEMINI_API_KEY
-        if (apiKey.isBlank()) return emptyList()
         val prompt = "You help students of the 8-year Dars-e-Nizami course " +
             "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
             "The user is looking for a book. User request: \"$query\". " +
