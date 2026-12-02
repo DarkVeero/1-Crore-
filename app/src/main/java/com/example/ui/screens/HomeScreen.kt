@@ -787,7 +787,6 @@ private fun UpdateBadgeIconButton(
     }
 }
 
-@Composable
 // Fix 247 (Ask Any Question): the "Ask" button. Black pill in the same
 // style as Open Counter, with a magnifier icon. The word types itself out
 // again and again — the same looping reveal as the Arabic greeting above —
@@ -860,6 +859,7 @@ private fun AskButton(
     }
 }
 
+@Composable
 private fun AnimatedArabicGreeting(
     reduceMotion: Boolean,
     modifier: Modifier = Modifier
