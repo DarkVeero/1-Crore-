@@ -17,7 +17,9 @@ import com.example.widget.WidgetAndFloatingBridge
 import com.example.widget.WidgetCountsSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,6 +77,15 @@ object FloatingCounterManager {
     private const val MODE_GROUP_WIRE = "group"
 
     private val groupSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // Fix 242 (2 Dec 2026): floating taps used to reach the cloud only every
+    // 100th tap (or via the 15-min SyncWorker) — the other phone lagged up to
+    // 99 taps behind, and Refresh on that phone could not show taps that had
+    // never left this phone. Flush ~1.5s after the last tap as well (same
+    // debounce as the group-detail flush), so live counting converges within
+    // seconds. One job at a time: only one group pill runs at once.
+    private const val FLOATING_FLUSH_DEBOUNCE_MILLIS = 1_500L
+    private var floatingFlushDebounceJob: Job? = null
 
     private val _state = MutableStateFlow(FloatingBubbleUiState())
     val state: StateFlow<FloatingBubbleUiState> = _state.asStateFlow()
@@ -564,6 +575,21 @@ object FloatingCounterManager {
                     NetworkMonitor.isCurrentlyOnline(appContext)
                 ) {
                     groupSyncScope.launch {
+                        runCatching {
+                            GroupRepository.flushDirtyGroupsToCloud(appContext, userId)
+                        }
+                    }
+                }
+                // Fix 242 (2 Dec 2026): debounced flush — see the field above.
+                // Each tap re-arms it; the flush runs 1.5s after the last tap
+                // of a burst (and the 100-tap immediate flush above stays as
+                // the backstop for long uninterrupted tapping). A failed flush
+                // keeps the dirty flag + batch counter, so SyncWorker still
+                // carries the taps later.
+                floatingFlushDebounceJob?.cancel()
+                floatingFlushDebounceJob = groupSyncScope.launch {
+                    delay(FLOATING_FLUSH_DEBOUNCE_MILLIS)
+                    if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                         runCatching {
                             GroupRepository.flushDirtyGroupsToCloud(appContext, userId)
                         }
