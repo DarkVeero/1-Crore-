@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -49,6 +51,7 @@ import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.appOutlinedTextFieldColors
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -77,6 +80,61 @@ fun HistoryScreen(
     // re-sorted on every recomposition, including each keystroke in the edit
     // dialogs. Now it re-sorts only when the list itself changes.
     val sortedDays = remember(historyDays) { historyDays.sortedByDescending { it.dateKey } }
+
+    // Fix 243: month/year grouping — a flat list grows into endless scrolling
+    // once months pile up. Days group under their month; the current month
+    // stays open, past months collapse into one row each, and past years
+    // collapse into one row per year (tap a year -> its months, tap a month
+    // -> its days). Grouping is computed from the sorted list, so no stored
+    // data changes shape.
+    val currentYearMonth = remember(uiState.currentDate) { YearMonth.from(uiState.currentDate) }
+    val groupedByMonth = remember(sortedDays) {
+        val months = linkedMapOf<YearMonth, MutableList<DailyCountEntity>>()
+        val ungrouped = mutableListOf<DailyCountEntity>()
+        for (day in sortedDays) {
+            val yearMonth = try {
+                YearMonth.from(LocalDate.parse(day.dateKey))
+            } catch (_: Exception) {
+                null
+            }
+            if (yearMonth == null) ungrouped.add(day)
+            else months.getOrPut(yearMonth) { mutableListOf() }.add(day)
+        }
+        months to ungrouped
+    }
+    val (monthsMap, ungroupedDays) = groupedByMonth
+    var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
+    var expandedYears by remember { mutableStateOf(setOf<Int>()) }
+
+    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, uiState.currentDate) {
+        buildList<HistoryListItem> {
+            val yearsDesc = monthsMap.keys.map { it.year }.distinct().sortedDescending()
+            for (year in yearsDesc) {
+                val monthsInYear = monthsMap.keys.filter { it.year == year }.sortedDescending()
+                if (year == uiState.currentDate.year) {
+                    for (yearMonth in monthsInYear) {
+                        val days = monthsMap.getValue(yearMonth)
+                        val expanded = yearMonth in expandedMonths
+                        add(HistoryListItem.MonthHeader(yearMonth, days.sumOf { it.count }, days.size, expanded))
+                        if (expanded) days.forEach { add(HistoryListItem.Day(it)) }
+                    }
+                } else {
+                    val yearTotal = monthsInYear.sumOf { yearMonth -> monthsMap.getValue(yearMonth).sumOf { it.count } }
+                    val expanded = year in expandedYears
+                    add(HistoryListItem.YearHeader(year, yearTotal, monthsInYear.size, expanded))
+                    if (expanded) {
+                        for (yearMonth in monthsInYear) {
+                            val days = monthsMap.getValue(yearMonth)
+                            val monthExpanded = yearMonth in expandedMonths
+                            add(HistoryListItem.MonthHeader(yearMonth, days.sumOf { it.count }, days.size, monthExpanded))
+                            if (monthExpanded) days.forEach { add(HistoryListItem.Day(it)) }
+                        }
+                    }
+                }
+            }
+            ungroupedDays.forEach { add(HistoryListItem.Day(it)) }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
@@ -164,16 +222,51 @@ fun HistoryScreen(
                         contentPadding = PaddingValues(vertical = 8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(sortedDays, key = { it.dateKey }) { day ->
-                            HistoryRow(
-                                day = day,
-                                today = uiState.currentDate,
-                                dailyTarget = uiState.dailyTarget,
-                                onEdit = {
-                                    editingDateKey = day.dateKey
-                                    editingInitialCount = day.count
+                        items(
+                            listItems,
+                            key = { item ->
+                                when (item) {
+                                    is HistoryListItem.YearHeader -> "year_${item.year}"
+                                    is HistoryListItem.MonthHeader -> "month_${item.yearMonth}"
+                                    is HistoryListItem.Day -> item.day.dateKey
                                 }
-                            )
+                            }
+                        ) { item ->
+                            when (item) {
+                                is HistoryListItem.YearHeader -> HistoryGroupHeader(
+                                    title = item.year.toString(),
+                                    subtitle = if (item.monthCount == 1) "1 month" else "${item.monthCount} months",
+                                    total = item.total,
+                                    expanded = item.expanded,
+                                    onClick = {
+                                        expandedYears =
+                                            if (item.year in expandedYears) expandedYears - item.year
+                                            else expandedYears + item.year
+                                    }
+                                )
+                                is HistoryListItem.MonthHeader -> HistoryGroupHeader(
+                                    title = item.yearMonth.format(
+                                        DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+                                    ),
+                                    subtitle = if (item.dayCount == 1) "1 day" else "${item.dayCount} days",
+                                    total = item.total,
+                                    expanded = item.expanded,
+                                    onClick = {
+                                        expandedMonths =
+                                            if (item.yearMonth in expandedMonths) expandedMonths - item.yearMonth
+                                            else expandedMonths + item.yearMonth
+                                    }
+                                )
+                                is HistoryListItem.Day -> HistoryRow(
+                                    day = item.day,
+                                    today = uiState.currentDate,
+                                    dailyTarget = uiState.dailyTarget,
+                                    onEdit = {
+                                        editingDateKey = item.day.dateKey
+                                        editingInitialCount = item.day.count
+                                    }
+                                )
+                            }
                             HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                         }
                     }
@@ -279,6 +372,61 @@ fun HistoryScreen(
                 }
             }
         )
+    }
+}
+
+// Fix 243: one flat list item per day grows without end; months and years
+// collapse into a single tappable row each.
+private sealed interface HistoryListItem {
+    data class YearHeader(val year: Int, val total: Long, val monthCount: Int, val expanded: Boolean) : HistoryListItem
+    data class MonthHeader(val yearMonth: YearMonth, val total: Long, val dayCount: Int, val expanded: Boolean) : HistoryListItem
+    data class Day(val day: DailyCountEntity) : HistoryListItem
+}
+
+@Composable
+private fun HistoryGroupHeader(
+    title: String,
+    subtitle: String,
+    total: Long,
+    expanded: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.onCard,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCardSubtext
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = formatNumber(total),
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.onCard,
+                fontWeight = FontWeight.Bold
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                tint = palette.onCard
+            )
+        }
     }
 }
 
