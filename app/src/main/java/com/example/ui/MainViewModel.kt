@@ -818,7 +818,10 @@ class MainViewModel(
             restoreDownloadedUpdateIfAvailable()
         }
 
-        // Hourly background ticker while app remains open: refreshes global stats once >= 1 hour elapses
+        // Background ticker while app remains open: re-checks every minute
+        // and refreshes global stats once the cached fetch is 30+ min old
+        // (Fix 245: the live listener carries fresh values in between; the
+        // ticker is the safety net when the listener drops).
         viewModelScope.launch {
             while (true) {
                 delay(60_000L)
@@ -1575,9 +1578,14 @@ class MainViewModel(
         if (globalStatsFlow.value == null && cachedNow != null) {
             globalStatsFlow.value = cachedNow
         }
-        if (globalStatsFlow.value == null) {
-            attachGlobalStatsListenerIfNeeded()
-        }
+        // Fix 245 (2 Dec 2026): the live stats/global listener used to
+        // attach ONLY when no value existed yet — but the flow starts from
+        // the warm cache, so on every normal start no listener attached
+        // and Home only refreshed on the 30-min fetch cycle. Combined
+        // with the hourly server aggregate, "Updated 1h ago" was the
+        // normal state. Attach always (no-op when already attached) so
+        // the total lands within seconds of the server write.
+        attachGlobalStatsListenerIfNeeded()
         // S-P2-5 (SM-C3): skip a refresh started less than 2s ago, mirroring
         // refreshAnnouncementHistory's existing 2s window. The cache read and
         // listener attach above still run every time.
