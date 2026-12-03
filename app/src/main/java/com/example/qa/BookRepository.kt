@@ -3,6 +3,9 @@ package com.example.qa
 import android.content.Context
 import com.example.R
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.tasks.await
 
 // Fix 249 (Book PDF Finder, 2 Dec 2026): cloud book search.
@@ -59,7 +62,14 @@ data class BookSearchOutcome(
     // Firestore read failed, so the caller does NOT log the request
     // as unanswered — the book may be in the index, the read just
     // failed. False on the normal empty path.
-    val searchFailed: Boolean = false
+    val searchFailed: Boolean = false,
+    // Fix 288 (search speed, owner order 3 Dec 2026): false for set
+    // requests (volume order is the order — never reranked), for the
+    // Gemini-miss path (no rerank on AI-suggested titles, as before),
+    // and when the keyword results are decisive (top score >= 2x the
+    // second, or top matched >= 4). The dialog background-reranks only
+    // while this is true.
+    val rerankable: Boolean = true
 )
 
 // Words that mean "I want the book / PDF itself".
@@ -95,6 +105,25 @@ class BookRepository(private val context: Context) {
         context.applicationContext.getString(R.string.firestore_database_id)
     )
 
+    // Fix 288: in-memory search cache — query -> outcome. Access-ordered
+    // LRU: the eldest entry is evicted past 20 queries; entries older
+    // than 10 minutes are treated as a miss. Failed reads are never
+    // cached. The cached outcome is never mutated — rerank and the
+    // volume filter build new lists — so a repeat returns the same list
+    // object safely.
+    private data class CachedSearch(val outcome: BookSearchOutcome, val atMillis: Long)
+
+    private val searchCache = object : LinkedHashMap<String, CachedSearch>(
+        SEARCH_CACHE_MAX_ENTRIES, 0.75f, true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, CachedSearch>
+        ): Boolean = size > SEARCH_CACHE_MAX_ENTRIES
+    }
+
+    private fun cacheKey(query: String): String =
+        query.trim().lowercase().replace(Regex("\\s+"), " ")
+
     companion object {
         // Same stopwords as QaRepository, plus words that carry no meaning
         // for a book search — "pdf" / "book" / "kitab" describe the WANT,
@@ -122,6 +151,9 @@ class BookRepository(private val context: Context) {
 
         private const val MAX_QUERY_TOKENS = 10
         private const val MAX_RESULTS = 10
+        // Fix 288: in-memory search cache — last 20 queries, 10-min TTL.
+        private const val SEARCH_CACHE_MAX_ENTRIES = 20
+        private const val SEARCH_CACHE_TTL_MILLIS = 10 * 60 * 1000L
         // Fix 270: a set request ("tamam jilden") needs every volume of
         // the book, not just the top 10 — the Firestore limit is raised
         // for set requests only.
@@ -180,8 +212,30 @@ class BookRepository(private val context: Context) {
      * had nothing — is removed by owner order 3 Dec 15:17 PKT (DI live
      * search OFF); the app serves only the seeded index now, and an
      * empty index means "Not available yet".)
+     *
+     * Fix 288 (search speed, owner order 3 Dec 2026): same split as
+     * QaRepository — searchKeyword() returns the keyword-ordered
+     * results at once (the dialog shows them immediately) and
+     * rerankBooks() runs after in the background, re-sorting only
+     * while the query hasn't changed. Set requests and the Gemini-miss
+     * path never rerank, exactly as before. A history tap or repeated
+     * query hits the in-memory cache instead of re-reading Firestore.
      */
-    suspend fun search(query: String): BookSearchOutcome {
+    suspend fun searchKeyword(query: String): BookSearchOutcome {
+        val key = cacheKey(query)
+        searchCache[key]?.let { cached ->
+            if (System.currentTimeMillis() - cached.atMillis < SEARCH_CACHE_TTL_MILLIS) {
+                return cached.outcome
+            }
+        }
+        val outcome = searchKeywordUncached(query)
+        if (!outcome.searchFailed) {
+            searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
+        }
+        return outcome
+    }
+
+    private suspend fun searchKeywordUncached(query: String): BookSearchOutcome {
         val tokens = tokenize(query)
         if (tokens.isEmpty()) return BookSearchOutcome()
         val setRequest = isSetRequest(query)
@@ -213,6 +267,11 @@ class BookRepository(private val context: Context) {
         val requestedVol = requestedVolume(query)
         val scored = scoreDocs(snapshot?.documents.orEmpty(), tokens, requested)
         if (scored.isNotEmpty()) {
+            // Fix 288: keyword order shows at once; the rerank runs in
+            // the background (rerankBooks) — never here. Set requests
+            // keep volume order and never rerank; a decisive keyword
+            // result skips the rerank entirely (top score >= 2x the
+            // second, or a top match of 4+ keywords).
             val ordered = if (setRequest) {
                 // Round 13 (DI live search OFF): no mergeLiveSet any
                 // more — the set is Drive-only. The B-NEW-9 dedup stays:
@@ -223,9 +282,15 @@ class BookRepository(private val context: Context) {
             } else {
                 // Fix 277 (B-NEW-4): a single-volume request keeps only
                 // that volume (when the index holds it), best match first.
-                filterToVolume(rerankBooks(query, scored.map { (entry, _) -> entry }), requestedVol)
+                filterToVolume(scored.map { (entry, _) -> entry }, requestedVol)
             }
-            return BookSearchOutcome(entries = ordered)
+            val top = scored.first().second
+            val second = scored.getOrNull(1)?.second ?: 0
+            val decisive = top >= 4 || (scored.size >= 2 && top >= 2 * second)
+            return BookSearchOutcome(
+                entries = ordered,
+                rerankable = !setRequest && !decisive && ordered.size >= 2
+            )
         }
         if (!GeminiBookSuggest.isAvailable()) {
             // Round 13 (owner order 3 Dec 15:17 PKT — DI live search
@@ -237,23 +302,35 @@ class BookRepository(private val context: Context) {
         // when present (owner-editable, no app update needed).
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
         val titles = GeminiBookSuggest.suggestTitles(query, config.aiBookInstruction)
+        // Fix 288: the title lookups run CONCURRENTLY (async/awaitAll)
+        // instead of one after another — up to 3 Firestore reads in
+        // parallel. awaitAll keeps title order, so the merge below
+        // still prefers the first-named title, exactly as before.
+        val perTitle: List<List<BookEntry>> = coroutineScope {
+            titles.map { title ->
+                async {
+                    val titleTokens = tokenize(title)
+                    if (titleTokens.isEmpty()) return@async emptyList<BookEntry>()
+                    // Fix 282 (R12-B-P2-2): same wrap as the first query — a
+                    // throw here used to skip the rest of the search too. A
+                    // failed title lookup is skipped (other titles still try);
+                    // only when every title fails does execution reach the
+                    // final empty result below.
+                    val titleSnapshot = runCatching {
+                        firestore.collection("qa_books")
+                            .whereArrayContainsAny("keywords", titleTokens)
+                            .limit(MAX_RESULTS.toLong())
+                            .get()
+                            .await()
+                    }.getOrNull() ?: return@async emptyList<BookEntry>()
+                    scoreDocs(titleSnapshot.documents, titleTokens, requestedType(title))
+                        .map { (entry, _) -> entry }
+                }
+            }.awaitAll()
+        }
         val aiEntries = mutableListOf<BookEntry>()
-        for (title in titles) {
-            val titleTokens = tokenize(title)
-            if (titleTokens.isEmpty()) continue
-            // Fix 282 (R12-B-P2-2): same wrap as the first query — a
-            // throw here used to skip the rest of the search too. A
-            // failed title lookup is skipped (other titles still try);
-            // only when every title fails does execution reach the
-            // final empty result below.
-            val titleSnapshot = runCatching {
-                firestore.collection("qa_books")
-                    .whereArrayContainsAny("keywords", titleTokens)
-                    .limit(MAX_RESULTS.toLong())
-                    .get()
-                    .await()
-            }.getOrNull() ?: continue
-            for ((entry, _) in scoreDocs(titleSnapshot.documents, titleTokens, requestedType(title))) {
+        for (list in perTitle) {
+            for (entry in list) {
                 if (aiEntries.none { it.id == entry.id }) aiEntries.add(entry)
             }
             if (aiEntries.size >= MAX_RESULTS) break
@@ -262,7 +339,8 @@ class BookRepository(private val context: Context) {
             val ordered = if (setRequest) {
                 orderSet(aiEntries, firstN).distinctBy { bookDedupKey(it) }
             } else filterToVolume(aiEntries.take(MAX_RESULTS), requestedVol)
-            return BookSearchOutcome(entries = ordered)
+            // Fix 288: no rerank on AI-suggested titles, as before.
+            return BookSearchOutcome(entries = ordered, rerankable = false)
         }
         // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
         // Drive + Gemini both empty — nothing more to try; the caller
@@ -412,7 +490,11 @@ class BookRepository(private val context: Context) {
     // orders the found books best-first for the question (it only orders
     // stored entries, never writes text). Any failure keeps the keyword
     // order; items the AI leaves out stay at the end.
-    private suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
+    // Fix 288: now PUBLIC and called by the dialog AFTER the keyword
+    // results are already on screen — the dialog guards staleness (a
+    // rerank that lands after a newer search is dropped), so this
+    // function itself stays a pure reorder of the given entries.
+    suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
         if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
         if (!config.aiEnabled) return entries

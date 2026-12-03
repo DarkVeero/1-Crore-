@@ -124,8 +124,12 @@ object GeminiBookSuggest {
         val connection = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json")
-            connectTimeout = 10_000
-            readTimeout = 15_000
+            // Fix 288 (search speed): tighter budget — the rerank used to
+            // block every search for up to 25s (10s connect + 15s read);
+            // it now runs in the background, but a slow call still wastes
+            // quota and the user's wait on a miss. 5s connect + 8s read.
+            connectTimeout = 5_000
+            readTimeout = 8_000
             doOutput = true
         }
         try {

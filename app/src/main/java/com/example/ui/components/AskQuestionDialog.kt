@@ -243,6 +243,11 @@ fun AskQuestionDialog(
 
     var queryText by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
+    // Fix 288 (search speed): every search gets a fresh token; the
+    // background rerank applies only while its token is still the
+    // latest — a rerank that lands after the user searched something
+    // else must never overwrite the newer results.
+    var searchToken by remember { mutableIntStateOf(0) }
     var searched by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<QaEntry>>(emptyList()) }
     // Fix 249: book results. When the user asks for a book (or a plain
@@ -450,10 +455,22 @@ fun AskQuestionDialog(
         errorMessage = null
         isSearching = true
         if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
+        // Fix 288: the token for this search — the background rerank
+        // below applies only while it is still current.
+        searchToken += 1
+        val token = searchToken
         scope.launch {
             try {
                 if (askMode == AskMode.BOOK) {
-                    val books = bookRepository.search(question)
+                    // Fix 288: keyword results show at once — the
+                    // Gemini rerank no longer blocks the list. It runs
+                    // after and re-sorts only while this search is
+                    // still the latest one (and the user is still on
+                    // the first page, so nothing jumps under them).
+                    // A rerank failure can never clobber the shown
+                    // list — it is swallowed here (rerankBooks already
+                    // keeps keyword order on any Gemini failure).
+                    val books = bookRepository.searchKeyword(question)
                     bookResults = books.entries
                     results = emptyList()
                     showBooks = true
@@ -465,8 +482,18 @@ fun AskQuestionDialog(
                     if (books.entries.isEmpty() && !books.searchFailed) {
                         qaRepository.logUnanswered(question)
                     }
+                    history = AskHistoryStore.save(context, askMode, question)
+                    isSearching = false
+                    if (books.rerankable && books.entries.size >= 2) {
+                        val reranked = runCatching {
+                            bookRepository.rerankBooks(question, books.entries)
+                        }.getOrNull()
+                        if (reranked != null && token == searchToken && page == 0) {
+                            bookResults = reranked
+                        }
+                    }
                 } else {
-                    val outcome = qaRepository.search(question)
+                    val outcome = qaRepository.searchKeyword(question)
                     results = outcome.entries
                     bookResults = emptyList()
                     showBooks = false
@@ -485,8 +512,17 @@ fun AskQuestionDialog(
                     } else if (outcome.entries.isEmpty()) {
                         qaRepository.logUnanswered(question)
                     }
+                    history = AskHistoryStore.save(context, askMode, question)
+                    isSearching = false
+                    if (outcome.rerankable && outcome.entries.size >= 2) {
+                        val reranked = runCatching {
+                            qaRepository.rerankAnswers(question, outcome.entries)
+                        }.getOrNull()
+                        if (reranked != null && token == searchToken && page == 0) {
+                            results = reranked
+                        }
+                    }
                 }
-                history = AskHistoryStore.save(context, askMode, question)
             } catch (e: Exception) {
                 errorMessage = "Could not search right now. Please try again."
             } finally {

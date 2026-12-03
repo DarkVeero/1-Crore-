@@ -62,7 +62,13 @@ data class QaSearchOutcome(
     // search OFF: there is no second live read any more, so the flag
     // is the stored read alone; the old "BOTH reads failed" form died
     // with the live fallback.)
-    val searchFailed: Boolean = false
+    val searchFailed: Boolean = false,
+    // Fix 288 (search speed, owner order 3 Dec 2026): false when the
+    // keyword results are decisive (top score >= 2x the second, or top
+    // matched >= 4) — the Gemini rerank is skipped entirely then — and
+    // false when there is nothing worth reranking (< 2 entries). The
+    // dialog background-reranks only while this is true.
+    val rerankable: Boolean = true
 )
 
 class QaRepository(private val context: Context) {
@@ -70,6 +76,25 @@ class QaRepository(private val context: Context) {
     private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(
         context.applicationContext.getString(R.string.firestore_database_id)
     )
+
+    // Fix 288: in-memory search cache — query -> outcome. Access-ordered
+    // LRU: the eldest entry is evicted past 20 queries; entries older
+    // than 10 minutes are treated as a miss. Failed reads are never
+    // cached (a cached failure would keep showing "Could not search
+    // right now"). The cached outcome is never mutated — rerank builds
+    // a new list — so a repeat returns the same list object safely.
+    private data class CachedSearch(val outcome: QaSearchOutcome, val atMillis: Long)
+
+    private val searchCache = object : LinkedHashMap<String, CachedSearch>(
+        SEARCH_CACHE_MAX_ENTRIES, 0.75f, true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, CachedSearch>
+        ): Boolean = size > SEARCH_CACHE_MAX_ENTRIES
+    }
+
+    private fun cacheKey(question: String): String =
+        question.trim().lowercase().replace(Regex("\\s+"), " ")
 
     companion object {
         // Words that carry no meaning for matching — dropped before the query.
@@ -94,6 +119,9 @@ class QaRepository(private val context: Context) {
         // still ranks by matched keywords, best first; 30 docs is one
         // small read, no composite index needed.
         private const val MAX_RESULTS = 30
+        // Fix 288: in-memory search cache — last 20 queries, 10-min TTL.
+        private const val SEARCH_CACHE_MAX_ENTRIES = 20
+        private const val SEARCH_CACHE_TTL_MILLIS = 10 * 60 * 1000L
     }
 
     internal fun tokenize(question: String): List<String> {
@@ -111,7 +139,30 @@ class QaRepository(private val context: Context) {
      * overlap the question — that is how a Fatwa attaches next to a direct
      * answer that does not fully cover the question.
      */
-    suspend fun search(question: String): QaSearchOutcome {
+    // Fix 288 (search speed, owner order 3 Dec 2026): the blocking
+    // Gemini rerank (2-8s typical, up to 25s at timeouts) used to hold
+    // up every search — the dialog showed nothing until it landed.
+    // search() is split: searchKeyword() returns the keyword-ordered
+    // results at once (the dialog shows them immediately) and
+    // rerankAnswers() runs after in the background, re-sorting only
+    // while the query hasn't changed. Same entries, same final order —
+    // only the wait is gone. A history tap or repeated query hits the
+    // in-memory cache instead of re-reading Firestore.
+    suspend fun searchKeyword(question: String): QaSearchOutcome {
+        val key = cacheKey(question)
+        searchCache[key]?.let { cached ->
+            if (System.currentTimeMillis() - cached.atMillis < SEARCH_CACHE_TTL_MILLIS) {
+                return cached.outcome
+            }
+        }
+        val outcome = searchKeywordUncached(question)
+        if (!outcome.searchFailed) {
+            searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
+        }
+        return outcome
+    }
+
+    private suspend fun searchKeywordUncached(question: String): QaSearchOutcome {
         val tokens = tokenize(question)
         if (tokens.isEmpty()) return QaSearchOutcome()
         // Single-field array-contains-any only: covered by the built-in
@@ -171,8 +222,22 @@ class QaRepository(private val context: Context) {
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }?.sortedByDescending { (_, matched) -> matched }
-        val ranked = rerankAnswers(question, scored.orEmpty().map { (entry, _) -> entry })
-        if (ranked.isNotEmpty()) return QaSearchOutcome(entries = ranked)
+        // Fix 288: no rerank here — the caller shows this keyword order
+        // at once and reranks in the background (rerankAnswers). A
+        // decisive keyword result skips the rerank entirely: top score
+        // at least 2x the second, or a top match of 4+ keywords, means
+        // Gemini has nothing to add. < 2 entries never reranks either.
+        val scoredList = scored.orEmpty()
+        val entries = scoredList.map { (entry, _) -> entry }
+        if (entries.isNotEmpty()) {
+            val top = scoredList.first().second
+            val second = scoredList.getOrNull(1)?.second ?: 0
+            val decisive = top >= 4 || (scoredList.size >= 2 && top >= 2 * second)
+            return QaSearchOutcome(
+                entries = entries,
+                rerankable = !decisive && entries.size >= 2
+            )
+        }
         // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
         // no stored answer means "Not available yet" — the live
         // Dawat-e-Islami fallback is removed. searchFailed is true
@@ -228,7 +293,11 @@ class QaRepository(private val context: Context) {
     // question (best ahadith + waqiat first for a bayan topic). It only
     // orders stored entries, never writes text. Any failure keeps the
     // keyword order; items the AI leaves out stay at the end.
-    private suspend fun rerankAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
+    // Fix 288: now PUBLIC and called by the dialog AFTER the keyword
+    // results are already on screen — the dialog guards staleness (a
+    // rerank that lands after a newer search is dropped), so this
+    // function itself stays a pure reorder of the given entries.
+    suspend fun rerankAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
         if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
         if (!config.aiEnabled) return entries
