@@ -596,8 +596,6 @@ fun HomeScreen(
                 }
             }
 
-            AkQurbatBrandCard(reduceMotion = reduceMotion)
-
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -680,6 +678,11 @@ fun HomeScreen(
                     FloatingCounterManager.toggleFloatingButton(context)
                 }
             )
+
+            // Fix 258 (owner order 3 Dec 05:59 PKT): brand card sits below the
+            // floating button and above "Share this app" — counter buttons
+            // stay right under the stats grid.
+            AkQurbatBrandCard(reduceMotion = reduceMotion)
 
             WhiteBorderPillButton(
                 text = "Share this app",
@@ -1472,25 +1475,25 @@ private fun AkQurbatBrandCard(
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo),
                     contentDescription = "AK Qurbat",
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier.size(56.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "AK Qurbat",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.Black,
                         color = Color.White
                     )
                     Text(
-                        text = "خوشبو جو دوست کی طرح ساتھ نبھائے",
+                        text = "ہر سانس میں قربت کا احساس",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White.copy(alpha = 0.75f)
                     )
                     Text(
                         text = flyLabel.substring(0, flyVisibleChars),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.6f),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.75f),
                         modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
                     )
                 }
