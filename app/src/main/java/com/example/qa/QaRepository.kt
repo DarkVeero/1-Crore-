@@ -25,8 +25,12 @@ data class QaEntry(
     // Fix 251: per-language question + reference, and a card title.
     // Fix 262: the title follows the picked language too (titleEn /
     // titleAr) — English title in English, Arabic title in Arabic.
+    // Fix 267: the question in Urdu script (questionUr) — so the share's
+    // Q line follows the picked language in Urdu mode too, instead of
+    // falling back to the Roman-Urdu `question`.
     val questionEn: String = "",
     val questionAr: String = "",
+    val questionUr: String = "",
     val referenceEn: String = "",
     val referenceAr: String = "",
     val title: String = "",
@@ -105,6 +109,8 @@ class QaRepository(private val context: Context) {
                 answerAr = data["answerAr"] as? String ?: "",
                 questionEn = data["questionEn"] as? String ?: "",
                 questionAr = data["questionAr"] as? String ?: "",
+                // Fix 267: Urdu-script question for the Urdu-mode share.
+                questionUr = data["questionUr"] as? String ?: "",
                 referenceEn = data["referenceEn"] as? String ?: "",
                 referenceAr = data["referenceAr"] as? String ?: "",
                 title = data["title"] as? String ?: "",

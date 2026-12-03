@@ -259,10 +259,12 @@ fun AskQuestionDialog(
     }
 
     // Fix 251: the question as shown, in the picked language when seeded.
+    // Fix 267: Urdu mode uses the Urdu-script question (questionUr) so the
+    // share's Q line is Urdu script too — never Roman in Urdu mode.
     fun questionText(entry: QaEntry): String = when (answerLang) {
         QaAnswerLang.ENGLISH -> entry.questionEn.ifBlank { entry.question }
         QaAnswerLang.ARABIC -> entry.questionAr.ifBlank { entry.question }
-        QaAnswerLang.URDU -> entry.question
+        QaAnswerLang.URDU -> entry.questionUr.ifBlank { entry.question }
     }
 
     // Fix 262 (owner 3 Dec 07:51 PKT): the card title (topic) follows the

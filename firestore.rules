@@ -110,6 +110,8 @@ service cloud.firestore {
              // Fix 251: per-language question + reference, and a card title.
              (!("questionEn" in data) || (data.questionEn is string && data.questionEn.size() <= 500)) &&
              (!("questionAr" in data) || (data.questionAr is string && data.questionAr.size() <= 500)) &&
+             // Fix 267: Urdu-script question, same limit as the others.
+             (!("questionUr" in data) || (data.questionUr is string && data.questionUr.size() <= 500)) &&
              (!("referenceEn" in data) || (data.referenceEn is string && data.referenceEn.size() <= 1000)) &&
              (!("referenceAr" in data) || (data.referenceAr is string && data.referenceAr.size() <= 1000)) &&
              (!("title" in data) || (data.title is string && data.title.size() <= 200)) &&
