@@ -1514,23 +1514,24 @@ private fun AkQurbatBrandCard(
             // right, logo in their place, "AK Qurbat" above). Card is now
             // genuinely small (~152dp vs code 96's ~178dp) AND the logo is
             // big and clear. Tagline fits on one line in the wide column.
-            // (Round 11 D-NEW-3 correction: the box is now 80 x 61.25dp —
-            // the drawable is 512x392, so the art renders ~61dp tall, not
-            // the full 80dp; the comment above describes the 265b intent.)
+            // (Fix 287: the box is now 96dp square — the v5 drawable is a
+            // 512x512 canvas with the art 512x349 inside, so the art
+            // renders 96dp wide. Supersedes the 80dp box above.)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Round 11 Lane D (D-NEW-3): the drawable is 512x392, so
-                // Fit in an 80dp square rendered the art only ~61dp tall
-                // with ~19dp of empty box. The box is now shrunk to the
-                // art (80 x 61.25dp = 80 * 392/512) — the art on screen is
-                // the same size as before, only the empty space is gone.
-                // Owner order 3 Dec: logo must NOT get bigger.
+                // Fix 287 (owner order 3 Dec 20:26 PKT): the v5 drawable is
+                // built from HIS OWN light-bg reference, so the AK letters
+                // are bold hollow bands (never solid-filled), the mist is
+                // light silver and QURBAT reads. Box is 96dp square — the
+                // drawable is a 512x512 canvas with the art 512x349 inside,
+                // so Fit renders the art 96dp wide. (Supersedes the old
+                // "logo must NOT get bigger" order and the 80x61.25 box.)
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
-                    modifier = Modifier.width(80.dp).height(61.25.dp)
+                    modifier = Modifier.width(96.dp).height(96.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
