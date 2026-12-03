@@ -82,8 +82,13 @@ object UpdateConfig {
     // APK link — NEVER the GitHub link. The in-app UPDATE flow still uses
     // version.json's downloadUrl (GitHub asset); only shared text carries
     // the Drive link, so an APK shared by a user always comes from Drive.
+    // Round 13 (owner order 3 Dec 15:09 PKT): DIRECT download form, NOT the
+    // /view link — the /view link opens the Drive preview/app and blocks
+    // the phone; this drive.usercontent link opens in Chrome and downloads
+    // in the background (confirm=t skips the virus-scan warning page).
+    // Verified live 3 Dec: returns the APK, application/octet-stream.
     const val SHARE_APP_DOWNLOAD_URL =
-        "https://drive.google.com/file/d/1y4-ujfC3TNr_QYGh0Hr8wULWEGc5Kc39/view?usp=sharing"
+        "https://drive.usercontent.google.com/download?id=1y4-ujfC3TNr_QYGh0Hr8wULWEGc5Kc39&export=download&confirm=t"
     const val SHARE_APP_TEXT_TITLE =
         "1 Crore — Durood Counter & Daily Target"
 }
