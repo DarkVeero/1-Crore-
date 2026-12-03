@@ -1460,11 +1460,11 @@ private fun AkQurbatBrandCard(
         }
     }
     Surface(
-        color = PureBlack,
+        color = Color.White,
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, Color(0xFFC9A227), RoundedCornerShape(16.dp))
+            .border(1.dp, Color(0xFFB8860B), RoundedCornerShape(16.dp))
             .testTag("home_ak_qurbat_card")
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -1473,7 +1473,7 @@ private fun AkQurbatBrandCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.ak_qurbat_logo),
+                    painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
                     modifier = Modifier.size(56.dp)
                 )
@@ -1483,23 +1483,24 @@ private fun AkQurbatBrandCard(
                         text = "AK Qurbat",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Black,
-                        color = Color.White
+                        color = Color.Black
                     )
                     Text(
                         text = "ہر سانس میں قربت کا احساس",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White.copy(alpha = 0.75f)
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black.copy(alpha = 0.85f)
                     )
                     Text(
                         text = flyLabel.substring(0, flyVisibleChars),
                         style = MaterialTheme.typography.labelMedium,
-                        color = Color.White.copy(alpha = 0.75f),
+                        color = Color.Black.copy(alpha = 0.75f),
                         modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
                     )
                 }
             }
             Spacer(modifier = Modifier.height(12.dp))
-            WhiteBorderPillButton(
+            BlackPillButton(
                 text = "Order Now",
                 onClick = {
                     runCatching {
