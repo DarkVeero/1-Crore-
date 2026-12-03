@@ -116,6 +116,8 @@ import com.example.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.example.qa.BookRepository
+import com.example.qa.QaConfig
+import com.example.qa.QaConfigStore
 import com.example.qa.QaRepository
 import com.example.ui.components.AskQuestionDialog
 import com.example.ui.theme.AppThemeColors
@@ -1428,9 +1430,31 @@ private fun AkQurbatBrandCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    // Fix 260: the website pill reads its text + link from qa_config so
+    // the owner flips "Coming Soon" to "Visit" with no app update.
+    var websiteConfig by remember { mutableStateOf(QaConfig()) }
+    LaunchedEffect(Unit) {
+        websiteConfig = QaConfigStore.fetch(context)
+    }
+    // Fix 260: "Coming Soon" dots animate in a loop inside the pill
+    // (static when reduce-motion, and never on the Visit state once a
+    // website URL is set in qa_config).
+    var comingSoonDots by remember { mutableIntStateOf(0) }
+    LaunchedEffect(websiteConfig.websiteUrl, reduceMotion) {
+        if (reduceMotion || websiteConfig.websiteUrl.isNotBlank()) {
+            comingSoonDots = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(450L)
+            comingSoonDots = (comingSoonDots + 1) % 4
+        }
+    }
     // Fix 255b: "First try, then fly" loops the Ask-button typewriter so
     // attention keeps landing on it (static full text when reduce-motion).
-    val flyLabel = "First try, then fly"
+    // Fix 260: owner 3 Dec 07:15 PKT — slogan stays in place, words in
+    // Title Case, NO comma: "First Try Then Fly" (first letter big).
+    val flyLabel = "First Try Then Fly"
     var flyVisibleChars by remember(reduceMotion) {
         mutableIntStateOf(if (reduceMotion) flyLabel.length else 0)
     }
@@ -1470,18 +1494,18 @@ private fun AkQurbatBrandCard(
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
-                    modifier = Modifier.size(56.dp)
+                    modifier = Modifier.size(64.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "AK Qurbat",
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Black,
                         color = Color.Black
                     )
@@ -1496,6 +1520,41 @@ private fun AkQurbatBrandCard(
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.Black.copy(alpha = 0.75f),
                         modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                // Fix 260: website pill in the card's top-right empty space.
+                // "Coming Soon" now; when websiteUrl is set in qa_config it
+                // shows the cloud text and opens the link — no app update.
+                Box(
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .border(
+                            1.dp,
+                            Color(0xFFB8860B),
+                            RoundedCornerShape(50)
+                        )
+                        .clickable(enabled = websiteConfig.websiteUrl.isNotBlank()) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(websiteConfig.websiteUrl)
+                                    ).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("home_ak_qurbat_website_button")
+                ) {
+                    Text(
+                        text = websiteConfig.websiteButtonText +
+                            if (websiteConfig.websiteUrl.isBlank()) ".".repeat(comingSoonDots) else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black
                     )
                 }
             }

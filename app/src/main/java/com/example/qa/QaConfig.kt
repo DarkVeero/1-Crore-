@@ -28,6 +28,8 @@ private const val DEFAULT_AI_TOPIC_INSTRUCTION = "You help a student preparing a
     "No explanation, no other text."
 private const val DEFAULT_EMPTY_STATE_TEXT = "We will add this answer soon, اِنْ شَاءَ اللّٰہ."
 private const val DEFAULT_SHARE_LABEL = "Share to your bro"
+private const val DEFAULT_WEBSITE_BUTTON_TEXT = "Coming Soon"
+private const val DEFAULT_WEBSITE_URL = ""
 
 data class QaConfig(
     val aiEnabled: Boolean = true,
@@ -35,7 +37,12 @@ data class QaConfig(
     val aiTopicInstruction: String = DEFAULT_AI_TOPIC_INSTRUCTION,
     val emptyStateText: String = DEFAULT_EMPTY_STATE_TEXT,
     val shareLabel: String = DEFAULT_SHARE_LABEL,
-    val languages: List<String> = listOf("ur", "en", "ar")
+    val languages: List<String> = listOf("ur", "en", "ar"),
+    // Fix 260 (AK Qurbat website button, 3 Dec 2026): the small pill at
+    // the card's top-right. Text + link come from the cloud so the owner
+    // flips "Coming Soon" to "Visit akqurbat.com" with no app update.
+    val websiteButtonText: String = DEFAULT_WEBSITE_BUTTON_TEXT,
+    val websiteUrl: String = DEFAULT_WEBSITE_URL
 )
 
 object QaConfigStore {
@@ -78,7 +85,11 @@ object QaConfigStore {
                     languages = (data["languages"] as? List<*>)
                         ?.mapNotNull { it as? String }
                         ?.filter { it.isNotBlank() }
-                        ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar")
+                        ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar"),
+                    websiteButtonText = (data["websiteButtonText"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_BUTTON_TEXT,
+                    websiteUrl = (data["websiteUrl"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_URL
                 )
             }
         } catch (e: Exception) {
