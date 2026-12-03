@@ -208,6 +208,29 @@ private fun parseBold(text: String): AnnotatedString {
 
 private fun stripBoldMarkers(text: String): String = text.replace("**", "")
 
+// Fix 289 (Read more / Read less, owner 3 Dec 23:41 PKT): long answers
+// show a preview first — the user taps to read the rest, so a long
+// answer never pushes the other cards off the screen. The preview is
+// ~350 visible characters: at this card's width that is a long teaser
+// (a 4-line cut would be ~120 chars and would collapse nearly every
+// answer, including the short Durood ones) — 350 keeps medium answers
+// whole and collapses only genuinely long ones (e.g. the Madani
+// Muzakra answers). The cut lands on a word boundary and an unclosed
+// "**" is closed, so parseBold keeps working on the preview.
+private const val ANSWER_PREVIEW_LIMIT = 350
+
+private fun previewText(answer: String): String {
+    if (stripBoldMarkers(answer).length <= ANSWER_PREVIEW_LIMIT) return answer
+    var cut = ANSWER_PREVIEW_LIMIT.coerceAtMost(answer.length)
+    val floor = (cut - 40).coerceAtLeast(0)
+    while (cut > floor && !answer[cut - 1].isWhitespace()) cut--
+    if (cut <= 0) cut = ANSWER_PREVIEW_LIMIT.coerceAtMost(answer.length)
+    var preview = answer.substring(0, cut).trimEnd()
+    // Odd count of "**" markers means a bold span was cut open — close it.
+    if (preview.split("**").size % 2 == 0) preview += "**"
+    return preview
+}
+
 // Signal words for auto-detecting the question's language. Neutral
 // loanwords (durood, namaz, salah, wuzu, roza) are in neither set —
 // they appear in both English and Roman Urdu questions. Fix 251: any
@@ -271,6 +294,10 @@ fun AskQuestionDialog(
     // choice sticks for the whole popup — runSearch must not auto-detect
     // over it on every new search.
     var langPickedManually by remember { mutableStateOf(false) }
+    // Fix 289 (Read more / Read less): which answer cards are expanded
+    // — keyed by entry id, so expanding one card never expands another.
+    // A new search clears it (stale ids must not re-expand new results).
+    var expandedAnswers by remember { mutableStateOf<Set<String>>(emptySet()) }
     // Fix 281 (B-NEW-18 follow-up): the config-language guard lives
     // here, not in LaunchedEffect(Unit) above — answerLang is declared
     // below that block, so the guard there did not compile
@@ -453,6 +480,8 @@ fun AskQuestionDialog(
             return
         }
         errorMessage = null
+        // Fix 289: a new search starts with every card collapsed.
+        expandedAnswers = emptySet()
         isSearching = true
         if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
         // Fix 288: the token for this search — the background rerank
@@ -630,6 +659,9 @@ fun AskQuestionDialog(
                                 bookLangFilter = "ur"
                                 errorMessage = null
                                 page = 0
+                                // Fix 289: leaving the mode also collapses
+                                // every answer card.
+                                expandedAnswers = emptySet()
                             },
                             modifier = Modifier.testTag("ask_mode_change_button")
                         ) {
@@ -896,6 +928,15 @@ fun AskQuestionDialog(
                                     questionText = questionText(entry),
                                     answerText = answerText(entry),
                                     referenceText = referenceText(entry),
+                                    answerLang = answerLang,
+                                    isExpanded = entry.id in expandedAnswers,
+                                    onToggleExpand = {
+                                        expandedAnswers = if (entry.id in expandedAnswers) {
+                                            expandedAnswers - entry.id
+                                        } else {
+                                            expandedAnswers + entry.id
+                                        }
+                                    },
                                     isMainAnswer = page == 0 && index == 0,
                                     shareLabel = qaConfig.shareLabel,
                                     onCopy = { copyAnswer(entry) },
@@ -975,6 +1016,12 @@ private fun QaAnswerCard(
     questionText: String = "",
     answerText: String,
     referenceText: String,
+    // Fix 289 (Read more / Read less): the picked language (button
+    // labels follow it) and this card's expand state, keyed by entry id
+    // in the parent dialog — expanding one card never expands another.
+    answerLang: QaAnswerLang,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit,
     isMainAnswer: Boolean,
     shareLabel: String,
     onCopy: () -> Unit,
@@ -1026,11 +1073,39 @@ private fun QaAnswerCard(
                     fontWeight = FontWeight.SemiBold
                 )
             }
+            // Fix 289 (Read more / Read less): a long answer shows a
+            // preview first; the button expands the full answer in
+            // place. Short answers render exactly as before — no button.
+            // Copy / Share still use the full answer (formatAnswerText
+            // reads answerText, never this preview).
+            val isLongAnswer = stripBoldMarkers(answerText).length > ANSWER_PREVIEW_LIMIT
+            val shownAnswer = if (isLongAnswer && !isExpanded) {
+                previewText(answerText) + "…"
+            } else {
+                answerText
+            }
             Text(
-                text = parseBold(answerText),
+                text = parseBold(shownAnswer),
                 style = MaterialTheme.typography.bodyLarge,
                 color = palette.onCard
             )
+            if (isLongAnswer) {
+                val (moreLabel, lessLabel) = when (answerLang) {
+                    QaAnswerLang.URDU -> "مزید پڑھیں" to "کم دکھائیں"
+                    QaAnswerLang.ENGLISH -> "Read more" to "Read less"
+                    QaAnswerLang.ARABIC -> "اقرأ المزيد" to "اقرأ أقل"
+                }
+                TextButton(
+                    onClick = onToggleExpand,
+                    modifier = Modifier.testTag("ask_answer_read_more_button")
+                ) {
+                    Text(
+                        text = if (isExpanded) lessLabel else moreLabel,
+                        color = palette.onCard,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
             Text(
                 text = "Source: $referenceText",
                 style = MaterialTheme.typography.labelMedium,
