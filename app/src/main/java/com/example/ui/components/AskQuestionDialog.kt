@@ -187,7 +187,11 @@ private fun stripBoldMarkers(text: String): String = text.replace("**", "")
 // Latin-script question with an English signal word gets English;
 // every other Latin-script question (including Roman Urdu) gets Urdu.
 private val ENGLISH_SIGNAL_WORDS = setOf(
-    "what", "is", "the", "how", "why", "when", "where", "reward", "benefit",
+    // Fix 276 (B-NEW-6): "is" and "the" were in this set — Roman Urdu
+    // "is" (= "this", e.g. "is durood ka sawab kya hai") counted as an
+    // English hit, so a Roman Urdu question got an English answer.
+    // Remaining words do not occur in Roman Urdu questions.
+    "what", "how", "why", "when", "where", "reward", "benefit",
     "pray", "read", "recite", "prophet", "should", "can", "does", "please",
     "tell", "about", "meaning", "virtue", "blessing", "fasting", "ablution"
 )
@@ -234,6 +238,10 @@ fun AskQuestionDialog(
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
     // book text); the question's language picks it automatically below.
     var answerLang by remember { mutableStateOf(QaAnswerLang.URDU) }
+    // Fix 276 (B-NEW-7): once the user taps the language picker, their
+    // choice sticks for the whole popup — runSearch must not auto-detect
+    // over it on every new search.
+    var langPickedManually by remember { mutableStateOf(false) }
     // Fix 251: which half of the popup is open — nothing until the user
     // picks Question or Book on the chooser.
     var askMode by remember { mutableStateOf(AskMode.NONE) }
@@ -386,7 +394,7 @@ fun AskQuestionDialog(
         }
         errorMessage = null
         isSearching = true
-        if (askMode == AskMode.QUESTION) answerLang = detectLang(question)
+        if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
         scope.launch {
             try {
                 if (askMode == AskMode.BOOK) {
@@ -408,7 +416,7 @@ fun AskQuestionDialog(
                     showBooks = false
                     page = 0
                     searched = true
-                    if (outcome.entries.isEmpty()) {
+                    if (outcome.entries.isEmpty() && outcome.livePassages.isEmpty()) {
                         qaRepository.logUnanswered(question)
                     }
                 }
@@ -541,7 +549,7 @@ fun AskQuestionDialog(
                         ) {
                             QaAnswerLang.values().forEach { lang ->
                                 TextButton(
-                                    onClick = { answerLang = lang },
+                                    onClick = { answerLang = lang; langPickedManually = true },
                                     modifier = Modifier.testTag("ask_lang_${lang.name.lowercase()}")
                                 ) {
                                     Text(

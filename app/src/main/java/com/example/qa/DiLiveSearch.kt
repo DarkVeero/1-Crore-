@@ -127,14 +127,18 @@ object DiLiveSearch {
 
     // Fix 274: the question's real content words — tokenized on Unicode
     // letters (Roman Urdu, Urdu script, English all work), filler words
-    // dropped, single letters dropped. "dorood kab prhna chahye kab
-    // nhe" -> ["dorood", "prhna"]; "درود کب پڑھنا چاہیے" -> ["درود",
-    // "پڑھنا"]. An empty result means the question has no topic to
-    // match on — the caller then shows no live passages at all.
+    // dropped. "dorood kab prhna chahye kab nhe" -> ["dorood",
+    // "prhna"]; "درود کب پڑھنا چاہیے" -> ["درود", "پڑھنا"]. An empty
+    // result means the question has no topic to match on — the caller
+    // then shows no live passages at all.
+    // Fix 276 (B-NEW-13): 2-letter non-Latin tokens are kept — Urdu
+    // "حج" (Hajj) is only 2 chars, and dropping it left a pure-Urdu
+    // Hajj question with no live passages at all. 2-letter Latin
+    // tokens stay dropped (they are filler: "is", "to", "do").
     internal fun extractTopicTokens(question: String): List<String> {
         return question.lowercase()
             .split(Regex("[^\\p{L}]+"))
-            .filter { it.length >= 3 && it !in STOPWORDS }
+            .filter { (it.length >= 3 || it.any { ch -> ch !in 'a'..'z' }) && it !in STOPWORDS }
             .distinct()
     }
 
@@ -193,7 +197,19 @@ object DiLiveSearch {
         "جمعہ" to listOf("jumma", "juma", "جمعہ"),
         "tareeqa" to listOf("tareeqa", "tarika", "طریقہ"),
         "tarika" to listOf("tareeqa", "tarika", "طریقہ"),
-        "طریقہ" to listOf("tareeqa", "tarika", "طریقہ")
+        "طریقہ" to listOf("tareeqa", "tarika", "طریقہ"),
+        // Fix 276 (B-NEW-12): the English/Roman forms users actually
+        // type — a "salah" question must match a passage that only
+        // contains نماز, "fasting" one that only contains روزہ, and so
+        // on. Without these rows those live matches scored 0 and the
+        // user got "Not available yet" for a question the books answer.
+        "salah" to listOf("salah", "namaz", "namaaz", "نماز"),
+        "prayer" to listOf("prayer", "salah", "namaz", "namaaz", "نماز"),
+        "fasting" to listOf("fasting", "roza", "روزہ", "روزے"),
+        "ablution" to listOf("ablution", "wudu", "wuzu", "وضو"),
+        "wudhu" to listOf("wudu", "wuzu", "وضو"),
+        "zakaat" to listOf("zakat", "زکوٰۃ", "زکوۃ"),
+        "quraan" to listOf("quran", "قرآن")
     )
 
     // Fix 274: filler words that carry no topic — dropping them is what
@@ -260,6 +276,10 @@ object DiLiveSearch {
         }
     }
 
+    // Fix 276 (B-NEW-1): a hit whose year or language cannot be read
+    // is SKIPPED, never given a fabricated link. Before this, a hit
+    // without img_url got "Download/ur/pdf/2024/<id>-1.pdf" — a guessed
+    // year + defaulted language that 404s when tapped.
     internal fun parseBookHits(json: String): List<BookEntry> {
         val hits = runCatching {
             JSONObject(json).optJSONArray("hits")
@@ -270,8 +290,9 @@ object DiLiveSearch {
             val title = source.optString("title").trim()
             val bookId = source.optInt("book_coma", 0)
             if (title.isEmpty() || bookId <= 0) continue
-            val langCode = source.optString("language_code").trim().ifBlank { "ur" }
-            val year = parseYearFromImgUrl(source.optString("img_url"))
+            val langCode = source.optString("language_code").trim()
+            if (langCode.isEmpty()) continue
+            val year = parseYearFromImgUrl(source.optString("img_url")) ?: continue
             val slug = source.optString("roman_url").trim()
             val downloadUrl = buildString {
                 append("https://data2.dawateislami.net/Data/Books/Download/")
@@ -305,13 +326,21 @@ object DiLiveSearch {
         return out
     }
 
-    // Fix 274: the relevance gate — a passage shows ONLY if it is real
-    // text about the question's topic. Dropped: junk texts ("html",
-    // "null", "..", under 60 chars), links that are not book pages, and
-    // any passage sharing NO topic word with the question (the food
-    // passage for a Durood question). Survivors are scored by topic
-    // occurrences and returned best-first, at most 3. An empty result
-    // means "Not available yet" — never a wrong passage.
+    // Fix 276 (R10-P1-1 + B-NEW-2): the gate now works on the SHOWN
+    // excerpt, not the whole page. The DI API returns whole book PAGES
+    // (up to ~10k chars); Fix 274 scored the full page but displayed
+    // only its first 600 chars — so the top passages scored 6/5/5 yet
+    // showed ZERO Durood words, and the food passage still passed on
+    // mentions past the shown head. Now: find the first topic-word
+    // occurrence (harakat-stripped, so vocalized "دُرُود" matches
+    // "درود"), cut a ≤600-char window around it, then gate + score
+    // THAT excerpt. The shown text always contains the topic. A
+    // passage with no topic word anywhere is dropped outright. And the
+    // gate now demands the most-specific (first) topic token plus a
+    // score of at least 2 when the question has 2+ topic words — a
+    // Quran-reading passage that merely shares "prhna" no longer
+    // passes. Empty result means "Not available yet" — never a wrong
+    // passage.
     internal fun parseContentHits(json: String, topicTokens: List<String>): List<LivePassage> {
         val hits = runCatching {
             JSONObject(json).optJSONArray("hits")
@@ -323,21 +352,98 @@ object DiLiveSearch {
             val text = source.optString("text_page").trim()
                 .replace(Regex("\\s+"), " ")
             if (!isUsablePassage(text, link)) continue
-            val score = passageScore(text, topicTokens)
-            if (score <= 0) continue
-            scored.add(
-                LivePassage(
-                    text = if (text.length > MAX_PASSAGE_CHARS) {
-                        text.take(MAX_PASSAGE_CHARS).trimEnd() + "…"
-                    } else text,
-                    link = link,
-                    bookTitle = ""
-                ) to score
-            )
+            val (stripped, indexMap) = stripHarakatMapped(text)
+            val matchIdx = firstTopicIndex(stripped.lowercase(), topicTokens)
+            if (matchIdx < 0) continue
+            val excerpt = windowAround(text, indexMap[matchIdx])
+            val score = passageScore(excerpt, topicTokens)
+            if (!passesGate(score, topicTokens, excerpt)) continue
+            scored.add(LivePassage(text = excerpt, link = link, bookTitle = "") to score)
         }
         return scored.sortedByDescending { it.second }
             .take(MAX_LIVE_PASSAGES)
             .map { it.first }
+    }
+
+    // Fix 276 (B-NEW-2): the gate. The first topic token is the most
+    // specific — usually the subject itself (e.g. "dorood") — so a
+    // passage that never mentions it is about something else, however
+    // many other words it shares. With 2+ topic words, one shared word
+    // is not enough. A single-token question needs only that token.
+    internal fun passesGate(score: Int, topicTokens: List<String>, excerpt: String): Boolean {
+        if (topicTokens.isEmpty() || score <= 0) return false
+        if (!tokenMatches(excerpt, topicTokens.first())) return false
+        if (topicTokens.size >= 2 && score < 2) return false
+        return true
+    }
+
+    // Fix 276: does this one token (any spelling variant, harakat
+    // ignored) occur in the text at all?
+    internal fun tokenMatches(text: String, token: String): Boolean {
+        return tokenBestCount(stripHarakat(text).lowercase(), token) > 0
+    }
+
+    // Fix 276: earliest occurrence of any topic variant in the text,
+    // or -1. Used to centre the shown window on the topic.
+    internal fun firstTopicIndex(strippedLowerText: String, topicTokens: List<String>): Int {
+        var best = -1
+        for (token in topicTokens) {
+            val variants = TOPIC_VARIANTS[token] ?: listOf(token)
+            for (v in variants) {
+                val idx = strippedLowerText.indexOf(stripHarakat(v).lowercase())
+                if (idx >= 0 && (best < 0 || idx < best)) best = idx
+            }
+        }
+        return best
+    }
+
+    // Fix 276: a ≤600-char window around the topic-word occurrence, cut
+    // at word boundaries, with "…" where text was cut off. The match
+    // always sits inside the window, so the shown excerpt always
+    // contains the topic.
+    internal fun windowAround(text: String, matchIndex: Int): String {
+        val start = maxOf(0, matchIndex - 200)
+        val startAtWord = if (start == 0) 0 else {
+            val nextSpace = text.indexOf(' ', start)
+            if (nextSpace < 0 || nextSpace > matchIndex) start else nextSpace + 1
+        }
+        val end = minOf(text.length, startAtWord + MAX_PASSAGE_CHARS)
+        val endAtWord = if (end == text.length) end else {
+            val prevSpace = text.lastIndexOf(' ', end)
+            if (prevSpace <= startAtWord) end else prevSpace
+        }
+        val core = text.substring(startAtWord, endAtWord).trim()
+        return buildString {
+            if (startAtWord > 0) append("…")
+            append(core)
+            if (endAtWord < text.length) append("…")
+        }
+    }
+
+    // Fix 276: Arabic harakat (U+064B–U+0652), superscript alef
+    // (U+0670) and tatweel (U+0640) are stripped for MATCHING only —
+    // the displayed text keeps its airaab. Vocalized "دُرُود" must
+    // match unvocalized "درود", or matches only come from unvocalized
+    // mentions deep in the page.
+    internal fun stripHarakat(text: String): String {
+        return text.filter { ch ->
+            ch !in '\u064B'..'\u0652' && ch != '\u0670' && ch != '\u0640'
+        }
+    }
+
+    // Fix 276: like stripHarakat, but also returns for each kept char
+    // its index in the original text, so a match found in the stripped
+    // text maps back to the exact spot in the displayed text.
+    internal fun stripHarakatMapped(text: String): Pair<String, IntArray> {
+        val kept = StringBuilder()
+        val map = ArrayList<Int>()
+        for (i in text.indices) {
+            val ch = text[i]
+            if (ch in '\u064B'..'\u0652' || ch == '\u0670' || ch == '\u0640') continue
+            kept.append(ch)
+            map.add(i)
+        }
+        return kept.toString() to map.toIntArray()
     }
 
     // Fix 274: junk filter — the API returns literal "html" / "null"
@@ -356,33 +462,43 @@ object DiLiveSearch {
     // each topic token counts its best-matching variant's occurrences
     // (capped at 3 per token so one repeated word cannot dominate).
     // A passage about food scores 0 for a Durood question.
+    // Fix 276: scored on the SHOWN excerpt (the window), with harakat
+    // stripped — vocalized "دُرُود" counts the same as "درود".
     internal fun passageScore(text: String, topicTokens: List<String>): Int {
-        val lower = text.lowercase()
+        val strippedLower = stripHarakat(text).lowercase()
         var score = 0
         for (token in topicTokens) {
-            val variants = TOPIC_VARIANTS[token] ?: listOf(token)
-            var best = 0
-            for (v in variants) {
-                var count = 0
-                var idx = lower.indexOf(v)
-                while (idx >= 0 && count < 3) {
-                    count++
-                    idx = lower.indexOf(v, idx + v.length)
-                }
-                if (count > best) best = count
-            }
-            score += best
+            score += tokenBestCount(strippedLower, token)
         }
         return score
     }
 
+    // Fix 276: one token's best-matching variant occurrence count
+    // (capped at 3), on already-stripped lowercased text.
+    internal fun tokenBestCount(strippedLowerText: String, token: String): Int {
+        val variants = TOPIC_VARIANTS[token] ?: listOf(token)
+        var best = 0
+        for (v in variants) {
+            val needle = stripHarakat(v).lowercase()
+            if (needle.isEmpty()) continue
+            var count = 0
+            var idx = strippedLowerText.indexOf(needle)
+            while (idx >= 0 && count < 3) {
+                count++
+                idx = strippedLowerText.indexOf(needle, idx + needle.length)
+            }
+            if (count > best) best = count
+        }
+        return best
+    }
+
     // Cover URL looks like .../Data/Books/Read/ur/2024/3347/st3347.jpg —
-    // the year sits between the language and the book id. Unknown -> 2024
-    // (the Download path needs a year; a wrong year only affects the
-    // live download link, which the user can still open from the reader).
-    internal fun parseYearFromImgUrl(imgUrl: String): String {
+    // the year sits between the language and the book id.
+    // Fix 276 (B-NEW-1): returns null when the year cannot be parsed —
+    // the caller skips the hit instead of inventing a "2024" link.
+    internal fun parseYearFromImgUrl(imgUrl: String): String? {
         val match = Regex("/Read/[a-z]{2}/(\\d{4})/\\d+/").find(imgUrl)
-        return match?.groupValues?.getOrNull(1) ?: "2024"
+        return match?.groupValues?.getOrNull(1)
     }
 
     // "Bahar-e-Shariat jild-1" -> "1"; "جلد ۳" -> "3". Latin + Urdu digits.
