@@ -1491,15 +1491,22 @@ private fun AkQurbatBrandCard(
             .border(1.dp, Color(0xFFB8860B), RoundedCornerShape(16.dp))
             .testTag("home_ak_qurbat_card")
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        // Fix 264 (owner 3 Dec 07:57 PKT): whole card section a bit
+        // smaller — tighter padding + shorter Order Now + smaller gaps.
+        // Title, tagline, slogan, pill and Order Now itself stay as-is.
+        Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Top
             ) {
+                // Fix 263 (owner 3 Dec 07:52 PKT): logo bigger with real
+                // space around it, and the title column holds ONLY the
+                // title — the tagline + slogan move to their own full-width
+                // lines below, so the tagline fits on ONE line.
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
-                    modifier = Modifier.size(64.dp)
+                    modifier = Modifier.size(72.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -1508,18 +1515,6 @@ private fun AkQurbatBrandCard(
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Black,
                         color = Color.Black
-                    )
-                    Text(
-                        text = "ہر سانس میں قربت کا احساس",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.Black.copy(alpha = 0.85f)
-                    )
-                    Text(
-                        text = flyLabel.substring(0, flyVisibleChars),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.Black.copy(alpha = 0.75f),
-                        modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
                     )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
@@ -1558,7 +1553,23 @@ private fun AkQurbatBrandCard(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+            // Fix 263: tagline on its own full-width line — one line,
+            // no wrap (the cramped title column wrapped it in two).
+            Text(
+                text = "ہر سانس میں قربت کا احساس",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black.copy(alpha = 0.85f),
+                maxLines = 1
+            )
+            Text(
+                text = flyLabel.substring(0, flyVisibleChars),
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.Black.copy(alpha = 0.75f),
+                modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             BlackPillButton(
                 text = "Order Now",
                 onClick = {
@@ -1574,7 +1585,7 @@ private fun AkQurbatBrandCard(
                     }
                 },
                 reduceMotion = reduceMotion,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 maxLines = 1,
                 modifier = Modifier
                     .fillMaxWidth()

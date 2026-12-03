@@ -265,6 +265,16 @@ fun AskQuestionDialog(
         QaAnswerLang.URDU -> entry.question
     }
 
+    // Fix 262 (owner 3 Dec 07:51 PKT): the card title (topic) follows the
+    // picked language too — English title in English, Arabic title in
+    // Arabic, Urdu title in Urdu. Falls back to the Urdu title when the
+    // picked language's title is not seeded yet.
+    fun titleText(entry: QaEntry): String = when (answerLang) {
+        QaAnswerLang.ENGLISH -> entry.titleEn.ifBlank { entry.title }
+        QaAnswerLang.ARABIC -> entry.titleAr.ifBlank { entry.title }
+        QaAnswerLang.URDU -> entry.title
+    }
+
     // Fix 251: pick the answer language from the question itself. No Latin
     // letters at all means Urdu script — Urdu answer. Latin script with an
     // English signal word means English; any other Latin-script question
@@ -429,7 +439,7 @@ fun AskQuestionDialog(
                 // English — no Roman Urdu on the buttons.
                 if (askMode == AskMode.NONE) {
                     BlackPillButton(
-                        text = "Ask a Question",
+                        text = "Ask Question",
                         onClick = { askMode = AskMode.QUESTION },
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(
                             horizontal = 20.dp,
@@ -440,7 +450,7 @@ fun AskQuestionDialog(
                             .testTag("ask_mode_question_button")
                     )
                     WhiteBorderPillButton(
-                        text = "Book / PDF",
+                        text = "Book/Pdf",
                         onClick = { askMode = AskMode.BOOK },
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(
                             horizontal = 20.dp,
@@ -457,7 +467,7 @@ fun AskQuestionDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (askMode == AskMode.QUESTION) "Ask a Question" else "Book / PDF",
+                            text = if (askMode == AskMode.QUESTION) "Ask Question" else "Book/Pdf",
                             style = MaterialTheme.typography.labelLarge,
                             color = palette.onCard,
                             fontWeight = FontWeight.SemiBold
@@ -729,6 +739,7 @@ fun AskQuestionDialog(
                             pageEntries.forEachIndexed { index, entry ->
                                 QaAnswerCard(
                                     entry = entry,
+                                    titleText = titleText(entry),
                                     answerText = answerText(entry),
                                     referenceText = referenceText(entry),
                                     isMainAnswer = page == 0 && index == 0,
@@ -784,6 +795,7 @@ fun AskQuestionDialog(
 @Composable
 private fun QaAnswerCard(
     entry: QaEntry,
+    titleText: String,
     answerText: String,
     referenceText: String,
     isMainAnswer: Boolean,
@@ -806,9 +818,9 @@ private fun QaAnswerCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (entry.title.isNotBlank()) {
+            if (titleText.isNotBlank()) {
                 Text(
-                    text = entry.title,
+                    text = titleText,
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.Bold

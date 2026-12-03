@@ -113,6 +113,9 @@ service cloud.firestore {
              (!("referenceEn" in data) || (data.referenceEn is string && data.referenceEn.size() <= 1000)) &&
              (!("referenceAr" in data) || (data.referenceAr is string && data.referenceAr.size() <= 1000)) &&
              (!("title" in data) || (data.title is string && data.title.size() <= 200)) &&
+             // Fix 262: per-language titles, same limit as the Urdu title.
+             (!("titleEn" in data) || (data.titleEn is string && data.titleEn.size() <= 200)) &&
+             (!("titleAr" in data) || (data.titleAr is string && data.titleAr.size() <= 200)) &&
              data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
              data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 1000 &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&

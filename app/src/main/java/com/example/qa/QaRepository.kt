@@ -23,11 +23,15 @@ data class QaEntry(
     val answerEn: String = "",
     val answerAr: String = "",
     // Fix 251: per-language question + reference, and a card title.
+    // Fix 262: the title follows the picked language too (titleEn /
+    // titleAr) — English title in English, Arabic title in Arabic.
     val questionEn: String = "",
     val questionAr: String = "",
     val referenceEn: String = "",
     val referenceAr: String = "",
     val title: String = "",
+    val titleEn: String = "",
+    val titleAr: String = "",
     val bookName: String = "",
     val reference: String = "",
     val category: String = "",
@@ -104,6 +108,8 @@ class QaRepository(private val context: Context) {
                 referenceEn = data["referenceEn"] as? String ?: "",
                 referenceAr = data["referenceAr"] as? String ?: "",
                 title = data["title"] as? String ?: "",
+                titleEn = data["titleEn"] as? String ?: "",
+                titleAr = data["titleAr"] as? String ?: "",
                 bookName = data["bookName"] as? String ?: "",
                 reference = data["reference"] as? String ?: "",
                 category = data["category"] as? String ?: "",
