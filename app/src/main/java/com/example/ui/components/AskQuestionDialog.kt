@@ -59,6 +59,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.qa.BookEntry
 import com.example.qa.BookRepository
+import com.example.qa.LivePassage
 import com.example.qa.QaConfig
 import com.example.qa.QaConfigStore
 import com.example.qa.QaEntry
@@ -221,6 +222,13 @@ fun AskQuestionDialog(
     // Fix 252: book language filter — which language's books to show.
     // Defaults to Urdu; "all" shows every language.
     var bookLangFilter by remember { mutableStateOf("ur") }
+    // Fix 270: live passages from Dawat-e-Islami's books when the cloud
+    // has no stored answer — real text + the exact book-page link.
+    var livePassages by remember { mutableStateOf<List<LivePassage>>(emptyList()) }
+    // Fix 270: the Durood dialog — the linked Durood entry, opened by
+    // the answer card's "View Durood-e-Taj" button. Null = closed.
+    var duroodDialogEntry by remember { mutableStateOf<QaEntry?>(null) }
+    var duroodLoading by remember { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
@@ -302,6 +310,16 @@ fun AskQuestionDialog(
         Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
     }
 
+    // Fix 270: copies the Durood's Arabic text + its source, for the
+    // Durood dialog's Copy button.
+    fun copyDuroodText(entry: QaEntry) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(
+            ClipData.newPlainText("Durood", "${entry.duroodTextAr}\n\nSource: ${entry.reference}")
+        )
+        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+    }
+
     fun shareAnswer(entry: QaEntry) {
         val message = formatAnswerText(entry)
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -338,6 +356,23 @@ fun AskQuestionDialog(
         }
     }
 
+    // Fix 270: the answer card's "View Durood-e-Taj" button — loads the
+    // linked Durood entry (its own Arabic text) and opens the Durood
+    // dialog. Nothing opens when the entry has no text: the button only
+    // exists when the link was seeded, and the fetch guards it anyway.
+    fun openDurood(entry: QaEntry) {
+        if (entry.linkedDuroodId.isBlank() || duroodLoading) return
+        duroodLoading = true
+        scope.launch {
+            try {
+                val linked = qaRepository.getById(entry.linkedDuroodId)
+                if (linked != null) duroodDialogEntry = linked
+            } finally {
+                duroodLoading = false
+            }
+        }
+    }
+
     // Fix 251: search in the picked mode only — Question searches answers,
     // Book searches PDFs. The old auto-routing (book words in the question)
     // is gone; the mode chooser decides. Every search is saved to the
@@ -358,6 +393,7 @@ fun AskQuestionDialog(
                     val books = bookRepository.search(question)
                     bookResults = books.entries
                     results = emptyList()
+                    livePassages = emptyList()
                     showBooks = true
                     page = 0
                     searched = true
@@ -367,6 +403,7 @@ fun AskQuestionDialog(
                 } else {
                     val outcome = qaRepository.search(question)
                     results = outcome.entries
+                    livePassages = outcome.livePassages
                     bookResults = emptyList()
                     showBooks = false
                     page = 0
@@ -718,6 +755,29 @@ fun AskQuestionDialog(
                                     }
                                 }
                             }
+                        } else if (results.isEmpty() && livePassages.isNotEmpty()) {
+                            // Fix 270: no stored answer — live passages
+                            // from Dawat-e-Islami's books, each with the
+                            // exact book-page link it came from. Clearly
+                            // marked as book text, never as a stored answer.
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "From the book — live",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.testTag("ask_live_passages_title")
+                                )
+                                livePassages.forEach { passage ->
+                                    LivePassageCard(
+                                        passage = passage,
+                                        onRead = { openLink(passage.link) }
+                                    )
+                                }
+                            }
                         } else if (results.isEmpty()) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
@@ -747,7 +807,15 @@ fun AskQuestionDialog(
                                     isMainAnswer = page == 0 && index == 0,
                                     shareLabel = qaConfig.shareLabel,
                                     onCopy = { copyAnswer(entry) },
-                                    onShare = { shareAnswer(entry) }
+                                    onShare = { shareAnswer(entry) },
+                                    // Fix 270: "View Durood-e-Taj" — only
+                                    // when the entry links a Durood.
+                                    duroodButtonLabel = entry.linkedDuroodLabel,
+                                    onViewDurood = if (entry.linkedDuroodId.isBlank()) {
+                                        null
+                                    } else {
+                                        { openDurood(entry) }
+                                    }
                                 )
                             }
                             if (totalPages > 1) {
@@ -789,11 +857,25 @@ fun AskQuestionDialog(
             }
         }
     }
+
+    // Fix 270: the Durood dialog sits above the main popup — opened by
+    // the answer card's "View Durood-e-Taj" button, closed by its own
+    // Close button or a tap outside.
+    duroodDialogEntry?.let { linked ->
+        DuroodTextDialog(
+            entry = linked,
+            onCopy = { copyDuroodText(linked) },
+            onDismiss = { duroodDialogEntry = null }
+        )
+    }
 }
 
 // Fix 251: answer card — the entry's title on top (when seeded), the
 // answer with **bold** main lines, the reference in the picked language,
 // and Copy / "Share to your bro" as small black pill buttons.
+// Fix 270: when the answer mentions a Durood, a third pill ("View
+// Durood-e-Taj") opens the Durood's own Arabic text — the user never
+// needs a book to read what the answer tells him to recite.
 @Composable
 private fun QaAnswerCard(
     entry: QaEntry,
@@ -803,7 +885,9 @@ private fun QaAnswerCard(
     isMainAnswer: Boolean,
     shareLabel: String,
     onCopy: () -> Unit,
-    onShare: () -> Unit
+    onShare: () -> Unit,
+    duroodButtonLabel: String = "",
+    onViewDurood: (() -> Unit)? = null
 ) {
     val palette = AppThemeColors.palette
     Surface(
@@ -867,6 +951,148 @@ private fun QaAnswerCard(
                         vertical = 8.dp
                     ),
                     modifier = Modifier.testTag("ask_answer_share_button")
+                )
+                if (onViewDurood != null && duroodButtonLabel.isNotBlank()) {
+                    BlackPillButton(
+                        text = duroodButtonLabel,
+                        onClick = onViewDurood,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 14.dp,
+                            vertical = 8.dp
+                        ),
+                        modifier = Modifier.testTag("ask_answer_view_durood_button")
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Fix 270: the Durood dialog — the linked Durood entry's full Arabic
+// text (with airaab, exactly as seeded from the book) + its reference.
+// Copy takes the text; Close dismisses. The dialog lives in the parent
+// composable's state (duroodDialogEntry); this card only renders it.
+@Composable
+private fun DuroodTextDialog(
+    entry: QaEntry,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(dismissOnClickOutside = true)
+    ) {
+        Surface(
+            color = palette.cardSurface,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .widthIn(max = 480.dp)
+                .heightIn(max = 680.dp)
+                .fillMaxWidth()
+                .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
+                .testTag("durood_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = entry.title.ifBlank { entry.bookName },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.onCard,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("durood_dialog_title")
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("durood_dialog_close")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close",
+                            tint = palette.onCard
+                        )
+                    }
+                }
+                Text(
+                    text = entry.duroodTextAr,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = palette.onCard,
+                    modifier = Modifier.testTag("durood_dialog_text")
+                )
+                Text(
+                    text = "Source: ${entry.reference}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCardSubtext
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BlackPillButton(
+                        text = "Copy",
+                        onClick = onCopy,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 14.dp,
+                            vertical = 8.dp
+                        ),
+                        modifier = Modifier.testTag("durood_dialog_copy_button")
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Fix 270: one live passage from a Dawat-e-Islami book — the real text
+// (trimmed) + a "Read in book" button that opens the exact book page
+// the passage came from. The source is the link itself.
+@Composable
+private fun LivePassageCard(
+    passage: LivePassage,
+    onRead: () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Surface(
+        color = palette.cardSurface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+            .testTag("ask_live_passage")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = passage.text,
+                style = MaterialTheme.typography.bodyLarge,
+                color = palette.onCard
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BlackPillButton(
+                    text = "Read in book",
+                    onClick = onRead,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = 14.dp,
+                        vertical = 8.dp
+                    ),
+                    modifier = Modifier.testTag("ask_live_passage_read_button")
                 )
             }
         }

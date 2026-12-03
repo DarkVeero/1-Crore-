@@ -106,11 +106,21 @@ class BookRepository(private val context: Context) {
             "یہ", "وہ", "تو", "بھی", "نہیں", "مجھے", "میرا", "میری", "کچھ",
             "کون", "کونسا", "کیسا", "کتنا",
             "pdf", "book", "books", "kitab", "kitaab", "download", "chahiye",
-            "de", "do", "link", "لنک", "کتاب", "ڈاؤن", "لوڈ"
+            "de", "do", "link", "لنک", "کتاب", "ڈاؤن", "لوڈ",
+            // Fix 270: set words describe the WANT (all volumes / first
+            // N volumes), not the book — dropped before the query; the
+            // set itself is detected separately (isSetRequest below).
+            "tamam", "saari", "sari", "kul", "poori", "puri", "jild",
+            "jilden", "jildain", "pehli", "first", "volumes", "volume",
+            "تمام", "ساری", "پہلی", "جلد", "جلدیں"
         )
 
         private const val MAX_QUERY_TOKENS = 10
         private const val MAX_RESULTS = 10
+        // Fix 270: a set request ("tamam jilden") needs every volume of
+        // the book, not just the top 10 — the Firestore limit is raised
+        // for set requests only.
+        private const val MAX_SET_RESULTS = 30
 
         // Display order for a plain name: Book, Sharh, Notes, Past Paper,
         // Guide. When the query asks for one type, that type goes first.
@@ -157,24 +167,41 @@ class BookRepository(private val context: Context) {
      * titles are looked up in qa_books. Keyword search always runs
      * first; Gemini only runs on a miss. Gemini never writes answers —
      * it only names books, and only real Drive links are shown.
+     *
+     * Fix 270: two more layers, in order — (1) a SET request ("Bahar-e-
+     * Shariat ki tamam jilden", "pehli 3 jild") returns every volume of
+     * the named book, in volume order, together; (2) when the Drive
+     * index has nothing at all, Dawat-e-Islami's live search API is
+     * asked and its real books are shown (title + cover + direct
+     * download link). Only results that really came back are shown.
      */
     suspend fun search(query: String): BookSearchOutcome {
         val tokens = tokenize(query)
         if (tokens.isEmpty()) return BookSearchOutcome()
+        val setRequest = isSetRequest(query)
+        val firstN = firstVolumesCount(query)
         // Single-field array-contains-any only: covered by the built-in
         // single-field index, so no composite index is ever needed. The
         // active flag is filtered in code below.
         val snapshot = firestore.collection("qa_books")
             .whereArrayContainsAny("keywords", tokens)
-            .limit(MAX_RESULTS.toLong())
+            .limit((if (setRequest) MAX_SET_RESULTS else MAX_RESULTS).toLong())
             .get()
             .await()
         val requested = requestedType(query)
         val scored = scoreDocs(snapshot.documents, tokens, requested)
         if (scored.isNotEmpty()) {
-            return BookSearchOutcome(entries = rerankBooks(query, scored.map { (entry, _) -> entry }))
+            val ordered = if (setRequest) {
+                mergeLiveSet(orderSet(scored.map { (entry, _) -> entry }, firstN), tokens, firstN)
+            } else {
+                rerankBooks(query, scored.map { (entry, _) -> entry })
+            }
+            return BookSearchOutcome(entries = ordered)
         }
-        if (!GeminiBookSuggest.isAvailable()) return BookSearchOutcome()
+        if (!GeminiBookSuggest.isAvailable()) {
+            // Fix 270: no Gemini either — the live search still answers.
+            return BookSearchOutcome(entries = liveBooks(query))
+        }
         // Fix 253: the suggest-titles instruction comes from qa_config
         // when present (owner-editable, no app update needed).
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
@@ -193,7 +220,103 @@ class BookRepository(private val context: Context) {
             }
             if (aiEntries.size >= MAX_RESULTS) break
         }
-        return BookSearchOutcome(entries = aiEntries.take(MAX_RESULTS))
+        if (aiEntries.isNotEmpty()) {
+            val ordered = if (setRequest) {
+                mergeLiveSet(orderSet(aiEntries, firstN), tokens, firstN)
+            } else aiEntries.take(MAX_RESULTS)
+            return BookSearchOutcome(entries = ordered)
+        }
+        // Fix 270: Drive + Gemini both empty — ask Dawat-e-Islami live.
+        return BookSearchOutcome(entries = liveBooks(query))
+    }
+
+    // Fix 270: a set is only complete when it holds EVERY volume. The
+    // Drive index may hold just 2 volumes of a 20-volume book (Bahar-e-
+    // Shari'at: only English jild 1–2 today) — so a set request also asks
+    // the live search and fills the gaps with its real volumes, Drive
+    // entries first, then live ones, all re-ordered by volume number.
+    // Any live failure simply leaves the Drive set as it is.
+    private suspend fun mergeLiveSet(
+        driveSet: List<BookEntry>,
+        tokens: List<String>,
+        firstN: Int?
+    ): List<BookEntry> {
+        val live = runCatching {
+            DiLiveSearch.searchBooks(tokens.joinToString(" "))
+        }.getOrDefault(emptyList())
+        if (live.isEmpty()) return driveSet
+        val seen = driveSet.map { it.title.lowercase().trim() }.toSet()
+        val missing = live.filter { it.title.lowercase().trim() !in seen }
+        if (missing.isEmpty()) return driveSet
+        return orderSet(driveSet + missing, firstN)
+    }
+
+    // Fix 270: live books from Dawat-e-Islami's own search API, best
+    // first as returned. Only real hits are ever shown; any failure
+    // returns empty and the caller shows "Not available yet".
+    private suspend fun liveBooks(query: String): List<BookEntry> {
+        return runCatching { DiLiveSearch.searchBooks(query) }.getOrDefault(emptyList())
+    }
+
+    // Fix 270: "tamam jilden" / "saari jilden" / "kul jilden" / "all
+    // volumes" / "pehli N jild" / "first N volumes" — the user wants the
+    // whole set (or its first N), not one book.
+    internal fun isSetRequest(query: String): Boolean {
+        val lower = query.lowercase()
+        val hasVolumeWord = lower.contains("jild") || lower.contains("جلد") ||
+            lower.contains("volume")
+        if (!hasVolumeWord) return false
+        return lower.contains("tamam") || lower.contains("تمام") ||
+            lower.contains("saari") || lower.contains("sari") ||
+            lower.contains("ساری") || lower.contains("kul") ||
+            lower.contains("all") || lower.contains("poori") ||
+            lower.contains("puri") || lower.contains("پوری") ||
+            lower.contains("pehli") || lower.contains("پہلی") ||
+            lower.contains("first")
+    }
+
+    // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3; no number -> all.
+    internal fun firstVolumesCount(query: String): Int? {
+        val normalized = query.map { ch ->
+            when (ch) {
+                in '۰'..'۹' -> ('0' + (ch - '۰'))
+                in '٠'..'٩' -> ('0' + (ch - '٠'))
+                else -> ch
+            }
+        }.joinToString("")
+        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+)").find(normalized)
+            ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
+        return match?.groupValues?.getOrNull(2)?.toIntOrNull()
+            ?: match?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    // Fix 270: a set is the named book's volumes only (not its sharh /
+    // guides), in volume order (1, 2, 3 …), unnumbered entries last.
+    // When the user asked for the first N, only those N are returned.
+    internal fun orderSet(entries: List<BookEntry>, firstN: Int?): List<BookEntry> {
+        val volumes = entries.filter { it.type == "book" }
+        val base = if (volumes.isNotEmpty()) volumes else entries
+        val sorted = base.sortedWith(
+            compareBy<BookEntry> { volumeNumber(it) ?: Int.MAX_VALUE }
+                .thenBy { it.title }
+        )
+        return if (firstN != null && firstN > 0) sorted.take(firstN) else sorted
+    }
+
+    // Fix 270: volume number from the volume field ("جلد 1") or the
+    // title ("Bahar-e-Shariat jild-1"). Latin + Urdu digits. Null when
+    // the entry carries no volume number.
+    internal fun volumeNumber(entry: BookEntry): Int? {
+        val text = entry.volume ?: entry.title
+        val normalized = text.map { ch ->
+            when (ch) {
+                in '۰'..'۹' -> ('0' + (ch - '۰'))
+                in '٠'..'٩' -> ('0' + (ch - '٠'))
+                else -> ch
+            }
+        }.joinToString("")
+        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)").find(normalized)
+        return match?.groupValues?.getOrNull(2)?.toIntOrNull()
     }
 
     // Fix 253: AI rerank — when the AI is on and available, Gemini

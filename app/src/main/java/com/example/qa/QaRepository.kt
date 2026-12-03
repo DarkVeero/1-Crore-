@@ -39,12 +39,24 @@ data class QaEntry(
     val bookName: String = "",
     val reference: String = "",
     val category: String = "",
+    // Fix 270 (3 Dec 2026): the full Arabic text of a Durood, stored on
+    // the Durood's own entry (seeded live from "Durood Shareef ki
+    // Barkatain") — the answer card's "View Durood-e-Taj" button opens
+    // this text. linkedDuroodId points at the entry that holds the text;
+    // linkedDuroodLabel is the button's exact label. Empty = no button.
+    val duroodTextAr: String = "",
+    val linkedDuroodId: String = "",
+    val linkedDuroodLabel: String = "",
     val keywords: List<String> = emptyList(),
     val active: Boolean = true
 )
 
 data class QaSearchOutcome(
-    val entries: List<QaEntry> = emptyList()
+    val entries: List<QaEntry> = emptyList(),
+    // Fix 270: live passages from Dawat-e-Islami's books (their search
+    // API) when the cloud has no stored answer — real text + the exact
+    // book-page link each came from. Never mixed with stored answers.
+    val livePassages: List<LivePassage> = emptyList()
 )
 
 class QaRepository(private val context: Context) {
@@ -119,6 +131,11 @@ class QaRepository(private val context: Context) {
                 bookName = data["bookName"] as? String ?: "",
                 reference = data["reference"] as? String ?: "",
                 category = data["category"] as? String ?: "",
+                // Fix 270: the Durood's own Arabic text + the link that
+                // shows the "View Durood-e-Taj" button on an answer card.
+                duroodTextAr = data["duroodTextAr"] as? String ?: "",
+                linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
+                linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
                 keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 active = data["active"] as? Boolean ?: false
             )
@@ -129,7 +146,50 @@ class QaRepository(private val context: Context) {
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }.sortedByDescending { (_, matched) -> matched }
-        return QaSearchOutcome(entries = rerankAnswers(question, scored.map { (entry, _) -> entry }))
+        val ranked = rerankAnswers(question, scored.map { (entry, _) -> entry })
+        if (ranked.isNotEmpty()) return QaSearchOutcome(entries = ranked)
+        // Fix 270: no stored answer — ask Dawat-e-Islami's books live.
+        // Only real passages with real page links are ever returned.
+        val live = runCatching { DiLiveSearch.searchContent(question) }.getOrDefault(emptyList())
+        return QaSearchOutcome(entries = emptyList(), livePassages = live)
+    }
+
+    /**
+     * Reads one stored entry by id — for the "View Durood" button, which
+     * opens the linked Durood entry's own Arabic text. Null when the id
+     * does not exist or the entry carries no Durood text.
+     */
+    suspend fun getById(id: String): QaEntry? {
+        if (id.isBlank()) return null
+        val doc = runCatching {
+            firestore.collection("qa_knowledge").document(id).get().await()
+        }.getOrNull() ?: return null
+        val data = doc.data ?: return null
+        val entry = QaEntry(
+            id = doc.id,
+            question = data["question"] as? String ?: "",
+            answer = data["answer"] as? String ?: "",
+            answerEn = data["answerEn"] as? String ?: "",
+            answerAr = data["answerAr"] as? String ?: "",
+            questionEn = data["questionEn"] as? String ?: "",
+            questionAr = data["questionAr"] as? String ?: "",
+            questionUr = data["questionUr"] as? String ?: "",
+            referenceEn = data["referenceEn"] as? String ?: "",
+            referenceAr = data["referenceAr"] as? String ?: "",
+            title = data["title"] as? String ?: "",
+            titleEn = data["titleEn"] as? String ?: "",
+            titleAr = data["titleAr"] as? String ?: "",
+            bookName = data["bookName"] as? String ?: "",
+            reference = data["reference"] as? String ?: "",
+            category = data["category"] as? String ?: "",
+            duroodTextAr = data["duroodTextAr"] as? String ?: "",
+            linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
+            linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
+            keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+            active = data["active"] as? Boolean ?: false
+        )
+        if (!entry.active || entry.duroodTextAr.isBlank()) return null
+        return entry
     }
 
     // Fix 253: AI rerank (bayan/topic-pack) — when the AI is on and
