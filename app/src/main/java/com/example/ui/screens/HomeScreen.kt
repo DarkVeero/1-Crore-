@@ -1514,14 +1514,23 @@ private fun AkQurbatBrandCard(
             // right, logo in their place, "AK Qurbat" above). Card is now
             // genuinely small (~152dp vs code 96's ~178dp) AND the logo is
             // big and clear. Tagline fits on one line in the wide column.
+            // (Round 11 D-NEW-3 correction: the box is now 80 x 61.25dp —
+            // the drawable is 512x392, so the art renders ~61dp tall, not
+            // the full 80dp; the comment above describes the 265b intent.)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Round 11 Lane D (D-NEW-3): the drawable is 512x392, so
+                // Fit in an 80dp square rendered the art only ~61dp tall
+                // with ~19dp of empty box. The box is now shrunk to the
+                // art (80 x 61.25dp = 80 * 392/512) — the art on screen is
+                // the same size as before, only the empty space is gone.
+                // Owner order 3 Dec: logo must NOT get bigger.
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
-                    modifier = Modifier.size(80.dp)
+                    modifier = Modifier.width(80.dp).height(61.25.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -1533,7 +1542,10 @@ private fun AkQurbatBrandCard(
                             text = "AK Qurbat",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Black,
-                            color = Color.Black
+                            color = Color.Black,
+                            // Round 11 Lane D (D-NEW-2): overflow guard.
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         // Fix 260: website pill in the card's top-right empty space.
@@ -1542,6 +1554,13 @@ private fun AkQurbatBrandCard(
                         Box(
                             modifier = Modifier
                                 .padding(top = 4.dp)
+                                // Round 11 Lane D (D-NEW-1): "Coming Soon"
+                                // pill is dimmed so it no longer looks
+                                // identical to the clickable Visit state.
+                                // No toast/snackbar helper is in scope in
+                                // this file, so dimming (not a toast) is
+                                // the fix. Visit state stays full opacity.
+                                .alpha(if (websiteConfig.websiteUrl.isBlank()) 0.6f else 1f)
                                 .border(
                                     1.dp,
                                     Color(0xFFB8860B),
@@ -1567,7 +1586,10 @@ private fun AkQurbatBrandCard(
                                     if (websiteConfig.websiteUrl.isBlank()) ".".repeat(comingSoonDots) else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
-                                color = Color.Black
+                                color = Color.Black,
+                                // Round 11 Lane D (D-NEW-2): overflow guard.
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -1577,7 +1599,11 @@ private fun AkQurbatBrandCard(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Medium,
                         color = Color.Black.copy(alpha = 0.85f),
-                        maxLines = 1
+                        maxLines = 1,
+                        // Round 11 Lane D (D-NEW-2): was maxLines = 1 with
+                        // default Clip — now ellipsises instead of clipping
+                        // mid-word under large font scale.
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = flyLabel.substring(0, flyVisibleChars),
