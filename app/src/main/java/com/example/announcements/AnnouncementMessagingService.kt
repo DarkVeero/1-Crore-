@@ -1,6 +1,7 @@
 package com.example.announcements
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -254,17 +255,33 @@ class AnnouncementFcmRetryWorker(
                 now in item.effectiveStartAtMillis..item.endAtMillis
         }
         if (!stillDue) return
-        val (userId, _) = runCatching {
+        // Round 13 R12-C-6: a failed audience resolution used to drop the
+        // midnight arm silently (runCatching ... getOrNull() ?: return, no
+        // log). Log the failure, and arm the midnight retry anyway when
+        // the user id cannot be resolved: the midnight run re-checks
+        // eligibility and no-ops when nothing is due, so a false-positive
+        // arm is harmless — the same reasoning this function already uses
+        // for false positives. The eligibility checks above (due +
+        // undispatched + non-urgent) and the cap check below are unchanged.
+        val audienceContext = runCatching {
             AnnouncementScheduledDispatcher.resolveAudienceContextFromDatabase(
                 context = appContext,
                 nowMillis = now
             )
-        }.getOrNull() ?: return
+        }.onFailure { e ->
+            Log.w(TAG, "scheduleMidnightRetryIfCapBlocked: audience resolution failed; arming midnight retry anyway", e)
+        }.getOrNull()
+        val userId = audienceContext?.first
+        if (userId == null) {
+            enqueueMidnightRetry(appContext, now)
+            return
+        }
         if (!AnnouncementFrequencyStore.isDailyPushCapReached(appContext, userId, now)) return
         enqueueMidnightRetry(appContext, now)
     }
 
     companion object {
+        private const val TAG = "AnnouncementFcmRetryWorker"
         private const val UNIQUE_FCM_RETRY_WORK = "one_crore_fcm_announcement_retry"
         private const val UNIQUE_FCM_MIDNIGHT_RETRY_WORK = "one_crore_fcm_announcement_retry_midnight"
 
