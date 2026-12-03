@@ -281,7 +281,7 @@ fun AskQuestionDialog(
         // Fix 251: the shared text is the question + answer + reference,
         // all in the picked language (bold markers stripped), plus a small
         // app link below it — the DRIVE link, never GitHub.
-        return "Q: ${questionText(entry)}\n\n${stripBoldMarkers(answerText(entry))}\n\nSource: ${entry.bookName} — ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
+        return "Q: ${questionText(entry)}\n\n${stripBoldMarkers(answerText(entry))}\n\nSource: ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
     }
 
     fun copyAnswer(entry: QaEntry) {
@@ -827,7 +827,7 @@ private fun QaAnswerCard(
                 color = palette.onCard
             )
             Text(
-                text = "Source: ${entry.bookName} — $referenceText",
+                text = "Source: $referenceText",
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.onCardSubtext
             )
