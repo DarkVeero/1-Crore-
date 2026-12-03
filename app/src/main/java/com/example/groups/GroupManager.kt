@@ -1165,7 +1165,12 @@ object GroupRepository {
             updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
         )
         allGroups[groupId] = updatedGroup
-        clearGroupDirtyForSync(context, groupId)
+        // A-NEW-1 (Round 11): do NOT clear the dirty flag here. Unlike
+        // a self-leave, the remover stays in the group — if they had
+        // unpushed taps, clearing would strand them (every flush path
+        // reads only the persistent dirty set). The removal itself is
+        // covered by the pending-leave retry below, and the flag clears
+        // on the next SYNCED flush of the remover's own member snapshot.
         // Fix 188: the member is gone from the cloud copy after this
         // removal — drop their delta baseline so a later rejoin starts clean
         // instead of pushing a stale delta.
@@ -2768,6 +2773,18 @@ object GroupRepository {
             if (remoteMember.userId == preserveLocalMemberUserId && localMember != null) {
                 localMember
             } else if (localMember != null && localMember.updatedAtMillis > remoteMember.updatedAtMillis) {
+                localMember
+            } else if (localMember != null && localMember.updatedAtMillis == remoteMember.updatedAtMillis && localMember != remoteMember) {
+                // A-NEW-2 (Round 11): timestamp tie with differing
+                // values — the local member was written after the
+                // snapshot the remote push derived from (a push stamps
+                // maxOf(base, snapshot) + 1, strictly above its own
+                // snapshot, so a tie can only come from a later local
+                // write, e.g. a tap landing mid-push). Adopting the
+                // remote would drop that tap, and the baseline would
+                // then advance past it. Keep the local member; the
+                // push's SYNCED-vs-PUSHED_STALE check re-pushes the
+                // remainder on the next flush.
                 localMember
             } else {
                 remoteMember

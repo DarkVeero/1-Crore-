@@ -17,6 +17,7 @@ import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,6 +52,15 @@ class SyncWorker(
             return Result.failure()
         }
 
+        // A-NEW-4 (Round 11): "Sync already in progress" is not a
+        // failure — the in-flight sync covers the same data, so a
+        // WorkManager retry would just re-run the whole sync for
+        // nothing. Succeed when that is the ONLY failure (a genuine
+        // 10 s sync timeout is a different message and still retries).
+        if (syncError != null && groupError == null && isAlreadyInProgressSync(syncError)) {
+            return Result.success()
+        }
+
         return if (syncResult.isSuccess && groupFlushResult.isSuccess) {
             Result.success()
         } else {
@@ -81,6 +91,24 @@ class SyncWorker(
             ) {
                 return true
             }
+        }
+        return false
+    }
+
+    // A-NEW-4 (Round 11): walks the cause chain like
+    // isPermanentFailure, but matches only the tryLock
+    // "already in progress" TimeoutException (DuroodRepository.kt) —
+    // deliberately NOT any TimeoutException, so a genuine sync timeout
+    // still retries.
+    private fun isAlreadyInProgressSync(throwable: Throwable): Boolean {
+        var cause: Throwable? = throwable
+        while (cause != null) {
+            if (cause is TimeoutException &&
+                cause.message?.contains("Sync already in progress") == true
+            ) {
+                return true
+            }
+            cause = cause.cause
         }
         return false
     }
