@@ -1418,7 +1418,9 @@ fun FloatingButtonHomeToggleRow(
 // Fix 255 (AK Qurbat brand): WhatsApp order link for the Home brand card.
 // Pre-filled salaam, so the user only has to press Send.
 private const val AK_QURBAT_ORDER_URL =
-    "https://wa.me/923277375491?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
+    // Fix 266 (owner 3 Dec 08:16 PKT): order WhatsApp number changed to
+    // 0318 8366035 (was 0327 7375491). Same pre-filled greeting.
+    "https://wa.me/923188366035?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
 
 // Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats
 // grid and above the counter buttons. Black + gold (brand identity), exact
@@ -1495,80 +1497,89 @@ private fun AkQurbatBrandCard(
         // smaller — tighter padding + shorter Order Now + smaller gaps.
         // Title, tagline, slogan, pill and Order Now itself stay as-is.
         Column(modifier = Modifier.padding(12.dp)) {
+            // Fix 265b (owner 3 Dec 08:17 PKT: "code parh ke jahan issue
+            // ho wahan set karo"): I read the whole card — the issue is
+            // the logo was trapped in ONE row's height (64dp) next to the
+            // title, so it could never render big/clear and its faint
+            // spray looked "half". Fix: the logo now spans the FULL height
+            // of the text block on the left (80dp), with the brand name
+            // above the taglines on the right (his 08:14 words: taglines
+            // right, logo in their place, "AK Qurbat" above). Card is now
+            // genuinely small (~152dp vs code 96's ~178dp) AND the logo is
+            // big and clear. Tagline fits on one line in the wide column.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // Fix 263 (owner 3 Dec 07:52 PKT): logo bigger with real
-                // space around it, and the title column holds ONLY the
-                // title — the tagline + slogan move to their own full-width
-                // lines below, so the tagline fits on ONE line.
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
-                    modifier = Modifier.size(72.dp)
+                    modifier = Modifier.size(80.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "AK Qurbat",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Black,
-                        color = Color.Black
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                // Fix 260: website pill in the card's top-right empty space.
-                // "Coming Soon" now; when websiteUrl is set in qa_config it
-                // shows the cloud text and opens the link — no app update.
-                Box(
-                    modifier = Modifier
-                        .padding(top = 4.dp)
-                        .border(
-                            1.dp,
-                            Color(0xFFB8860B),
-                            RoundedCornerShape(50)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "AK Qurbat",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Black,
+                            color = Color.Black
                         )
-                        .clickable(enabled = websiteConfig.websiteUrl.isNotBlank()) {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Intent.ACTION_VIEW,
-                                        Uri.parse(websiteConfig.websiteUrl)
-                                    ).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
+                        Spacer(modifier = Modifier.weight(1f))
+                        // Fix 260: website pill in the card's top-right empty space.
+                        // "Coming Soon" now; when websiteUrl is set in qa_config it
+                        // shows the cloud text and opens the link — no app update.
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .border(
+                                    1.dp,
+                                    Color(0xFFB8860B),
+                                    RoundedCornerShape(50)
                                 )
-                            }
+                                .clickable(enabled = websiteConfig.websiteUrl.isNotBlank()) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Intent.ACTION_VIEW,
+                                                Uri.parse(websiteConfig.websiteUrl)
+                                            ).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("home_ak_qurbat_website_button")
+                        ) {
+                            Text(
+                                text = websiteConfig.websiteButtonText +
+                                    if (websiteConfig.websiteUrl.isBlank()) ".".repeat(comingSoonDots) else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.Black
+                            )
                         }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                        .testTag("home_ak_qurbat_website_button")
-                ) {
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = websiteConfig.websiteButtonText +
-                            if (websiteConfig.websiteUrl.isBlank()) ".".repeat(comingSoonDots) else "",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = "ہر سانس میں قربت کا احساس",
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Medium,
-                        color = Color.Black
+                        color = Color.Black.copy(alpha = 0.85f),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = flyLabel.substring(0, flyVisibleChars),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.Black.copy(alpha = 0.75f),
+                        modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            // Fix 263: tagline on its own full-width line — one line,
-            // no wrap (the cramped title column wrapped it in two).
-            Text(
-                text = "ہر سانس میں قربت کا احساس",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium,
-                color = Color.Black.copy(alpha = 0.85f),
-                maxLines = 1
-            )
-            Text(
-                text = flyLabel.substring(0, flyVisibleChars),
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.Black.copy(alpha = 0.75f),
-                modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
-            )
             Spacer(modifier = Modifier.height(8.dp))
             BlackPillButton(
                 text = "Order Now",
