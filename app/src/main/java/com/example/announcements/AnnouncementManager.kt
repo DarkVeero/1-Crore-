@@ -786,22 +786,24 @@ object AnnouncementScheduleStore {
         return set.any { entry -> dispatchedEntryMatches(entry, announcementId, versionMillis) }
     }
 
-    fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L) {
+    fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
         val kept = current.filterNot { dispatchedEntryId(it) == announcementId }.toMutableSet()
         kept.add(if (versionMillis > 0L) "$announcementId:$versionMillis" else announcementId)
-        prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
+        val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
+        if (syncCommit) editor.commit() else editor.apply()
     }
 
-    fun clearPushDispatched(context: Context, announcementId: String) {
+    fun clearPushDispatched(context: Context, announcementId: String, syncCommit: Boolean = false) {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
         val kept = current.filterNot { dispatchedEntryId(it) == announcementId }.toSet()
         if (kept.size != current.size) {
-            prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
+            val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
+            if (syncCommit) editor.commit() else editor.apply()
         }
     }
 
@@ -816,7 +818,7 @@ object AnnouncementScheduleStore {
         return versionMillis <= 0L || dispatchedEntryVersion(entry) >= versionMillis
     }
 
-    fun removeAnnouncement(context: Context, announcementId: String, versionMillis: Long = 0L) {
+    fun removeAnnouncement(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = getAllAnnouncements(context)
@@ -828,17 +830,42 @@ object AnnouncementScheduleStore {
         // version) still flows. The version comes from the caller when
         // known, else from the stored copy being removed. A re-created
         // item gets a NEW id anyway, so Fix 119's intent is preserved.
+        // Fix (Round 11 C-NEW-6): when the stored copy is ALREADY gone
+        // (a repeat removal — e.g. the FCM service's synchronous retract
+        // followed by the async cancelScheduledAnnouncement), the version
+        // falls back to the EXISTING dispatched entry instead of 0: the
+        // repeat call re-marks the same guard instead of clearing it
+        // (the Fix 135 pattern). A stored copy with version 0 keeps the
+        // old clear behaviour — that is load-bearing for unversioned
+        // (milestone) items, which must be dispatchable again if
+        // re-earned. syncCommit writes through to disk at once, for
+        // callers (FCM retracts) that must survive process death.
+        val stored = existing.firstOrNull { it.id == announcementId }
         val version = if (versionMillis > 0L) versionMillis
-            else existing.firstOrNull { it.id == announcementId }?.updatedAtMillis ?: 0L
+            else stored?.updatedAtMillis
+                ?: dispatchedEntryVersionFor(context, announcementId)
         val kept = existing.filterNot { it.id == announcementId }
         val arr = JSONArray()
         kept.forEach { arr.put(it.toJsonObject()) }
-        prefs.edit().putString(KEY_ITEMS, arr.toString()).apply()
+        val itemsEditor = prefs.edit().putString(KEY_ITEMS, arr.toString())
+        if (syncCommit) itemsEditor.commit() else itemsEditor.apply()
         if (version > 0L) {
-            markPushDispatched(context, announcementId, version)
+            markPushDispatched(context, announcementId, version, syncCommit = syncCommit)
         } else {
-            clearPushDispatched(context, announcementId)
+            clearPushDispatched(context, announcementId, syncCommit = syncCommit)
         }
+    }
+
+    // Round 11 C-NEW-6: the version of the dispatched entry for an id,
+    // or 0 when no entry exists. Used by removeAnnouncement's repeat-
+    // removal fallback above — a bare (version-0) entry reads as 0, so
+    // the old clear path is preserved for unversioned items.
+    private fun dispatchedEntryVersionFor(context: Context, announcementId: String): Long {
+        if (announcementId.isBlank()) return 0L
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        return set.firstOrNull { dispatchedEntryId(it) == announcementId }
+            ?.let { dispatchedEntryVersion(it) } ?: 0L
     }
 
     fun resetForTest(context: Context) {
@@ -1264,6 +1291,29 @@ object AnnouncementFrequencyStore {
             return pushesToday < effectiveDailyCap
         }
         return true
+    }
+
+    // Fix (Round 11 C-NEW-7): is the per-day push cap the thing blocking
+    // new pushes right now? Mirrors only the daily-cap leg of
+    // isEligibleForPush (UTC-day bucket, configured cap) — no new-version
+    // bypass, no 10-min gap. The FCM retry worker uses it to decide
+    // whether a still-due item is cap-suppressed and therefore worth a
+    // second retry at the UTC-midnight cap reset.
+    fun isDailyPushCapReached(
+        context: Context,
+        userId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        val pushRecord = readPushGlobalRecord(context, userId)
+        val todayUtc = utcLocalDate(nowMillis)
+        val effectiveDailyCap = configuredMaxShowsPerDay.coerceIn(
+            MIN_CONFIGURABLE_DAILY_CAP,
+            MAX_CONFIGURABLE_DAILY_CAP
+        )
+        val pushesToday = pushRecord.impressionTimestamps.count { ts ->
+            utcLocalDate(ts) == todayUtc
+        }
+        return pushesToday >= effectiveDailyCap
     }
 
     fun recordPushSent(

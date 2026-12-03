@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,10 +38,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import coil.compose.rememberAsyncImagePainter
+import coil.request.ImageRequest
 import com.example.announcements.AnnouncementHistoryEntry
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.MilestoneAnnouncementManager
@@ -248,6 +255,14 @@ private fun AnnouncementHistoryCard(
     val linkifiedBody = remember(item.body, palette.accent) {
         buildLinkifiedAnnouncementBody(item.body, linkColor = palette.accent)
     }
+    // Fix (Round 11 C-NEW-4): history cards showed no banner image, so
+    // pictures were not end-to-end (popup + tray notification both show
+    // it). Same Coil request as AnnouncementDialog: 168 dp, hidden on
+    // error, cropped to the card's top corners.
+    val context = LocalContext.current
+    val bannerUrl = item.imageUrl?.takeIf { it.isNotBlank() }
+    var imageLoadFailed by remember(bannerUrl) { mutableStateOf(false) }
+    val showBanner = bannerUrl != null && !imageLoadFailed
 
     Surface(
         color = palette.cardSurface,
@@ -257,107 +272,138 @@ private fun AnnouncementHistoryCard(
             .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
             .testTag("messages_history_card_${item.id}")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (item.isUrgent || formattedDate.isNotBlank() || canDelete) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (showBanner) {
+                val imageRequest = remember(bannerUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(bannerUrl)
+                        .crossfade(true)
+                        .build()
+                }
+                val bannerPainter = rememberAsyncImagePainter(
+                    model = imageRequest,
+                    onError = { imageLoadFailed = true }
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(168.dp)
+                        .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                        .background(palette.subtleSurface)
+                        .testTag("messages_history_image_${item.id}")
                 ) {
-                    if (item.isUrgent) {
-                        Surface(
-                            color = palette.accent,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .semantics(mergeDescendants = true) {}
-                                .testTag("messages_history_urgent_badge_${item.id}")
-                        ) {
+                    Image(
+                        painter = bannerPainter,
+                        contentDescription = item.title.ifBlank { "Announcement banner" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                HorizontalDivider(color = palette.hairline, thickness = 1.dp)
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (item.isUrgent || formattedDate.isNotBlank() || canDelete) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (item.isUrgent) {
+                            Surface(
+                                color = palette.accent,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .semantics(mergeDescendants = true) {}
+                                    .testTag("messages_history_urgent_badge_${item.id}")
+                            ) {
+                                Text(
+                                    text = "URGENT",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.onAccent,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (formattedDate.isNotBlank()) {
                             Text(
-                                text = "URGENT",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.onAccent,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                text = formattedDate,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.onCardSubtext,
+                                modifier = Modifier.testTag("messages_history_date_${item.id}")
                             )
                         }
-                    }
-                    if (formattedDate.isNotBlank()) {
-                        Text(
-                            text = formattedDate,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.onCardSubtext,
-                            modifier = Modifier.testTag("messages_history_date_${item.id}")
-                        )
-                    }
-                    if (canDelete) {
-                        Spacer(modifier = Modifier.weight(1f))
-                        if (canEdit) {
+                        if (canDelete) {
+                            Spacer(modifier = Modifier.weight(1f))
+                            if (canEdit) {
+                                IconButton(
+                                    onClick = onEditClick,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("messages_history_edit_${item.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Edit,
+                                        contentDescription = "Edit announcement",
+                                        tint = palette.onCardSubtext
+                                    )
+                                }
+                            }
                             IconButton(
-                                onClick = onEditClick,
+                                onClick = onDeleteClick,
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .testTag("messages_history_edit_${item.id}")
+                                    .testTag("messages_history_delete_${item.id}")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Edit,
-                                    contentDescription = "Edit announcement",
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = "Delete announcement",
                                     tint = palette.onCardSubtext
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onDeleteClick,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("messages_history_delete_${item.id}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Delete,
-                                contentDescription = "Delete announcement",
-                                tint = palette.onCardSubtext
-                            )
-                        }
                     }
                 }
-            }
 
-            if (item.title.isNotBlank()) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.onCard,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.testTag("messages_history_item_title_${item.id}")
-                )
-            }
+                if (item.title.isNotBlank()) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.onCard,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("messages_history_item_title_${item.id}")
+                    )
+                }
 
-            if (item.body.isNotBlank()) {
-                Text(
-                    text = linkifiedBody,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.onCard,
-                    modifier = Modifier.testTag("messages_history_item_body_${item.id}")
-                )
-            }
+                if (item.body.isNotBlank()) {
+                    Text(
+                        text = linkifiedBody,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.onCard,
+                        modifier = Modifier.testTag("messages_history_item_body_${item.id}")
+                    )
+                }
 
-            // Fix 119 (Round 7 A-P2-2): a paused announcement's Join
-            // button must not show — tapping it would resurrect it.
-            if (item.hasActionButton && !item.buttonText.isNullOrBlank() && item.active) {
-                Spacer(modifier = Modifier.height(4.dp))
-                BlackPillButton(
-                    text = item.buttonText,
-                    onClick = { onActionClick(item) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("messages_history_action_${item.id}")
-                )
+                // Fix 119 (Round 7 A-P2-2): a paused announcement's Join
+                // button must not show — tapping it would resurrect it.
+                if (item.hasActionButton && !item.buttonText.isNullOrBlank() && item.active) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    BlackPillButton(
+                        text = item.buttonText,
+                        onClick = { onActionClick(item) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("messages_history_action_${item.id}")
+                    )
+                }
             }
         }
     }

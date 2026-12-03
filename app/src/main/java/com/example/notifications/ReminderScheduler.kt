@@ -423,7 +423,18 @@ object ReminderScheduler {
         val uid = resolveReminderUserId(appContext, db)
         val profile = uid?.let { db.userProfileDao().getProfile(it) }
 
-        if (Firebase.auth.currentUser != null && profile != null && profile.setupCompleted) {
+        // Fix (Round 11 C-NEW-8): at BOOT_COMPLETED Firebase auth is often
+        // not restored yet, so currentUser is null and the old guard
+        // silently no-op'd — reminders stayed unarmed until the next app
+        // open (OneCroreApp.kt:49 is the only recovery). Fall back to the
+        // resolved uid (saved schedule config / stored active user / latest
+        // Room profile — resolveReminderUserId above); when signed in, uid
+        // IS the current user's uid, so the signed-in path is unchanged.
+        // Arming early is safe: evaluateAndSendReminder still requires
+        // Firebase.auth.currentUser?.uid == uid before any reminder fires,
+        // so a signed-out/deleted user never gets reminded from a stale
+        // boot-time arming.
+        if (uid != null && profile != null && profile.setupCompleted) {
             scheduleReminders(
                 context = appContext,
                 enabled = profile.remindersEnabled,

@@ -1785,6 +1785,37 @@ class MainViewModel(
                     }
                     statusMessageFlow.value = message
                     refreshPendingAnnouncementCount()
+                    // Fix (Round 11 C-NEW-5): an edit keeps local
+                    // updatedAtMillis = 0 (buildAnnouncementItemFromForm
+                    // never stamps it), and dispatchedEntryMatches treats
+                    // version 0 as "any entry blocks" — so the owner's own
+                    // phone would not locally re-dispatch the edit until
+                    // the FCM re-push (≤5 min) or a cloud fetch refreshed
+                    // the stored copy. After a successful publish, stamp
+                    // the stored copy with a provisional local version and
+                    // re-run the dispatcher — but only when the stored copy
+                    // still carries version 0 AND a dispatched entry exists
+                    // that would actually block it (a fresh create, or an
+                    // edit of a never-dispatched item, needs no stamp and
+                    // dispatches normally). The stamp is local-only:
+                    // toFirestoreMap stamps updatedAt from the server, so
+                    // it can never leak back to the cloud doc; the next
+                    // cloud fetch replaces the copy with the real server
+                    // version (syncScheduleStoreWithCloud) and re-marks the
+                    // dispatch at that version, so a later FCM re-push of
+                    // the same version stays blocked.
+                    val storedNow = AnnouncementScheduleStore.getAnnouncementById(appContext, saved.id)
+                    if (saved.cloudPublished && storedNow?.updatedAtMillis == 0L &&
+                        AnnouncementScheduleStore.wasPushDispatched(appContext, saved.id, 0L)
+                    ) {
+                        val stamped = saved.copy(updatedAtMillis = System.currentTimeMillis())
+                        AnnouncementScheduleStore.saveAnnouncement(appContext, stamped)
+                        AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
+                            context = appContext,
+                            item = stamped,
+                            nowMillis = System.currentTimeMillis()
+                        )
+                    }
                     // Fix R5-A-P2-1 (Round 5): an edit can move an item
                     // into or out of the future window — refresh the
                     // Scheduled list so it never shows a stale entry.
@@ -2036,7 +2067,7 @@ class MainViewModel(
                     }
                 }
                 latestCloudAnnouncementsForHistory = fetchResult.items
-                scheduledAnnouncementsFlow.value = fetchResult.futureItems
+                scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
                 lastHistoryCloudFetchMillis = System.currentTimeMillis()
                 applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
             } else {
@@ -2049,6 +2080,33 @@ class MainViewModel(
         }
     }
 
+    // Fix (Round 11 C-NEW-3): the Scheduled screen showed only cloud
+    // future items — an offline-created future announcement lives only in
+    // AnnouncementScheduleStore (cloudPublished=false, or an offline edit
+    // with needsRepush=true) until the retry loop publishes it, so the
+    // owner saw "No scheduled announcements" and could not edit/cancel it.
+    // Merge those local unpublished future items in, with the same future
+    // filter as the cloud parser (start in the future, sane window); the
+    // cloud copy wins on an id clash. The items carry
+    // cloudPublished=false / needsRepush=true, which is the unsent flag.
+    // Cloud order is kept; local items are appended in start order.
+    private fun mergeLocalUnpublishedFuture(
+        cloudFuture: List<AnnouncementItem>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<AnnouncementItem> {
+        val cloudIds = cloudFuture.map { it.id }.toSet()
+        val localUnpublished = AnnouncementScheduleStore.getAllAnnouncements(appContext)
+            .filter { item ->
+                item.id !in cloudIds &&
+                    (!item.cloudPublished || item.needsRepush) &&
+                    item.effectiveStartAtMillis > nowMillis &&
+                    item.endAtMillis >= item.effectiveStartAtMillis
+            }
+            .sortedBy { it.effectiveStartAtMillis }
+        if (localUnpublished.isEmpty()) return cloudFuture
+        return cloudFuture + localUnpublished
+    }
+
     // Fix R5-A-P2-1 (Round 5): fresh fetch for the owner "Scheduled"
     // screen — the Home/history refresh may be stale by the time the
     // owner opens it. A transient error leaves the last list in place.
@@ -2058,7 +2116,7 @@ class MainViewModel(
                 repository.fetchActiveAnnouncementsDetailed(nowMillis = System.currentTimeMillis())
             }.getOrNull() ?: return@launch
             if (!fetchResult.hadTransientError) {
-                scheduledAnnouncementsFlow.value = fetchResult.futureItems
+                scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
             }
         }
     }
@@ -2194,7 +2252,7 @@ class MainViewModel(
         }
 
         latestCloudAnnouncementsForHistory = fetchResult.items
-        scheduledAnnouncementsFlow.value = fetchResult.futureItems
+        scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
         lastHistoryCloudFetchMillis = System.currentTimeMillis()
         applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
 
@@ -3421,7 +3479,18 @@ class MainViewModel(
         val customHook = groupListenerAttachHook
         val remover = if (customHook != null) {
             customHook(groupId) { remoteGroup ->
-                GroupRepository.upsertRemoteGroupLocally(appContext, remoteGroup)
+                // A-NEW-3 (Round 11): same dirty-member guard as the
+                // production listener path (GroupManager.kt:1680-1681) —
+                // a hooked merge must not adopt the remote member over
+                // unpushed local taps.
+                val preserveLocalMember = if (groupId in dirtyGroupSyncIds ||
+                    groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+                ) currentUserId else null
+                GroupRepository.upsertRemoteGroupLocally(
+                    appContext,
+                    remoteGroup,
+                    preserveLocalMemberUserId = preserveLocalMember
+                )
                 reloadUserGroupsAndCelebrations()
             }
         } else {
@@ -3459,7 +3528,18 @@ class MainViewModel(
             if (customRefresh != null) {
                 val remote = customRefresh(groupId)
                 if (remote != null) {
-                    GroupRepository.upsertRemoteGroupLocally(appContext, remote)
+                    // A-NEW-3 (Round 11): same dirty-member guard as the
+                    // production single-refresh path
+                    // (GroupManager.kt:1741-1742) — a hooked merge must
+                    // not adopt the remote member over unpushed local taps.
+                    val preserveLocalMember = if (groupId in dirtyGroupSyncIds ||
+                        groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+                    ) currentUserId else null
+                    GroupRepository.upsertRemoteGroupLocally(
+                        appContext,
+                        remote,
+                        preserveLocalMemberUserId = preserveLocalMember
+                    )
                 }
             } else {
                 GroupRepository.refreshSingleGroupFromServer(appContext, groupId)

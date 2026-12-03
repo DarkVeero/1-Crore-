@@ -335,6 +335,18 @@ private fun ScheduledAnnouncementCard(
                 )
             }
 
+            // Fix (Round 11 C-NEW-3): an offline-created item merged in
+            // from the local store is visible but not on the cloud yet —
+            // say so plainly, next to the Paused line.
+            if (!item.cloudPublished || item.needsRepush) {
+                Text(
+                    text = "Saved on this phone — not sent yet",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCardSubtext,
+                    modifier = Modifier.testTag("scheduled_announcements_unsent_${item.id}")
+                )
+            }
+
             if (item.title.isNotBlank()) {
                 Text(
                     text = item.title,

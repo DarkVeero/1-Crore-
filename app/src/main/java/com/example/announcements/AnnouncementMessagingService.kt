@@ -18,6 +18,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 class AnnouncementMessagingService : FirebaseMessagingService() {
 
@@ -76,6 +78,23 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             val deletedId = (message.data["announcementId"] ?: message.data["id"])
                 ?.trim().orEmpty()
             if (deletedId.isNotBlank()) {
+                // Fix (Round 11 C-NEW-6): persist the retract SYNCHRONOUSLY
+                // before launching the coroutine — no goAsync() on
+                // FirebaseMessagingService here, so a process death after
+                // onMessageReceived returns would otherwise lose the
+                // retract until the next cloud fetch. The commit-based
+                // store removal is the durable part (no stored copy = no
+                // alarm, no dispatch); the tray cancel is a synchronous
+                // system call. The coroutine below still runs the full
+                // path (alarm cancel + history removal) for the live
+                // process; its removeAnnouncement is a repeat removal and
+                // re-marks the same dispatch guard instead of clearing it.
+                runCatching { cancelTrayNotification(applicationContext, deletedId) }
+                runCatching {
+                    AnnouncementScheduleStore.removeAnnouncement(
+                        applicationContext, deletedId, syncCommit = true
+                    )
+                }
                 serviceScope.launch {
                     // Fix 119 (Round 7 A-P2-2): the tray notification stays
                     // tappable otherwise — and tapping it would resurrect
@@ -105,6 +124,18 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             val pausedId = (message.data["announcementId"] ?: message.data["id"])
                 ?.trim().orEmpty()
             if (pausedId.isNotBlank()) {
+                // Fix (Round 11 C-NEW-6): same synchronous retract as the
+                // delete branch above — the pause must survive process
+                // death too, or the stored copy + alarm fire the paused
+                // announcement before the next cloud fetch. The coroutine
+                // below still runs the full path (alarm cancel + the
+                // paused-id emit for any on-screen popup).
+                runCatching { cancelTrayNotification(applicationContext, pausedId) }
+                runCatching {
+                    AnnouncementScheduleStore.removeAnnouncement(
+                        applicationContext, pausedId, syncCommit = true
+                    )
+                }
                 serviceScope.launch {
                     // Fix 119 (Round 7 A-P2-2): cancel the posted tray
                     // notification too — otherwise tapping it resurrects
@@ -195,12 +226,47 @@ class AnnouncementFcmRetryWorker(
     override suspend fun doWork(): Result {
         return runCatching {
             AnnouncementScheduledDispatcher.dispatchDueAnnouncements(applicationContext)
+            // Fix (Round 11 C-NEW-7): the +10 min retry is one-shot — a
+            // daily-cap-suppressed receipt had nothing re-evaluating it at
+            // the UTC midnight cap reset while the app stayed closed.
+            // See scheduleMidnightRetryIfCapBlocked below.
+            scheduleMidnightRetryIfCapBlocked(applicationContext)
             Result.success()
         }.getOrDefault(Result.retry())
     }
 
+    // Fix (Round 11 C-NEW-7): after this run, if a non-urgent item is
+    // still due + undispatched AND the daily cap is reached, schedule a
+    // second one-shot retry at next UTC midnight (same worker class,
+    // separate unique work so KEEP dedupes repeats). Urgent items bypass
+    // the cap, so they are excluded — a still-due urgent item is blocked
+    // by something else (gap/audience), not the cap. A false positive
+    // (e.g. a new-version item blocked by the gap instead) costs one extra
+    // midnight dispatch run, which re-checks eligibility and no-ops when
+    // nothing is due. Chose this over a daily WorkManager dispatch pass:
+    // smaller, and it only arms when a cap suppression actually happened.
+    private suspend fun scheduleMidnightRetryIfCapBlocked(context: Context) {
+        val appContext = context.applicationContext
+        val now = System.currentTimeMillis()
+        val stillDue = AnnouncementScheduleStore.getAllAnnouncements(appContext).any { item ->
+            !item.isUrgent &&
+                !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis) &&
+                now in item.effectiveStartAtMillis..item.endAtMillis
+        }
+        if (!stillDue) return
+        val (userId, _) = runCatching {
+            AnnouncementScheduledDispatcher.resolveAudienceContextFromDatabase(
+                context = appContext,
+                nowMillis = now
+            )
+        }.getOrNull() ?: return
+        if (!AnnouncementFrequencyStore.isDailyPushCapReached(appContext, userId, now)) return
+        enqueueMidnightRetry(appContext, now)
+    }
+
     companion object {
         private const val UNIQUE_FCM_RETRY_WORK = "one_crore_fcm_announcement_retry"
+        private const val UNIQUE_FCM_MIDNIGHT_RETRY_WORK = "one_crore_fcm_announcement_retry_midnight"
 
         fun enqueue(context: Context) {
             val appContext = context.applicationContext
@@ -211,6 +277,31 @@ class AnnouncementFcmRetryWorker(
                 WorkManager.getInstance(appContext)
                     .enqueueUniqueWork(
                         UNIQUE_FCM_RETRY_WORK,
+                        ExistingWorkPolicy.KEEP,
+                        request
+                    )
+            } catch (_: IllegalStateException) {
+                // Ignored in test environments where WorkManager is intentionally uninitialized
+            }
+        }
+
+        // Fix (Round 11 C-NEW-7): one-shot retry at the next UTC midnight,
+        // when the daily cap resets. Same worker class — doWork just
+        // re-dispatches due items, and the cap check there finds the new
+        // day empty, so it does not chain another midnight retry. KEEP
+        // dedupes: at most one midnight retry is ever pending.
+        fun enqueueMidnightRetry(context: Context, nowMillis: Long = System.currentTimeMillis()) {
+            val appContext = context.applicationContext
+            val nextMidnightUtc = LocalDate.now(ZoneOffset.UTC).plusDays(1)
+                .atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            val delayMillis = (nextMidnightUtc - nowMillis).coerceAtLeast(0L)
+            val request = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()
+                .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
+                .build()
+            try {
+                WorkManager.getInstance(appContext)
+                    .enqueueUniqueWork(
+                        UNIQUE_FCM_MIDNIGHT_RETRY_WORK,
                         ExistingWorkPolicy.KEEP,
                         request
                     )
