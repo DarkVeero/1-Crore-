@@ -240,11 +240,6 @@ fun AskQuestionDialog(
     var qaConfig by remember { mutableStateOf(QaConfig()) }
     LaunchedEffect(Unit) {
         qaConfig = QaConfigStore.fetch(context)
-        // Fix 277 (B-NEW-18): if the configured languages do not
-        // include the current pick (e.g. Urdu removed by the owner),
-        // fall back to the first configured language.
-        val configured = configuredAnswerLangs(qaConfig)
-        if (answerLang !in configured) answerLang = configured.first()
     }
 
     var queryText by remember { mutableStateOf("") }
@@ -275,6 +270,16 @@ fun AskQuestionDialog(
     // choice sticks for the whole popup — runSearch must not auto-detect
     // over it on every new search.
     var langPickedManually by remember { mutableStateOf(false) }
+    // Fix 281 (B-NEW-18 follow-up): the config-language guard lives
+    // here, not in LaunchedEffect(Unit) above — answerLang is declared
+    // below that block, so the guard there did not compile
+    // ("Unresolved reference 'answerLang'"). Runs when the fetched
+    // config arrives; if it excludes the current pick (e.g. Urdu
+    // removed by the owner), fall back to the first configured language.
+    LaunchedEffect(qaConfig) {
+        val configured = configuredAnswerLangs(qaConfig)
+        if (answerLang !in configured) answerLang = configured.first()
+    }
     // Fix 251: which half of the popup is open — nothing until the user
     // picks Question or Book on the chooser.
     var askMode by remember { mutableStateOf(AskMode.NONE) }

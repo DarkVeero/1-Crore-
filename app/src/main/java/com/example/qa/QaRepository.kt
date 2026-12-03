@@ -157,7 +157,7 @@ class QaRepository(private val context: Context) {
             val matched = entry.keywords.count { it in tokens }
             if (matched <= 0) return@mapNotNull null
             entry to matched
-        }.sortedByDescending { (_, matched) -> matched }
+        }?.sortedByDescending { (_, matched) -> matched }
         val ranked = rerankAnswers(question, scored.orEmpty().map { (entry, _) -> entry })
         if (ranked.isNotEmpty()) return QaSearchOutcome(entries = ranked)
         // Fix 270: no stored answer — ask Dawat-e-Islami's books live.
