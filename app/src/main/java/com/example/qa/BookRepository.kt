@@ -189,18 +189,21 @@ class BookRepository(private val context: Context) {
             .get()
             .await()
         val requested = requestedType(query)
+        val requestedVol = requestedVolume(query)
         val scored = scoreDocs(snapshot.documents, tokens, requested)
         if (scored.isNotEmpty()) {
             val ordered = if (setRequest) {
                 mergeLiveSet(orderSet(scored.map { (entry, _) -> entry }, firstN), tokens, firstN)
             } else {
-                rerankBooks(query, scored.map { (entry, _) -> entry })
+                // Fix 277 (B-NEW-4): a single-volume request keeps only
+                // that volume (when the index holds it), best match first.
+                filterToVolume(rerankBooks(query, scored.map { (entry, _) -> entry }), requestedVol)
             }
             return BookSearchOutcome(entries = ordered)
         }
         if (!GeminiBookSuggest.isAvailable()) {
             // Fix 270: no Gemini either — the live search still answers.
-            return BookSearchOutcome(entries = liveBooks(query))
+            return BookSearchOutcome(entries = filterToVolume(liveBooks(query), requestedVol))
         }
         // Fix 253: the suggest-titles instruction comes from qa_config
         // when present (owner-editable, no app update needed).
@@ -223,11 +226,13 @@ class BookRepository(private val context: Context) {
         if (aiEntries.isNotEmpty()) {
             val ordered = if (setRequest) {
                 mergeLiveSet(orderSet(aiEntries, firstN), tokens, firstN)
-            } else aiEntries.take(MAX_RESULTS)
+            } else filterToVolume(aiEntries.take(MAX_RESULTS), requestedVol)
             return BookSearchOutcome(entries = ordered)
         }
         // Fix 270: Drive + Gemini both empty — ask Dawat-e-Islami live.
-        return BookSearchOutcome(entries = liveBooks(query))
+        // Fix 277 (B-NEW-4): the live set is filtered to the requested
+        // volume too, when it holds it.
+        return BookSearchOutcome(entries = filterToVolume(liveBooks(query), requestedVol))
     }
 
     // Fix 270: a set is only complete when it holds EVERY volume. The
@@ -236,6 +241,20 @@ class BookRepository(private val context: Context) {
     // the live search and fills the gaps with its real volumes, Drive
     // entries first, then live ones, all re-ordered by volume number.
     // Any live failure simply leaves the Drive set as it is.
+    // Fix 277 (B-NEW-9): dedup on a NORMALISED key, not the exact
+    // title — "Bahar-e-Shari'at" vs "Bahar e Shariat" differ in
+    // punctuation only and used to appear as two volumes. The key is
+    // the base title (volume words/number stripped) with all
+    // punctuation and spaces removed, plus the parsed volume number,
+    // so the same volume in two spellings dedups while different
+    // volumes of one book stay distinct.
+    internal fun bookDedupKey(entry: BookEntry): String {
+        val base = entry.title.lowercase()
+            .replace(Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*\\d+"), "")
+        val normalised = base.filter { it.isLetterOrDigit() }
+        return "$normalised|${volumeNumber(entry) ?: ""}"
+    }
+
     private suspend fun mergeLiveSet(
         driveSet: List<BookEntry>,
         tokens: List<String>,
@@ -245,8 +264,8 @@ class BookRepository(private val context: Context) {
             DiLiveSearch.searchBooks(tokens.joinToString(" "))
         }.getOrDefault(emptyList())
         if (live.isEmpty()) return driveSet
-        val seen = driveSet.map { it.title.lowercase().trim() }.toSet()
-        val missing = live.filter { it.title.lowercase().trim() !in seen }
+        val seen = driveSet.map { bookDedupKey(it) }.toSet()
+        val missing = live.filter { bookDedupKey(it) !in seen }
         if (missing.isEmpty()) return driveSet
         return orderSet(driveSet + missing, firstN)
     }
@@ -256,6 +275,33 @@ class BookRepository(private val context: Context) {
     // returns empty and the caller shows "Not available yet".
     private suspend fun liveBooks(query: String): List<BookEntry> {
         return runCatching { DiLiveSearch.searchBooks(query) }.getOrDefault(emptyList())
+    }
+
+    // Fix 277 (B-NEW-4): "Bahar-e-Shariat jild 2" — extract the single
+    // volume number the user asked for. tokenize() drops "jild"
+    // (stopword) and "2" (1 char), so without this the volume was lost
+    // entirely and every volume came back unordered. Latin + Urdu digits.
+    internal fun requestedVolume(query: String): Int? {
+        val normalized = query.map { ch ->
+            when (ch) {
+                in '۰'..'۹' -> ('0' + (ch - '۰'))
+                in '٠'..'٩' -> ('0' + (ch - '٠'))
+                else -> ch
+            }
+        }.joinToString("")
+        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)").find(normalized)
+            ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
+        return match?.groupValues?.getOrNull(2)?.toIntOrNull()
+            ?: match?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    // Fix 277 (B-NEW-4): keep only the requested volume when at least
+    // one entry carries it; otherwise return the list untouched (a
+    // volume the index does not hold must not blank the results).
+    internal fun filterToVolume(entries: List<BookEntry>, volume: Int?): List<BookEntry> {
+        if (volume == null) return entries
+        val kept = entries.filter { volumeNumber(it) == volume }
+        return if (kept.isNotEmpty()) kept else entries
     }
 
     // Fix 270: "tamam jilden" / "saari jilden" / "kul jilden" / "all
@@ -306,7 +352,12 @@ class BookRepository(private val context: Context) {
     // Fix 270: volume number from the volume field ("جلد 1") or the
     // title ("Bahar-e-Shariat jild-1"). Latin + Urdu digits. Null when
     // the entry carries no volume number.
+    // Fix 277 (B-NEW-3): a bare-digits volume field ("1") is accepted
+    // before the jild/vol regex — the regex needs a prefix, so "1"
+    // never matched and every live volume sorted as unnumbered
+    // (Int.MAX_VALUE), putting jild-10 before jild-2.
     internal fun volumeNumber(entry: BookEntry): Int? {
+        entry.volume?.trim()?.toIntOrNull()?.let { return it }
         val text = entry.volume ?: entry.title
         val normalized = text.map { ch ->
             when (ch) {
@@ -349,18 +400,28 @@ class BookRepository(private val context: Context) {
             val data = doc.data ?: return@mapNotNull null
             val fileId = doc.id.removePrefix("qb_")
             val source = data["source"] as? String ?: "drive"
+            val storedDriveUrl = data["driveUrl"] as? String ?: ""
             val entry = BookEntry(
                 id = doc.id,
                 title = data["title"] as? String ?: "",
                 type = data["type"] as? String ?: "book",
                 source = source,
-                driveUrl = data["driveUrl"] as? String ?: "",
+                driveUrl = storedDriveUrl,
                 // Fix 252: Dawat-e-Islami books carry their own direct
                 // download link; Drive books keep the uc-built link.
+                // Fix 277 (B-NEW-10): the Drive download link is built
+                // from the STORED driveUrl (file id parsed out of it),
+                // not from the doc id — the old code assumed every doc
+                // id was "qb_<DriveFileId>", so any other doc id yielded
+                // a wrong/missing file. Falls back to the doc id only
+                // when the stored URL carries no parseable file id.
                 downloadUrl = if (source == "dawateislami") {
                     data["downloadUrl"] as? String ?: ""
                 } else {
-                    "https://drive.google.com/uc?export=download&id=$fileId"
+                    val driveFileId = Regex("/file/d/([^/]+)")
+                        .find(storedDriveUrl)?.groupValues?.getOrNull(1)
+                        ?: fileId
+                    "https://drive.google.com/uc?export=download&id=$driveFileId"
                 },
                 coverUrl = data["coverUrl"] as? String ?: "",
                 bookName = data["bookName"] as? String ?: "",

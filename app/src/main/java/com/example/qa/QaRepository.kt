@@ -82,7 +82,12 @@ class QaRepository(private val context: Context) {
 
         // array-contains-any accepts at most 10 values.
         private const val MAX_QUERY_TOKENS = 10
-        private const val MAX_RESULTS = 10
+        // Fix 277 (B-NEW-11): raised from 10 to 30 — the old unordered
+        // first-10 could miss the best match entirely (an 11th entry
+        // with more keyword hits never reached the scorer). Scoring
+        // still ranks by matched keywords, best first; 30 docs is one
+        // small read, no composite index needed.
+        private const val MAX_RESULTS = 30
     }
 
     internal fun tokenize(question: String): List<String> {
@@ -106,12 +111,19 @@ class QaRepository(private val context: Context) {
         // Single-field array-contains-any only: covered by the built-in
         // single-field index, so no composite index is ever needed. The
         // active flag is filtered in code below.
-        val snapshot = firestore.collection("qa_knowledge")
-            .whereArrayContainsAny("keywords", tokens)
-            .limit(MAX_RESULTS.toLong())
-            .get()
-            .await()
-        val scored = snapshot.documents.mapNotNull { doc ->
+        // Fix 277 (B-NEW-23): the Firestore read is wrapped — a
+        // Firestore failure (offline, permission, timeout) used to throw
+        // out of search() and the caller showed a generic error without
+        // ever trying the live DI search. Now the exception falls
+        // through to DiLiveSearch.searchContent below.
+        val snapshot = runCatching {
+            firestore.collection("qa_knowledge")
+                .whereArrayContainsAny("keywords", tokens)
+                .limit(MAX_RESULTS.toLong())
+                .get()
+                .await()
+        }.getOrNull()
+        val scored = snapshot?.documents?.mapNotNull { doc ->
             val data = doc.data ?: return@mapNotNull null
             val entry = QaEntry(
                 id = doc.id,
@@ -146,7 +158,7 @@ class QaRepository(private val context: Context) {
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }.sortedByDescending { (_, matched) -> matched }
-        val ranked = rerankAnswers(question, scored.map { (entry, _) -> entry })
+        val ranked = rerankAnswers(question, scored.orEmpty().map { (entry, _) -> entry })
         if (ranked.isNotEmpty()) return QaSearchOutcome(entries = ranked)
         // Fix 270: no stored answer — ask Dawat-e-Islami's books live.
         // Only real passages with real page links are ever returned.

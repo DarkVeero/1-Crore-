@@ -311,7 +311,11 @@ object DiLiveSearch {
                     coverUrl = source.optString("img_url").trim(),
                     bookName = source.optString("native_name").trim().ifBlank { title },
                     volume = parseVolumeFromTitle(title),
-                    year = null,
+                    // Fix 277 (B-NEW-17): live books carry the year
+                    // parsed from the cover URL, so the card can show
+                    // it (it was null before — live books never showed
+                    // a year). It is the publication year, e.g. "2024".
+                    year = year,
                     yearUr = null,
                     audience = null,
                     language = langCode,
@@ -358,7 +362,12 @@ object DiLiveSearch {
             val excerpt = windowAround(text, indexMap[matchIdx])
             val score = passageScore(excerpt, topicTokens)
             if (!passesGate(score, topicTokens, excerpt)) continue
-            scored.add(LivePassage(text = excerpt, link = link, bookTitle = "") to score)
+            // Fix 277 (B-NEW-16): the passage now carries its book's
+            // title (title, else the Urdu native_name) — it was always
+            // "" before, so the card showed text with no book name.
+            val bookTitle = source.optString("title").trim()
+                .ifBlank { source.optString("native_name").trim() }
+            scored.add(LivePassage(text = excerpt, link = link, bookTitle = bookTitle) to score)
         }
         return scored.sortedByDescending { it.second }
             .take(MAX_LIVE_PASSAGES)
@@ -450,12 +459,30 @@ object DiLiveSearch {
     // texts for some hits, and links that are not book pages. A real
     // passage is at least a sentence of book text with a bookslibrary
     // page link.
+    // Fix 277 (B-NEW-15): the link check no longer hard-codes one
+    // prefix — http/https, with/without www, and any dawateislami.net
+    // host all pass, as long as the path is a bookslibrary page. A DI
+    // link-format change no longer kills every live passage at once.
     internal fun isUsablePassage(text: String, link: String): Boolean {
-        if (link.isBlank() || !link.startsWith("https://www.dawateislami.net/bookslibrary/")) return false
+        if (!isBookslibraryLink(link)) return false
         val t = text.trim()
         if (t.length < 60) return false
         if (t.lowercase() in setOf("html", "null", "...", "..", "…")) return false
         return true
+    }
+
+    // Fix 277 (B-NEW-15): normalise before the check — scheme and www
+    // are ignored, host must be dawateislami.net, path must be a
+    // bookslibrary page. Anything unparseable fails closed.
+    internal fun isBookslibraryLink(link: String): Boolean {
+        val trimmed = link.trim()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            val host = uri.host?.lowercase()?.removePrefix("www.") ?: return@runCatching false
+            val path = uri.path ?: ""
+            host == "dawateislami.net" && path.startsWith("/bookslibrary/")
+        }.getOrDefault(false)
     }
 
     // Fix 274: how much of the question's topic a passage carries —

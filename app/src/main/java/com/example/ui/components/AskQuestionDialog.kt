@@ -98,6 +98,22 @@ private enum class QaAnswerLang(val label: String) {
     ARABIC("Arabic")
 }
 
+// Fix 277 (B-NEW-18): the language picker is driven by
+// qa_config.languages — an owner editing the list changes what the
+// picker shows. Unknown codes are ignored; an empty/unreadable list
+// falls back to all three languages, never to an empty picker.
+private fun configuredAnswerLangs(config: QaConfig): List<QaAnswerLang> {
+    val mapped = config.languages.mapNotNull { code ->
+        when (code.trim().lowercase()) {
+            "ur" -> QaAnswerLang.URDU
+            "en" -> QaAnswerLang.ENGLISH
+            "ar" -> QaAnswerLang.ARABIC
+            else -> null
+        }
+    }.distinct()
+    return mapped.ifEmpty { QaAnswerLang.values().toList() }
+}
+
 // Fix 251: the popup opens with a mode chooser — Question (answers) or
 // Book (PDFs). The mode decides which cloud collection is searched.
 private enum class AskMode {
@@ -160,15 +176,27 @@ private object AskHistoryStore {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().remove(KEY_HISTORY).apply()
     }
+
+    // Fix 277 (B-NEW-24): clear only one mode's history — the "Clear
+    // all" button sits under the mode-filtered Recent list, so wiping
+    // both modes was a surprise. The other mode's items are kept.
+    fun clearMode(context: Context, mode: AskMode): List<AskHistoryItem> {
+        val items = load(context).filterNot { it.mode == mode }
+        persist(context, items)
+        return items
+    }
 }
 
 // Fix 251: **bold** markers in an answer render bold; share/copy text
 // strips the markers so the sent text stays plain.
+// Fix 277 (B-NEW-21): only MATCHED pairs bold — an odd segment is
+// bold only when a closing "**" follows it. Before, one stray "**"
+// bolded everything after it to the end of the card.
 private fun parseBold(text: String): AnnotatedString {
     val parts = text.split("**")
     return buildAnnotatedString {
         parts.forEachIndexed { index, part ->
-            if (index % 2 == 1) {
+            if (index % 2 == 1 && index < parts.size - 1) {
                 pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
                 append(part)
                 pop()
@@ -212,6 +240,11 @@ fun AskQuestionDialog(
     var qaConfig by remember { mutableStateOf(QaConfig()) }
     LaunchedEffect(Unit) {
         qaConfig = QaConfigStore.fetch(context)
+        // Fix 277 (B-NEW-18): if the configured languages do not
+        // include the current pick (e.g. Urdu removed by the owner),
+        // fall back to the first configured language.
+        val configured = configuredAnswerLangs(qaConfig)
+        if (answerLang !in configured) answerLang = configured.first()
     }
 
     var queryText by remember { mutableStateOf("") }
@@ -277,10 +310,15 @@ fun AskQuestionDialog(
     // Fix 251: the question as shown, in the picked language when seeded.
     // Fix 267: Urdu mode uses the Urdu-script question (questionUr) so the
     // share's Q line is Urdu script too — never Roman in Urdu mode.
+    // Fix 277 (B-NEW-5): the fallback is NEVER the Roman-Urdu `question`
+    // in any mode — an unseeded per-language question falls back to the
+    // Urdu-script question, and when even that is unseeded the Q line is
+    // blank (the card hides it, the share omits it) instead of showing
+    // Roman Urdu in Urdu/English/Arabic mode.
     fun questionText(entry: QaEntry): String = when (answerLang) {
-        QaAnswerLang.ENGLISH -> entry.questionEn.ifBlank { entry.question }
-        QaAnswerLang.ARABIC -> entry.questionAr.ifBlank { entry.question }
-        QaAnswerLang.URDU -> entry.questionUr.ifBlank { entry.question }
+        QaAnswerLang.ENGLISH -> entry.questionEn.ifBlank { entry.questionUr }
+        QaAnswerLang.ARABIC -> entry.questionAr.ifBlank { entry.questionUr }
+        QaAnswerLang.URDU -> entry.questionUr
     }
 
     // Fix 262 (owner 3 Dec 07:51 PKT): the card title (topic) follows the
@@ -309,7 +347,11 @@ fun AskQuestionDialog(
         // Fix 251: the shared text is the question + answer + reference,
         // all in the picked language (bold markers stripped), plus a small
         // app link below it — the DRIVE link, never GitHub.
-        return "Q: ${questionText(entry)}\n\n${stripBoldMarkers(answerText(entry))}\n\nSource: ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
+        // Fix 277 (B-NEW-5): the Q line is omitted entirely when the
+        // question is unseeded in every language — never Roman Urdu.
+        val q = questionText(entry)
+        val qLine = if (q.isBlank()) "" else "Q: $q\n\n"
+        return "${qLine}${stripBoldMarkers(answerText(entry))}\n\nSource: ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
     }
 
     fun copyAnswer(entry: QaEntry) {
@@ -354,13 +396,19 @@ fun AskQuestionDialog(
     // Fix 249: open a link in the browser. Fix 252: Download only — the
     // link goes straight to the file. No in-app PDF viewer — the app
     // stays light and the host handles preview + download.
+    // Fix 277 (B-NEW-24): a failed open is no longer silent — the user
+    // gets a toast instead of a dead tap on a bad link.
     fun openLink(url: String) {
-        runCatching {
+        val opened = runCatching {
             context.startActivity(
                 Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            Toast.makeText(context, "Could not open this link", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -368,13 +416,19 @@ fun AskQuestionDialog(
     // linked Durood entry (its own Arabic text) and opens the Durood
     // dialog. Nothing opens when the entry has no text: the button only
     // exists when the link was seeded, and the fetch guards it anyway.
+    // Fix 277 (B-NEW-14): a linked-but-missing entry no longer dies
+    // silently — the user is told the Durood text is not added yet.
     fun openDurood(entry: QaEntry) {
         if (entry.linkedDuroodId.isBlank() || duroodLoading) return
         duroodLoading = true
         scope.launch {
             try {
                 val linked = qaRepository.getById(entry.linkedDuroodId)
-                if (linked != null) duroodDialogEntry = linked
+                if (linked != null) {
+                    duroodDialogEntry = linked
+                } else {
+                    Toast.makeText(context, "Durood text not added yet", Toast.LENGTH_SHORT).show()
+                }
             } finally {
                 duroodLoading = false
             }
@@ -547,7 +601,9 @@ fun AskQuestionDialog(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            QaAnswerLang.values().forEach { lang ->
+                            // Fix 277 (B-NEW-18): the picker lists only
+                            // the languages in qa_config.languages.
+                            configuredAnswerLangs(qaConfig).forEach { lang ->
                                 TextButton(
                                     onClick = { answerLang = lang; langPickedManually = true },
                                     modifier = Modifier.testTag("ask_lang_${lang.name.lowercase()}")
@@ -636,8 +692,10 @@ fun AskQuestionDialog(
                                     )
                                     TextButton(
                                         onClick = {
-                                            AskHistoryStore.clear(context)
-                                            history = emptyList()
+                                            // Fix 277 (B-NEW-24): clears
+                                            // only this mode's Recent
+                                            // items, not the other mode's.
+                                            history = AskHistoryStore.clearMode(context, askMode)
                                         },
                                         modifier = Modifier.testTag("ask_history_clear_all")
                                     ) {
@@ -810,6 +868,7 @@ fun AskQuestionDialog(
                                 QaAnswerCard(
                                     entry = entry,
                                     titleText = titleText(entry),
+                                    questionText = questionText(entry),
                                     answerText = answerText(entry),
                                     referenceText = referenceText(entry),
                                     isMainAnswer = page == 0 && index == 0,
@@ -888,6 +947,7 @@ fun AskQuestionDialog(
 private fun QaAnswerCard(
     entry: QaEntry,
     titleText: String,
+    questionText: String = "",
     answerText: String,
     referenceText: String,
     isMainAnswer: Boolean,
@@ -926,6 +986,19 @@ private fun QaAnswerCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.onCardSubtext,
                     fontWeight = FontWeight.Bold
+                )
+            }
+            // Fix 277 (B-NEW-5): the card Q line — the picked-language
+            // question, never Roman Urdu; hidden when unseeded in every
+            // language. (On re-read the card had NO Q line at all — the
+            // Roman fallback only reached the user via the share text —
+            // so the line is added here with the fixed fallback.)
+            if (questionText.isNotBlank()) {
+                Text(
+                    text = "Q: $questionText",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onCardSubtext,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
             Text(
@@ -1084,6 +1157,17 @@ private fun LivePassageCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Fix 277 (B-NEW-16): the book the passage came from —
+            // populated from the hit's title/native_name in
+            // DiLiveSearch.parseContentHits; hidden when unknown.
+            if (passage.bookTitle.isNotBlank()) {
+                Text(
+                    text = passage.bookTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
             Text(
                 text = passage.text,
                 style = MaterialTheme.typography.bodyLarge,
@@ -1135,8 +1219,18 @@ private fun BookCard(
         else -> ""
     }
     // Title first, then the English year right after it.
+    // Fix 277 (B-NEW-17): the volume is shown too ("Jild 2") — two
+    // volumes of one book were indistinguishable in the list. A
+    // bare-digits volume ("2") and a prefixed one ("جلد 2") both render
+    // as "Jild 2"; an unparseable volume string is shown as-is.
+    val volumeLabel = entry.volume?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+        val num = raw.toIntOrNull() ?: Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)")
+            .find(raw)?.groupValues?.getOrNull(2)?.toIntOrNull()
+        if (num != null) "Jild $num" else raw
+    }
     val subtitle = listOfNotNull(
         entry.year,
+        volumeLabel,
         typeLabel,
         sizeText.ifBlank { null }
     ).joinToString(" • ")

@@ -112,6 +112,15 @@ service cloud.firestore {
              (!("questionAr" in data) || (data.questionAr is string && data.questionAr.size() <= 500)) &&
              // Fix 267: Urdu-script question, same limit as the others.
              (!("questionUr" in data) || (data.questionUr is string && data.questionUr.size() <= 500)) &&
+             // Fix 277 (B-NEW-22): the Fix 270 Durood fields were never
+             // validated — a mistyped seed (e.g. numeric linkedDuroodId)
+             // passed rules and silently hid the button (the app reads
+             // them with `as? String ?: ""`). Optional, typed, capped:
+             // Arabic Durood text like the answers (<= 8000), id like a
+             // doc id (<= 128), button label like a title (<= 200).
+             (!("duroodTextAr" in data) || (data.duroodTextAr is string && data.duroodTextAr.size() <= 8000)) &&
+             (!("linkedDuroodId" in data) || (data.linkedDuroodId is string && data.linkedDuroodId.size() <= 128)) &&
+             (!("linkedDuroodLabel" in data) || (data.linkedDuroodLabel is string && data.linkedDuroodLabel.size() <= 200)) &&
              (!("referenceEn" in data) || (data.referenceEn is string && data.referenceEn.size() <= 1000)) &&
              (!("referenceAr" in data) || (data.referenceAr is string && data.referenceAr.size() <= 1000)) &&
              (!("title" in data) || (data.title is string && data.title.size() <= 200)) &&

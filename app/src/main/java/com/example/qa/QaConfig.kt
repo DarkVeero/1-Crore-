@@ -93,7 +93,14 @@ object QaConfigStore {
                 )
             }
         } catch (e: Exception) {
-            QaConfig()
+            // Fix 277 (B-NEW-19): a FAILED fetch is NOT cached and does
+            // NOT fall back to aiEnabled=true. Before, the catch returned
+            // QaConfig() (AI on) and cached it for an hour — a transient
+            // failure both delayed owner config edits and silently
+            // re-enabled AI rerank even when the owner had turned it off.
+            // Now the failure returns AI-off and leaves the cache alone,
+            // so the next fetch retries the cloud immediately.
+            return QaConfig(aiEnabled = false)
         }
         cached = loaded
         cachedAtMillis = now
