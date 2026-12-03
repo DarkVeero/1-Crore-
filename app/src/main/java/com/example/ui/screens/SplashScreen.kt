@@ -568,8 +568,9 @@ private fun V11SplashWaveStage(
                         modifier = Modifier.align(Alignment.Center)
                     )
 
-                    // Bottom footer signature ("Rza Mudasir Attari" + "Presented by
-                    // AK Qurbat" — Fix 255: brand line, black, under the name)
+                    // Bottom footer signature — Fix 273 (owner 3 Dec
+                    // 11:54 PKT): SWAPPED — "Presented by AK Qurbat" on
+                    // top, "Rza Mudasir Attari" below it.
                     if (showCredit) {
                         Column(
                             modifier = Modifier
@@ -584,16 +585,6 @@ private fun V11SplashWaveStage(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = SplashIntroSpec.CREDIT_NAME,
-                                fontFamily = InterFontFamily,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 11.sp,
-                                letterSpacing = 0.4.sp,
-                                color = palette.onCanvasSubtext,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.testTag("splash_credit_name")
-                            )
-                            Text(
                                 text = "Presented by AK Qurbat",
                                 fontFamily = InterFontFamily,
                                 fontWeight = FontWeight.Medium,
@@ -602,6 +593,16 @@ private fun V11SplashWaveStage(
                                 color = palette.onCanvas,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.testTag("splash_presented_by")
+                            )
+                            Text(
+                                text = SplashIntroSpec.CREDIT_NAME,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                letterSpacing = 0.4.sp,
+                                color = palette.onCanvasSubtext,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.testTag("splash_credit_name")
                             )
                         }
                     }
