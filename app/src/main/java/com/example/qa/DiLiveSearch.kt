@@ -55,7 +55,10 @@ object DiLiveSearch {
     private const val READ_TIMEOUT_MS = 15_000
     private const val SIZE_TIMEOUT_MS = 6_000L
     private const val MAX_LIVE_BOOKS = 10
-    private const val MAX_LIVE_PASSAGES = 5
+    // Fix 274: at most 3 live passages (best-matching first) from 20
+    // candidates — the gate drops the junk, the score orders the rest.
+    private const val MAX_LIVE_PASSAGES = 3
+    private const val CONTENT_PAGE_SIZE = 20
     private const val MAX_PASSAGE_CHARS = 600
 
     /**
@@ -93,23 +96,130 @@ object DiLiveSearch {
         return sized
     }
 
-    /**
-     * Live text search inside Dawat-e-Islami's books. Returns real
-     * passages with the exact book-page link each came from — the source
-     * for fatwa-type questions and for answers the cloud does not have
-     * yet. Empty on any failure.
-     */
+    // Fix 274 (owner 3 Dec 12:09 PKT — screenshot: sawal Durood ka,
+    // jawab khane ka aa raha tha, plus "html" / "null" passages): the
+    // live content search now has a RELEVANCE GATE. The DI API matches
+    // loosely — it returned a food passage for a Durood question and
+    // literal "html" / "null" texts — so the app no longer shows what
+    // the API returns raw. Only a passage that shares the question's
+    // TOPIC (its real content words, spelling variants + Urdu script
+    // included) is ever shown, best-matching first. A wrong answer is
+    // worse than no answer: when nothing passes the gate, the caller
+    // shows "Not available yet" instead of a wrong passage.
     suspend fun searchContent(query: String): List<LivePassage> {
+        // The question's topic words only ("dorood kab prhna chahye
+        // kab nhe" -> "dorood prhna") — the filler words (kab, chahye,
+        // nhe, kya, hai...) are what made the API match food, timings
+        // and everything else. No topic words at all -> no safe live
+        // answer, return empty rather than guessing.
+        val topicTokens = extractTopicTokens(query)
+        if (topicTokens.isEmpty()) return emptyList()
         val body = JSONObject().apply {
-            put("keyword", query)
-            put("ps", MAX_LIVE_PASSAGES)
+            put("keyword", topicTokens.joinToString(" "))
+            put("ps", CONTENT_PAGE_SIZE)
             put("pn", 1)
             put("language", "All")
         }.toString()
         val json = runCatching { withContext(Dispatchers.IO) { postJson(CONTENT_URL, body) } }.getOrNull()
             ?: return emptyList()
-        return parseContentHits(json)
+        return parseContentHits(json, topicTokens)
     }
+
+    // Fix 274: the question's real content words — tokenized on Unicode
+    // letters (Roman Urdu, Urdu script, English all work), filler words
+    // dropped, single letters dropped. "dorood kab prhna chahye kab
+    // nhe" -> ["dorood", "prhna"]; "درود کب پڑھنا چاہیے" -> ["درود",
+    // "پڑھنا"]. An empty result means the question has no topic to
+    // match on — the caller then shows no live passages at all.
+    internal fun extractTopicTokens(question: String): List<String> {
+        return question.lowercase()
+            .split(Regex("[^\\p{L}]+"))
+            .filter { it.length >= 3 && it !in STOPWORDS }
+            .distinct()
+    }
+
+    // Fix 274: spelling variants + the Urdu-script form for the words
+    // users ask about most — a Roman question must still match Urdu
+    // book text (درود in the passage for a "dorood" question), and an
+    // Urdu question must match the same passage. A token not listed
+    // here matches itself only.
+    internal val TOPIC_VARIANTS: Map<String, List<String>> = mapOf(
+        "dorood" to listOf("dorood", "drood", "darood", "durud", "درود"),
+        "drood" to listOf("dorood", "drood", "darood", "durud", "درود"),
+        "darood" to listOf("dorood", "drood", "darood", "durud", "درود"),
+        "durud" to listOf("dorood", "drood", "darood", "durud", "درود"),
+        "درود" to listOf("dorood", "drood", "darood", "durud", "درود"),
+        "prhna" to listOf("prhna", "parhna", "padhna", "پڑھنا", "پڑھنے"),
+        "parhna" to listOf("prhna", "parhna", "padhna", "پڑھنا", "پڑھنے"),
+        "padhna" to listOf("prhna", "parhna", "padhna", "پڑھنا", "پڑھنے"),
+        "پڑھنا" to listOf("prhna", "parhna", "padhna", "پڑھنا", "پڑھنے"),
+        "namaz" to listOf("namaz", "namaaz", "نماز"),
+        "namaaz" to listOf("namaz", "namaaz", "نماز"),
+        "نماز" to listOf("namaz", "namaaz", "نماز"),
+        "roza" to listOf("roza", "روزہ", "روزے"),
+        "روزہ" to listOf("roza", "روزہ", "روزے"),
+        "wudu" to listOf("wudu", "wuzu", "وضو"),
+        "wuzu" to listOf("wudu", "wuzu", "وضو"),
+        "وضو" to listOf("wudu", "wuzu", "وضو"),
+        "quran" to listOf("quran", "قرآن"),
+        "قرآن" to listOf("quran", "قرآن"),
+        "hajj" to listOf("hajj", "حج"),
+        "حج" to listOf("hajj", "حج"),
+        "zakat" to listOf("zakat", "زکوٰۃ", "زکوۃ"),
+        "زکوٰۃ" to listOf("zakat", "زکوٰۃ", "زکوۃ"),
+        "nikah" to listOf("nikah", "نکاح"),
+        "نکاح" to listOf("nikah", "نکاح"),
+        "janaza" to listOf("janaza", "جنازہ"),
+        "جنازہ" to listOf("janaza", "جنازہ"),
+        "fatwa" to listOf("fatwa", "فتوی", "فتاوی"),
+        "فتوی" to listOf("fatwa", "فتوی", "فتاوی"),
+        "sunnat" to listOf("sunnat", "سنت"),
+        "سنت" to listOf("sunnat", "سنت"),
+        "farz" to listOf("farz", "فرض"),
+        "فرض" to listOf("farz", "فرض"),
+        "jaiz" to listOf("jaiz", "jayez", "جائز"),
+        "jayez" to listOf("jaiz", "jayez", "جائز"),
+        "جائز" to listOf("jaiz", "jayez", "جائز"),
+        "sawab" to listOf("sawab", "ثواب"),
+        "ثواب" to listOf("sawab", "ثواب"),
+        "fazilat" to listOf("fazilat", "فضیلت"),
+        "فضیلت" to listOf("fazilat", "فضیلت"),
+        "gunah" to listOf("gunah", "گناہ"),
+        "گناہ" to listOf("gunah", "گناہ"),
+        "dua" to listOf("dua", "دعا"),
+        "دعا" to listOf("dua", "دعا"),
+        "jumma" to listOf("jumma", "juma", "جمعہ"),
+        "juma" to listOf("jumma", "juma", "جمعہ"),
+        "جمعہ" to listOf("jumma", "juma", "جمعہ"),
+        "tareeqa" to listOf("tareeqa", "tarika", "طریقہ"),
+        "tarika" to listOf("tareeqa", "tarika", "طریقہ"),
+        "طریقہ" to listOf("tareeqa", "tarika", "طریقہ")
+    )
+
+    // Fix 274: filler words that carry no topic — dropping them is what
+    // stops the API matching on "kab" / "chahye" / "kya" and returning
+    // food, timings and everything else for a Durood question.
+    internal val STOPWORDS: Set<String> = setOf(
+        "kab", "chahye", "chahiye", "chahte", "chahta", "nhe", "nhi",
+        "nahi", "nahin", "kya", "kia", "hai", "he", "hain", "ka", "ki",
+        "ko", "ke", "se", "mein", "me", "main", "par", "aur", "ya",
+        "to", "tu", "tum", "mera", "meri", "mere", "apna", "apni",
+        "ye", "yeh", "wo", "woh", "kabhi", "kese", "kaise", "kahan",
+        "kidhar", "kyun", "kyon", "batao", "bataen", "bataein", "dein",
+        "do", "mujhe", "humein", "hamen", "karna", "karne", "hota",
+        "hoti", "hote", "jata", "jati", "jate", "milta", "milti",
+        "milte", "jata", "wala", "wali", "wale", "kis", "kiss", "kon",
+        "kaun", "kyun", "kyu", "the", "a", "an", "is", "are", "was",
+        "were", "when", "what", "how", "why", "where", "which",
+        "should", "can", "could", "would", "do", "does", "did",
+        "please", "tell", "give", "gives", "of", "in", "on", "for",
+        "and", "or", "not", "no", "to", "i", "you", "we", "it", "its",
+        "کب", "چاہیے", "چاہئے", "نہیں", "نہ", "کیا", "ہے", "ہیں",
+        "کا", "کی", "کو", "کے", "سے", "میں", "پر", "اور", "یا",
+        "تو", "یہ", "وہ", "مجھے", "ہمیں", "بتائیں", "دیں", "دو",
+        "کرنا", "کرنے", "ہوتا", "ہوتی", "کیسے", "کہاں", "کیوں",
+        "کبھی", "والا", "والی", "والے", "کس", "کون"
+    )
 
     private fun postJson(url: String, body: String): String? {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -195,29 +305,75 @@ object DiLiveSearch {
         return out
     }
 
-    internal fun parseContentHits(json: String): List<LivePassage> {
+    // Fix 274: the relevance gate — a passage shows ONLY if it is real
+    // text about the question's topic. Dropped: junk texts ("html",
+    // "null", "..", under 60 chars), links that are not book pages, and
+    // any passage sharing NO topic word with the question (the food
+    // passage for a Durood question). Survivors are scored by topic
+    // occurrences and returned best-first, at most 3. An empty result
+    // means "Not available yet" — never a wrong passage.
+    internal fun parseContentHits(json: String, topicTokens: List<String>): List<LivePassage> {
         val hits = runCatching {
             JSONObject(json).optJSONArray("hits")
         }.getOrNull() ?: return emptyList()
-        val out = mutableListOf<LivePassage>()
+        val scored = mutableListOf<Pair<LivePassage, Int>>()
         for (i in 0 until hits.length()) {
             val source = hits.optJSONObject(i)?.optJSONObject("_source") ?: continue
             val link = source.optString("link").trim()
             val text = source.optString("text_page").trim()
                 .replace(Regex("\\s+"), " ")
-            if (link.isEmpty() || text.isEmpty()) continue
-            out.add(
+            if (!isUsablePassage(text, link)) continue
+            val score = passageScore(text, topicTokens)
+            if (score <= 0) continue
+            scored.add(
                 LivePassage(
                     text = if (text.length > MAX_PASSAGE_CHARS) {
                         text.take(MAX_PASSAGE_CHARS).trimEnd() + "…"
                     } else text,
                     link = link,
                     bookTitle = ""
-                )
+                ) to score
             )
-            if (out.size >= MAX_LIVE_PASSAGES) break
         }
-        return out
+        return scored.sortedByDescending { it.second }
+            .take(MAX_LIVE_PASSAGES)
+            .map { it.first }
+    }
+
+    // Fix 274: junk filter — the API returns literal "html" / "null"
+    // texts for some hits, and links that are not book pages. A real
+    // passage is at least a sentence of book text with a bookslibrary
+    // page link.
+    internal fun isUsablePassage(text: String, link: String): Boolean {
+        if (link.isBlank() || !link.startsWith("https://www.dawateislami.net/bookslibrary/")) return false
+        val t = text.trim()
+        if (t.length < 60) return false
+        if (t.lowercase() in setOf("html", "null", "...", "..", "…")) return false
+        return true
+    }
+
+    // Fix 274: how much of the question's topic a passage carries —
+    // each topic token counts its best-matching variant's occurrences
+    // (capped at 3 per token so one repeated word cannot dominate).
+    // A passage about food scores 0 for a Durood question.
+    internal fun passageScore(text: String, topicTokens: List<String>): Int {
+        val lower = text.lowercase()
+        var score = 0
+        for (token in topicTokens) {
+            val variants = TOPIC_VARIANTS[token] ?: listOf(token)
+            var best = 0
+            for (v in variants) {
+                var count = 0
+                var idx = lower.indexOf(v)
+                while (idx >= 0 && count < 3) {
+                    count++
+                    idx = lower.indexOf(v, idx + v.length)
+                }
+                if (count > best) best = count
+            }
+            score += best
+        }
+        return score
     }
 
     // Cover URL looks like .../Data/Books/Read/ur/2024/3347/st3347.jpg —
