@@ -100,6 +100,12 @@ object GroupRepository {
     private const val KEY_PENDING_CREATE_SYNC_IDS = "pending_create_sync_ids"
     private const val KEY_PENDING_JOIN_SYNC_IDS = "pending_join_sync_ids"
     private const val KEY_PENDING_LEAVE_SYNC_IDS = "pending_leave_sync_ids"
+    // R12-A-P2-1 (Round 13): owner-removals of OTHER members have their
+    // own set — see markPendingOwnerRemoveSync below. They must NOT
+    // share the pending-leave set: its consumer only retries entries
+    // whose uid == the signed-in user (Fix 179), so an owner-removal
+    // entry (target != remover) sat there forever.
+    private const val KEY_PENDING_OWNER_REMOVE_SYNC_IDS = "pending_owner_remove_sync_ids"
     private const val KEY_PENDING_DELETE_SYNC_IDS = "pending_delete_sync_ids"
     private const val KEY_PENDING_RENAME_SYNC_IDS = "pending_rename_sync_ids"
     private const val KEY_PENDING_OWNER_SYNC_IDS = "pending_owner_sync_ids"
@@ -234,6 +240,70 @@ object GroupRepository {
         if (changed) {
             writeStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS, pendingSet)
         }
+    }
+
+    // R12-A-P2-1 (Round 13): owner-removals of OTHER members live in
+    // their own set, keyed "groupId|targetUid" like the pending-leave
+    // set. A separate set — not a marker on the leave entry — keeps
+    // the Fix 179 self-leave consumer untouched: it still only retries
+    // entries whose uid == the signed-in user, and an owner-removal
+    // entry can never be mistaken for a self-leave.
+    private fun pendingOwnerRemoveEntry(groupId: String, targetUserId: String): String =
+        if (targetUserId.isBlank()) groupId else "$groupId|$targetUserId"
+
+    private fun markPendingOwnerRemoveSync(context: Context, groupId: String, targetUserId: String, pending: Boolean) {
+        if (groupId.isBlank()) return
+        val pendingSet = readStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS)
+        val entry = pendingOwnerRemoveEntry(groupId, targetUserId)
+        val changed = if (pending) {
+            pendingSet.add(entry)
+        } else {
+            // Clear both the keyed entry and any legacy bare-groupId entry.
+            var removed = pendingSet.remove(entry)
+            removed = pendingSet.remove(groupId) || removed
+            removed
+        }
+        if (changed) {
+            writeStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS, pendingSet)
+        }
+    }
+
+    // R12-A-P2-1 (Round 13): uids with a pending removal for each
+    // group, from BOTH pending sets — the self-leave set
+    // (pending_leave_sync_ids, entries "groupId|uid" created by
+    // leaveGroupLocked) and the owner-remove set
+    // (pending_owner_remove_sync_ids, entries "groupId|targetUid"
+    // created by removeGroupMemberLocked). The merge must not re-add
+    // such a member from the cloud copy while the removal has not
+    // landed yet, or the member resurrects locally on the next
+    // refresh / listener update / stats-push merge-back. Legacy bare
+    // groupId entries carry no uid and are ignored here (the refresh
+    // consumer drops them).
+    private fun readPendingRemovedUserIdsByGroup(context: Context): Map<String, Set<String>> {
+        val byGroup = mutableMapOf<String, MutableSet<String>>()
+        val leaveEntries = readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS)
+        val ownerRemoveEntries = readStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS)
+        (leaveEntries + ownerRemoveEntries).forEach { entry ->
+            val parts = entry.split("|", limit = 2)
+            if (parts.size < 2) return@forEach
+            val groupId = parts[0]
+            val uid = parts[1]
+            if (groupId.isBlank() || uid.isBlank()) return@forEach
+            byGroup.getOrPut(groupId) { mutableSetOf() }.add(uid)
+        }
+        return byGroup
+    }
+
+    // R12-A-P3-1 (Round 13): a (re)join supersedes any stale pending
+    // removal for the same (group, user) — self-leave or owner-removal.
+    // Without this, a leave whose cloud write failed, followed by a
+    // rejoin, was undone by the next refresh retrying the stale entry.
+    // Called only once the join has actually landed (cloud success) or
+    // been recorded locally with a pending-join retry (offline join) —
+    // never on a failed join.
+    private fun clearPendingRemovalSync(context: Context, groupId: String, userId: String) {
+        markPendingLeaveSync(context, groupId, userId, pending = false)
+        markPendingOwnerRemoveSync(context, groupId, userId, pending = false)
     }
 
     private fun markPendingDeleteSync(context: Context, groupId: String, pending: Boolean) {
@@ -595,7 +665,11 @@ object GroupRepository {
         // new owner list before its cloud write lands.
         val preserveLocalOwners = remote.id in readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
         val localBefore = all[remote.id]
-        val merged = mergeRemoteAndLocalGroup(localBefore, remote, preserveLocalOnlyMembers = preserveLocalOnly, preserveLocalOwners = preserveLocalOwners, preserveLocalMemberUserId = preserveLocalMemberUserId)
+        // R12-A-P2-1 (Round 13): a member with a pending removal must
+        // not be re-adopted from the cloud copy (see
+        // mergeRemoteAndLocalGroup).
+        val pendingRemovedUserIds = readPendingRemovedUserIdsByGroup(context)[remote.id].orEmpty()
+        val merged = mergeRemoteAndLocalGroup(localBefore, remote, preserveLocalOnlyMembers = preserveLocalOnly, preserveLocalOwners = preserveLocalOwners, preserveLocalMemberUserId = preserveLocalMemberUserId, pendingRemovedUserIds = pendingRemovedUserIds)
         if (merged != localBefore) {
             all[remote.id] = merged
             writeAllGroups(context, all)
@@ -817,6 +891,9 @@ object GroupRepository {
             writeAllGroups(context, allGroups)
             clearGroupDeletedLocally(context, targetGroup.id)
             markPendingJoinSync(context, targetGroup.id, pending = false)
+            // R12-A-P3-1 (Round 13): already a member in the cloud —
+            // any stale pending removal for this user is superseded.
+            clearPendingRemovalSync(context, targetGroup.id, userId)
             return Result.success(targetGroup)
         }
         val userGroups = allGroups.values.filter { g -> g.members.any { it.userId == userId } }
@@ -851,6 +928,9 @@ object GroupRepository {
                     writeAllGroups(context, allGroups)
                     clearGroupDeletedLocally(context, cloudResult.group.id)
                 markPendingJoinSync(context, cloudResult.group.id, pending = false)
+                // R12-A-P3-1 (Round 13): the cloud join landed — a
+                // stale pending removal for this user is superseded.
+                clearPendingRemovalSync(context, cloudResult.group.id, userId)
                 return Result.success(cloudResult.group)
                 }
                 CloudJoinOutcome.GroupNotFound -> {
@@ -881,6 +961,10 @@ object GroupRepository {
                                 writeAllGroups(context, allGroups)
                                 clearGroupDeletedLocally(context, retry.group.id)
                                 markPendingJoinSync(context, retry.group.id, pending = false)
+                                // R12-A-P3-1 (Round 13): the retried
+                                // cloud join landed — stale pending
+                                // removal for this user is superseded.
+                                clearPendingRemovalSync(context, retry.group.id, userId)
                                 return Result.success(retry.group)
                             }
                         }
@@ -911,6 +995,12 @@ object GroupRepository {
         allGroups[updatedGroup.id] = updatedGroup
         writeAllGroups(context, allGroups)
         markPendingJoinSync(context, updatedGroup.id, pending = true)
+        // R12-A-P3-1 (Round 13): joined locally (cloud add pending —
+        // the pending-join retry will land it). A stale pending
+        // removal for this user is superseded by the rejoin; clearing
+        // it now stops the next refresh removing the user again
+        // before the join retry runs.
+        clearPendingRemovalSync(context, updatedGroup.id, userId)
         return Result.success(updatedGroup)
     }
 
@@ -1100,9 +1190,9 @@ object GroupRepository {
     // Fix 244 (2 Dec 2026, owner order): an owner removes ANOTHER member.
     // The old "nobody can be kicked" rule is lifted by the owner for this
     // case only: the member leaves the group AND their group data is
-    // deleted from the cloud (same transaction + pending-leave retry as a
-    // self-leave, so a failed cloud write keeps retrying instead of
-    // silently resurrecting the member). Only owners can do it, only from
+    // deleted from the cloud (same transaction + pending-owner-remove
+    // retry (R12-A-P2-1), so a failed cloud write keeps retrying instead
+    // of silently resurrecting the member). Only owners can do it, only from
     // their own group, never themselves (self-removal is Leave Group).
     suspend fun removeGroupMember(
         context: Context,
@@ -1169,15 +1259,31 @@ object GroupRepository {
         // a self-leave, the remover stays in the group — if they had
         // unpushed taps, clearing would strand them (every flush path
         // reads only the persistent dirty set). The removal itself is
-        // covered by the pending-leave retry below, and the flag clears
+        // covered by the pending-owner-remove retry below (R12-A-P2-1:
+        // its own set, retried with the target uid while this user is
+        // still an owner) and by the merge guard that keeps a
+        // pending-removed member out of merges, and the flag clears
         // on the next SYNCED flush of the remover's own member snapshot.
         // Fix 188: the member is gone from the cloud copy after this
         // removal — drop their delta baseline so a later rejoin starts clean
         // instead of pushing a stale delta.
         clearLastSyncedMember(context, groupId, targetUserId)
         writeAllGroups(context, allGroups)
-        markPendingLeaveSync(context, groupId, targetUserId, pending = true)
-        removeMemberInFirestoreTransactionBestEffort(context, groupId, targetUserId, updatedGroup.updatedAtMillis)
+        markPendingOwnerRemoveSync(context, groupId, targetUserId, pending = true)
+        // R12-A-P2-1 (Round 13): surface a failed cloud removal
+        // instead of reporting success (Fix 141's honest-failure
+        // rule, as in addGroupOwner). The local removal stays
+        // (optimistic) and the pending flag retries it, but the UI
+        // must not announce "removed" while the cloud still has
+        // them — the merge guard keeps them out locally until the
+        // retry lands.
+        val cloudRemoved = removeMemberInFirestoreTransactionBestEffort(context, groupId, targetUserId, updatedGroup.updatedAtMillis)
+        if (!cloudRemoved) {
+            Log.i(LOG_TAG, "Group $groupId owner-removal of $targetUserId deferred — will retry on refresh")
+            return Result.failure(
+                IllegalStateException("Removed on this phone — will sync when the connection allows.")
+            )
+        }
         return Result.success(updatedGroup)
     }
 
@@ -1781,7 +1887,14 @@ object GroupRepository {
             nowMillis = System.currentTimeMillis()
         )
         return when (outcome) {
-            is CloudJoinOutcome.Success -> true
+            is CloudJoinOutcome.Success -> {
+                // R12-A-P3-1 (Round 13): the pending join landed in
+                // the cloud — a stale pending removal for this user
+                // (failed leave, then rejoin) is superseded; without
+                // this the next refresh would re-remove them.
+                clearPendingRemovalSync(context, groupId, member.userId)
+                true
+            }
             CloudJoinOutcome.GroupNotFound -> {
                 removeGroupLocally(context, groupId)
                 true
@@ -1806,6 +1919,8 @@ object GroupRepository {
             // leave/delete/rename flags still piled up while sync is off
             // and would fire on the first refresh when groups sync ships.
             writeStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS, emptySet())
+            // R12-A-P2-1 (Round 13): same wipe for the owner-remove set.
+            writeStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS, emptySet())
             writeStringSet(context, KEY_PENDING_DELETE_SYNC_IDS, emptySet())
             writeStringSet(context, KEY_PENDING_RENAME_SYNC_IDS, emptySet())
             writeStringSet(context, KEY_PENDING_OWNER_SYNC_IDS, emptySet())
@@ -1865,6 +1980,50 @@ object GroupRepository {
                 // member server-side after any failed attempt.
                 if (removeMemberInFirestoreTransactionBestEffort(context, pendingGroupId, userId, System.currentTimeMillis())) {
                     markPendingLeaveSync(context, pendingGroupId, userId, pending = false)
+                }
+            }
+        }
+        // R12-A-P2-1 (Round 13): retry OWNER-removals of OTHER members.
+        // These live in their own set (pending_owner_remove_sync_ids),
+        // keyed "groupId|targetUid" — NOT the pending-leave set. The
+        // pending-leave consumer above only ever retries entries whose
+        // uid == the signed-in user (Fix 179 guard: a stale self-leave
+        // entry must never remove the current user), so an owner-removal
+        // entry (target != remover) sat there forever and the member
+        // resurrected on the next merge. Retry here with the ENTRY's
+        // uid, exactly as the direct removeGroupMemberLocked call was
+        // authorized (rules: groupOwnerRemoveMember requires the caller
+        // to be an owner and the removed uid to differ from the caller).
+        // Gate on the LOCAL copy still listing the signed-in user as an
+        // owner: a different account signing in later must never retry
+        // someone else's removal. Clear only when the tx lands.
+        val pendingOwnerRemoves = readStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS).toList()
+        if (pendingOwnerRemoves.isNotEmpty()) {
+            val allLocalForOwnerRetry = readAllGroups(context)
+            pendingOwnerRemoves.forEach { entry ->
+                val parts = entry.split("|", limit = 2)
+                if (parts.size < 2) {
+                    Log.i(LOG_TAG, "Dropping legacy pending owner-removal without target: $entry")
+                    markPendingOwnerRemoveSync(context, entry, "", pending = false)
+                    return@forEach
+                }
+                val pendingGroupId = parts[0]
+                val pendingTargetUid = parts[1]
+                val localGroup = allLocalForOwnerRetry[pendingGroupId]
+                if (localGroup == null) {
+                    // Group gone locally (deleted / left) — the removal is moot.
+                    markPendingOwnerRemoveSync(context, pendingGroupId, pendingTargetUid, pending = false)
+                    return@forEach
+                }
+                if (!localGroup.isOwner(userId)) {
+                    // No longer an owner here — cannot retry as this user.
+                    // Keep pending (ownership may come back via merge);
+                    // the tx itself would also deny a non-owner.
+                    Log.i(LOG_TAG, "Skipping pending owner-removal for $pendingGroupId: signed-in user is no longer an owner")
+                    return@forEach
+                }
+                if (removeMemberInFirestoreTransactionBestEffort(context, pendingGroupId, pendingTargetUid, System.currentTimeMillis())) {
+                    markPendingOwnerRemoveSync(context, pendingGroupId, pendingTargetUid, pending = false)
                 }
             }
         }
@@ -1989,6 +2148,10 @@ object GroupRepository {
         // pending-owner set too. (Named pendingOwnerIds — an earlier
         // block in this function already declares pendingOwners.)
         val pendingOwnerIds = readStringSet(context, KEY_PENDING_OWNER_SYNC_IDS)
+        // R12-A-P2-1 (Round 13): the bulk merge below needs the
+        // pending-removal map too (same direct-merge caveat as the
+        // pending-owner guard above).
+        val pendingRemovedByGroup = readPendingRemovedUserIdsByGroup(context)
         val remoteIds = hashSetOf<String>()
         var changed = false
         // Fix 188: read after the flush at the top of this function —
@@ -2012,7 +2175,8 @@ object GroupRepository {
                 local,
                 remote,
                 preserveLocalOwners = remote.id in pendingOwnerIds,
-                preserveLocalMemberUserId = if (remote.id in dirtyAfterFlush) userId else null
+                preserveLocalMemberUserId = if (remote.id in dirtyAfterFlush) userId else null,
+                pendingRemovedUserIds = pendingRemovedByGroup[remote.id].orEmpty()
             )
             // Fix 188: the bulk merge bypasses upsertRemoteGroupLocally,
             // so advance the baseline for an adopted member here (same
@@ -2764,11 +2928,18 @@ object GroupRepository {
         // dirty; the transaction-success merge passes null (the pushed
         // result wins). Defaults null so existing callers/tests are
         // unaffected.
-        preserveLocalMemberUserId: String? = null
+        preserveLocalMemberUserId: String? = null,
+        // R12-A-P2-1 (Round 13): uids with a pending removal for this
+        // group (self-leave or owner-removal — see
+        // readPendingRemovedUserIdsByGroup). Their cloud copy still
+        // has them until the removal retry lands, so the merge must
+        // not re-add them — that is the resurrection. Defaults empty
+        // so existing callers/tests are unaffected.
+        pendingRemovedUserIds: Set<String> = emptySet()
     ): GroupItem {
         if (local == null) return remote
         val localByUid = local.members.associateBy { it.userId }
-        val mergedFromRemote = remote.members.map { remoteMember ->
+        val mergedFromRemote = remote.members.filterNot { it.userId in pendingRemovedUserIds }.map { remoteMember ->
             val localMember = localByUid[remoteMember.userId]
             if (remoteMember.userId == preserveLocalMemberUserId && localMember != null) {
                 localMember
@@ -2791,7 +2962,7 @@ object GroupRepository {
             }
         }
         val remoteUids = remote.members.mapTo(mutableSetOf()) { it.userId }
-        val localOnlyMembers = local.members.filter { it.userId !in remoteUids }
+        val localOnlyMembers = local.members.filter { it.userId !in remoteUids && it.userId !in pendingRemovedUserIds }
         val mergedMembers = if (remote.updatedAtMillis >= local.updatedAtMillis) {
             if (preserveLocalOnlyMembers) mergedFromRemote + localOnlyMembers else mergedFromRemote
         } else {
