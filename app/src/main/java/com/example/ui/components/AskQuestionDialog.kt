@@ -425,10 +425,11 @@ fun AskQuestionDialog(
                 )
 
                 // Fix 251: mode chooser — the popup opens with two buttons.
-                // Nothing else shows until the user picks one.
+                // Fix 261 (owner 3 Dec 07:49 PKT): both labels in proper
+                // English — no Roman Urdu on the buttons.
                 if (askMode == AskMode.NONE) {
                     BlackPillButton(
-                        text = "Sawal poochein",
+                        text = "Ask a Question",
                         onClick = { askMode = AskMode.QUESTION },
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(
                             horizontal = 20.dp,
@@ -439,7 +440,7 @@ fun AskQuestionDialog(
                             .testTag("ask_mode_question_button")
                     )
                     WhiteBorderPillButton(
-                        text = "Kitab / PDF",
+                        text = "Book / PDF",
                         onClick = { askMode = AskMode.BOOK },
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(
                             horizontal = 20.dp,
@@ -456,7 +457,7 @@ fun AskQuestionDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (askMode == AskMode.QUESTION) "Sawal poochein" else "Kitab / PDF",
+                            text = if (askMode == AskMode.QUESTION) "Ask a Question" else "Book / PDF",
                             style = MaterialTheme.typography.labelLarge,
                             color = palette.onCard,
                             fontWeight = FontWeight.SemiBold
