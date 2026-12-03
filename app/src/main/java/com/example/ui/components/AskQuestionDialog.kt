@@ -387,9 +387,22 @@ fun AskQuestionDialog(
         return "${qLine}${stripBoldMarkers(answerText(entry))}\n\nSource: ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
     }
 
+    // Fix 290 (owner 3 Dec 23:45 PKT): Copy takes ONLY the question +
+    // the full answer — no Source line, no app link (those stay on
+    // Share). The question is exactly what the card shows ("Q: ..." in
+    // the picked language, omitted when unseeded — never Roman Urdu),
+    // then a blank line, then the FULL answer with ** markers stripped.
+    // It reads answerText(entry), never the Read More preview, so a
+    // collapsed card still copies the whole answer.
+    fun formatCopyText(entry: QaEntry): String {
+        val q = questionText(entry)
+        val qLine = if (q.isBlank()) "" else "Q: $q\n\n"
+        return "$qLine${stripBoldMarkers(answerText(entry))}"
+    }
+
     fun copyAnswer(entry: QaEntry) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboard?.setPrimaryClip(ClipData.newPlainText("Answer", formatAnswerText(entry)))
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Answer", formatCopyText(entry)))
         Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
     }
 
@@ -1076,8 +1089,8 @@ private fun QaAnswerCard(
             // Fix 289 (Read more / Read less): a long answer shows a
             // preview first; the button expands the full answer in
             // place. Short answers render exactly as before — no button.
-            // Copy / Share still use the full answer (formatAnswerText
-            // reads answerText, never this preview).
+            // Copy / Share still use the full answer (formatCopyText /
+            // formatAnswerText read answerText, never this preview).
             val isLongAnswer = stripBoldMarkers(answerText).length > ANSWER_PREVIEW_LIMIT
             val shownAnswer = if (isLongAnswer && !isExpanded) {
                 previewText(answerText) + "…"
