@@ -59,7 +59,6 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.qa.BookEntry
 import com.example.qa.BookRepository
-import com.example.qa.LivePassage
 import com.example.qa.QaConfig
 import com.example.qa.QaConfigStore
 import com.example.qa.QaEntry
@@ -254,9 +253,6 @@ fun AskQuestionDialog(
     // Fix 252: book language filter — which language's books to show.
     // Defaults to Urdu; "all" shows every language.
     var bookLangFilter by remember { mutableStateOf("ur") }
-    // Fix 270: live passages from Dawat-e-Islami's books when the cloud
-    // has no stored answer — real text + the exact book-page link.
-    var livePassages by remember { mutableStateOf<List<LivePassage>>(emptyList()) }
     // Fix 270: the Durood dialog — the linked Durood entry, opened by
     // the answer card's "View Durood-e-Taj" button. Null = closed.
     var duroodDialogEntry by remember { mutableStateOf<QaEntry?>(null) }
@@ -460,22 +456,33 @@ fun AskQuestionDialog(
                     val books = bookRepository.search(question)
                     bookResults = books.entries
                     results = emptyList()
-                    livePassages = emptyList()
                     showBooks = true
                     page = 0
                     searched = true
-                    if (books.entries.isEmpty()) {
+                    // Round 13 (R12-B-P2-3 twin): a stored-read failure
+                    // must not be logged as unanswered — the book may
+                    // be in the index, the read just failed.
+                    if (books.entries.isEmpty() && !books.searchFailed) {
                         qaRepository.logUnanswered(question)
                     }
                 } else {
                     val outcome = qaRepository.search(question)
                     results = outcome.entries
-                    livePassages = outcome.livePassages
                     bookResults = emptyList()
                     showBooks = false
                     page = 0
                     searched = true
-                    if (outcome.entries.isEmpty() && outcome.livePassages.isEmpty()) {
+                    // Fix 282 (Round 13, R12-B-P2-3): the stored read
+                    // failed — show the error, not "Not available yet",
+                    // and do NOT log the question as unanswered: the
+                    // answer may exist, the read just failed. (Round 13
+                    // scope change: no live read any more — DI live
+                    // search OFF by owner order 3 Dec 15:17 PKT — so
+                    // the flag is the stored read alone.) A normal
+                    // empty result still logs.
+                    if (outcome.searchFailed) {
+                        errorMessage = "Could not search right now. Please try again."
+                    } else if (outcome.entries.isEmpty()) {
                         qaRepository.logUnanswered(question)
                     }
                 }
@@ -826,29 +833,6 @@ fun AskQuestionDialog(
                                     }
                                 }
                             }
-                        } else if (results.isEmpty() && livePassages.isNotEmpty()) {
-                            // Fix 270: no stored answer — live passages
-                            // from Dawat-e-Islami's books, each with the
-                            // exact book-page link it came from. Clearly
-                            // marked as book text, never as a stored answer.
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text(
-                                    text = "From the book — live",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.onCard,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.testTag("ask_live_passages_title")
-                                )
-                                livePassages.forEach { passage ->
-                                    LivePassageCard(
-                                        passage = passage,
-                                        onRead = { openLink(passage.link) }
-                                    )
-                                }
-                            }
                         } else if (results.isEmpty()) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1134,63 +1118,6 @@ private fun DuroodTextDialog(
                         modifier = Modifier.testTag("durood_dialog_copy_button")
                     )
                 }
-            }
-        }
-    }
-}
-
-// Fix 270: one live passage from a Dawat-e-Islami book — the real text
-// (trimmed) + a "Read in book" button that opens the exact book page
-// the passage came from. The source is the link itself.
-@Composable
-private fun LivePassageCard(
-    passage: LivePassage,
-    onRead: () -> Unit
-) {
-    val palette = AppThemeColors.palette
-    Surface(
-        color = palette.cardSurface,
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-            .testTag("ask_live_passage")
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Fix 277 (B-NEW-16): the book the passage came from —
-            // populated from the hit's title/native_name in
-            // DiLiveSearch.parseContentHits; hidden when unknown.
-            if (passage.bookTitle.isNotBlank()) {
-                Text(
-                    text = passage.bookTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = palette.onCard,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-            Text(
-                text = passage.text,
-                style = MaterialTheme.typography.bodyLarge,
-                color = palette.onCard
-            )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                BlackPillButton(
-                    text = "Read in book",
-                    onClick = onRead,
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                        horizontal = 14.dp,
-                        vertical = 8.dp
-                    ),
-                    modifier = Modifier.testTag("ask_live_passage_read_button")
-                )
             }
         }
     }

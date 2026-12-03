@@ -54,7 +54,12 @@ data class BookEntry(
 )
 
 data class BookSearchOutcome(
-    val entries: List<BookEntry> = emptyList()
+    val entries: List<BookEntry> = emptyList(),
+    // Fix 282 (Round 13, R12-B-P2-3 twin): true when the stored
+    // Firestore read failed, so the caller does NOT log the request
+    // as unanswered — the book may be in the index, the read just
+    // failed. False on the normal empty path.
+    val searchFailed: Boolean = false
 )
 
 // Words that mean "I want the book / PDF itself".
@@ -170,10 +175,11 @@ class BookRepository(private val context: Context) {
      *
      * Fix 270: two more layers, in order — (1) a SET request ("Bahar-e-
      * Shariat ki tamam jilden", "pehli 3 jild") returns every volume of
-     * the named book, in volume order, together; (2) when the Drive
-     * index has nothing at all, Dawat-e-Islami's live search API is
-     * asked and its real books are shown (title + cover + direct
-     * download link). Only results that really came back are shown.
+     * the named book, in volume order, together. (Round 13: the old
+     * layer (2) — Dawat-e-Islami's live search API when the Drive index
+     * had nothing — is removed by owner order 3 Dec 15:17 PKT (DI live
+     * search OFF); the app serves only the seeded index now, and an
+     * empty index means "Not available yet".)
      */
     suspend fun search(query: String): BookSearchOutcome {
         val tokens = tokenize(query)
@@ -183,17 +189,37 @@ class BookRepository(private val context: Context) {
         // Single-field array-contains-any only: covered by the built-in
         // single-field index, so no composite index is ever needed. The
         // active flag is filtered in code below.
-        val snapshot = firestore.collection("qa_books")
-            .whereArrayContainsAny("keywords", tokens)
-            .limit((if (setRequest) MAX_SET_RESULTS else MAX_RESULTS).toLong())
-            .get()
-            .await()
+        // Fix 282 (Round 13, R12-B-P2-2): the Firestore read is wrapped
+        // — a Firestore failure (permission, timeout, outage) used to
+        // throw out of search() and the caller showed a generic error.
+        // Now a null snapshot (throw) is treated as empty, so execution
+        // falls through to Gemini below — the same pattern QaRepository
+        // got in Fix 277 (B-NEW-23). There is no live fallback any more
+        // (owner order 3 Dec 15:17 PKT — DI live search OFF; the app
+        // serves only the seeded index).
+        val snapshot = runCatching {
+            firestore.collection("qa_books")
+                .whereArrayContainsAny("keywords", tokens)
+                .limit((if (setRequest) MAX_SET_RESULTS else MAX_RESULTS).toLong())
+                .get()
+                .await()
+        }.getOrNull()
+        // R12-B-P2-3 twin: a null snapshot means the stored read THREW
+        // (get() never returns null) — remember it, so the outcome can
+        // tell "read failed" from "read empty" and the caller skips the
+        // unanswered log on infra failure.
+        val storedFailed = snapshot == null
         val requested = requestedType(query)
         val requestedVol = requestedVolume(query)
-        val scored = scoreDocs(snapshot.documents, tokens, requested)
+        val scored = scoreDocs(snapshot?.documents.orEmpty(), tokens, requested)
         if (scored.isNotEmpty()) {
             val ordered = if (setRequest) {
-                mergeLiveSet(orderSet(scored.map { (entry, _) -> entry }, firstN), tokens, firstN)
+                // Round 13 (DI live search OFF): no mergeLiveSet any
+                // more — the set is Drive-only. The B-NEW-9 dedup stays:
+                // the seeded index can hold one volume twice under two
+                // title spellings, so collapse same-volume duplicates
+                // by the normalised key (Fix 282, R12-B-P3-3).
+                orderSet(scored.map { (entry, _) -> entry }, firstN).distinctBy { bookDedupKey(it) }
             } else {
                 // Fix 277 (B-NEW-4): a single-volume request keeps only
                 // that volume (when the index holds it), best match first.
@@ -202,8 +228,10 @@ class BookRepository(private val context: Context) {
             return BookSearchOutcome(entries = ordered)
         }
         if (!GeminiBookSuggest.isAvailable()) {
-            // Fix 270: no Gemini either — the live search still answers.
-            return BookSearchOutcome(entries = filterToVolume(liveBooks(query), requestedVol))
+            // Round 13 (owner order 3 Dec 15:17 PKT — DI live search
+            // OFF): no Gemini either — nothing more to try; the caller
+            // shows "Not available yet".
+            return BookSearchOutcome(entries = emptyList(), searchFailed = storedFailed)
         }
         // Fix 253: the suggest-titles instruction comes from qa_config
         // when present (owner-editable, no app update needed).
@@ -213,11 +241,18 @@ class BookRepository(private val context: Context) {
         for (title in titles) {
             val titleTokens = tokenize(title)
             if (titleTokens.isEmpty()) continue
-            val titleSnapshot = firestore.collection("qa_books")
-                .whereArrayContainsAny("keywords", titleTokens)
-                .limit(MAX_RESULTS.toLong())
-                .get()
-                .await()
+            // Fix 282 (R12-B-P2-2): same wrap as the first query — a
+            // throw here used to skip the rest of the search too. A
+            // failed title lookup is skipped (other titles still try);
+            // only when every title fails does execution reach the
+            // final empty result below.
+            val titleSnapshot = runCatching {
+                firestore.collection("qa_books")
+                    .whereArrayContainsAny("keywords", titleTokens)
+                    .limit(MAX_RESULTS.toLong())
+                    .get()
+                    .await()
+            }.getOrNull() ?: continue
             for ((entry, _) in scoreDocs(titleSnapshot.documents, titleTokens, requestedType(title))) {
                 if (aiEntries.none { it.id == entry.id }) aiEntries.add(entry)
             }
@@ -225,56 +260,59 @@ class BookRepository(private val context: Context) {
         }
         if (aiEntries.isNotEmpty()) {
             val ordered = if (setRequest) {
-                mergeLiveSet(orderSet(aiEntries, firstN), tokens, firstN)
+                orderSet(aiEntries, firstN).distinctBy { bookDedupKey(it) }
             } else filterToVolume(aiEntries.take(MAX_RESULTS), requestedVol)
             return BookSearchOutcome(entries = ordered)
         }
-        // Fix 270: Drive + Gemini both empty — ask Dawat-e-Islami live.
-        // Fix 277 (B-NEW-4): the live set is filtered to the requested
-        // volume too, when it holds it.
-        return BookSearchOutcome(entries = filterToVolume(liveBooks(query), requestedVol))
+        // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
+        // Drive + Gemini both empty — nothing more to try; the caller
+        // shows "Not available yet".
+        return BookSearchOutcome(entries = emptyList(), searchFailed = storedFailed)
     }
 
-    // Fix 270: a set is only complete when it holds EVERY volume. The
-    // Drive index may hold just 2 volumes of a 20-volume book (Bahar-e-
-    // Shari'at: only English jild 1–2 today) — so a set request also asks
-    // the live search and fills the gaps with its real volumes, Drive
-    // entries first, then live ones, all re-ordered by volume number.
-    // Any live failure simply leaves the Drive set as it is.
     // Fix 277 (B-NEW-9): dedup on a NORMALISED key, not the exact
     // title — "Bahar-e-Shari'at" vs "Bahar e Shariat" differ in
     // punctuation only and used to appear as two volumes. The key is
     // the base title (volume words/number stripped) with all
     // punctuation and spaces removed, plus the parsed volume number,
     // so the same volume in two spellings dedups while different
-    // volumes of one book stay distinct.
+    // volumes of one book stay distinct. (Round 13: the seeded index
+    // itself can hold one volume twice under two spellings, so the
+    // set paths dedup the Drive-only set by this key; the live fill
+    // it used to serve is removed — owner order 3 Dec 15:17 PKT,
+    // DI live search OFF.)
     internal fun bookDedupKey(entry: BookEntry): String {
-        val base = entry.title.lowercase()
+        val parsedVolume = volumeNumber(entry)
+        // Fix 282 (R12-B-P3-3): Urdu/Arabic digits are normalised
+        // FIRST, so "جلد ۳" strips like "jild 3" (the old \d was
+        // ASCII-only and the jild regex never matched it).
+        val digitsNormalised = entry.title.lowercase().map { ch ->
+            when (ch) {
+                in '۰'..'۹' -> ('0' + (ch - '۰'))
+                in '٠'..'٩' -> ('0' + (ch - '٠'))
+                else -> ch
+            }
+        }.joinToString("")
+        var base = digitsNormalised
             .replace(Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*\\d+"), "")
+        // A trailing bare number ("Bahar-e-Shariat 1", "بہار شریعت ۲"
+        // — digits already normalised above) is a volume suffix, not
+        // part of the title — strip it, but ONLY when a volume was
+        // actually parsed for this entry (the key already carries that
+        // parsed volume). A title legitimately ending in a number with
+        // no parsed volume (e.g. a year, "…2024") keeps it, so
+        // different books never merge — and a 4-digit year is never
+        // stripped even when a volume was parsed.
+        if (parsedVolume != null) {
+            val trailing = Regex("[\\s\\-–—]*(\\d+)\\s*$").find(base)
+            if (trailing != null) {
+                val num = trailing.groupValues.getOrNull(1).orEmpty()
+                val isYear = num.length == 4 && (num.toIntOrNull() ?: 0) in 1900..2099
+                if (!isYear) base = base.substring(0, trailing.range.first)
+            }
+        }
         val normalised = base.filter { it.isLetterOrDigit() }
-        return "$normalised|${volumeNumber(entry) ?: ""}"
-    }
-
-    private suspend fun mergeLiveSet(
-        driveSet: List<BookEntry>,
-        tokens: List<String>,
-        firstN: Int?
-    ): List<BookEntry> {
-        val live = runCatching {
-            DiLiveSearch.searchBooks(tokens.joinToString(" "))
-        }.getOrDefault(emptyList())
-        if (live.isEmpty()) return driveSet
-        val seen = driveSet.map { bookDedupKey(it) }.toSet()
-        val missing = live.filter { bookDedupKey(it) !in seen }
-        if (missing.isEmpty()) return driveSet
-        return orderSet(driveSet + missing, firstN)
-    }
-
-    // Fix 270: live books from Dawat-e-Islami's own search API, best
-    // first as returned. Only real hits are ever shown; any failure
-    // returns empty and the caller shows "Not available yet".
-    private suspend fun liveBooks(query: String): List<BookEntry> {
-        return runCatching { DiLiveSearch.searchBooks(query) }.getOrDefault(emptyList())
+        return "$normalised|${parsedVolume ?: ""}"
     }
 
     // Fix 277 (B-NEW-4): "Bahar-e-Shariat jild 2" — extract the single
@@ -354,7 +392,7 @@ class BookRepository(private val context: Context) {
     // the entry carries no volume number.
     // Fix 277 (B-NEW-3): a bare-digits volume field ("1") is accepted
     // before the jild/vol regex — the regex needs a prefix, so "1"
-    // never matched and every live volume sorted as unnumbered
+    // never matched and every unnumbered volume sorted as unnumbered
     // (Int.MAX_VALUE), putting jild-10 before jild-2.
     internal fun volumeNumber(entry: BookEntry): Int? {
         entry.volume?.trim()?.toIntOrNull()?.let { return it }
@@ -420,6 +458,11 @@ class BookRepository(private val context: Context) {
                 } else {
                     val driveFileId = Regex("/file/d/([^/]+)")
                         .find(storedDriveUrl)?.groupValues?.getOrNull(1)
+                        // Fix 282 (R12-B-P3-4): also accept /open?id=
+                        // and /uc?id= stored-URL forms before falling
+                        // back to the doc id.
+                        ?: Regex("[?&]id=([^&]+)")
+                            .find(storedDriveUrl)?.groupValues?.getOrNull(1)
                         ?: fileId
                     "https://drive.google.com/uc?export=download&id=$driveFileId"
                 },

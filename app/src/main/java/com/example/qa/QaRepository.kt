@@ -53,10 +53,16 @@ data class QaEntry(
 
 data class QaSearchOutcome(
     val entries: List<QaEntry> = emptyList(),
-    // Fix 270: live passages from Dawat-e-Islami's books (their search
-    // API) when the cloud has no stored answer — real text + the exact
-    // book-page link each came from. Never mixed with stored answers.
-    val livePassages: List<LivePassage> = emptyList()
+    // Fix 282 (Round 13, R12-B-P2-3): true ONLY when the stored
+    // Firestore read failed. False on the normal empty path (a read
+    // that succeeded and found nothing). The caller uses it to show
+    // "Could not search right now" instead of "Not available yet" and
+    // to NOT log the question as unanswered on infra failure.
+    // (Round 13 scope change, owner order 3 Dec 15:17 PKT — DI live
+    // search OFF: there is no second live read any more, so the flag
+    // is the stored read alone; the old "BOTH reads failed" form died
+    // with the live fallback.)
+    val searchFailed: Boolean = false
 )
 
 class QaRepository(private val context: Context) {
@@ -113,9 +119,12 @@ class QaRepository(private val context: Context) {
         // active flag is filtered in code below.
         // Fix 277 (B-NEW-23): the Firestore read is wrapped — a
         // Firestore failure (offline, permission, timeout) used to throw
-        // out of search() and the caller showed a generic error without
-        // ever trying the live DI search. Now the exception falls
-        // through to DiLiveSearch.searchContent below.
+        // out of search(). Now it returns an empty outcome with
+        // searchFailed = true (below), so the caller shows "Could not
+        // search right now" instead of "Not available yet" and skips
+        // the unanswered log. (Round 13 scope change, owner order
+        // 3 Dec 15:17 PKT — DI live search OFF: the old live-DI
+        // fallback this comment pointed at is removed.)
         val snapshot = runCatching {
             firestore.collection("qa_knowledge")
                 .whereArrayContainsAny("keywords", tokens)
@@ -123,6 +132,10 @@ class QaRepository(private val context: Context) {
                 .get()
                 .await()
         }.getOrNull()
+        // Fix 282 (R12-B-P2-3): a null snapshot means the stored read
+        // THREW (get() never returns null) — remember it, so the
+        // outcome below can tell "read failed" from "read empty".
+        val storedFailed = snapshot == null
         val scored = snapshot?.documents?.mapNotNull { doc ->
             val data = doc.data ?: return@mapNotNull null
             val entry = QaEntry(
@@ -160,10 +173,16 @@ class QaRepository(private val context: Context) {
         }?.sortedByDescending { (_, matched) -> matched }
         val ranked = rerankAnswers(question, scored.orEmpty().map { (entry, _) -> entry })
         if (ranked.isNotEmpty()) return QaSearchOutcome(entries = ranked)
-        // Fix 270: no stored answer — ask Dawat-e-Islami's books live.
-        // Only real passages with real page links are ever returned.
-        val live = runCatching { DiLiveSearch.searchContent(question) }.getOrDefault(emptyList())
-        return QaSearchOutcome(entries = emptyList(), livePassages = live)
+        // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
+        // no stored answer means "Not available yet" — the live
+        // Dawat-e-Islami fallback is removed. searchFailed is true
+        // only when the stored read above failed, so the caller can
+        // show "Could not search right now" and skip the unanswered
+        // log instead of treating an infra failure as "no answer".
+        return QaSearchOutcome(
+            entries = emptyList(),
+            searchFailed = storedFailed
+        )
     }
 
     /**
