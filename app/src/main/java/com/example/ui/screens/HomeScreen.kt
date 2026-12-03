@@ -1485,8 +1485,15 @@ private fun AkQurbatBrandCard(
             delay(300L)
         }
     }
+    // Fix 271 (owner 3 Dec 11:47 PKT — screenshot, green circle round the
+    // whole card): the card's WHITE background is gone. The card is now
+    // transparent so the Home's faint grid shows straight through it —
+    // and with the logo itself transparent (Fix 268), no white box can
+    // appear anywhere in the card. Gold border stays so the card keeps
+    // its shape on the grid; black text + black Order Now stay as-is
+    // (the grid background is light, so both stay readable).
     Surface(
-        color = Color.White,
+        color = Color.Transparent,
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()
