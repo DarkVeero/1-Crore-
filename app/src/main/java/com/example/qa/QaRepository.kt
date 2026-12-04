@@ -305,7 +305,13 @@ class QaRepository(private val context: Context) {
         if (entries.isNotEmpty()) {
             val top = scoredList.first().second
             val second = scoredList.getOrNull(1)?.second ?: 0
-            val decisive = top >= 4 || (scoredList.size >= 2 && top >= 2 * second)
+            // Fix 296 (owner 4 Dec 2026 — full test before final send): a
+        // 2-vs-1 keyword margin is NOT decisive — one shared stem
+        // (e.g. "deen"/"dena" both normalize to "dn") can put a wrong
+        // book 2-vs-1 over the right one and skip the rerank entirely.
+        // Decisive now needs a top score of 4+, or 3+ at twice the
+        // second — a weak margin always goes to the Gemini rerank.
+        val decisive = top >= 4 || (scoredList.size >= 2 && top >= 3 && top >= 2 * second)
             return QaSearchOutcome(
                 entries = entries,
                 rerankable = !decisive && entries.size >= 2
