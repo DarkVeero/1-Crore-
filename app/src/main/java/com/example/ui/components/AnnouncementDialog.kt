@@ -152,10 +152,13 @@ fun AnnouncementDialog(
                             model = imageRequest,
                             onError = { imageLoadFailed = true }
                         )
+                        // Fix 291: show the WHOLE picture in its own aspect ratio
+                        // (1:1, 9:16, 16:9, anything) — no crop. Height follows the
+                        // image, capped at 420 dp (taller pictures letterbox inside
+                        // the cap, still fully visible).
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(168.dp)
                                 .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                                 .background(palette.subtleSurface)
                                 .testTag("announcement_dialog_image")
@@ -163,8 +166,10 @@ fun AnnouncementDialog(
                             Image(
                                 painter = bannerPainter,
                                 contentDescription = announcement.title.ifBlank { "Announcement banner" },
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 168.dp, max = 420.dp)
                             )
                         }
                         HorizontalDivider(color = palette.hairline, thickness = 1.dp)

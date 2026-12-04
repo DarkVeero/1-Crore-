@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -257,8 +258,9 @@ private fun AnnouncementHistoryCard(
     }
     // Fix (Round 11 C-NEW-4): history cards showed no banner image, so
     // pictures were not end-to-end (popup + tray notification both show
-    // it). Same Coil request as AnnouncementDialog: 168 dp, hidden on
-    // error, cropped to the card's top corners.
+    // it). Same Coil request as AnnouncementDialog, hidden on error.
+    // Fix 291: whole picture in its own aspect ratio (1:1, 9:16, 16:9,
+    // anything) — no crop; height follows the image, capped at 420 dp.
     val context = LocalContext.current
     val bannerUrl = item.imageUrl?.takeIf { it.isNotBlank() }
     var imageLoadFailed by remember(bannerUrl) { mutableStateOf(false) }
@@ -287,7 +289,6 @@ private fun AnnouncementHistoryCard(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(168.dp)
                         .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                         .background(palette.subtleSurface)
                         .testTag("messages_history_image_${item.id}")
@@ -295,8 +296,10 @@ private fun AnnouncementHistoryCard(
                     Image(
                         painter = bannerPainter,
                         contentDescription = item.title.ifBlank { "Announcement banner" },
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 168.dp, max = 420.dp)
                     )
                 }
                 HorizontalDivider(color = palette.hairline, thickness = 1.dp)
