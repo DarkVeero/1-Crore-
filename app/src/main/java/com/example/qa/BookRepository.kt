@@ -659,11 +659,49 @@ class BookRepository(private val context: Context) {
                 if (filters.typeIsHard && filters.requestedType != null) {
                     darjaQuery = darjaQuery.whereEqualTo("type", filters.requestedType)
                 }
-                darjaQuery
+                val darjaDocs = darjaQuery
                     .orderBy("createdAt", Query.Direction.DESCENDING)
                     .limit(MAX_SET_RESULTS.toLong())
                     .get()
                     .await()
+                    .documents
+                // Fix 300: the darja branch above ignores bookTokens
+                // and calendarYear — a darja + named-book/year query
+                // ("2019 ke papers darja sadisa", "Hidayah ke notes
+                // darja sadisa") fetches only the darja's 30 NEWEST
+                // docs, so an OLDER matching doc is missed. When
+                // either is present, ALSO run the keyword fetch and
+                // UNION the two sets (dedup by doc id); the scorer +
+                // code filters below run over the union exactly as
+                // before. When neither is present, behaviour is
+                // exactly Fix 299 (equality fetch only). The keyword
+                // fetch has its own runCatching — if it throws, the
+                // darja docs still stand (Fix 282 pattern).
+                // NOTE: the union fetch uses fetchTokensFor MINUS the
+                // darja stage word — every darja doc carries
+                // "aaliya"/"عالیہ" (backfill), and the keyword fetch
+                // returns docs grouped by keyword value (Fix 299 live
+                // test), so the stage word would crowd the old doc
+                // out of the fetched 30 again — the same crowding
+                // Fix 299 removed. Only the DISCRIMINATING tokens
+                // (named book + calendar year + other content words)
+                // go into the union fetch.
+                if (filters.bookTokens.isNotEmpty() || filters.calendarYear != null) {
+                    val unionTokens = fetchTokensFor(filters, tokens)
+                        .filter { it !in darjaFetchTokens(filters.darjaLabel) }
+                        .ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
+                    val keywordDocs = runCatching {
+                        firestore.collection("qa_books")
+                            .whereArrayContainsAny("keywords", unionTokens)
+                            .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
+                            .get()
+                            .await()
+                            .documents
+                    }.getOrDefault(emptyList())
+                    (darjaDocs + keywordDocs).distinctBy { it.id }
+                } else {
+                    darjaDocs
+                }
             } else {
                 val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
                 firestore.collection("qa_books")
@@ -678,6 +716,7 @@ class BookRepository(private val context: Context) {
                     .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
                     .get()
                     .await()
+                    .documents
             }
         }.getOrNull()
         // R12-B-P2-3 twin: a null snapshot means the stored read THREW
@@ -686,7 +725,7 @@ class BookRepository(private val context: Context) {
         // unanswered log on infra failure.
         val storedFailed = snapshot == null
         val requestedVol = requestedVolume(query)
-        val scored = scoreDocs(snapshot?.documents.orEmpty(), tokens, requested)
+        val scored = scoreDocs(snapshot.orEmpty(), tokens, requested)
         // Fix 295: hard filters narrow the scored list in code (same
         // pattern as the `active` filter). The decisive check below
         // runs on the FILTERED list — the list the user actually sees.
