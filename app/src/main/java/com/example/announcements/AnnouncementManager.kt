@@ -125,6 +125,12 @@ data class AnnouncementItem(
     val targetAudience: AnnouncementAudience = AnnouncementAudience.ALL,
     val inactiveDaysThreshold: Int = DEFAULT_INACTIVE_DAYS_THRESHOLD,
     val isUrgent: Boolean = false,
+    // Fix 297 (owner order 4 Dec 2026: "sirf ek martaba" option):
+    // when true, the announcement shows only on its start day and
+    // only once — after one show, or after the start day passes, it
+    // never shows again (next day included). Default false keeps
+    // every existing announcement exactly as today.
+    val showOnce: Boolean = false,
     // Fix R5-S-P3-3 (Round 5): the owner can pause a live announcement
     // without deleting it. The parser sets this from the doc's active
     // flag; toFirestoreMap writes it; the dialog exposes it on edit.
@@ -196,7 +202,9 @@ data class AnnouncementItem(
             "priority" to priority,
             "targetAudience" to targetAudience.wireValue,
             "inactiveDays" to inactiveDaysThreshold.coerceAtLeast(1),
-            "isUrgent" to isUrgent
+            "isUrgent" to isUrgent,
+            // Fix 297: persist the "sirf ek martaba" option.
+            "showOnce" to showOnce
         )
         // Fix 119 (Round 7 A-P2-4): stamp only when asked — a retry
         // re-write of an already-landed doc must keep the landed version.
@@ -263,6 +271,8 @@ data class AnnouncementItem(
             put("targetAudience", targetAudience.wireValue)
             put("inactiveDaysThreshold", inactiveDaysThreshold.coerceAtLeast(1))
             put("isUrgent", isUrgent)
+            // Fix 297: round-trip the "sirf ek martaba" option.
+            put("showOnce", showOnce)
             // Fix 113 (Round 6 P2-1/P2-3): round-trip pause + version, or
             // every stored copy reloads as active with version 0 — a paused
             // announcement keeps popping/pushing, and a Join tap on a stored
@@ -305,6 +315,8 @@ data class AnnouncementItem(
                 "targetAudience" to obj.optString("targetAudience", AnnouncementAudience.ALL.wireValue),
                 "inactiveDaysThreshold" to obj.optInt("inactiveDaysThreshold", DEFAULT_INACTIVE_DAYS_THRESHOLD),
                 "isUrgent" to obj.optBoolean("isUrgent", false),
+                // Fix 297: round-trip the "sirf ek martaba" option.
+                "showOnce" to obj.optBoolean("showOnce", false),
                 // Fix 113 (Round 6 P2-1/P2-3): the parser reads data["active"]
                 // and data["updatedAtMillis"] — without these keys a stored
                 // copy reloads as active with version 0.
@@ -484,6 +496,13 @@ object AnnouncementParser {
             defaultVal = false
         )
 
+        // Fix 297 (owner order 4 Dec 2026): the "sirf ek martaba"
+        // option — show only on the start day, only once.
+        val showOnce = parseBooleanFlag(
+            data["showOnce"] ?: data["show_once"],
+            defaultVal = false
+        )
+
         // Fix 109: the doc's version stamp — written as a server timestamp
         // by toFirestoreMap on every create/edit, and carried by the
         // poller's FCM data as updatedAtMillis. parseTimestampMillis
@@ -510,6 +529,8 @@ object AnnouncementParser {
             targetAudience = targetAudience,
             inactiveDaysThreshold = inactiveDaysThreshold,
             isUrgent = isUrgent,
+            // Fix 297: carry the "sirf ek martaba" option.
+            showOnce = showOnce,
             // Fix R5-S-P3-3 (Round 5): carry the doc's active flag so a
             // paused announcement can be listed (and unpaused) instead of
             // vanishing everywhere.
@@ -1109,6 +1130,28 @@ object AnnouncementFrequencyStore {
             announcement.updatedAtMillis > record.lastSeenVersionMillis
         if (record.actedOn && !isNewVersion) {
             return false
+        }
+
+        // Fix 297 (owner order 4 Dec 2026: "sirf ek martaba" option):
+        // a show-once announcement is eligible only on its start day,
+        // and only until this version has been shown once. After one
+        // show (recordShown stamps lastSeenVersionMillis) — or after
+        // the start day passes — it never shows again, next day
+        // included. isEligibleForPush delegates here, so the gate
+        // covers both the popup and the push. The start day is
+        // compared in UTC, like the daily-cap bucketing (Fix 167).
+        if (announcement.showOnce) {
+            if (utcLocalDate(announcement.effectiveStartAtMillis) != utcLocalDate(nowMillis)) {
+                return false
+            }
+            val shownThisVersion = if (announcement.updatedAtMillis > 0L) {
+                record.lastSeenVersionMillis >= announcement.updatedAtMillis
+            } else {
+                record.impressionTimestamps.isNotEmpty()
+            }
+            if (shownThisVersion) {
+                return false
+            }
         }
 
         // Round 1 P2: dismissing suppresses for one interval (10 min), then

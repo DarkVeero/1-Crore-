@@ -117,6 +117,11 @@ fun ScheduleAnnouncementDialog(
 
     var isUrgent by remember(existingItem) { mutableStateOf(existingItem?.isUrgent ?: false) }
 
+    // Fix 297 (owner order 4 Dec 2026): "sirf ek martaba" — show only
+    // on the start day, only once. Create-only, like Urgent; edits
+    // keep the existing value (Fix 135 message-only edit).
+    var showOnce by remember(existingItem) { mutableStateOf(existingItem?.showOnce ?: false) }
+
     // Fix R5-S-P3-3 (Round 5): pause a live announcement without
     // deleting it. Only shown on edit — a new announcement is always
     // active by default.
@@ -424,6 +429,76 @@ fun ScheduleAnnouncementDialog(
                         }
                     }
                 }
+                // Fix 297 (owner order 4 Dec 2026): "sirf ek martaba"
+                // toggle — show only on the start day, only once.
+                Surface(
+                    color = if (showOnce) palette.subtleSurface else palette.cardSurface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (showOnce) palette.accent else palette.hairline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            showOnce = !showOnce
+                            validationError = null
+                        }
+                        .minimumInteractiveComponentSize()
+                        .testTag("schedule_announcement_show_once_toggle")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Checkbox(
+                            checked = showOnce,
+                            onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = palette.accent,
+                                uncheckedColor = palette.onCard,
+                                checkmarkColor = palette.onAccent
+                            )
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Sirf ek martaba dikhayen",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Surface(
+                                    color = if (showOnce) palette.accent else palette.cardSurface,
+                                    shape = RoundedCornerShape(999.dp),
+                                    border = BorderStroke(1.dp, if (showOnce) palette.accent else palette.hairline),
+                                    modifier = Modifier.testTag("schedule_announcement_show_once_badge")
+                                ) {
+                                    Text(
+                                        text = "1X",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (showOnce) palette.onAccent else palette.onCardSubtext,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Sirf ek din, ek dafa — agle din nahi dikhega",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.onCardSubtext
+                            )
+                        }
+                    }
+                }
                 }
 
                 // Fix R5-S-P3-3 (Round 5): pause a live announcement
@@ -712,6 +787,8 @@ fun ScheduleAnnouncementDialog(
                                 inactiveDaysThreshold = existingItem?.inactiveDaysThreshold ?: inactiveDays,
                                 scheduledAtMillis = scheduledMillis,
                                 isUrgent = existingItem?.isUrgent ?: isUrgent,
+                                // Fix 297: the "sirf ek martaba" toggle.
+                                showOnce = existingItem?.showOnce ?: showOnce,
                                 nowMillis = nowMillis,
                                 durationDays = durationDays,
                                 existingId = existingItem?.id,
@@ -893,6 +970,9 @@ internal fun buildAnnouncementItemFromForm(
     inactiveDaysThreshold: Int,
     scheduledAtMillis: Long,
     isUrgent: Boolean = false,
+    // Fix 297: the "sirf ek martaba" option — show only on the start
+    // day, only once.
+    showOnce: Boolean = false,
     nowMillis: Long = System.currentTimeMillis(),
     durationDays: Int = 7,
     // Fix R2-A-P3-2: editing keeps the original id and window, so every
@@ -950,6 +1030,8 @@ internal fun buildAnnouncementItemFromForm(
         targetAudience = targetAudience,
         inactiveDaysThreshold = inactiveDaysThreshold.coerceAtLeast(1),
         isUrgent = isUrgent,
+        // Fix 297: carry the "sirf ek martaba" option.
+        showOnce = showOnce,
         // Fix R5-S-P3-3 (Round 5): the pause toggle.
         active = isActive,
         // Fix 119 (Round 7 A-P3-4): keep the original author on edit.
