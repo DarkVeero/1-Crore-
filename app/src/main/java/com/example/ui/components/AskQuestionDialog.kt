@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -961,6 +962,14 @@ fun AskQuestionDialog(
                                         null
                                     } else {
                                         { openDurood(entry) }
+                                    },
+                                    // Fix 292: "Download Book" — only
+                                    // when the entry carries the source
+                                    // book's download link.
+                                    onDownloadBook = if (entry.bookDownloadUrl.isBlank()) {
+                                        null
+                                    } else {
+                                        { openLink(entry.bookDownloadUrl) }
                                     }
                                 )
                             }
@@ -1040,7 +1049,11 @@ private fun QaAnswerCard(
     onCopy: () -> Unit,
     onShare: () -> Unit,
     duroodButtonLabel: String = "",
-    onViewDurood: (() -> Unit)? = null
+    onViewDurood: (() -> Unit)? = null,
+    // Fix 292 (owner 4 Dec 2026): "Download Book" — opens the source
+    // book's download link; null when the entry carries no link, so
+    // the button simply does not appear.
+    onDownloadBook: (() -> Unit)? = null
 ) {
     val palette = AppThemeColors.palette
     Surface(
@@ -1078,7 +1091,14 @@ private fun QaAnswerCard(
             // language. (On re-read the card had NO Q line at all — the
             // Roman fallback only reached the user via the share text —
             // so the line is added here with the fixed fallback.)
-            if (questionText.isNotBlank()) {
+            // Fix 292: derived titles are now the verbatim question in
+            // the data, so the card would show the question twice
+            // (title + "Q:" line) — hide the Q line when it duplicates
+            // the title. The title stays as the heading.
+            if (questionText.isNotBlank() &&
+                stripBoldMarkers(questionText).trim().lowercase() !=
+                stripBoldMarkers(titleText).trim().lowercase()
+            ) {
                 Text(
                     text = "Q: $questionText",
                     style = MaterialTheme.typography.bodyMedium,
@@ -1124,7 +1144,11 @@ private fun QaAnswerCard(
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.onCardSubtext
             )
+            // Fix 292: three pills in one row — Copy, Share, Download
+            // Book. The row scrolls horizontally on narrow phones, so
+            // no button is ever shrunk to fit.
             Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1146,6 +1170,25 @@ private fun QaAnswerCard(
                     ),
                     modifier = Modifier.testTag("ask_answer_share_button")
                 )
+                // Fix 292: "Download Book" — the source book's download
+                // link, right beside Share. Only when the entry
+                // carries a link; the label follows the card language.
+                if (onDownloadBook != null) {
+                    val downloadBookLabel = when (answerLang) {
+                        QaAnswerLang.URDU -> "کتاب ڈاؤن لوڈ کریں"
+                        QaAnswerLang.ENGLISH -> "Download Book"
+                        QaAnswerLang.ARABIC -> "تنزيل الكتاب"
+                    }
+                    BlackPillButton(
+                        text = downloadBookLabel,
+                        onClick = onDownloadBook,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 14.dp,
+                            vertical = 8.dp
+                        ),
+                        modifier = Modifier.testTag("ask_answer_download_book_button")
+                    )
+                }
                 if (onViewDurood != null && duroodButtonLabel.isNotBlank()) {
                     BlackPillButton(
                         text = duroodButtonLabel,

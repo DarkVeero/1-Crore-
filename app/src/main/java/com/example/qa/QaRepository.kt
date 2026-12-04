@@ -47,6 +47,14 @@ data class QaEntry(
     val duroodTextAr: String = "",
     val linkedDuroodId: String = "",
     val linkedDuroodLabel: String = "",
+    // Fix 292 (owner 4 Dec 2026): the source book's download link —
+    // the answer card's "Download Book" button opens it, so the user
+    // can fetch the book the answer came from. keywordsNorm is the
+    // vowel-stripped Latin form of keywords — Roman Urdu has no fixed
+    // spelling ("chnda" vs "chanda"), so the query matches on the
+    // normalized form instead of the exact spelling.
+    val bookDownloadUrl: String = "",
+    val keywordsNorm: List<String> = emptyList(),
     val keywords: List<String> = emptyList(),
     val active: Boolean = true
 )
@@ -130,6 +138,22 @@ class QaRepository(private val context: Context) {
             .filter { it.length >= 2 && it !in STOPWORDS }
             .distinct()
             .take(MAX_QUERY_TOKENS)
+            .map { normalizeToken(it) }
+            .distinct()
+    }
+
+    // Fix 292 (owner 4 Dec 2026): Roman Urdu has no fixed spelling —
+    // "chnda" vs "chanda", "dorood" vs "durood", "jaiz" vs "jayez".
+    // A Latin token is normalized by stripping vowels (and a trailing
+    // 'y'), so the query and the stored keywordsNorm meet on one form.
+    // Non-Latin tokens (Urdu script) pass through unchanged. The
+    // original is kept when the stripped form would be under 2 chars.
+    internal fun normalizeToken(token: String): String {
+        val lower = token.lowercase()
+        if (!lower.matches(Regex("^[a-z0-9\\- ]+$"))) return lower
+        var stripped = lower.replace(Regex("[aeiou]"), "")
+        if (stripped.endsWith("y")) stripped = stripped.dropLast(1)
+        return if (stripped.length >= 2) stripped else lower
     }
 
     /**
@@ -178,7 +202,12 @@ class QaRepository(private val context: Context) {
         // fallback this comment pointed at is removed.)
         val snapshot = runCatching {
             firestore.collection("qa_knowledge")
-                .whereArrayContainsAny("keywords", tokens)
+                // Fix 292: match on the NORMALIZED keywords — the query
+                // tokens are normalized in tokenize(), so "chnda" meets
+                // the stored "chanda" as "chnd" instead of matching
+                // nothing and letting a generic token ("jaiz") hijack
+                // the results with off-topic answers.
+                .whereArrayContainsAny("keywordsNorm", tokens)
                 .limit(MAX_RESULTS.toLong())
                 .get()
                 .await()
@@ -212,13 +241,25 @@ class QaRepository(private val context: Context) {
                 duroodTextAr = data["duroodTextAr"] as? String ?: "",
                 linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
                 linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
+                // Fix 292: the source book's download link + the
+                // normalized keywords for spelling-variant search.
+                bookDownloadUrl = data["bookDownloadUrl"] as? String ?: "",
+                keywordsNorm = (data["keywordsNorm"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 active = data["active"] as? Boolean ?: false
             )
             if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) {
                 return@mapNotNull null
             }
-            val matched = entry.keywords.count { it in tokens }
+            // Fix 292: score on the normalized keywords — the query
+            // tokens are normalized in tokenize(), so "chnda" meets the
+            // stored "chanda" as "chnd". Entries seeded before
+            // keywordsNorm existed fall back to normalizing their
+            // keywords here, so nothing silently scores zero.
+            val normKeywords = entry.keywordsNorm.ifEmpty {
+                entry.keywords.map { normalizeToken(it) }.distinct()
+            }
+            val matched = normKeywords.count { it in tokens }
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }?.sortedByDescending { (_, matched) -> matched }
@@ -281,6 +322,10 @@ class QaRepository(private val context: Context) {
             duroodTextAr = data["duroodTextAr"] as? String ?: "",
             linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
             linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
+            // Fix 292: the source book's download link + the
+            // normalized keywords for spelling-variant search.
+            bookDownloadUrl = data["bookDownloadUrl"] as? String ?: "",
+            keywordsNorm = (data["keywordsNorm"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
             keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
             active = data["active"] as? Boolean ?: false
         )
