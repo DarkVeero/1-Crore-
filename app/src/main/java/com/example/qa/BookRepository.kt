@@ -1090,13 +1090,13 @@ class BookRepository(private val context: Context) {
                     if (second.decisive) return second.entries
                     val pool = (second.entries + entries).distinctBy { it.id }.take(MAX_SET_RESULTS)
                     if (pool.size >= 2) {
-                        return rerankWithInstruction(query, pool, config, config.aiBookInstruction)
+                        return rerankWithInstruction(query, pool, config, config.aiBookRerankInstruction)
                     }
                     return pool
                 }
             }
         }
-        return rerankWithInstruction(query, entries, config, config.aiBookInstruction)
+        return rerankWithInstruction(query, entries, config, config.aiBookRerankInstruction)
     }
 
     // Fix 294 (Book Finder topic button, owner 4 Dec 2026): "Is mauzu

@@ -84,6 +84,22 @@ private const val DEFAULT_AI_BOOK_TOPIC_INSTRUCTION = "The user may ask in Urdu 
     "mentions the topic word in passing ranks last; leave out books on a different topic entirely. " +
     "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
     "No explanation, no other text."
+// Fix 302 (book rerank, owner 4 Dec 2026): rerankBooks used to pass the
+// TITLE-oriented aiBookInstruction to rerankIds ("reply with exact book
+// titles") — titles are not doc IDs, so the rerank was a no-op. This
+// ID-oriented instruction orders STORED books by ID; suggestTitles keeps
+// the title-oriented one. (The live text is the same in
+// qa_config/main.aiBookRerankInstruction — the cloud field wins over this
+// default whenever it is non-blank.)
+private const val DEFAULT_AI_BOOK_RERANK_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
+    "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
+    "The user may ask in Urdu script, Roman Urdu, or English — understand " +
+    "the MEANING of the request, not its script or language. " +
+    "Below are stored books (each with an ID and a title). " +
+    "Reply with ONLY a JSON array of the IDs of the books that best match " +
+    "the request, best first. " +
+    "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
+    "No explanation, no other text."
 private const val DEFAULT_EMPTY_STATE_TEXT = "We will add this answer soon, اِنْ شَاءَ اللّٰہ."
 private const val DEFAULT_SHARE_LABEL = "Share to your bro"
 private const val DEFAULT_WEBSITE_BUTTON_TEXT = "Coming Soon"
@@ -92,6 +108,9 @@ private const val DEFAULT_WEBSITE_URL = ""
 data class QaConfig(
     val aiEnabled: Boolean = true,
     val aiBookInstruction: String = DEFAULT_AI_BOOK_INSTRUCTION,
+    // Fix 302: the ID-oriented book rerank instruction (qa_config field
+    // "aiBookRerankInstruction" — owner-editable, no app update).
+    val aiBookRerankInstruction: String = DEFAULT_AI_BOOK_RERANK_INSTRUCTION,
     val aiTopicInstruction: String = DEFAULT_AI_TOPIC_INSTRUCTION,
     // Fix 301: Stage 2a instruction (qa_config field
     // "aiAskFindInstruction" — owner-editable, no app update).
@@ -140,6 +159,8 @@ object QaConfigStore {
                     aiEnabled = data["aiEnabled"] as? Boolean ?: true,
                     aiBookInstruction = (data["aiBookInstruction"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_INSTRUCTION,
+                    aiBookRerankInstruction = (data["aiBookRerankInstruction"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_RERANK_INSTRUCTION,
                     aiTopicInstruction = (data["aiTopicInstruction"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_TOPIC_INSTRUCTION,
                     aiAskFindInstruction = (data["aiAskFindInstruction"] as? String)
