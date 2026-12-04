@@ -3,6 +3,7 @@ package com.example.qa
 import android.content.Context
 import com.example.R
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -13,8 +14,10 @@ import kotlinx.coroutines.tasks.await
 // (title + Drive link + type + keywords + size). The PDFs themselves stay
 // on Drive, never in Firestore and never in the app, so the index costs
 // almost nothing and new books need no app update. Same free keyword
-// matching as QaRepository: single-field array-contains-any, no composite
-// index, Spark plan, no Cloud Function, no card, no payment.
+// matching as QaRepository: single-field array-contains-any, Spark
+// plan, no Cloud Function, no card, no payment. (Fix 299: a darja
+// query fetches by equality on darja [+ type] + orderBy createdAt
+// desc — two composite indexes the owner created in the console.)
 //
 // Routing (owner decisions, 2 Dec 2026):
 // - A book word (pdf / kitab / book / sharh / notes / download / paper /
@@ -616,9 +619,11 @@ class BookRepository(private val context: Context) {
         // Fix 295: hard filters parsed from the raw query (see
         // parseSmartFilters) — applied in code after the fetch below.
         val filters = if (applyFilters) parseSmartFilters(query, requested) else SmartFilters()
-        // Single-field array-contains-any only: covered by the built-in
-        // single-field index, so no composite index is ever needed. The
-        // active flag is filtered in code below.
+        // The keyword fetch below is a single-field
+        // array-contains-any, covered by the built-in single-field
+        // index — no composite index needed for it. The active flag
+        // is filtered in code below. (Fix 299: a darja query takes
+        // the equality branch instead — see below.)
         // Fix 282 (Round 13, R12-B-P2-2): the Firestore read is wrapped
         // — a Firestore failure (permission, timeout, outage) used to
         // throw out of search() and the caller showed a generic error.
@@ -637,20 +642,43 @@ class BookRepository(private val context: Context) {
         // gets "Not available yet" although matching books exist. Fall
         // back to the raw tokens in that case; the code filters below
         // still apply, so nothing unfiltered leaks through.
-        val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
         val snapshot = runCatching {
-            firestore.collection("qa_books")
-                .whereArrayContainsAny("keywords", fetchTokens)
-                // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
-                // the whole topic reaches the scorer; a plain search
-                // keeps MAX_RESULTS (10). Set requests keep their own
-                // limit above. Fix 295: a filtered query is a LIST
-                // request ("all Third Year notes") — it takes the set
-                // limit too, so the hard filter has a full list to
-                // narrow instead of the top 10.
-                .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
-                .get()
-                .await()
+            if (filters.darjaLabel != null) {
+                // Fix 299: a darja query fetches by EQUALITY, not
+                // keyword — the keyword fetch returns qb_di_* docs
+                // first and the new qb_wa_* notes sort last, so they
+                // never reached the list (limit 30 showed 1-2 of 7).
+                // Two composite indexes on qa_books (darja +
+                // createdAt; darja + type + createdAt — created by
+                // the owner in the console, 4 Dec) let the query
+                // fetch the darja's NEWEST docs directly. The scorer
+                // + code filters below still run, so nothing
+                // unfiltered leaks through; only the FETCH changes.
+                var darjaQuery = firestore.collection("qa_books")
+                    .whereEqualTo("darja", filters.darjaLabel)
+                if (filters.typeIsHard && filters.requestedType != null) {
+                    darjaQuery = darjaQuery.whereEqualTo("type", filters.requestedType)
+                }
+                darjaQuery
+                    .orderBy("createdAt", Query.Direction.DESCENDING)
+                    .limit(MAX_SET_RESULTS.toLong())
+                    .get()
+                    .await()
+            } else {
+                val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
+                firestore.collection("qa_books")
+                    .whereArrayContainsAny("keywords", fetchTokens)
+                    // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
+                    // the whole topic reaches the scorer; a plain search
+                    // keeps MAX_RESULTS (10). Set requests keep their own
+                    // limit above. Fix 295: a filtered query is a LIST
+                    // request ("all Third Year notes") — it takes the set
+                    // limit too, so the hard filter has a full list to
+                    // narrow instead of the top 10.
+                    .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
+                    .get()
+                    .await()
+            }
         }.getOrNull()
         // R12-B-P2-3 twin: a null snapshot means the stored read THREW
         // (get() never returns null) — remember it, so the outcome can
