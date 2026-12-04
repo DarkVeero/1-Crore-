@@ -54,6 +54,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -64,6 +66,7 @@ import com.example.qa.QaConfig
 import com.example.qa.QaConfigStore
 import com.example.qa.QaEntry
 import com.example.qa.QaRepository
+import com.example.qa.QaTopicRow
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -286,6 +289,28 @@ fun AskQuestionDialog(
     // the answer card's "View Durood-e-Taj" button. Null = closed.
     var duroodDialogEntry by remember { mutableStateOf<QaEntry?>(null) }
     var duroodLoading by remember { mutableStateOf(false) }
+    // Fix 293 (owner 4 Dec 2026): "More on this topic" — the topic
+    // button under an answer card swaps the results area for every
+    // question of that entry's book. topicBookName = the book being
+    // browsed (null = normal search results); topicHeading = its
+    // display name; topicEntry = the full entry opened from a topic
+    // row (null = the question list). The search results underneath
+    // are untouched, so Back returns to them exactly as they were.
+    var topicBookName by remember { mutableStateOf<String?>(null) }
+    var topicHeading by remember { mutableStateOf("") }
+    var topicRows by remember { mutableStateOf<List<QaTopicRow>>(emptyList()) }
+    var topicLoading by remember { mutableStateOf(false) }
+    var topicEntry by remember { mutableStateOf<QaEntry?>(null) }
+    // Fix 294 (owner 4 Dec 2026): "More on this topic" for BOOKS —
+    // the topic button under a book card swaps the results area for
+    // every book on that book's topic (all Seerat books for a Seerat
+    // book). Same shape as the Fix 293 Q&A topic view: the search
+    // results underneath are untouched, so Back returns to them
+    // exactly as they were.
+    var bookTopicQuery by remember { mutableStateOf<String?>(null) }
+    var bookTopicHeading by remember { mutableStateOf("") }
+    var bookTopicResults by remember { mutableStateOf<List<BookEntry>>(emptyList()) }
+    var bookTopicLoading by remember { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
@@ -482,6 +507,105 @@ fun AskQuestionDialog(
         }
     }
 
+    // Fix 293 (owner 4 Dec 2026): "More on this topic" — the button
+    // under an answer card. The topic is the entry's own book: the
+    // results area is replaced by every question of that book, the
+    // search underneath untouched. The heading is the book's display
+    // name from the entry's own reference (the part before the first
+    // comma — Urdu "،" in Urdu/Arabic mode, "," in English), falling
+    // back to bookName when the reference carries no name.
+    fun topicHeadingFor(entry: QaEntry): String {
+        val ref = referenceText(entry)
+        val sep = if (answerLang == QaAnswerLang.ENGLISH) "," else "،"
+        return ref.substringBefore(sep).trim().ifBlank { entry.bookName }
+    }
+
+    fun openTopic(entry: QaEntry) {
+        if (entry.bookName.isBlank() || topicLoading) return
+        topicBookName = entry.bookName
+        topicHeading = topicHeadingFor(entry)
+        topicRows = emptyList()
+        topicEntry = null
+        topicLoading = true
+        scope.launch {
+            try {
+                topicRows = qaRepository.getQuestionsByBook(entry.bookName)
+            } finally {
+                topicLoading = false
+            }
+        }
+    }
+
+    // Fix 293: a topic row opens the full entry — the same answer card
+    // the search shows (Copy / Share / Download Book / topic button /
+    // page link all work there). A missing entry is a toast, never a
+    // crash — the row stays in the list.
+    fun openTopicEntry(row: QaTopicRow) {
+        scope.launch {
+            val full = runCatching { qaRepository.getEntryById(row.id) }.getOrNull()
+            if (full != null) {
+                topicEntry = full
+            } else {
+                Toast.makeText(context, "Could not open this question", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Fix 294: the topic button under a book card. The topic query
+    // comes from the book itself (BookRepository.topicQueryFor — its
+    // stored `topic` field once the backfill lands, else its first two
+    // title words). Keyword results show at once; the topic rerank
+    // runs after in the background and applies only while this topic
+    // is still the latest one (a new search or another topic tap drops
+    // a stale rerank — same token guard as runSearch). The search
+    // results underneath are untouched, so Back returns to them.
+    // page is reset to 0: the topic view has no paging (all books, up
+    // to 30, in one scroll), and the search results underneath reopen
+    // on their first page.
+    fun openBookTopic(entry: BookEntry) {
+        if (bookTopicLoading) return
+        val query = bookRepository.topicQueryFor(entry)
+        if (query.isBlank()) return
+        bookTopicQuery = query
+        bookTopicHeading = entry.topic.ifBlank { query }
+        bookTopicResults = emptyList()
+        page = 0
+        bookTopicLoading = true
+        searchToken += 1
+        val token = searchToken
+        scope.launch {
+            try {
+                val outcome = bookRepository.getBooksByTopic(query)
+                bookTopicResults = outcome.entries
+                bookTopicLoading = false
+                if (outcome.rerankable && outcome.entries.size >= 2) {
+                    val reranked = runCatching {
+                        bookRepository.rerankTopicBooks(query, outcome.entries)
+                    }.getOrNull()
+                    if (reranked != null && token == searchToken && bookTopicQuery == query) {
+                        bookTopicResults = reranked
+                    }
+                }
+            } catch (e: Exception) {
+                bookTopicResults = emptyList()
+            } finally {
+                bookTopicLoading = false
+            }
+        }
+    }
+
+    // Fix 293: the topic row's title follows the picked language like
+    // the card title does; the Urdu title is the fallback, and a blank
+    // title shows the Urdu question.
+    fun topicRowTitle(row: QaTopicRow): String {
+        val t = when (answerLang) {
+            QaAnswerLang.ENGLISH -> row.titleEn.ifBlank { row.title }
+            QaAnswerLang.ARABIC -> row.titleAr.ifBlank { row.title }
+            QaAnswerLang.URDU -> row.title
+        }
+        return t.ifBlank { row.questionUr.ifBlank { row.question } }
+    }
+
     // Fix 251: search in the picked mode only — Question searches answers,
     // Book searches PDFs. The old auto-routing (book words in the question)
     // is gone; the mode chooser decides. Every search is saved to the
@@ -496,6 +620,16 @@ fun AskQuestionDialog(
         errorMessage = null
         // Fix 289: a new search starts with every card collapsed.
         expandedAnswers = emptySet()
+        // Fix 293: a new search leaves the topic view too — the topic
+        // belonged to the old results.
+        topicBookName = null
+        topicHeading = ""
+        topicRows = emptyList()
+        topicEntry = null
+        // Fix 294: a new search leaves the book topic view too.
+        bookTopicQuery = null
+        bookTopicHeading = ""
+        bookTopicResults = emptyList()
         isSearching = true
         if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
         // Fix 288: the token for this search — the background rerank
@@ -676,6 +810,17 @@ fun AskQuestionDialog(
                                 // Fix 289: leaving the mode also collapses
                                 // every answer card.
                                 expandedAnswers = emptySet()
+                                // Fix 293: leaving the mode also leaves
+                                // the topic view.
+                                topicBookName = null
+                                topicHeading = ""
+                                topicRows = emptyList()
+                                topicEntry = null
+                                // Fix 294: leaving the mode also leaves
+                                // the book topic view.
+                                bookTopicQuery = null
+                                bookTopicHeading = ""
+                                bookTopicResults = emptyList()
                             },
                             modifier = Modifier.testTag("ask_mode_change_button")
                         ) {
@@ -854,7 +999,247 @@ fun AskQuestionDialog(
                     }
 
                     if (searched && !isSearching && errorMessage == null) {
-                        if (showBooks) {
+                        // Fix 293: the topic view replaces the results
+                        // area — it is NOT a top-level list (owner
+                        // order): it only opens from an answer card's
+                        // topic button, and Back returns to the search
+                        // results exactly as they were.
+                        if (topicBookName != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = topicHeading.ifBlank { topicBookName ?: "" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("ask_topic_heading")
+                                )
+                                TextButton(
+                                    onClick = {
+                                        topicBookName = null
+                                        topicHeading = ""
+                                        topicRows = emptyList()
+                                        topicEntry = null
+                                    },
+                                    modifier = Modifier.testTag("ask_topic_back_button")
+                                ) {
+                                    Text(text = "← Back", color = palette.onCard)
+                                }
+                            }
+                            // Fix 293: an opened question shows the same
+                            // answer card as a search hit (same buttons,
+                            // same state). Its Back returns to the
+                            // question list, not to the search results.
+                            val topicOpenEntry = topicEntry
+                            if (topicOpenEntry != null) {
+                                QaAnswerCard(
+                                    entry = topicOpenEntry,
+                                    titleText = titleText(topicOpenEntry),
+                                    questionText = questionText(topicOpenEntry),
+                                    answerText = answerText(topicOpenEntry),
+                                    referenceText = referenceText(topicOpenEntry),
+                                    answerLang = answerLang,
+                                    isExpanded = topicOpenEntry.id in expandedAnswers,
+                                    onToggleExpand = {
+                                        expandedAnswers = if (topicOpenEntry.id in expandedAnswers) {
+                                            expandedAnswers - topicOpenEntry.id
+                                        } else {
+                                            expandedAnswers + topicOpenEntry.id
+                                        }
+                                    },
+                                    isMainAnswer = false,
+                                    shareLabel = qaConfig.shareLabel,
+                                    onCopy = { copyAnswer(topicOpenEntry) },
+                                    onShare = { shareAnswer(topicOpenEntry) },
+                                    duroodButtonLabel = topicOpenEntry.linkedDuroodLabel,
+                                    onViewDurood = if (topicOpenEntry.linkedDuroodId.isBlank()) {
+                                        null
+                                    } else {
+                                        { openDurood(topicOpenEntry) }
+                                    },
+                                    onDownloadBook = if (topicOpenEntry.bookDownloadUrl.isBlank()) {
+                                        null
+                                    } else {
+                                        { openLink(topicOpenEntry.bookDownloadUrl) }
+                                    },
+                                    onTopic = if (topicOpenEntry.bookName.isBlank()) {
+                                        null
+                                    } else {
+                                        { openTopic(topicOpenEntry) }
+                                    },
+                                    onReadPage = if (topicOpenEntry.bookPageUrl.isBlank()) {
+                                        null
+                                    } else {
+                                        { openLink(topicOpenEntry.bookPageUrl) }
+                                    }
+                                )
+                                TextButton(
+                                    onClick = { topicEntry = null },
+                                    modifier = Modifier.testTag("ask_topic_entry_back_button")
+                                ) {
+                                    Text(text = "← Back to questions", color = palette.onCardSubtext)
+                                }
+                            } else if (topicLoading) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = palette.onCard,
+                                        modifier = Modifier.testTag("ask_topic_loading")
+                                    )
+                                }
+                            } else if (topicRows.isEmpty()) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Not available yet",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.onCard,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.testTag("ask_dialog_not_available")
+                                    )
+                                    Text(
+                                        text = qaConfig.emptyStateText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.onCardSubtext
+                                    )
+                                }
+                            } else {
+                                val topicCountText = when (answerLang) {
+                                    QaAnswerLang.URDU -> "${topicRows.size} سوالات"
+                                    QaAnswerLang.ENGLISH -> "${topicRows.size} questions"
+                                    QaAnswerLang.ARABIC -> "${topicRows.size} أسئلة"
+                                }
+                                Text(
+                                    text = topicCountText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.onCardSubtext,
+                                    modifier = Modifier.testTag("ask_topic_count")
+                                )
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    topicRows.forEach { row ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { openTopicEntry(row) }
+                                                .testTag("ask_topic_question_row"),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = topicRowTitle(row),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = palette.onCard,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (bookTopicQuery != null) {
+                            // Fix 294: the book topic view — every book
+                            // on the tapped book's topic. Same shape as
+                            // the Fix 293 Q&A topic view: heading +
+                            // Back, loading, empty state, count, then
+                            // the books (the same BookCard, Download
+                            // included). The search results underneath
+                            // are untouched — Back returns to them.
+                            // The language filter chips above apply here
+                            // too, exactly as on the search results.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = bookTopicHeading.ifBlank { bookTopicQuery ?: "" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("book_topic_heading")
+                                )
+                                TextButton(
+                                    onClick = {
+                                        bookTopicQuery = null
+                                        bookTopicHeading = ""
+                                        bookTopicResults = emptyList()
+                                    },
+                                    modifier = Modifier.testTag("book_topic_back_button")
+                                ) {
+                                    Text(text = "← Back", color = palette.onCard)
+                                }
+                            }
+                            val topicBooks = if (bookLangFilter == "all") {
+                                bookTopicResults
+                            } else {
+                                bookTopicResults.filter { it.language == bookLangFilter }
+                            }
+                            if (bookTopicLoading) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = palette.onCard,
+                                        modifier = Modifier.testTag("book_topic_loading")
+                                    )
+                                }
+                            } else if (topicBooks.isEmpty()) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Not available yet",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.onCard,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.testTag("ask_dialog_not_available")
+                                    )
+                                    Text(
+                                        text = qaConfig.emptyStateText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.onCardSubtext
+                                    )
+                                }
+                            } else {
+                                val bookTopicCountText = when (answerLang) {
+                                    QaAnswerLang.URDU -> "${topicBooks.size} کتابیں"
+                                    QaAnswerLang.ENGLISH -> "${topicBooks.size} books"
+                                    QaAnswerLang.ARABIC -> "${topicBooks.size} كتب"
+                                }
+                                Text(
+                                    text = bookTopicCountText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.onCardSubtext,
+                                    modifier = Modifier.testTag("book_topic_count")
+                                )
+                                topicBooks.forEach { entry ->
+                                    BookCard(
+                                        entry = entry,
+                                        onDownload = { openLink(entry.downloadUrl) },
+                                        answerLang = answerLang,
+                                        onTopic = { openBookTopic(entry) }
+                                    )
+                                }
+                            }
+                        } else if (showBooks) {
                             if (filteredBookResults.isEmpty()) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -878,7 +1263,9 @@ fun AskQuestionDialog(
                                 bookPageEntries.forEach { entry ->
                                     BookCard(
                                         entry = entry,
-                                        onDownload = { openLink(entry.downloadUrl) }
+                                        onDownload = { openLink(entry.downloadUrl) },
+                                        answerLang = answerLang,
+                                        onTopic = { openBookTopic(entry) }
                                     )
                                 }
                                 if (bookTotalPages > 1) {
@@ -970,6 +1357,24 @@ fun AskQuestionDialog(
                                         null
                                     } else {
                                         { openLink(entry.bookDownloadUrl) }
+                                    },
+                                    // Fix 293: "More on this topic" —
+                                    // every question of this entry's
+                                    // book, in place of the results.
+                                    onTopic = if (entry.bookName.isBlank()) {
+                                        null
+                                    } else {
+                                        { openTopic(entry) }
+                                    },
+                                    // Fix 293: "Read this page" — the
+                                    // exact reader page the answer came
+                                    // from. Only when the entry carries
+                                    // the link (blank until the backfill
+                                    // lands).
+                                    onReadPage = if (entry.bookPageUrl.isBlank()) {
+                                        null
+                                    } else {
+                                        { openLink(entry.bookPageUrl) }
                                     }
                                 )
                             }
@@ -1053,7 +1458,14 @@ private fun QaAnswerCard(
     // Fix 292 (owner 4 Dec 2026): "Download Book" — opens the source
     // book's download link; null when the entry carries no link, so
     // the button simply does not appear.
-    onDownloadBook: (() -> Unit)? = null
+    onDownloadBook: (() -> Unit)? = null,
+    // Fix 293 (owner 4 Dec 2026): "More on this topic" — opens every
+    // question of this entry's book; null when the entry has no book,
+    // so the button simply does not appear.
+    onTopic: (() -> Unit)? = null,
+    // Fix 293: "Read this page" — the exact reader page the answer came
+    // from; null when the entry carries no page link yet.
+    onReadPage: (() -> Unit)? = null
 ) {
     val palette = AppThemeColors.palette
     Surface(
@@ -1139,6 +1551,29 @@ private fun QaAnswerCard(
                     )
                 }
             }
+            // Fix 293 (owner 4 Dec 07:21 PKT): "Read this page" — a subtle
+            // underlined text link right under the answer / Read More
+            // button (not below the action row): the exact reader page
+            // this answer came from, so the user taps it and reads on
+            // forward or backward from that page. Only when the entry
+            // carries the link; blank until the backfill lands.
+            if (onReadPage != null) {
+                val readPageLabel = when (answerLang) {
+                    QaAnswerLang.URDU -> "اس صفحے پر پڑھیں"
+                    QaAnswerLang.ENGLISH -> "Read this page"
+                    QaAnswerLang.ARABIC -> "اقرأ هذه الصفحة"
+                }
+                Text(
+                    text = readPageLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold,
+                    textDecoration = TextDecoration.Underline,
+                    modifier = Modifier
+                        .clickable { onReadPage() }
+                        .testTag("ask_answer_read_page_link")
+                )
+            }
             Text(
                 text = "Source: $referenceText",
                 style = MaterialTheme.typography.labelMedium,
@@ -1187,6 +1622,25 @@ private fun QaAnswerCard(
                             vertical = 8.dp
                         ),
                         modifier = Modifier.testTag("ask_answer_download_book_button")
+                    )
+                }
+                // Fix 293: "More on this topic" — every question of
+                // this entry's book. Fourth pill, right after Download
+                // Book, in the same scrollable row.
+                if (onTopic != null) {
+                    val topicLabel = when (answerLang) {
+                        QaAnswerLang.URDU -> "اس موضوع پر مزید"
+                        QaAnswerLang.ENGLISH -> "More on this topic"
+                        QaAnswerLang.ARABIC -> "المزيد حول هذا الموضوع"
+                    }
+                    BlackPillButton(
+                        text = topicLabel,
+                        onClick = onTopic,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 14.dp,
+                            vertical = 8.dp
+                        ),
+                        modifier = Modifier.testTag("ask_answer_topic_button")
                     )
                 }
                 if (onViewDurood != null && duroodButtonLabel.isNotBlank()) {
@@ -1298,10 +1752,17 @@ private fun DuroodTextDialog(
 // Fix 252: View is gone (owner order — Download only, as a black pill);
 // Dawat-e-Islami books show their cover on the left, and every card
 // carries a language badge (اردو / English / عربی).
+// Fix 294: `onTopic` adds the "More on this topic" pill beside Download
+// (same black pill, same row) — tapping it shows every book on this
+// book's topic. The pills sit in a horizontally scrollable row so a
+// narrow phone never clips them (the Urdu label is long); the language
+// badge stays pinned on the left.
 @Composable
 private fun BookCard(
     entry: BookEntry,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    answerLang: QaAnswerLang,
+    onTopic: (() -> Unit)? = null
 ) {
     val palette = AppThemeColors.palette
     val typeLabel = when (entry.type) {
@@ -1402,15 +1863,41 @@ private fun BookCard(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
-                BlackPillButton(
-                    text = "Download",
-                    onClick = onDownload,
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                        horizontal = 14.dp,
-                        vertical = 8.dp
-                    ),
-                    modifier = Modifier.testTag("ask_book_download_button")
-                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Fix 294: "More on this topic" — every book on
+                    // this book's topic. Same black pill as Download.
+                    if (onTopic != null) {
+                        val topicLabel = when (answerLang) {
+                            QaAnswerLang.URDU -> "اس موضوع پر مزید"
+                            QaAnswerLang.ENGLISH -> "More on this topic"
+                            QaAnswerLang.ARABIC -> "المزيد حول هذا الموضوع"
+                        }
+                        BlackPillButton(
+                            text = topicLabel,
+                            onClick = onTopic,
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                horizontal = 14.dp,
+                                vertical = 8.dp
+                            ),
+                            modifier = Modifier.testTag("book_topic_button")
+                        )
+                    }
+                    BlackPillButton(
+                        text = "Download",
+                        onClick = onDownload,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 14.dp,
+                            vertical = 8.dp
+                        ),
+                        modifier = Modifier.testTag("ask_book_download_button")
+                    )
+                }
             }
         }
     }

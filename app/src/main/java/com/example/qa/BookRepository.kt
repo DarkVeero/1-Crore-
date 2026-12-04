@@ -43,6 +43,19 @@ data class BookEntry(
     // Fix 252: cover image URL (Dawat-e-Islami books only, their server).
     val coverUrl: String = "",
     val bookName: String = "",
+    // Fix 294: the book's topic ("Seerat", "Fiqh", "Tafseer", ...) —
+    // the topic button searches by it. Blank until the topic backfill
+    // lands (DI category_name for DI books, title mapping for Drive
+    // books); the dialog derives the topic from the title meanwhile
+    // (topicQueryFor), so the button works on today's data already.
+    val topic: String = "",
+    // Fix 295: the book's darja (Dars-e-Nizami year) as the Urdu stage
+    // label — "عامہ اول" (1st year) ... "عالمیہ دوم" (8th year),
+    // "تخصص فی الفقہ" (specialization). Blank until the darja backfill
+    // lands (copied from yearUr / the Drive folder); the filter falls
+    // back to year/yearUr and to the title/keywords meanwhile, so the
+    // button works on today's data already for most nisaab books.
+    val darja: String = "",
     val volume: String? = null,
     // English label ("First year" ... "Eighth year",
     // "Specialization in Fiqh"); yearUr keeps the Urdu year.
@@ -158,6 +171,108 @@ class BookRepository(private val context: Context) {
         // the book, not just the top 10 — the Firestore limit is raised
         // for set requests only.
         private const val MAX_SET_RESULTS = 30
+        // Fix 294: a topic tap ("all Seerat books") needs the whole
+        // topic, not just the top 10 — the topic query raises the
+        // Firestore limit the same way a set request does.
+        private const val MAX_TOPIC_RESULTS = 30
+
+        // Fix 295 (smart filters): darja words -> the canonical Urdu
+        // stage label stored in `darja` (and already in `yearUr` on
+        // ~2,288 Drive docs). The ordinal -> stage table is the seeded
+        // data's own mapping (year <-> yearUr in qa-books-seed.json):
+        // 1st = عامہ اول, 2nd = عامہ دوم, 3rd = خاصہ اول,
+        // 4th = خاصہ دوم, 5th = عالیہ اول, 6th = عالیہ دوم,
+        // 7th = عالمیہ اول, 8th = عالمیہ دوم.
+        // Two tiers: ALWAYS triggers (a full phrase — stage label,
+        // "darja X", "saal X", "X year" — or a bare ordinal that can
+        // never be anything else), and CONTEXT triggers (bare ordinals
+        // that are ALSO people's names — "saniya", "rabia", "samina" —
+        // which fire only when "darja"/"سال"/"year" is in the query too,
+        // so "Rabia Basri ki kitab" never becomes a darja-4 filter).
+        // Deliberately NOT triggers: bare "اول"/"دوم" ("awwal"/"doum")
+        // — ambiguous across stages; bare "سوم"/"چہارم"/... — "جلد
+        // سوم" is a VOLUME (3rd volume), not a darja; only "سال سوم"
+        // (with سال) means the 3rd year. The darja ordinals
+        // (اولیٰ/ثانیہ/ثالثہ/...) never denote a volume, so bare use
+        // of the safe ones is fine.
+        private val DARJA_ALWAYS_TRIGGERS: List<Pair<String, List<String>>> = listOf(
+            "عامہ اول" to listOf("عامہ اول", "aama awwal", "aama awal", "درجہ اولیٰ", "درجہ اولی", "اولیٰ", "ula", "سال اول"),
+            "عامہ دوم" to listOf("عامہ دوم", "aama doum", "aama dom", "درجہ ثانیہ", "سال دوم"),
+            "خاصہ اول" to listOf("خاصہ اول", "khasa awwal", "khasa awal", "درجہ ثالثہ", "ثالثہ", "salisa", "سال سوم"),
+            "خاصہ دوم" to listOf("خاصہ دوم", "khasa doum", "khasa dom", "درجہ رابعہ", "سال چہارم"),
+            "عالیہ اول" to listOf("عالیہ اول", "aaliya awwal", "aaliya awal", "درجہ خامسہ", "خامسہ", "khamisa", "سال پنجم"),
+            "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم"),
+            "عالمیہ اول" to listOf("عالمیہ اول", "aalmiya awwal", "aalmiya awal", "درجہ سابعہ", "سابعہ", "sabia", "سال ہفتم"),
+            "عالمیہ دوم" to listOf("عالمیہ دوم", "aalmiya doum", "aalmiya dom", "درجہ ثامنہ", "سال ہشتم"),
+            "تخصص فی الفقہ" to listOf("تخصص فی الفقہ", "تخصص فی الفقه", "تخصص", "takhassus", "takhasus", "specialization", "specialisation")
+        )
+        private val DARJA_CONTEXT_TRIGGERS: List<Pair<String, List<String>>> = listOf(
+            "عامہ دوم" to listOf("ثانیہ", "saniya"),
+            "خاصہ دوم" to listOf("رابعہ", "rabia"),
+            "عالمیہ دوم" to listOf("ثامنہ", "samina")
+        )
+        private val DARJA_CONTEXT_WORDS = listOf("darja", "درجہ", "سال", "year")
+        // English "X year" / "Nth year" / "year N" / "darja N" forms.
+        private val ENGLISH_YEAR_REGEX = Regex("\\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\\s*year\\b")
+        private val ORDINAL_YEAR_REGEX = Regex("\\b([1-8])(st|nd|rd|th)\\s*year\\b")
+        private val YEAR_NUM_REGEX = Regex("\\byear\\s*([1-8])\\b")
+        private val DARJA_NUM_REGEX = Regex("\\bdarja\\s*([1-8])\\b")
+        private val ENGLISH_ORDINAL_TO_LABEL = mapOf(
+            "first" to "عامہ اول", "second" to "عامہ دوم",
+            "third" to "خاصہ اول", "fourth" to "خاصہ دوم",
+            "fifth" to "عالیہ اول", "sixth" to "عالیہ دوم",
+            "seventh" to "عالمیہ اول", "eighth" to "عالمیہ دوم"
+        )
+        // English course-year label -> canonical Urdu stage label
+        // (same table as above; bare "Khasa"/"Aalmiya"/... without a
+        // number deliberately map to nothing — ambiguous).
+        private val ENGLISH_YEAR_TO_LABEL = mapOf(
+            "first year" to "عامہ اول", "second year" to "عامہ دوم",
+            "third year" to "خاصہ اول", "fourth year" to "خاصہ دوم",
+            "fifth year" to "عالیہ اول", "sixth year" to "عالیہ دوم",
+            "seventh year" to "عالمیہ اول", "eighth year" to "عالمیہ دوم",
+            "specialization in fiqh" to "تخصص فی الفقہ"
+        )
+        // Fallback + fetch: the label's words in Roman script (the
+        // seeded keywords carry both scripts). Ordinal variants cover
+        // the "awwal"/"awal" and "doum"/"dom" spellings in the data.
+        private val DARJA_ROMAN_WORDS: Map<String, Pair<String, List<String>>> = mapOf(
+            "عامہ اول" to ("aama" to listOf("awwal", "awal")),
+            "عامہ دوم" to ("aama" to listOf("doum", "dom")),
+            "خاصہ اول" to ("khasa" to listOf("awwal", "awal")),
+            "خاصہ دوم" to ("khasa" to listOf("doum", "dom")),
+            "عالیہ اول" to ("aaliya" to listOf("awwal", "awal")),
+            "عالیہ دوم" to ("aaliya" to listOf("doum", "dom")),
+            "عالمیہ اول" to ("aalmiya" to listOf("awwal", "awal")),
+            "عالمیہ دوم" to ("aalmiya" to listOf("doum", "dom")),
+            "تخصص فی الفقہ" to ("takhassus" to emptyList())
+        )
+
+        // Words that name a TYPE (not a book) — dropped from the
+        // fetch tokens and from the named-book tokens when a hard
+        // filter is present, so they cannot dilute the OR-fetch.
+        private val TYPE_WORDS = setOf(
+            "notes", "note", "sharh", "sharah", "paper", "papers",
+            "past", "guide", "نوٹس", "نوتس", "نوٹ", "شرح", "پیپر",
+            "پیپرز", "گائیڈ"
+        )
+        private val AUDIENCE_WORDS = setOf(
+            "boys", "girls", "لڑکوں", "لڑکیوں", "طلبہ", "طالبات",
+            "بوائز", "گرلز", "talaba", "talba", "talibat", "talibaat"
+        )
+        // Single tokens that are darja words, never book words —
+        // dropped from the fetch tokens and the named-book tokens.
+        private val DARJA_TOKEN_WORDS = setOf(
+            "darja", "ula", "saniya", "salisa", "rabia", "khamisa",
+            "sadisa", "sabia", "samina", "first", "second", "third",
+            "fourth", "fifth", "sixth", "seventh", "eighth", "year",
+            "1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th",
+            "سال", "اولیٰ", "ثانیہ", "ثالثہ", "رابعہ", "خامسہ",
+            "سادسہ", "سابعہ", "ثامنہ", "عامہ", "خاصہ", "عالیہ",
+            "عالمیہ", "اول", "دوم", "سوم", "aama", "khasa", "aaliya",
+            "aalmiya", "awwal", "awal", "doum", "dom", "takhassus",
+            "takhasus", "specialization", "specialisation", "تخصص"
+        )
 
         // Display order for a plain name: Book, Sharh, Notes, Past Paper,
         // Guide. When the query asks for one type, that type goes first.
@@ -193,6 +308,231 @@ class BookRepository(private val context: Context) {
         }
     }
 
+    // Fix 295 (smart filters): the hard filters a natural request
+    // carries. Parsed once from the raw query and applied in code
+    // AFTER the keyword fetch (same pattern as the `active` filter —
+    // no composite index, no new Firestore query shape). A filter
+    // that matches NOTHING makes the outcome empty ("Not available
+    // yet") — a filter is never silently ignored. With NO filter
+    // present, behaviour is exactly as before.
+    internal data class SmartFilters(
+        val darjaLabel: String? = null,
+        val calendarYear: Int? = null,
+        val audience: String? = null,
+        val requestedType: String? = null,
+        // Tokens naming the book when a type is asked for
+        // ("Bahar-e-Shariat ke notes" -> ["bahar", "shariat"]);
+        // empty when no book is named.
+        val bookTokens: List<String> = emptyList()
+    ) {
+        // True when at least one filter actually narrows the results.
+        // (Book tokens alone do NOT count — a plain name like
+        // "Bahar-e-Shariat" is a best-match search, not a filter.)
+        val hasAny: Boolean
+            get() = darjaLabel != null || calendarYear != null ||
+                audience != null ||
+                (requestedType != null && bookTokens.isNotEmpty())
+        // A precise list request ("that book's notes", "Third Year
+        // notes", "2023 boys papers") is EXACT: only the asked type
+        // comes back. A bare type request ("notes chahiye", no book /
+        // darja / year) keeps the old behaviour — the asked type
+        // first, then the book's other items.
+        val typeIsHard: Boolean
+            get() = requestedType != null &&
+                (darjaLabel != null || calendarYear != null ||
+                    audience != null || bookTokens.isNotEmpty())
+    }
+
+    internal fun parseSmartFilters(query: String, requested: String?): SmartFilters {
+        val tokens = tokenize(query)
+        return SmartFilters(
+            darjaLabel = parseDarja(query),
+            calendarYear = parseCalendarYear(query),
+            audience = parseAudience(query),
+            requestedType = requested,
+            bookTokens = tokens.filter { tok ->
+                tok !in TYPE_WORDS && tok !in AUDIENCE_WORDS &&
+                    tok !in DARJA_TOKEN_WORDS && !isCalendarYearToken(tok)
+            }
+        )
+    }
+
+    // Fix 295: darja from the raw query -> canonical Urdu stage label,
+    // or null when the query names no darja. Urdu/Arabic digits are
+    // normalised first, so "درجہ ۳" parses like "darja 3".
+    internal fun parseDarja(query: String): String? {
+        val normalized = normalizeDigits(query).lowercase()
+        ENGLISH_YEAR_REGEX.find(normalized)?.let {
+            return ENGLISH_ORDINAL_TO_LABEL[it.groupValues[1]]
+        }
+        ORDINAL_YEAR_REGEX.find(normalized)?.let {
+            return ENGLISH_ORDINAL_TO_LABEL[
+                when (it.groupValues[1]) {
+                    "1" -> "first"; "2" -> "second"; "3" -> "third"
+                    "4" -> "fourth"; "5" -> "fifth"; "6" -> "sixth"
+                    "7" -> "seventh"; else -> "eighth"
+                }
+            ]
+        }
+        YEAR_NUM_REGEX.find(normalized)?.let {
+            return ENGLISH_ORDINAL_TO_LABEL[
+                when (it.groupValues[1]) {
+                    "1" -> "first"; "2" -> "second"; "3" -> "third"
+                    "4" -> "fourth"; "5" -> "fifth"; "6" -> "sixth"
+                    "7" -> "seventh"; else -> "eighth"
+                }
+            ]
+        }
+        DARJA_NUM_REGEX.find(normalized)?.let {
+            return ENGLISH_ORDINAL_TO_LABEL[
+                when (it.groupValues[1]) {
+                    "1" -> "first"; "2" -> "second"; "3" -> "third"
+                    "4" -> "fourth"; "5" -> "fifth"; "6" -> "sixth"
+                    "7" -> "seventh"; else -> "eighth"
+                }
+            ]
+        }
+        for ((label, triggers) in DARJA_ALWAYS_TRIGGERS) {
+            if (triggers.any { normalized.contains(it) }) return label
+        }
+        // Context tier: bare ordinals that are also people's names
+        // fire only with an explicit darja word in the query.
+        if (DARJA_CONTEXT_WORDS.any { normalized.contains(it) }) {
+            for ((label, triggers) in DARJA_CONTEXT_TRIGGERS) {
+                if (triggers.any { normalized.contains(it) }) return label
+            }
+        }
+        return null
+    }
+
+    // Fix 295: a 4-digit calendar year in the query (2023, 2024 ...),
+    // or null. NOTE: this is NOT entry.year — that field holds the
+    // COURSE year ("Fourth year", ...); the calendar year lives in
+    // the title and the keywords ("قطبی پیپر-2019"), so the matcher
+    // below checks title + keywords, never entry.year.
+    internal fun parseCalendarYear(query: String): Int? {
+        val normalized = normalizeDigits(query)
+        val match = Regex("\\b((?:19|20)\\d\\d)\\b").find(normalized)
+            ?: return null
+        val year = match.groupValues[1].toIntOrNull() ?: return null
+        return if (year in 1900..2099) year else null
+    }
+
+    internal fun isCalendarYearToken(token: String): Boolean =
+        token.matches(Regex("^(?:19|20)\\d\\d$"))
+
+    // Fix 295: boys / girls from the query, or null. Urdu: لڑکوں /
+    // طلبہ / بوائز (boys), لڑکیوں / طالبات / گرلز (girls).
+    internal fun parseAudience(query: String): String? {
+        val lower = query.lowercase()
+        return when {
+            lower.contains("لڑکوں") || lower.contains("طلبہ") ||
+                lower.contains("بوائز") || lower.contains("boys") ||
+                lower.contains("talaba") || lower.contains("talba") -> "boys"
+            lower.contains("لڑکیوں") || lower.contains("طالبات") ||
+                lower.contains("گرلز") || lower.contains("girls") ||
+                lower.contains("talibat") || lower.contains("talibaat") -> "girls"
+            else -> null
+        }
+    }
+
+    // Fix 295: Urdu/Arabic-Indic digits -> Western digits, for every
+    // number parser above ("درجہ ۳", "پیپر ۲۰۲۳").
+    internal fun normalizeDigits(text: String): String = text.map { ch ->
+        when (ch) {
+            in '۰'..'۹' -> ('0' + (ch - '۰'))
+            in '٠'..'٩' -> ('0' + (ch - '٠'))
+            else -> ch
+        }
+    }.joinToString("")
+
+    // Fix 295: does this entry belong to the parsed darja? The stored
+    // `darja` field wins; then the already-stored `yearUr` / `year`
+    // (same label family — ~2,288 Drive docs carry them today, so the
+    // filter works on today's data for most nisaab books even before
+    // the backfill); last, the label's words in the title/keywords, in
+    // either script ("خاصہ"+"اول", or "khasa"+"awwal").
+    internal fun entryDarjaMatches(entry: BookEntry, label: String): Boolean {
+        if (entry.darja.isNotBlank()) return entry.darja.trim() == label
+        if (!entry.yearUr.isNullOrBlank() && entry.yearUr.trim() == label) return true
+        darjaLabelForYear(entry.year)?.let { return it == label }
+        val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
+        val urduWords = label.split(" ")
+        if (urduWords.all { haystack.contains(it) }) return true
+        val roman = DARJA_ROMAN_WORDS[label]
+        if (roman != null) {
+            val (stage, ordinals) = roman
+            if (haystack.contains(stage) &&
+                (ordinals.isEmpty() || ordinals.any { haystack.contains(it) })
+            ) return true
+        }
+        return false
+    }
+
+    internal fun darjaLabelForYear(year: String?): String? =
+        ENGLISH_YEAR_TO_LABEL[year?.trim()?.lowercase()]
+
+    // Fix 295: the fetch tokens for a parsed darja — the DISTINCTIVE
+    // stage word only, both scripts ("خاصہ", "khasa"). The ordinal
+    // word ("اول"/"awwal") is deliberately left out: it matches every
+    // first-part darja and would only widen the OR-fetch.
+    internal fun darjaFetchTokens(label: String): List<String> {
+        val urduStage = if (label == "تخصص فی الفقہ") "تخصص" else label.split(" ").first()
+        val romanStage = DARJA_ROMAN_WORDS[label]?.first.orEmpty()
+        return listOf(urduStage, romanStage).filter { it.isNotEmpty() }
+    }
+
+    // Fix 295: the Firestore fetch is an OR over the tokens — generic
+    // words ("notes" matches 1,183 docs, "boys" 1,834) crowd the
+    // fetched list out of the exact results. So when a hard filter is
+    // present, the fetch uses only the DISCRIMINATING words: the darja
+    // stage word, the calendar year, and the named-book tokens.
+    // Audience + type are enforced in code below, never fetched on.
+    // With no filter, the tokens pass through exactly as before.
+    internal fun fetchTokensFor(filters: SmartFilters, tokens: List<String>): List<String> {
+        if (!filters.hasAny) return tokens
+        val extra = mutableListOf<String>()
+        filters.darjaLabel?.let { extra += darjaFetchTokens(it) }
+        filters.calendarYear?.let { extra += it.toString() }
+        extra += filters.bookTokens
+        val rest = tokens.filter { tok ->
+            tok !in TYPE_WORDS && tok !in AUDIENCE_WORDS &&
+                tok !in DARJA_TOKEN_WORDS && !isCalendarYearToken(tok)
+        }
+        return (extra + rest).distinct().take(MAX_QUERY_TOKENS)
+    }
+
+    // Fix 295: every present filter must pass (AND). The book-name
+    // gate ("is kitab ke notes") requires EVERY named token to
+    // prefix-match a word of the entry's bookName/title/keywords —
+    // the same prefix rule as the scorer, so "shariat" meets "شریعت"
+    // through the bilingual keywords.
+    internal fun matchesFilters(entry: BookEntry, filters: SmartFilters): Boolean {
+        filters.darjaLabel?.let { if (!entryDarjaMatches(entry, it)) return false }
+        filters.calendarYear?.let { year ->
+            val y = year.toString()
+            if (!entry.title.contains(y) && !entry.keywords.any { it.contains(y) }) return false
+        }
+        filters.audience?.let { aud ->
+            if (entry.audience != null) {
+                if (entry.audience != aud) return false
+            } else {
+                val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
+                val hits = if (aud == "boys") listOf("boys", "بوائز") else listOf("girls", "گرلز")
+                if (hits.none { haystack.contains(it) }) return false
+            }
+        }
+        if (filters.requestedType != null && filters.bookTokens.isNotEmpty()) {
+            val haystack = (entry.bookName + " " + entry.title + " " + entry.keywords.joinToString(" "))
+                .lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+            if (!filters.bookTokens.all { tok ->
+                    haystack.any { w -> w == tok || w.startsWith(tok) || tok.startsWith(w) }
+                }) return false
+        }
+        if (filters.typeIsHard && entry.type != filters.requestedType) return false
+        return true
+    }
+
     /**
      * Finds stored books closest to [query], best match first.
      * Score = matched keywords; a keyword also counts when it starts with
@@ -220,6 +560,20 @@ class BookRepository(private val context: Context) {
      * while the query hasn't changed. Set requests and the Gemini-miss
      * path never rerank, exactly as before. A history tap or repeated
      * query hits the in-memory cache instead of re-reading Firestore.
+     *
+     * Fix 295 (smart filters, owner order 4 Dec 2026): a natural
+     * request carries HARD filters (darja / calendar year / audience /
+     * the named book) parsed from the raw query and applied in code
+     * after the keyword fetch — a filter that matches nothing empties
+     * the outcome ("Not available yet"), never silently ignored. The
+     * fetch itself uses only the discriminating words (darja stage
+     * word, year, book name) so the OR-fetch does not crowd the exact
+     * results out; audience + type are enforced in code. Filtered
+     * queries take the set limit (30) and the Gemini-miss path below
+     * is filtered the same way, so a filtered query never shows an
+     * unfiltered book. The rerank needs no change: it only reorders
+     * the already-filtered entries and cannot bring a filtered-out
+     * book back.
      */
     suspend fun searchKeyword(query: String): BookSearchOutcome {
         val key = cacheKey(query)
@@ -235,11 +589,22 @@ class BookRepository(private val context: Context) {
         return outcome
     }
 
-    private suspend fun searchKeywordUncached(query: String): BookSearchOutcome {
+    // Fix 295: applyFilters=false is for getBooksByTopic only — a
+    // topic string ("تخصص فی الفقہ") must never be misread as a darja
+    // filter, and a topic tap has no user query to parse filters from.
+    private suspend fun searchKeywordUncached(
+        query: String,
+        maxResults: Int = MAX_RESULTS,
+        applyFilters: Boolean = true
+    ): BookSearchOutcome {
         val tokens = tokenize(query)
         if (tokens.isEmpty()) return BookSearchOutcome()
         val setRequest = isSetRequest(query)
         val firstN = firstVolumesCount(query)
+        val requested = requestedType(query)
+        // Fix 295: hard filters parsed from the raw query (see
+        // parseSmartFilters) — applied in code after the fetch below.
+        val filters = if (applyFilters) parseSmartFilters(query, requested) else SmartFilters()
         // Single-field array-contains-any only: covered by the built-in
         // single-field index, so no composite index is ever needed. The
         // active flag is filtered in code below.
@@ -251,10 +616,22 @@ class BookRepository(private val context: Context) {
         // got in Fix 277 (B-NEW-23). There is no live fallback any more
         // (owner order 3 Dec 15:17 PKT — DI live search OFF; the app
         // serves only the seeded index).
+        // Fix 295: the fetch tokens are the discriminating words only
+        // when a hard filter is present (see fetchTokensFor) — generic
+        // words would match thousands of docs and crowd the exact
+        // results out of the fetched list.
+        val fetchTokens = fetchTokensFor(filters, tokens)
         val snapshot = runCatching {
             firestore.collection("qa_books")
-                .whereArrayContainsAny("keywords", tokens)
-                .limit((if (setRequest) MAX_SET_RESULTS else MAX_RESULTS).toLong())
+                .whereArrayContainsAny("keywords", fetchTokens)
+                // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
+                // the whole topic reaches the scorer; a plain search
+                // keeps MAX_RESULTS (10). Set requests keep their own
+                // limit above. Fix 295: a filtered query is a LIST
+                // request ("all Third Year notes") — it takes the set
+                // limit too, so the hard filter has a full list to
+                // narrow instead of the top 10.
+                .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
                 .get()
                 .await()
         }.getOrNull()
@@ -263,10 +640,19 @@ class BookRepository(private val context: Context) {
         // tell "read failed" from "read empty" and the caller skips the
         // unanswered log on infra failure.
         val storedFailed = snapshot == null
-        val requested = requestedType(query)
         val requestedVol = requestedVolume(query)
         val scored = scoreDocs(snapshot?.documents.orEmpty(), tokens, requested)
-        if (scored.isNotEmpty()) {
+        // Fix 295: hard filters narrow the scored list in code (same
+        // pattern as the `active` filter). The decisive check below
+        // runs on the FILTERED list — the list the user actually sees.
+        // When a filter matches nothing, `filtered` is empty and the
+        // flow falls through to the Gemini-miss path below, whose
+        // results are filtered the same way — so a filtered query
+        // never shows an unfiltered book.
+        val filtered = if (filters.hasAny) {
+            scored.filter { (entry, _) -> matchesFilters(entry, filters) }
+        } else scored
+        if (filtered.isNotEmpty()) {
             // Fix 288: keyword order shows at once; the rerank runs in
             // the background (rerankBooks) — never here. Set requests
             // keep volume order and never rerank; a decisive keyword
@@ -274,19 +660,18 @@ class BookRepository(private val context: Context) {
             // second, or a top match of 4+ keywords).
             val ordered = if (setRequest) {
                 // Round 13 (DI live search OFF): no mergeLiveSet any
-                // more — the set is Drive-only. The B-NEW-9 dedup stays:
-                // the seeded index can hold one volume twice under two
-                // title spellings, so collapse same-volume duplicates
-                // by the normalised key (Fix 282, R12-B-P3-3).
-                orderSet(scored.map { (entry, _) -> entry }, firstN).distinctBy { bookDedupKey(it) }
+                // more — the set is Drive-only. The same-volume dedup
+                // lives inside orderSet (books only — Fix 295: notes
+                // are never deduped).
+                orderSet(filtered.map { (entry, _) -> entry }, firstN)
             } else {
                 // Fix 277 (B-NEW-4): a single-volume request keeps only
                 // that volume (when the index holds it), best match first.
-                filterToVolume(scored.map { (entry, _) -> entry }, requestedVol)
+                filterToVolume(filtered.map { (entry, _) -> entry }, requestedVol)
             }
-            val top = scored.first().second
-            val second = scored.getOrNull(1)?.second ?: 0
-            val decisive = top >= 4 || (scored.size >= 2 && top >= 2 * second)
+            val top = filtered.first().second
+            val second = filtered.getOrNull(1)?.second ?: 0
+            val decisive = top >= 4 || (filtered.size >= 2 && top >= 2 * second)
             return BookSearchOutcome(
                 entries = ordered,
                 rerankable = !setRequest && !decisive && ordered.size >= 2
@@ -335,10 +720,19 @@ class BookRepository(private val context: Context) {
             }
             if (aiEntries.size >= MAX_RESULTS) break
         }
-        if (aiEntries.isNotEmpty()) {
+        // Fix 295: the Gemini-miss path is NOT exempt from the filters
+        // — AI-suggested titles are narrowed the same way, so a
+        // filtered query never shows an unfiltered book. (For a darja
+        // filter this rarely yields anything — DI books carry no darja
+        // words — but for a year filter it does: a title carrying the
+        // year passes, and the outcome stays exact.)
+        val aiFiltered = if (filters.hasAny) {
+            aiEntries.filter { matchesFilters(it, filters) }
+        } else aiEntries
+        if (aiFiltered.isNotEmpty()) {
             val ordered = if (setRequest) {
-                orderSet(aiEntries, firstN).distinctBy { bookDedupKey(it) }
-            } else filterToVolume(aiEntries.take(MAX_RESULTS), requestedVol)
+                orderSet(aiFiltered, firstN)
+            } else filterToVolume(aiFiltered.take(MAX_RESULTS), requestedVol)
             // Fix 288: no rerank on AI-suggested titles, as before.
             return BookSearchOutcome(entries = ordered, rerankable = false)
         }
@@ -462,7 +856,15 @@ class BookRepository(private val context: Context) {
             compareBy<BookEntry> { volumeNumber(it) ?: Int.MAX_VALUE }
                 .thenBy { it.title }
         )
-        return if (firstN != null && firstN > 0) sorted.take(firstN) else sorted
+        // Fix 295 (owner 4 Dec 2026 — "multiple notes for one book stay
+        // separate"): each notes PDF is its own result, NEVER merged or
+        // deduped into one entry — "is kitab ke notes" returns ALL of
+        // them. The same-volume dedup below therefore runs ONLY on the
+        // book list (volumes); a non-book list passes through whole.
+        // Dedup also runs BEFORE the first-N take, so "pehli 3 jild"
+        // still returns 3 volumes even when one volume was seeded twice.
+        val deduped = if (volumes.isNotEmpty()) sorted.distinctBy { bookDedupKey(it) } else sorted
+        return if (firstN != null && firstN > 0) deduped.take(firstN) else deduped
     }
 
     // Fix 270: volume number from the volume field ("جلد 1") or the
@@ -495,13 +897,84 @@ class BookRepository(private val context: Context) {
     // rerank that lands after a newer search is dropped), so this
     // function itself stays a pure reorder of the given entries.
     suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
-        if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        return rerankWithInstruction(query, entries, config, config.aiBookInstruction)
+    }
+
+    // Fix 294 (Book Finder topic button, owner 4 Dec 2026): "Is mauzu
+    // par mazeed" for books — the same idea as the Ask topic button
+    // (Fix 293). Tapping it under a book shows every book on that
+    // book's topic (all Seerat books for a Seerat book, all Sharh books
+    // of one base book for a Sharh, ...). It reuses the keyword search
+    // with the topic as the query (limit 30, same ranking), so it works
+    // on TODAY's data with no backfill — the topic comes from the
+    // book's `topic` field when filled, otherwise from its first two
+    // title words (topicQueryFor below). The Gemini-miss path still
+    // applies when the keyword search finds nothing for the topic.
+    suspend fun getBooksByTopic(topic: String): BookSearchOutcome {
+        if (topic.isBlank()) return BookSearchOutcome()
+        // Fix 295: no filter parsing on a topic string — it is a
+        // subject, not a user query (see applyFilters above).
+        return searchKeywordUncached(topic, MAX_TOPIC_RESULTS, applyFilters = false)
+    }
+
+    // Fix 294: the topic of a book, as a search query. The stored
+    // `topic` field wins once the backfill lands; until then the first
+    // two title words are the topic — tokenize() drops stopwords, so
+    // "jild", "kitab", "pdf" never reach the query: "سیرت مصطفی" for a
+    // Seerat book, "بہار شریعت" for Bahar-e-Shariat, "شرح جامع" for a
+    // Sharh of Jami. A book whose title tokenizes to nothing has no
+    // topic — the caller must not open the topic view for it.
+    fun topicQueryFor(entry: BookEntry): String {
+        if (entry.topic.isNotBlank()) return entry.topic
+        return tokenize(entry.title).take(2).joinToString(" ")
+    }
+
+    // Fix 294: topic rerank — orders a topic's books best-first. Same
+    // shape as rerankBooks, but the instruction is the TOPIC one (the
+    // owner ordered the AI guided properly): rank first the books whose
+    // SUBJECT is the topic; a book that merely mentions the topic word
+    // in passing ranks last; books on a different topic are left out.
+    // The instruction comes from qa_config (aiBookTopicInstruction)
+    // when present, so the owner tunes it with no app update — the
+    // built-in default in QaConfig applies otherwise.
+    suspend fun rerankTopicBooks(topic: String, entries: List<BookEntry>): List<BookEntry> {
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        return rerankWithInstruction(topic, entries, config, config.aiBookTopicInstruction)
+    }
+
+    // Shared rerank body for rerankBooks / rerankTopicBooks — the only
+    // difference is which qa_config instruction orders the items.
+    private suspend fun rerankWithInstruction(
+        query: String,
+        entries: List<BookEntry>,
+        config: QaConfig,
+        instruction: String
+    ): List<BookEntry> {
+        if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
         if (!config.aiEnabled) return entries
+        // Fix 295 (owner 4 Dec 2026 — "AI ko saara kuch samjha do"):
+        // the rerank items are (id, title) — Gemini cannot see which
+        // books are boys' and which are girls', so the audience rule in
+        // the instruction could not be followed. When the request asks
+        // for one audience, tag every item that carries one, so the
+        // rule CAN be followed. With no audience asked, titles pass
+        // through exactly as before. Only IDs come back, so the display
+        // never shows the tag. (The guarantee itself is the hard
+        // audience filter in BookRepository — the rerank is a second
+        // layer, and the suggest-titles path follows the same
+        // instruction from the query text.)
+        val askedAudience = parseAudience(query)
+        val items = entries.map { entry ->
+            val tag = if (askedAudience != null && entry.audience != null) {
+                " (${entry.audience})"
+            } else ""
+            entry.id to entry.title + tag
+        }
         val orderedIds = GeminiBookSuggest.rerankIds(
             query,
-            entries.map { it.id to it.title },
-            config.aiBookInstruction
+            items,
+            instruction
         )
         if (orderedIds.isEmpty()) return entries
         val byId = entries.associateBy { it.id }
@@ -550,6 +1023,12 @@ class BookRepository(private val context: Context) {
                 },
                 coverUrl = data["coverUrl"] as? String ?: "",
                 bookName = data["bookName"] as? String ?: "",
+                // Fix 294: read the stored topic (blank until the
+                // backfill lands — the dialog derives it meanwhile).
+                topic = data["topic"] as? String ?: "",
+                // Fix 295: read the stored darja (blank until the
+                // backfill lands — the filter falls back meanwhile).
+                darja = data["darja"] as? String ?: "",
                 volume = data["volume"] as? String?,
                 year = data["year"] as? String?,
                 yearUr = data["yearUr"] as? String?,

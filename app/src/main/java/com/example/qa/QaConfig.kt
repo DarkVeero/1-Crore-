@@ -19,11 +19,36 @@ private const val DEFAULT_AI_BOOK_INSTRUCTION = "You help students of the 8-year
     "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
     "Reply with ONLY a JSON array of up to 3 exact book titles from the " +
     "Dars-e-Nizami syllabus most likely to contain what the user wants, " +
-    "best first. If no book fits, reply with []. No explanation, no other text."
+    "best first. " +
+    // Fix 295 (owner 4 Dec 2026 — "AI ko saara kuch samjha do"):
+    // boys and girls are separate — a request for boys' books must
+    // never return a girls' book, and vice versa; with no audience
+    // asked, both are shown as before. (The live rule is the same
+    // sentence in qa_config/main.aiBookInstruction — the cloud field
+    // wins over this default whenever it is non-blank, so the cloud
+    // field needs the same sentence for the rule to take effect.)
+    "Boys and girls are separate: if the request asks for boys' books, " +
+    "give boys' books only — never a girls' book; if it asks for girls' " +
+    "books, give girls' books only — never a boys' book. If the request " +
+    "asks for neither, show both as before. " +
+    "If no book fits, reply with []. No explanation, no other text."
 private const val DEFAULT_AI_TOPIC_INSTRUCTION = "You help a student preparing a bayan (speech) or " +
     "script from Dawat-e-Islami books. The user asks for material on a topic. " +
     "Below are stored questions (each with an ID). Reply with ONLY a JSON " +
     "array of the IDs of the entries most useful for this topic, best first. " +
+    "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
+    "No explanation, no other text."
+// Fix 294 (Book Finder topic button, owner 4 Dec 2026 — "AI ko achhe
+// se samjha dena, guide kar dena"): the topic rerank instruction.
+// Rank first the books whose SUBJECT is the topic; a book that merely
+// mentions the topic word in passing ranks last; books on a different
+// topic are left out entirely. The rerank only ORDERS stored books —
+// it never writes text and never invents an ID.
+private const val DEFAULT_AI_BOOK_TOPIC_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
+    "(Jamia-tul-Madinah, Dawat-e-Islami) browse books on ONE topic (the topic is in <user_request> below). " +
+    "Below are stored books (each with an ID and a title). Reply with ONLY a JSON array of the IDs of the books " +
+    "whose SUBJECT is this topic, best first. Rank first the books that are ABOUT this topic; a book that merely " +
+    "mentions the topic word in passing ranks last; leave out books on a different topic entirely. " +
     "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
     "No explanation, no other text."
 private const val DEFAULT_EMPTY_STATE_TEXT = "We will add this answer soon, اِنْ شَاءَ اللّٰہ."
@@ -35,6 +60,9 @@ data class QaConfig(
     val aiEnabled: Boolean = true,
     val aiBookInstruction: String = DEFAULT_AI_BOOK_INSTRUCTION,
     val aiTopicInstruction: String = DEFAULT_AI_TOPIC_INSTRUCTION,
+    // Fix 294: the Book Finder topic rerank instruction (qa_config
+    // field "aiBookTopicInstruction" — owner-editable, no app update).
+    val aiBookTopicInstruction: String = DEFAULT_AI_BOOK_TOPIC_INSTRUCTION,
     val emptyStateText: String = DEFAULT_EMPTY_STATE_TEXT,
     val shareLabel: String = DEFAULT_SHARE_LABEL,
     val languages: List<String> = listOf("ur", "en", "ar"),
@@ -78,6 +106,8 @@ object QaConfigStore {
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_INSTRUCTION,
                     aiTopicInstruction = (data["aiTopicInstruction"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_TOPIC_INSTRUCTION,
+                    aiBookTopicInstruction = (data["aiBookTopicInstruction"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_TOPIC_INSTRUCTION,
                     emptyStateText = (data["emptyStateText"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_EMPTY_STATE_TEXT,
                     shareLabel = (data["shareLabel"] as? String)

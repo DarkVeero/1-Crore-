@@ -2,6 +2,7 @@ package com.example.qa
 
 import android.content.Context
 import com.example.R
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
 
@@ -54,6 +55,12 @@ data class QaEntry(
     // spelling ("chnda" vs "chanda"), so the query matches on the
     // normalized form instead of the exact spelling.
     val bookDownloadUrl: String = "",
+    // Fix 293 (owner 4 Dec 2026): the exact DI reader page the answer
+    // came from (bookslibrary/.../page-N) — the card's "Read this page"
+    // link opens it, so the user can read on from the very page.
+    // Blank until the backfill lands (after the Firestore daily read
+    // quota resets); the card hides the link while blank.
+    val bookPageUrl: String = "",
     val keywordsNorm: List<String> = emptyList(),
     val keywords: List<String> = emptyList(),
     val active: Boolean = true
@@ -77,6 +84,20 @@ data class QaSearchOutcome(
     // false when there is nothing worth reranking (< 2 entries). The
     // dialog background-reranks only while this is true.
     val rerankable: Boolean = true
+)
+
+// Fix 293 (owner 4 Dec 2026): "More on this topic" — one row of the
+// topic list: every question of a single book. Light on purpose —
+// no answers ride along (the largest book is 230 questions); the full
+// entry loads on tap through getEntryById(). Titles ride in all three
+// languages so the rows follow the picked language like the card does.
+data class QaTopicRow(
+    val id: String,
+    val title: String,
+    val titleEn: String = "",
+    val titleAr: String = "",
+    val question: String,
+    val questionUr: String
 )
 
 class QaRepository(private val context: Context) {
@@ -156,6 +177,47 @@ class QaRepository(private val context: Context) {
         return if (stripped.length >= 2) stripped else lower
     }
 
+    // Fix 293: one mapping from a Firestore doc to QaEntry — shared by
+    // searchKeywordUncached(), getById(), getEntryById() and
+    // getQuestionsByBook(), so the field list is written once and new
+    // fields (bookDownloadUrl, bookPageUrl, keywordsNorm) reach every
+    // reader. Returns null when the doc has no data.
+    private fun docToEntry(doc: DocumentSnapshot): QaEntry? {
+        val data = doc.data ?: return null
+        return QaEntry(
+            id = doc.id,
+            question = data["question"] as? String ?: "",
+            answer = data["answer"] as? String ?: "",
+            answerEn = data["answerEn"] as? String ?: "",
+            answerAr = data["answerAr"] as? String ?: "",
+            questionEn = data["questionEn"] as? String ?: "",
+            questionAr = data["questionAr"] as? String ?: "",
+            // Fix 267: Urdu-script question for the Urdu-mode share.
+            questionUr = data["questionUr"] as? String ?: "",
+            referenceEn = data["referenceEn"] as? String ?: "",
+            referenceAr = data["referenceAr"] as? String ?: "",
+            title = data["title"] as? String ?: "",
+            titleEn = data["titleEn"] as? String ?: "",
+            titleAr = data["titleAr"] as? String ?: "",
+            bookName = data["bookName"] as? String ?: "",
+            reference = data["reference"] as? String ?: "",
+            category = data["category"] as? String ?: "",
+            // Fix 270: the Durood's own Arabic text + the link that
+            // shows the "View Durood-e-Taj" button on an answer card.
+            duroodTextAr = data["duroodTextAr"] as? String ?: "",
+            linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
+            linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
+            // Fix 292: the source book's download link + the
+            // normalized keywords for spelling-variant search.
+            // Fix 293: the exact reader page the answer came from.
+            bookDownloadUrl = data["bookDownloadUrl"] as? String ?: "",
+            bookPageUrl = data["bookPageUrl"] as? String ?: "",
+            keywordsNorm = (data["keywordsNorm"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+            keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+            active = data["active"] as? Boolean ?: false
+        )
+    }
+
     /**
      * Finds stored answers closest to [question], best match first.
      * Score = number of matched keywords. The UI shows them 3 per page with a
@@ -217,37 +279,7 @@ class QaRepository(private val context: Context) {
         // outcome below can tell "read failed" from "read empty".
         val storedFailed = snapshot == null
         val scored = snapshot?.documents?.mapNotNull { doc ->
-            val data = doc.data ?: return@mapNotNull null
-            val entry = QaEntry(
-                id = doc.id,
-                question = data["question"] as? String ?: "",
-                answer = data["answer"] as? String ?: "",
-                answerEn = data["answerEn"] as? String ?: "",
-                answerAr = data["answerAr"] as? String ?: "",
-                questionEn = data["questionEn"] as? String ?: "",
-                questionAr = data["questionAr"] as? String ?: "",
-                // Fix 267: Urdu-script question for the Urdu-mode share.
-                questionUr = data["questionUr"] as? String ?: "",
-                referenceEn = data["referenceEn"] as? String ?: "",
-                referenceAr = data["referenceAr"] as? String ?: "",
-                title = data["title"] as? String ?: "",
-                titleEn = data["titleEn"] as? String ?: "",
-                titleAr = data["titleAr"] as? String ?: "",
-                bookName = data["bookName"] as? String ?: "",
-                reference = data["reference"] as? String ?: "",
-                category = data["category"] as? String ?: "",
-                // Fix 270: the Durood's own Arabic text + the link that
-                // shows the "View Durood-e-Taj" button on an answer card.
-                duroodTextAr = data["duroodTextAr"] as? String ?: "",
-                linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
-                linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
-                // Fix 292: the source book's download link + the
-                // normalized keywords for spelling-variant search.
-                bookDownloadUrl = data["bookDownloadUrl"] as? String ?: "",
-                keywordsNorm = (data["keywordsNorm"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-                keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-                active = data["active"] as? Boolean ?: false
-            )
+            val entry = docToEntry(doc) ?: return@mapNotNull null
             if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) {
                 return@mapNotNull null
             }
@@ -301,35 +333,56 @@ class QaRepository(private val context: Context) {
         val doc = runCatching {
             firestore.collection("qa_knowledge").document(id).get().await()
         }.getOrNull() ?: return null
-        val data = doc.data ?: return null
-        val entry = QaEntry(
-            id = doc.id,
-            question = data["question"] as? String ?: "",
-            answer = data["answer"] as? String ?: "",
-            answerEn = data["answerEn"] as? String ?: "",
-            answerAr = data["answerAr"] as? String ?: "",
-            questionEn = data["questionEn"] as? String ?: "",
-            questionAr = data["questionAr"] as? String ?: "",
-            questionUr = data["questionUr"] as? String ?: "",
-            referenceEn = data["referenceEn"] as? String ?: "",
-            referenceAr = data["referenceAr"] as? String ?: "",
-            title = data["title"] as? String ?: "",
-            titleEn = data["titleEn"] as? String ?: "",
-            titleAr = data["titleAr"] as? String ?: "",
-            bookName = data["bookName"] as? String ?: "",
-            reference = data["reference"] as? String ?: "",
-            category = data["category"] as? String ?: "",
-            duroodTextAr = data["duroodTextAr"] as? String ?: "",
-            linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
-            linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
-            // Fix 292: the source book's download link + the
-            // normalized keywords for spelling-variant search.
-            bookDownloadUrl = data["bookDownloadUrl"] as? String ?: "",
-            keywordsNorm = (data["keywordsNorm"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-            keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-            active = data["active"] as? Boolean ?: false
-        )
+        val entry = docToEntry(doc) ?: return null
         if (!entry.active || entry.duroodTextAr.isBlank()) return null
+        return entry
+    }
+
+    // Fix 293 (owner 4 Dec 2026): "More on this topic" — every
+    // question of one book, for the topic button under an answer card.
+    // Single-field where, no orderBy (ids are numbered, so doc order is
+    // natural; no composite index needed), limit 300 (largest book is
+    // 230). Light rows only — answers stay out of the list and load on
+    // tap, so opening a topic never carries megabytes of answers.
+    // A failed read returns an empty list (the caller shows
+    // "Not available yet"); it never throws out of the dialog.
+    suspend fun getQuestionsByBook(bookName: String): List<QaTopicRow> {
+        if (bookName.isBlank()) return emptyList()
+        val snapshot = runCatching {
+            firestore.collection("qa_knowledge")
+                .whereEqualTo("bookName", bookName)
+                .limit(300)
+                .get()
+                .await()
+        }.getOrNull() ?: return emptyList()
+        return snapshot.documents.mapNotNull { doc ->
+            val data = doc.data ?: return@mapNotNull null
+            val question = data["question"] as? String ?: ""
+            val answer = data["answer"] as? String ?: ""
+            val active = data["active"] as? Boolean ?: false
+            if (!active || question.isEmpty() || answer.isEmpty()) return@mapNotNull null
+            QaTopicRow(
+                id = doc.id,
+                title = data["title"] as? String ?: "",
+                titleEn = data["titleEn"] as? String ?: "",
+                titleAr = data["titleAr"] as? String ?: "",
+                question = question,
+                questionUr = data["questionUr"] as? String ?: ""
+            )
+        }
+    }
+
+    // Fix 293: one stored entry by id, for a topic-list tap. Unlike
+    // getById() — which is Durood-gated (null without duroodTextAr) —
+    // this returns any active entry, so a tapped topic question always
+    // opens its answer card.
+    suspend fun getEntryById(id: String): QaEntry? {
+        if (id.isBlank()) return null
+        val doc = runCatching {
+            firestore.collection("qa_knowledge").document(id).get().await()
+        }.getOrNull() ?: return null
+        val entry = docToEntry(doc) ?: return null
+        if (!entry.active) return null
         return entry
     }
 
