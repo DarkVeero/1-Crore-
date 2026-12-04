@@ -30,7 +30,12 @@ data class AnnouncementLaunchRequest(
     val fallbackUrl: String? = null,
     val fallbackIsUrgent: Boolean = false,
     // Fix 256: banner for the offline fallback popup (tap with no live doc).
-    val fallbackImageUrl: String? = null
+    val fallbackImageUrl: String? = null,
+    // Fix 298: carry the show-once state so a stale tray tap can be
+    // refused on the next day instead of resurrecting the popup.
+    val fallbackShowOnce: Boolean = false,
+    val fallbackStartAtMillis: Long = 0L,
+    val fallbackUpdatedAtMillis: Long = 0L
 )
 
 object AnnouncementNotificationHelper {
@@ -45,6 +50,11 @@ object AnnouncementNotificationHelper {
     // Fix 256: banner URL carried on the tap intent, so the offline
     // fallback popup shows the picture too.
     const val EXTRA_ANNOUNCEMENT_IMAGE_URL = "extra_announcement_image_url"
+    // Fix 298: show-once state carried on the tap intent, so a stale
+    // tray tap can be refused after the start day (PKT).
+    const val EXTRA_ANNOUNCEMENT_SHOW_ONCE = "extra_announcement_show_once"
+    const val EXTRA_ANNOUNCEMENT_START_AT = "extra_announcement_start_at"
+    const val EXTRA_ANNOUNCEMENT_UPDATED_AT = "extra_announcement_updated_at"
 
     private const val PREFS_NAME = "one_crore_announcement_push_prefs"
     private const val KEY_TOPIC_SUBSCRIBED = "topic_announcements_subscribed"
@@ -250,6 +260,18 @@ object AnnouncementNotificationHelper {
                     it.startsWith("http://", ignoreCase = true)
             }
 
+        // Fix 298: show-once state for the stale-tap refusal (see the
+        // tap path). Reads the tap-intent extras first, with the raw
+        // FCM data keys as fallback.
+        val showOnce = extras.getBoolean(EXTRA_ANNOUNCEMENT_SHOW_ONCE, false) ||
+            extras.getString("showOnce")?.trim()?.equals("true", ignoreCase = true) == true
+        val startAtMillis = extras.getLong(EXTRA_ANNOUNCEMENT_START_AT, 0L).takeIf { it > 0L }
+            ?: extras.getString("startAtMillis")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: 0L
+        val updatedAtMillis = extras.getLong(EXTRA_ANNOUNCEMENT_UPDATED_AT, 0L).takeIf { it > 0L }
+            ?: extras.getString("updatedAtMillis")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: 0L
+
         val isAnnouncementType = type.equals("announcement", ignoreCase = true)
         if (!fromExtraFlag && !isAnnouncementType && rawId == null) {
             return null
@@ -266,7 +288,11 @@ object AnnouncementNotificationHelper {
             fallbackBody = body,
             fallbackUrl = url,
             fallbackIsUrgent = isUrgentRaw,
-            fallbackImageUrl = imageUrl
+            fallbackImageUrl = imageUrl,
+            // Fix 298: show-once state for the stale-tap refusal.
+            fallbackShowOnce = showOnce,
+            fallbackStartAtMillis = startAtMillis,
+            fallbackUpdatedAtMillis = updatedAtMillis
         )
     }
 
@@ -277,7 +303,11 @@ object AnnouncementNotificationHelper {
         body: String? = null,
         url: String? = null,
         isUrgent: Boolean = false,
-        imageUrl: String? = null
+        imageUrl: String? = null,
+        // Fix 298: show-once state for the stale-tap refusal.
+        showOnce: Boolean = false,
+        startAtMillis: Long = 0L,
+        updatedAtMillis: Long = 0L
     ): PendingIntent {
         val appContext = context.applicationContext
         val intent = Intent(appContext, MainActivity::class.java).apply {
@@ -303,6 +333,16 @@ object AnnouncementNotificationHelper {
             if (isUrgent) {
                 putExtra(EXTRA_ANNOUNCEMENT_URGENT, true)
             }
+            // Fix 298: show-once state for the stale-tap refusal.
+            if (showOnce) {
+                putExtra(EXTRA_ANNOUNCEMENT_SHOW_ONCE, true)
+            }
+            if (startAtMillis > 0L) {
+                putExtra(EXTRA_ANNOUNCEMENT_START_AT, startAtMillis)
+            }
+            if (updatedAtMillis > 0L) {
+                putExtra(EXTRA_ANNOUNCEMENT_UPDATED_AT, updatedAtMillis)
+            }
         }
         val seed = announcementId ?: "${title.orEmpty()}:${body.orEmpty()}"
         val requestCode = (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
@@ -321,7 +361,11 @@ object AnnouncementNotificationHelper {
         announcementId: String? = null,
         url: String? = null,
         isUrgent: Boolean = false,
-        imageUrl: String? = null
+        imageUrl: String? = null,
+        // Fix 298: show-once state for the stale-tap refusal.
+        showOnce: Boolean = false,
+        startAtMillis: Long = 0L,
+        updatedAtMillis: Long = 0L
     ): Boolean {
         val cleanTitle = title.trim().ifBlank { context.getString(R.string.app_name) }
         val cleanBody = body.trim()
@@ -337,7 +381,10 @@ object AnnouncementNotificationHelper {
             body = cleanBody,
             url = url,
             isUrgent = isUrgent,
-            imageUrl = imageUrl
+            imageUrl = imageUrl,
+            showOnce = showOnce,
+            startAtMillis = startAtMillis,
+            updatedAtMillis = updatedAtMillis
         )
         // Fix 256: with a banner, the tray notification shows the picture
         // (BigPictureStyle); without one — or when the download fails —
@@ -514,7 +561,11 @@ object AnnouncementNotificationHelper {
                     announcementId = item.id,
                     url = item.buttonUrl,
                     isUrgent = item.isUrgent,
-                    imageUrl = item.imageUrl
+                    imageUrl = item.imageUrl,
+                    // Fix 298: show-once state for the stale-tap refusal.
+                    showOnce = item.showOnce,
+                    startAtMillis = item.effectiveStartAtMillis,
+                    updatedAtMillis = item.updatedAtMillis
                 )
                 if (shown) {
                     // R3-P2-38: mark dispatched only once the push was actually

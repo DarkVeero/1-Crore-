@@ -196,14 +196,19 @@ class BookRepository(private val context: Context) {
         // (اولیٰ/ثانیہ/ثالثہ/...) never denote a volume, so bare use
         // of the safe ones is fine.
         private val DARJA_ALWAYS_TRIGGERS: List<Pair<String, List<String>>> = listOf(
-            "عامہ اول" to listOf("عامہ اول", "aama awwal", "aama awal", "درجہ اولیٰ", "درجہ اولی", "اولیٰ", "ula", "سال اول"),
-            "عامہ دوم" to listOf("عامہ دوم", "aama doum", "aama dom", "درجہ ثانیہ", "سال دوم"),
-            "خاصہ اول" to listOf("خاصہ اول", "khasa awwal", "khasa awal", "درجہ ثالثہ", "ثالثہ", "salisa", "سال سوم"),
-            "خاصہ دوم" to listOf("خاصہ دوم", "khasa doum", "khasa dom", "درجہ رابعہ", "سال چہارم"),
-            "عالیہ اول" to listOf("عالیہ اول", "aaliya awwal", "aaliya awal", "درجہ خامسہ", "خامسہ", "khamisa", "سال پنجم"),
-            "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم"),
-            "عالمیہ اول" to listOf("عالمیہ اول", "aalmiya awwal", "aalmiya awal", "درجہ سابعہ", "سابعہ", "sabia", "سال ہفتم"),
-            "عالمیہ دوم" to listOf("عالمیہ دوم", "aalmiya doum", "aalmiya dom", "درجہ ثامنہ", "سال ہشتم"),
+            // Fix 298: the colloquial ordinal forms ("پہلے سال",
+            // "تیسرے سال" ...) were all missing — only "سال اول/دوم/..."
+            // triggered, so "پہلے سال کی کتابیں" parsed no darja and
+            // degraded to an unfiltered search. All 8 forms, both
+            // genders (پہلے/پہلا ... آٹھویں/آٹھواں).
+            "عامہ اول" to listOf("عامہ اول", "aama awwal", "aama awal", "درجہ اولیٰ", "درجہ اولی", "اولیٰ", "ula", "سال اول", "پہلے سال", "پہلا سال"),
+            "عامہ دوم" to listOf("عامہ دوم", "aama doum", "aama dom", "درجہ ثانیہ", "سال دوم", "دوسرے سال", "دوسرا سال"),
+            "خاصہ اول" to listOf("خاصہ اول", "khasa awwal", "khasa awal", "درجہ ثالثہ", "ثالثہ", "salisa", "سال سوم", "تیسرے سال", "تیسرا سال"),
+            "خاصہ دوم" to listOf("خاصہ دوم", "khasa doum", "khasa dom", "درجہ رابعہ", "سال چہارم", "چوتھے سال", "چوتھا سال"),
+            "عالیہ اول" to listOf("عالیہ اول", "aaliya awwal", "aaliya awal", "درجہ خامسہ", "خامسہ", "khamisa", "سال پنجم", "پانچویں سال", "پانچواں سال"),
+            "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم", "چھٹے سال", "چھٹا سال"),
+            "عالمیہ اول" to listOf("عالمیہ اول", "aalmiya awwal", "aalmiya awal", "درجہ سابعہ", "سابعہ", "sabia", "سال ہفتم", "ساتویں سال", "ساتواں سال"),
+            "عالمیہ دوم" to listOf("عالمیہ دوم", "aalmiya doum", "aalmiya dom", "درجہ ثامنہ", "سال ہشتم", "آٹھویں سال", "آٹھواں سال"),
             "تخصص فی الفقہ" to listOf("تخصص فی الفقہ", "تخصص فی الفقه", "تخصص", "takhassus", "takhasus", "specialization", "specialisation")
         )
         private val DARJA_CONTEXT_TRIGGERS: List<Pair<String, List<String>>> = listOf(
@@ -213,8 +218,10 @@ class BookRepository(private val context: Context) {
         )
         private val DARJA_CONTEXT_WORDS = listOf("darja", "درجہ", "سال", "year")
         // English "X year" / "Nth year" / "year N" / "darja N" forms.
-        private val ENGLISH_YEAR_REGEX = Regex("\\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\\s*year\\b")
-        private val ORDINAL_YEAR_REGEX = Regex("\\b([1-8])(st|nd|rd|th)\\s*year\\b")
+        // Fix 298: the ordinal regexes allow an optional hyphen, so
+        // "third-year books" parses darja 3 like "third year books".
+        private val ENGLISH_YEAR_REGEX = Regex("\\b(first|second|third|fourth|fifth|sixth|seventh|eighth)[\\s-]*year\\b")
+        private val ORDINAL_YEAR_REGEX = Regex("\\b([1-8])(st|nd|rd|th)[\\s-]*year\\b")
         private val YEAR_NUM_REGEX = Regex("\\byear\\s*([1-8])\\b")
         private val DARJA_NUM_REGEX = Regex("\\bdarja\\s*([1-8])\\b")
         private val ENGLISH_ORDINAL_TO_LABEL = mapOf(
@@ -518,7 +525,11 @@ class BookRepository(private val context: Context) {
                 if (entry.audience != aud) return false
             } else {
                 val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
-                val hits = if (aud == "boys") listOf("boys", "بوائز") else listOf("girls", "گرلز")
+                // Fix 298: the fallback must accept every audience word
+                // parseAudience accepts — a book whose keywords say
+                // "لڑکوں" (not "بوائز") used to fail the boys filter
+                // and vanish from the results.
+                val hits = if (aud == "boys") listOf("boys", "بوائز", "لڑکوں", "طلبہ", "talaba", "talba") else listOf("girls", "گرلز", "لڑکیوں", "طالبات", "talibat")
                 if (hits.none { haystack.contains(it) }) return false
             }
         }
@@ -620,7 +631,13 @@ class BookRepository(private val context: Context) {
         // when a hard filter is present (see fetchTokensFor) — generic
         // words would match thousands of docs and crowd the exact
         // results out of the fetched list.
-        val fetchTokens = fetchTokensFor(filters, tokens)
+        // Fix 298: a bare-audience/bare-type query ("boys books")
+        // reduces fetchTokensFor to [] — whereArrayContainsAny with an
+        // empty list throws, the runCatching swallows it, and the user
+        // gets "Not available yet" although matching books exist. Fall
+        // back to the raw tokens in that case; the code filters below
+        // still apply, so nothing unfiltered leaks through.
+        val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
         val snapshot = runCatching {
             firestore.collection("qa_books")
                 .whereArrayContainsAny("keywords", fetchTokens)
@@ -671,7 +688,7 @@ class BookRepository(private val context: Context) {
             }
             val top = filtered.first().second
             val second = filtered.getOrNull(1)?.second ?: 0
-            val decisive = top >= 4 || (filtered.size >= 2 && top >= 2 * second)
+            val decisive = top >= 4 || (filtered.size >= 2 && top >= 3 && top >= 2 * second)
             return BookSearchOutcome(
                 entries = ordered,
                 rerankable = !setRequest && !decisive && ordered.size >= 2

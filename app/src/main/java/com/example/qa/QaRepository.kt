@@ -361,6 +361,10 @@ class QaRepository(private val context: Context) {
                 .get()
                 .await()
         }.getOrNull() ?: return emptyList()
+        // Fix 298: Firestore guarantees no order — sort the rows by
+        // their numeric suffix in code, or "More on this topic" shows
+        // jumbled. (Plain lexicographic sort misorders _999 vs _1000;
+        // the suffix is the book's own question number.)
         return snapshot.documents.mapNotNull { doc ->
             val data = doc.data ?: return@mapNotNull null
             val question = data["question"] as? String ?: ""
@@ -375,7 +379,7 @@ class QaRepository(private val context: Context) {
                 question = question,
                 questionUr = data["questionUr"] as? String ?: ""
             )
-        }
+        }.sortedBy { it.id.substringAfterLast("_").toIntOrNull() ?: Int.MAX_VALUE }
     }
 
     // Fix 293: one stored entry by id, for a topic-list tap. Unlike

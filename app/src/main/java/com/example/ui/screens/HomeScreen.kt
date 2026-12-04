@@ -1418,8 +1418,9 @@ fun FloatingButtonHomeToggleRow(
 // Fix 255 (AK Qurbat brand): WhatsApp order link for the Home brand card.
 // Pre-filled salaam, so the user only has to press Send.
 private const val AK_QURBAT_ORDER_URL =
-    // Fix 266 (owner 3 Dec 08:16 PKT): order WhatsApp number changed to
-    // 0318 8366035 (was 0327 7375491). Same pre-filled greeting.
+    // Fix 286: order WhatsApp number is 0327 7375491 — Fix 266 briefly
+    // changed it to 0318 8366035, the owner reverted it. Same
+    // pre-filled greeting.
     "https://wa.me/923277375491?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
 
 // Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats

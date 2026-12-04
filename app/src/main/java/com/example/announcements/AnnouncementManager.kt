@@ -986,6 +986,28 @@ object AnnouncementFrequencyStore {
         return Instant.ofEpochMilli(epochMillis).atZone(ZoneOffset.UTC).toLocalDate()
     }
 
+    // Fix 298 (owner order 4 Dec 2026): the show-once "one day" is the
+    // owner's PKT calendar day, not the UTC day — a 1X announcement
+    // starting 01:00 PKT must live until 05:00 PKT next morning is
+    // wrong; UTC midnight (05:00 PKT) cut it off after 4 hours, and
+    // one created 04:58 PKT had a ~2-minute window. The daily/weekly
+    // caps keep their UTC bucketing (Fix 167); only the show-once
+    // start day is PKT.
+    private fun pktLocalDate(epochMillis: Long): LocalDate {
+        return Instant.ofEpochMilli(epochMillis).atZone(ZoneId.of("Asia/Karachi")).toLocalDate()
+    }
+
+    // Fix 298: a show-once announcement tapped from a stale tray
+    // notification after its start day (PKT) must not resurrect.
+    // Used by the notification-tap path, which deliberately does not
+    // apply the full eligibility caps (a tap is a fresh show cycle).
+    // Unknown start (<= 0, legacy data) never blocks.
+    fun isShowOnceExpired(announcement: AnnouncementItem, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (!announcement.showOnce) return false
+        if (announcement.effectiveStartAtMillis <= 0L) return false
+        return pktLocalDate(announcement.effectiveStartAtMillis) != pktLocalDate(nowMillis)
+    }
+
     private fun stateKey(userId: String, announcementId: String): String {
         val safeUser = userId.trim().ifBlank { "default" }
         return "ann_state_${safeUser}_$announcementId"
@@ -1138,10 +1160,10 @@ object AnnouncementFrequencyStore {
         // show (recordShown stamps lastSeenVersionMillis) — or after
         // the start day passes — it never shows again, next day
         // included. isEligibleForPush delegates here, so the gate
-        // covers both the popup and the push. The start day is
-        // compared in UTC, like the daily-cap bucketing (Fix 167).
+        // covers both the popup and the push. The start day is the
+        // PKT calendar day (Fix 298), not UTC.
         if (announcement.showOnce) {
-            if (utcLocalDate(announcement.effectiveStartAtMillis) != utcLocalDate(nowMillis)) {
+            if (pktLocalDate(announcement.effectiveStartAtMillis) != pktLocalDate(nowMillis)) {
                 return false
             }
             val shownThisVersion = if (announcement.updatedAtMillis > 0L) {

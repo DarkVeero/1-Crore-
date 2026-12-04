@@ -240,6 +240,19 @@ private fun previewText(answer: String): String {
 // they appear in both English and Roman Urdu questions. Fix 251: any
 // Latin-script question with an English signal word gets English;
 // every other Latin-script question (including Roman Urdu) gets Urdu.
+// Fix 298: Urdu and Arabic share the Arabic-script block, so the
+// auto-detect tells them apart by their own letters. Urdu-only:
+// ے ھ ٹ ڈ ڑ ں ہ ی ک گ چ پ. Arabic-only: آ أ إ ة ى ء ؤ ئ ك ي.
+// (U+0647 ہ is typed in both, so it belongs to neither set.)
+private val URDU_SCRIPT_LETTERS = setOf(
+    '\u06D2', '\u06BE', '\u0679', '\u0688', '\u0691', '\u06BA',
+    '\u06C1', '\u06CC', '\u06A9', '\u06AF', '\u0686', '\u067E'
+)
+private val ARABIC_SCRIPT_LETTERS = setOf(
+    '\u0622', '\u0623', '\u0625', '\u0629', '\u0649', '\u0621',
+    '\u0624', '\u0626', '\u0643', '\u064A'
+)
+
 private val ENGLISH_SIGNAL_WORDS = setOf(
     // Fix 276 (B-NEW-6): "is" and "the" were in this set — Roman Urdu
     // "is" (= "this", e.g. "is durood ka sawab kya hai") counted as an
@@ -396,6 +409,14 @@ fun AskQuestionDialog(
     // (including Roman Urdu) means Urdu, the default. One tap on the
     // picker overrides this for the whole popup.
     fun detectLang(question: String): QaAnswerLang {
+        // Fix 298: an Arabic-script question gets the Arabic answer
+        // when one is seeded — previously every non-Latin question
+        // fell back to Urdu, so Arabic questions never auto-detected
+        // Arabic. Urdu-specific letters are checked first (a question
+        // carrying any of them is Urdu); Arabic-specific letters mean
+        // Arabic; shared-letters-only text stays Urdu, the default.
+        if (question.any { it in URDU_SCRIPT_LETTERS }) return QaAnswerLang.URDU
+        if (question.any { it in ARABIC_SCRIPT_LETTERS }) return QaAnswerLang.ARABIC
         if (question.none { it in 'A'..'Z' || it in 'a'..'z' }) return QaAnswerLang.URDU
         val tokens = question.lowercase().split(Regex("[^a-z]+")).filter { it.length >= 2 }
         val englishHits = tokens.count { it in ENGLISH_SIGNAL_WORDS }
@@ -656,7 +677,12 @@ fun AskQuestionDialog(
                     // Round 13 (R12-B-P2-3 twin): a stored-read failure
                     // must not be logged as unanswered — the book may
                     // be in the index, the read just failed.
-                    if (books.entries.isEmpty() && !books.searchFailed) {
+                    // Fix 298: mirror the QUESTION branch — a genuine
+                    // outage shows "Could not search right now", not
+                    // "Not available yet / We will add this book soon".
+                    if (books.searchFailed) {
+                        errorMessage = "Could not search right now. Please try again."
+                    } else if (books.entries.isEmpty()) {
                         qaRepository.logUnanswered(question)
                     }
                     history = AskHistoryStore.save(context, askMode, question)
@@ -1235,7 +1261,11 @@ fun AskQuestionDialog(
                                         entry = entry,
                                         onDownload = { openLink(entry.downloadUrl) },
                                         answerLang = answerLang,
-                                        onTopic = { openBookTopic(entry) }
+                                        // Fix 298: hide the topic pill when
+                                        // the book has no topic query — the
+                                        // tap was a dead tap (openBookTopic
+                                        // returned silently on blank).
+                                        onTopic = if (bookRepository.topicQueryFor(entry).isNotBlank()) { { openBookTopic(entry) } } else null
                                     )
                                 }
                             }
@@ -1265,7 +1295,11 @@ fun AskQuestionDialog(
                                         entry = entry,
                                         onDownload = { openLink(entry.downloadUrl) },
                                         answerLang = answerLang,
-                                        onTopic = { openBookTopic(entry) }
+                                        // Fix 298: hide the topic pill when
+                                        // the book has no topic query — the
+                                        // tap was a dead tap (openBookTopic
+                                        // returned silently on blank).
+                                        onTopic = if (bookRepository.topicQueryFor(entry).isNotBlank()) { { openBookTopic(entry) } } else null
                                     )
                                 }
                                 if (bookTotalPages > 1) {
@@ -1507,9 +1541,11 @@ private fun QaAnswerCard(
             // the data, so the card would show the question twice
             // (title + "Q:" line) — hide the Q line when it duplicates
             // the title. The title stays as the heading.
-            if (questionText.isNotBlank() &&
-                stripBoldMarkers(questionText).trim().lowercase() !=
-                stripBoldMarkers(titleText).trim().lowercase()
+            // Fix 298: strip trailing punctuation before comparing, or
+            // a trailing "؟"/"." shows the question twice.
+            val normQuestion = stripBoldMarkers(questionText).trim().trimEnd('؟', '?', '.', '!', ':', '؛').lowercase()
+            val normTitle = stripBoldMarkers(titleText).trim().trimEnd('؟', '?', '.', '!', ':', '؛').lowercase()
+            if (questionText.isNotBlank() && normQuestion != normTitle
             ) {
                 Text(
                     text = "Q: $questionText",

@@ -469,7 +469,7 @@ fun ScheduleAnnouncementDialog(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "Sirf ek martaba dikhayen",
+                                    text = "صرف ایک مرتبہ دکھائیں",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = palette.onCard,
                                     fontWeight = FontWeight.SemiBold
@@ -492,7 +492,7 @@ fun ScheduleAnnouncementDialog(
                                 }
                             }
                             Text(
-                                text = "Sirf ek din, ek dafa — agle din nahi dikhega",
+                                text = "صرف ایک دن، ایک دفعہ — اگلے دن نہیں دکھے گا",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.onCardSubtext
                             )
@@ -557,6 +557,19 @@ fun ScheduleAnnouncementDialog(
                             }
                         }
                     }
+                }
+
+                // Fix 298: show-once is create-only — on edit the owner
+                // can see it but not change it (edits keep the value).
+                if (existingItem != null && existingItem.showOnce) {
+                    Text(
+                        text = "صرف ایک مرتبہ دکھائیں — صرف ایک دن، ایک دفعہ",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("schedule_announcement_show_once_readonly")
+                    )
                 }
 
                 HorizontalDivider(color = palette.hairline)

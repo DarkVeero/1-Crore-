@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -2499,7 +2500,7 @@ class MainViewModel(
             // expired announcement as shown. The popup still displays
             // offline; the history write waits for confirmation (see
             // onAnnouncementShown).
-            if (localSaved != null && localSaved.active && System.currentTimeMillis() >= localSaved.effectiveStartAtMillis && System.currentTimeMillis() <= localSaved.endAtMillis) {
+            if (localSaved != null && localSaved.active && System.currentTimeMillis() >= localSaved.effectiveStartAtMillis && System.currentTimeMillis() <= localSaved.endAtMillis && !AnnouncementFrequencyStore.isShowOnceExpired(localSaved)) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
             } else if (localSaved == null && hasFallbackContent) {
@@ -2515,10 +2516,19 @@ class MainViewModel(
                     buttonAction = if (fallbackUrl != null) AnnouncementAction.LINK else AnnouncementAction.NONE,
                     buttonUrl = fallbackUrl,
                     imageUrl = request.fallbackImageUrl,
-                    isUrgent = request.fallbackIsUrgent
+                    isUrgent = request.fallbackIsUrgent,
+                    // Fix 298: carry the show-once state so the stale-tap
+                    // refusal below can judge it.
+                    showOnce = request.fallbackShowOnce,
+                    startAtMillis = request.fallbackStartAtMillis,
+                    updatedAtMillis = request.fallbackUpdatedAtMillis
                 )
-                isDirectAnnouncementFlow.value = true
-                activeAnnouncementFlow.value = fallbackItem
+                // Fix 298: a stale tray tap must not resurrect a show-once
+                // announcement after its start day (PKT).
+                if (!AnnouncementFrequencyStore.isShowOnceExpired(fallbackItem)) {
+                    isDirectAnnouncementFlow.value = true
+                    activeAnnouncementFlow.value = fallbackItem
+                }
             } else if (activeAnnouncementFlow.value?.id != request.announcementId) {
                 // Never leave an unrelated cached announcement on screen when tapping a specific notification
                 isDirectAnnouncementFlow.value = false
@@ -2537,7 +2547,16 @@ class MainViewModel(
                 // must not resurrect from a tray tap — the retract may have
                 // been missed, so the cloud copy is the authority. Clear
                 // the stale local copy like the delete rescue below.
-                if (!fetched.active || System.currentTimeMillis() < fetched.effectiveStartAtMillis || System.currentTimeMillis() > fetched.endAtMillis) {
+                if (!fetched.active || System.currentTimeMillis() < fetched.effectiveStartAtMillis || System.currentTimeMillis() > fetched.endAtMillis || AnnouncementFrequencyStore.isShowOnceExpired(fetched)) {
+                    // Fix 298: cancel the stale tray notification for an
+                    // expired show-once item, so a next-day tap has
+                    // nothing to open. (Notification id formula, same as
+                    // the post path: id hash + 4000.)
+                    if (AnnouncementFrequencyStore.isShowOnceExpired(fetched)) {
+                        runCatching {
+                            NotificationManagerCompat.from(appContext).cancel(fetched.id.hashCode() + 4000)
+                        }
+                    }
                     if (activeAnnouncementFlow.value?.id == request.announcementId) {
                         isDirectAnnouncementFlow.value = false
                         activeAnnouncementFlow.value = null

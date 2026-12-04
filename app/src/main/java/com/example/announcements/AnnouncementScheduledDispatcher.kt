@@ -346,7 +346,11 @@ object AnnouncementScheduledDispatcher {
                 announcementId = item.id,
                 url = item.buttonUrl,
                 isUrgent = item.isUrgent,
-                imageUrl = item.imageUrl
+                imageUrl = item.imageUrl,
+                // Fix 298: show-once state for the stale-tap refusal.
+                showOnce = item.showOnce,
+                startAtMillis = item.effectiveStartAtMillis,
+                updatedAtMillis = item.updatedAtMillis
             )
             if (posted) {
                 // R3-P2-38: mark dispatched only once the push was actually

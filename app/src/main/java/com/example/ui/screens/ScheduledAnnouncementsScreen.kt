@@ -282,6 +282,27 @@ private fun ScheduledAnnouncementCard(
                         )
                     }
                 }
+                // Fix 298: show the 1X badge so the owner can see a
+                // show-once announcement in the list.
+                if (item.showOnce) {
+                    Surface(
+                        color = palette.accent,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("scheduled_announcements_show_once_badge_${item.id}")
+                    ) {
+                        Text(
+                            text = "1X",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.onAccent,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
                 if (formattedStart.isNotBlank()) {
                     Text(
                         text = "Scheduled: $formattedStart",

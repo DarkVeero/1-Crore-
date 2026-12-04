@@ -914,12 +914,20 @@ object AppUpdateManager {
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean {
         if (update.isForced) return true
-        if (dismissedVersionInSession >= update.versionCode) return false
         val prefs = context.updatePrefs.data.first()
         val dismissedVersion = prefs[KEY_DISMISSED_VERSION] ?: 0
+        val dismissedAtMillis = prefs[KEY_DISMISSED_AT_MILLIS] ?: 0L
+        // Fix 298: the in-session flag must not outlive the 10-min
+        // cooldown — it used to suppress the dialog for the whole
+        // process lifetime. Once the persisted dismissal is old
+        // enough, the dialog shows again without a cold start.
+        if (dismissedVersionInSession >= update.versionCode) {
+            if (dismissedAtMillis <= 0L) return false
+            val elapsed = nowMillis - dismissedAtMillis
+            if (elapsed < LATER_COOLDOWN_MILLIS && elapsed >= 0L) return false
+        }
         if (dismissedVersion < update.versionCode) return true
 
-        val dismissedAtMillis = prefs[KEY_DISMISSED_AT_MILLIS] ?: 0L
         if (dismissedAtMillis > 0L) {
             val elapsed = nowMillis - dismissedAtMillis
             return elapsed >= LATER_COOLDOWN_MILLIS || elapsed < 0L
