@@ -83,7 +83,15 @@ data class QaSearchOutcome(
     // matched >= 4) — the Gemini rerank is skipped entirely then — and
     // false when there is nothing worth reranking (< 2 entries). The
     // dialog background-reranks only while this is true.
-    val rerankable: Boolean = true
+    val rerankable: Boolean = true,
+    // Fix 301 (AI search stage 2, owner 4 Dec 2026 — "keyword pehle, na
+    // mile to AI dhoonde"): true whenever Stage 1 was NOT decisive
+    // (and the stored read did not fail) — including when it found
+    // nothing at all. The dialog runs the background AI find on it
+    // (aiFindAnswers: second keyword pass with AI terms, then the
+    // wider-pool rerank). False on a decisive result and on a failed
+    // read (a second pass would fail the same way).
+    val aiFindable: Boolean = false
 )
 
 // Fix 293 (owner 4 Dec 2026): "More on this topic" — one row of the
@@ -251,6 +259,16 @@ class QaRepository(private val context: Context) {
     private suspend fun searchKeywordUncached(question: String): QaSearchOutcome {
         val tokens = tokenize(question)
         if (tokens.isEmpty()) return QaSearchOutcome()
+        return searchWithTokens(tokens)
+    }
+
+    // Fix 301: the keyword fetch + score, split out so Stage 2a can run
+    // a SECOND pass with AI-understood terms through the exact same
+    // scorer — the pass is decisive by the same gate (Fix 296).
+    // aiFindable is true whenever the result is NOT decisive (and the
+    // read did not fail), including an empty result — the dialog's
+    // background Stage 2 runs on it.
+    private suspend fun searchWithTokens(tokens: List<String>): QaSearchOutcome {
         // Single-field array-contains-any only: covered by the built-in
         // single-field index, so no composite index is ever needed. The
         // active flag is filtered in code below.
@@ -314,7 +332,8 @@ class QaRepository(private val context: Context) {
         val decisive = top >= 4 || (scoredList.size >= 2 && top >= 3 && top >= 2 * second)
             return QaSearchOutcome(
                 entries = entries,
-                rerankable = !decisive && entries.size >= 2
+                rerankable = !decisive && entries.size >= 2,
+                aiFindable = !decisive
             )
         }
         // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
@@ -325,7 +344,8 @@ class QaRepository(private val context: Context) {
         // log instead of treating an infra failure as "no answer".
         return QaSearchOutcome(
             entries = emptyList(),
-            searchFailed = storedFailed
+            searchFailed = storedFailed,
+            aiFindable = !storedFailed
         )
     }
 
@@ -420,6 +440,53 @@ class QaRepository(private val context: Context) {
         if (ranked.isEmpty()) return entries
         val leftOut = entries.filter { it.id !in orderedIds.toSet() }
         return ranked + leftOut
+    }
+
+    // Fix 301 (AI search stage 2, owner 4 Dec 2026 — "keyword pehle, na
+    // mile to AI dhoonde"): the background AI-find step. The dialog
+    // runs it when Stage 1 was NOT decisive (aiFindable) — including
+    // when Stage 1 found nothing at all.
+    // 2a: Gemini understands the query (Urdu script, Roman Urdu or
+    // English) and returns search terms → a SECOND keyword pass
+    // through the same scorer; a decisive second pass wins at once.
+    // 2b: the wider pool (second-pass + first-pass entries, dedup,
+    // cap 30) goes through the normal rerank (§3b). Only stored
+    // entries ever come back — an AI id that is not in the pool is
+    // dropped by rerankAnswers/parseUnderstood. Any failure returns
+    // the given entries unchanged; never throws.
+    suspend fun aiFindAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
+        if (!GeminiBookSuggest.isAvailable()) return entries
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        if (!config.aiEnabled) return entries
+        return try {
+            val found = GeminiBookSuggest.understandQuery(
+                question,
+                entries.map { it.id to it.question },
+                config.aiAskFindInstruction
+            )
+            var pool = entries
+            if (found.terms.isNotEmpty()) {
+                val second = searchWithTokens(tokenize(found.terms.joinToString(" ")))
+                if (second.entries.isNotEmpty()) {
+                    // A decisive second pass is the answer — same rule
+                    // as Stage 1 (Fix 296): no rerank needed.
+                    if (!second.aiFindable) return second.entries
+                    pool = (second.entries + entries).distinctBy { it.id }.take(MAX_RESULTS)
+                }
+            }
+            if (pool.size < 2) return pool
+            // 2b: the wider pool through the normal rerank (§3b). The
+            // AI's own id picks order the pool only when the rerank
+            // changes nothing (e.g. it failed) — otherwise the rerank
+            // rules, exactly as before.
+            val ranked = rerankAnswers(question, pool)
+            if (found.ids.isEmpty() || ranked.map { it.id } != pool.map { it.id }) return ranked
+            val byId = ranked.associateBy { it.id }
+            val picked = found.ids.mapNotNull { byId[it] }
+            picked + ranked.filter { it.id !in found.ids.toSet() }
+        } catch (e: Exception) {
+            entries
+        }
     }
 
     /**

@@ -15,28 +15,58 @@ import kotlinx.coroutines.tasks.await
 // may write — users can never change the behaviour themselves.
 
 // Built-in fallbacks — used whenever the config doc/field is missing.
+// Fix 301 (AI search stage 2, owner 4 Dec 2026 — guide §3c BOOK_MISS):
+// the user may ask in Urdu script, Roman Urdu or English — understand
+// the MEANING, not the script. (The live rule is the same text in
+// qa_config/main.aiBookInstruction — the cloud field wins over this
+// default whenever it is non-blank, so the cloud field needs the same
+// text for the rule to take effect.)
 private const val DEFAULT_AI_BOOK_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
     "(Jamia-tul-Madinah, Dawat-e-Islami) find the right book. " +
+    "The user may ask in Urdu script, Roman Urdu, or English — understand " +
+    "the MEANING of the request, not its script or language. " +
     "Reply with ONLY a JSON array of up to 3 exact book titles from the " +
     "Dars-e-Nizami syllabus most likely to contain what the user wants, " +
     "best first. " +
     // Fix 295 (owner 4 Dec 2026 — "AI ko saara kuch samjha do"):
     // boys and girls are separate — a request for boys' books must
     // never return a girls' book, and vice versa; with no audience
-    // asked, both are shown as before. (The live rule is the same
-    // sentence in qa_config/main.aiBookInstruction — the cloud field
-    // wins over this default whenever it is non-blank, so the cloud
-    // field needs the same sentence for the rule to take effect.)
+    // asked, both are shown as before.
     "Boys and girls are separate: if the request asks for boys' books, " +
     "give boys' books only — never a girls' book; if it asks for girls' " +
     "books, give girls' books only — never a boys' book. If the request " +
     "asks for neither, show both as before. " +
     "If no book fits, reply with []. No explanation, no other text."
-private const val DEFAULT_AI_TOPIC_INSTRUCTION = "You help a student preparing a bayan (speech) or " +
-    "script from Dawat-e-Islami books. The user asks for material on a topic. " +
-    "Below are stored questions (each with an ID). Reply with ONLY a JSON " +
-    "array of the IDs of the entries most useful for this topic, best first. " +
+// Fix 301 (guide §3b ASK_RERANK): the Ask search rerank instruction —
+// it replaces the old bayan-only wording for search use. The user may
+// ask in any of the three scripts; the AI understands the MEANING and
+// orders STORED questions best-first. It never writes text and never
+// invents an ID.
+private const val DEFAULT_AI_TOPIC_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
+    "(Jamia-tul-Madinah, Dawat-e-Islami) find the right stored answer. " +
+    "The user may ask in Urdu script, Roman Urdu, or English — " +
+    "understand the MEANING, not the script. " +
+    "Below are stored questions (each with an ID). " +
+    "Reply with ONLY a JSON array of the IDs of the entries that best " +
+    "answer the request, best first. " +
     "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
+    "No explanation, no other text."
+// Fix 301 (guide §3a ASK_FIND): Stage 2a — Gemini understands the raw
+// query (any script) and returns search terms in all three scripts +
+// the IDs of the given items that best answer it. Terms feed a second
+// keyword pass; ids only ever name given items.
+private const val DEFAULT_AI_ASK_FIND_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
+    "(Jamia-tul-Madinah, Dawat-e-Islami) find the right stored answer. " +
+    "The user may ask in Urdu script, Roman Urdu, or English — " +
+    "understand the MEANING of the request, not its script or language. " +
+    "First read the request and work out: the topic, the book it may come from, " +
+    "the darja/year if any, and the type (question, notes, sharh, past paper). " +
+    "Reply with ONLY a JSON object with two keys: \"terms\": an array of up to 8 " +
+    "search terms for the request, in Urdu script, Roman Urdu and English forms " +
+    "(for example \"wuzu\", \"وضو\", \"ablution\"), best first; \"ids\": an array of " +
+    "the IDs of the stored entries below that best answer this request, best first. " +
+    "Pick IDs only from the list given — never invent one. " +
+    "If nothing fits, reply with {\"terms\": [], \"ids\": []}. " +
     "No explanation, no other text."
 // Fix 294 (Book Finder topic button, owner 4 Dec 2026 — "AI ko achhe
 // se samjha dena, guide kar dena"): the topic rerank instruction.
@@ -44,7 +74,10 @@ private const val DEFAULT_AI_TOPIC_INSTRUCTION = "You help a student preparing a
 // mentions the topic word in passing ranks last; books on a different
 // topic are left out entirely. The rerank only ORDERS stored books —
 // it never writes text and never invents an ID.
-private const val DEFAULT_AI_BOOK_TOPIC_INSTRUCTION = "You help students of the 8-year Dars-e-Nizami course " +
+// Fix 301 (guide §3d): the topic may be asked in any of the three
+// scripts — understand the MEANING, not the script.
+private const val DEFAULT_AI_BOOK_TOPIC_INSTRUCTION = "The user may ask in Urdu script, Roman Urdu, or English — understand the MEANING of the topic, not its script. " +
+    "You help students of the 8-year Dars-e-Nizami course " +
     "(Jamia-tul-Madinah, Dawat-e-Islami) browse books on ONE topic (the topic is in <user_request> below). " +
     "Below are stored books (each with an ID and a title). Reply with ONLY a JSON array of the IDs of the books " +
     "whose SUBJECT is this topic, best first. Rank first the books that are ABOUT this topic; a book that merely " +
@@ -60,6 +93,9 @@ data class QaConfig(
     val aiEnabled: Boolean = true,
     val aiBookInstruction: String = DEFAULT_AI_BOOK_INSTRUCTION,
     val aiTopicInstruction: String = DEFAULT_AI_TOPIC_INSTRUCTION,
+    // Fix 301: Stage 2a instruction (qa_config field
+    // "aiAskFindInstruction" — owner-editable, no app update).
+    val aiAskFindInstruction: String = DEFAULT_AI_ASK_FIND_INSTRUCTION,
     // Fix 294: the Book Finder topic rerank instruction (qa_config
     // field "aiBookTopicInstruction" — owner-editable, no app update).
     val aiBookTopicInstruction: String = DEFAULT_AI_BOOK_TOPIC_INSTRUCTION,
@@ -106,6 +142,8 @@ object QaConfigStore {
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_INSTRUCTION,
                     aiTopicInstruction = (data["aiTopicInstruction"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_TOPIC_INSTRUCTION,
+                    aiAskFindInstruction = (data["aiAskFindInstruction"] as? String)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_ASK_FIND_INSTRUCTION,
                     aiBookTopicInstruction = (data["aiBookTopicInstruction"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_TOPIC_INSTRUCTION,
                     emptyStateText = (data["emptyStateText"] as? String)

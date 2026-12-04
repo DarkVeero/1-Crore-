@@ -85,7 +85,17 @@ data class BookSearchOutcome(
     // and when the keyword results are decisive (top score >= 2x the
     // second, or top matched >= 4). The dialog background-reranks only
     // while this is true.
-    val rerankable: Boolean = true
+    val rerankable: Boolean = true,
+    // Fix 301 (AI search stage 2, owner 4 Dec 2026 — "keyword pehle, na
+    // mile to AI dhoonde"): true whenever Stage 1 was NOT decisive
+    // (and the stored read did not fail), except set requests (volume
+    // order is the order). The dialog runs the background AI find on
+    // it (rerankBooks: second keyword pass with AI terms, then the
+    // rerank). False on a decisive result, a set request, and a
+    // failed read. (A miss runs Stage 2a synchronously inside
+    // searchKeywordUncached instead — empty results never reach the
+    // dialog's background step.)
+    val aiFindable: Boolean = false
 )
 
 // Words that mean "I want the book / PDF itself".
@@ -603,22 +613,26 @@ class BookRepository(private val context: Context) {
         return outcome
     }
 
-    // Fix 295: applyFilters=false is for getBooksByTopic only — a
-    // topic string ("تخصص فی الفقہ") must never be misread as a darja
-    // filter, and a topic tap has no user query to parse filters from.
-    private suspend fun searchKeywordUncached(
+    // Fix 301: one keyword pass (fetch + score + filter + order) — the
+    // result of a single token set. searchKeywordUncached runs it with
+    // the query's own tokens; Stage 2a runs it again with AI-understood
+    // terms. `decisive` uses the same gate as before (Fix 296 twin:
+    // top >= 4, or 3+ at twice the second).
+    private data class KeywordPass(
+        val entries: List<BookEntry> = emptyList(),
+        val decisive: Boolean = false,
+        val storedFailed: Boolean = false
+    )
+
+    private suspend fun keywordPass(
         query: String,
-        maxResults: Int = MAX_RESULTS,
-        applyFilters: Boolean = true
-    ): BookSearchOutcome {
-        val tokens = tokenize(query)
-        if (tokens.isEmpty()) return BookSearchOutcome()
-        val setRequest = isSetRequest(query)
-        val firstN = firstVolumesCount(query)
-        val requested = requestedType(query)
-        // Fix 295: hard filters parsed from the raw query (see
-        // parseSmartFilters) — applied in code after the fetch below.
-        val filters = if (applyFilters) parseSmartFilters(query, requested) else SmartFilters()
+        tokens: List<String>,
+        filters: SmartFilters,
+        requested: String?,
+        setRequest: Boolean,
+        firstN: Int?,
+        maxResults: Int
+    ): KeywordPass {
         // The keyword fetch below is a single-field
         // array-contains-any, covered by the built-in single-field
         // index — no composite index needed for it. The active flag
@@ -730,8 +744,9 @@ class BookRepository(private val context: Context) {
         // pattern as the `active` filter). The decisive check below
         // runs on the FILTERED list — the list the user actually sees.
         // When a filter matches nothing, `filtered` is empty and the
-        // flow falls through to the Gemini-miss path below, whose
-        // results are filtered the same way — so a filtered query
+        // pass returns empty — the caller (searchKeywordUncached)
+        // falls through to the Stage 2a / Gemini-miss path, whose
+        // results are filtered the same way, so a filtered query
         // never shows an unfiltered book.
         val filtered = if (filters.hasAny) {
             scored.filter { (entry, _) -> matchesFilters(entry, filters) }
@@ -756,20 +771,81 @@ class BookRepository(private val context: Context) {
             val top = filtered.first().second
             val second = filtered.getOrNull(1)?.second ?: 0
             val decisive = top >= 4 || (filtered.size >= 2 && top >= 3 && top >= 2 * second)
-            return BookSearchOutcome(
+            return KeywordPass(
                 entries = ordered,
-                rerankable = !setRequest && !decisive && ordered.size >= 2
+                decisive = decisive,
+                storedFailed = storedFailed
+            )
+        }
+        return KeywordPass(storedFailed = storedFailed)
+    }
+
+    // Fix 295: applyFilters=false is for getBooksByTopic only — a
+    // topic string ("تخصص فی الفقہ") must never be misread as a darja
+    // filter, and a topic tap has no user query to parse filters from.
+    private suspend fun searchKeywordUncached(
+        query: String,
+        maxResults: Int = MAX_RESULTS,
+        applyFilters: Boolean = true
+    ): BookSearchOutcome {
+        val tokens = tokenize(query)
+        if (tokens.isEmpty()) return BookSearchOutcome()
+        val setRequest = isSetRequest(query)
+        val firstN = firstVolumesCount(query)
+        val requested = requestedType(query)
+        val requestedVol = requestedVolume(query)
+        // Fix 295: hard filters parsed from the raw query (see
+        // parseSmartFilters) — applied in code after the fetch below.
+        val filters = if (applyFilters) parseSmartFilters(query, requested) else SmartFilters()
+        val pass = keywordPass(query, tokens, filters, requested, setRequest, firstN, maxResults)
+        if (pass.entries.isNotEmpty()) {
+            return BookSearchOutcome(
+                entries = pass.entries,
+                rerankable = !setRequest && !pass.decisive && pass.entries.size >= 2,
+                aiFindable = !setRequest && !pass.decisive && !pass.storedFailed
             )
         }
         if (!GeminiBookSuggest.isAvailable()) {
             // Round 13 (owner order 3 Dec 15:17 PKT — DI live search
             // OFF): no Gemini either — nothing more to try; the caller
             // shows "Not available yet".
-            return BookSearchOutcome(entries = emptyList(), searchFailed = storedFailed)
+            return BookSearchOutcome(entries = emptyList(), searchFailed = pass.storedFailed)
         }
         // Fix 253: the suggest-titles instruction comes from qa_config
         // when present (owner-editable, no app update needed).
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        // Fix 301 Stage 2a (miss): AI understands the query (Urdu
+        // script, Roman Urdu or English) and returns search terms → a
+        // SECOND keyword pass through the same scorer + filters (Fix
+        // 300's union fetch still applies inside keywordPass). Only
+        // for real user searches — a topic tap (applyFilters=false)
+        // keeps its old path below. A decisive second pass wins at
+        // once; a non-decisive one still reaches the dialog's
+        // background rerank (aiFindable). suggestTitles stays the last
+        // resort after this (2b).
+        if (config.aiEnabled && applyFilters) {
+            val found = runCatching {
+                GeminiBookSuggest.understandQuery(query, emptyList(), config.aiAskFindInstruction)
+            }.getOrNull()
+            if (found != null && found.terms.isNotEmpty()) {
+                val second = keywordPass(
+                    query,
+                    tokenize(found.terms.joinToString(" ")),
+                    filters,
+                    requested,
+                    setRequest,
+                    firstN,
+                    maxResults
+                )
+                if (second.entries.isNotEmpty()) {
+                    return BookSearchOutcome(
+                        entries = second.entries,
+                        rerankable = !setRequest && !second.decisive && second.entries.size >= 2,
+                        aiFindable = !setRequest && !second.decisive && !second.storedFailed
+                    )
+                }
+            }
+        }
         val titles = GeminiBookSuggest.suggestTitles(query, config.aiBookInstruction)
         // Fix 288: the title lookups run CONCURRENTLY (async/awaitAll)
         // instead of one after another — up to 3 Firestore reads in
@@ -823,7 +899,7 @@ class BookRepository(private val context: Context) {
         // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
         // Drive + Gemini both empty — nothing more to try; the caller
         // shows "Not available yet".
-        return BookSearchOutcome(entries = emptyList(), searchFailed = storedFailed)
+        return BookSearchOutcome(entries = emptyList(), searchFailed = pass.storedFailed)
     }
 
     // Fix 277 (B-NEW-9): dedup on a NORMALISED key, not the exact
@@ -982,6 +1058,44 @@ class BookRepository(private val context: Context) {
     // function itself stays a pure reorder of the given entries.
     suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
         val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        // Fix 301 Stage 2a (weak result): the background step the dialog
+        // runs when Stage 1 was not decisive (aiFindable). AI understands
+        // the query (any of the three scripts) → search terms → a SECOND
+        // keyword pass (same scorer + filters, Fix 300's union fetch
+        // inside keywordPass). A decisive second pass replaces the list;
+        // otherwise its entries join the pool for the normal rerank
+        // below. Any failure keeps today's behaviour.
+        if (GeminiBookSuggest.isAvailable() && config.aiEnabled) {
+            val found = runCatching {
+                GeminiBookSuggest.understandQuery(
+                    query,
+                    entries.map { it.id to it.title },
+                    config.aiAskFindInstruction
+                )
+            }.getOrNull()
+            if (found != null && found.terms.isNotEmpty()) {
+                val requested = requestedType(query)
+                val second = runCatching {
+                    keywordPass(
+                        query,
+                        tokenize(found.terms.joinToString(" ")),
+                        parseSmartFilters(query, requested),
+                        requested,
+                        isSetRequest(query),
+                        firstVolumesCount(query),
+                        MAX_RESULTS
+                    )
+                }.getOrNull()
+                if (second != null && second.entries.isNotEmpty()) {
+                    if (second.decisive) return second.entries
+                    val pool = (second.entries + entries).distinctBy { it.id }.take(MAX_SET_RESULTS)
+                    if (pool.size >= 2) {
+                        return rerankWithInstruction(query, pool, config, config.aiBookInstruction)
+                    }
+                    return pool
+                }
+            }
+        }
         return rerankWithInstruction(query, entries, config, config.aiBookInstruction)
     }
 

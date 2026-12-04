@@ -687,7 +687,11 @@ fun AskQuestionDialog(
                     }
                     history = AskHistoryStore.save(context, askMode, question)
                     isSearching = false
-                    if (books.rerankable && books.entries.size >= 2) {
+                    // Fix 301: Stage 2a for a weak result runs inside
+                    // rerankBooks (AI terms → second keyword pass →
+                    // rerank); the miss path already ran it
+                    // synchronously, so empty results never reach here.
+                    if (books.aiFindable && books.entries.isNotEmpty()) {
                         val reranked = runCatching {
                             bookRepository.rerankBooks(question, books.entries)
                         }.getOrNull()
@@ -708,22 +712,32 @@ fun AskQuestionDialog(
                     // answer may exist, the read just failed. (Round 13
                     // scope change: no live read any more — DI live
                     // search OFF by owner order 3 Dec 15:17 PKT — so
-                    // the flag is the stored read alone.) A normal
-                    // empty result still logs.
+                    // the flag is the stored read alone.)
                     if (outcome.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
-                    } else if (outcome.entries.isEmpty()) {
-                        qaRepository.logUnanswered(question)
                     }
                     history = AskHistoryStore.save(context, askMode, question)
                     isSearching = false
-                    if (outcome.rerankable && outcome.entries.size >= 2) {
-                        val reranked = runCatching {
-                            qaRepository.rerankAnswers(question, outcome.entries)
+                    if (outcome.aiFindable) {
+                        // Fix 301: Stage 2 — AI find in the background
+                        // (same token/page guards as the rerank): 2a
+                        // second keyword pass with AI terms, 2b
+                        // wider-pool rerank. It replaces the plain
+                        // rerank — 2b IS the rerank. It also runs when
+                        // Stage 1 found nothing, so the unanswered
+                        // log below waits for it instead of firing
+                        // at once on an empty first pass.
+                        val found = runCatching {
+                            qaRepository.aiFindAnswers(question, outcome.entries)
                         }.getOrNull()
-                        if (reranked != null && token == searchToken && page == 0) {
-                            results = reranked
+                        if (found != null && token == searchToken && page == 0) {
+                            results = found
                         }
+                    }
+                    // A normal empty result logs — after Stage 2, so a
+                    // question Stage 2 answered is never logged.
+                    if (!outcome.searchFailed && results.isEmpty()) {
+                        qaRepository.logUnanswered(question)
                     }
                 }
             } catch (e: Exception) {
