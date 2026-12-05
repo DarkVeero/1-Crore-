@@ -2,19 +2,26 @@ package com.example.qa
 
 import android.content.Context
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.local.LocalBookEntity
 import com.example.data.local.LocalDataMetaEntity
 import com.example.data.local.LocalQaEntity
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.File
+// (ByteArrayOutputStream went out with the old single-shot download;
+// the resumable download streams straight into its part file.)
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -24,6 +31,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,6 +71,17 @@ import java.util.zip.GZIPInputStream
 // Home entry via refresh()) AND every 30 minutes while the app is
 // open (the periodic worker below), so a delta with a newly added
 // book/answer reaches the user inside the promised window.
+//
+// RESUME RULE (owner spec 15:21): the background download must be
+// resumable and must NEVER stop permanently. If the internet drops
+// mid-download, the download resumes from where it stopped (HTTP
+// Range + a part file in cacheDir, so even a killed app resumes
+// instead of restarting) as soon as the net returns — a one-time
+// WorkManager job with a CONNECTED constraint fires on reconnect,
+// and the 30-minute periodic worker + every-open check keep retrying
+// after that. A user's search never fails because an answer never
+// arrived: the retry chain only ends when the file is verified on
+// the phone.
 
 object LocalDataSync {
     private const val TAG = "LocalDataSync"
@@ -156,22 +175,58 @@ object LocalDataSync {
             val manifest = try {
                 fetchManifest()
             } catch (e: Exception) {
+                // FALLBACK (owner spec 15:23 — manifest check fails):
+                // the old data keeps working untouched, and the
+                // reconnect job is queued so the check retries as soon
+                // as the net returns (plus the 30-minute worker and
+                // the next open).
                 Log.w(TAG, "Manifest fetch failed", e)
                 finishStatus(db)
+                scheduleRetryIfIncomplete(appContext, db)
                 return
             }
             if (manifest == null) {
                 finishStatus(db)
+                scheduleRetryIfIncomplete(appContext, db)
                 return
             }
+            // FALLBACK (owner spec 15:23): drop part files that belong
+            // to no current manifest entry (old version / old sha) —
+            // but NEVER the parts of the two files this pass is about
+            // to download, so a half-finished starter part survives
+            // while the books file downloads.
+            cleanStaleParts(
+                appContext,
+                listOfNotNull(
+                    manifest.starter?.let { partFileFor(appContext, KEY_STARTER, it) },
+                    manifest.books?.let { partFileFor(appContext, KEY_BOOKS, it) }
+                )
+            )
             // Staged, in order: starter first (search works at once),
             // then the full catalog right after, still in the background.
-            manifest.starter?.let { file -> syncFile(db, KEY_STARTER, file) }
-            manifest.books?.let { file -> syncFile(db, KEY_BOOKS, file) }
+            manifest.starter?.let { file -> syncFile(appContext, db, KEY_STARTER, file) }
+            manifest.books?.let { file -> syncFile(appContext, db, KEY_BOOKS, file) }
             finishStatus(db)
+            scheduleRetryIfIncomplete(appContext, db)
         } finally {
             syncInFlight.set(false)
         }
+    }
+
+    // RESUME RULE (owner spec 15:21): a failed or half-finished
+    // download is NEVER the end of the story. If any file is still
+    // missing, a one-time job with a CONNECTED constraint is queued —
+    // WorkManager fires it the moment the net returns, and the
+    // download resumes from its part file instead of restarting. The
+    // 30-minute periodic worker + every-open check are the backstop,
+    // so the retry chain only ends when the file is verified on the
+    // phone. KEEP means one pending retry is enough — a second
+    // failure while one is already queued does not stack another.
+    private suspend fun scheduleRetryIfIncomplete(context: Context, db: AppDatabase) {
+        if (isStarterReady(db) && isBooksReady(db)) return
+        runCatching {
+            LocalDataSyncWorker.scheduleRetry(context)
+        }.onFailure { Log.w(TAG, "Retry schedule failed", it) }
     }
 
     // READY only when BOTH files are on the phone; otherwise ERROR —
@@ -216,7 +271,11 @@ object LocalDataSync {
     // Downloads + verifies + imports ONE file when its version is
     // newer than the one on the phone. Returns false on any failure
     // (the old data stays — nothing is written before verification).
+    // A failure here does NOT end the retry chain: syncNow queues the
+    // reconnect job (see scheduleRetryIfIncomplete), so the next
+    // attempt resumes from the part file instead of restarting.
     private suspend fun syncFile(
+        context: Context,
         db: AppDatabase,
         key: String,
         file: ManifestFile
@@ -224,7 +283,7 @@ object LocalDataSync {
         return try {
             val local = db.localDataMetaDao().getMeta(key)
             if (local != null && local.version >= file.version) return true
-            val gzBytes = downloadBytes(file.url)
+            val gzBytes = downloadResumable(context, key, file) ?: return false
             if (gzBytes.size != file.bytes) {
                 Log.w(TAG, "File $key size mismatch: ${gzBytes.size} != ${file.bytes}")
                 return false
@@ -242,6 +301,12 @@ object LocalDataSync {
             if (imported) {
                 dataVersion.incrementAndGet()
                 Log.i(TAG, "File $key v${file.version} imported")
+            } else {
+                // FALLBACK (owner spec 15:23 — corrupt delta): the
+                // file parsed/verified wrong, so the part is dropped
+                // and the next trigger re-downloads it fresh. The old
+                // data was never touched — it keeps working.
+                runCatching { partFileFor(context, key, file).delete() }
             }
             imported
         } catch (e: Exception) {
@@ -270,11 +335,19 @@ object LocalDataSync {
             Log.w(TAG, "Starter notes count mismatch: ${notes.size} != ${file.notesCount}")
             return false
         }
-        db.localQaDao().replaceAll(qa)
-        mergeNotes(db, notes)
-        db.localDataMetaDao().upsert(
-            LocalDataMetaEntity(KEY_STARTER, file.version, System.currentTimeMillis(), qa.size + notes.size)
-        )
+        // FALLBACK (owner spec 15:23 — corrupt delta): the whole
+        // import is ONE transaction — QA replace + notes merge + meta
+        // upsert either all land or none do. A crash or a DB error
+        // mid-import leaves the PREVIOUS good data exactly as it was
+        // (the meta version stays old, so the next trigger
+        // re-downloads and retries the import).
+        db.withTransaction {
+            db.localQaDao().replaceAll(qa)
+            mergeNotes(db, notes)
+            db.localDataMetaDao().upsert(
+                LocalDataMetaEntity(KEY_STARTER, file.version, System.currentTimeMillis(), qa.size + notes.size)
+            )
+        }
         return true
     }
 
@@ -292,10 +365,15 @@ object LocalDataSync {
             Log.w(TAG, "Books count mismatch: ${books.size} != ${file.booksCount}")
             return false
         }
-        mergeBooks(db, books)
-        db.localDataMetaDao().upsert(
-            LocalDataMetaEntity(KEY_BOOKS, file.version, System.currentTimeMillis(), books.size)
-        )
+        // FALLBACK (owner spec 15:23 — corrupt delta): one
+        // transaction, same as the starter — all or nothing, the
+        // previous good catalog survives any failure mid-import.
+        db.withTransaction {
+            mergeBooks(db, books)
+            db.localDataMetaDao().upsert(
+                LocalDataMetaEntity(KEY_BOOKS, file.version, System.currentTimeMillis(), books.size)
+            )
+        }
         return true
     }
 
@@ -358,26 +436,132 @@ object LocalDataSync {
         }
     }
 
-    private fun downloadBytes(url: String): ByteArray {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 5_000
-            // A ~2 MB file on a slow connection needs longer than the
-            // 8s search budget — this runs in the background anyway.
-            readTimeout = 60_000
-            instanceFollowRedirects = true
+    // RESUME RULE (owner spec 15:21): a download that dies halfway
+    // resumes instead of restarting, and never stops permanently.
+    // Progress lives in a part file (cacheDir/local-data-parts/),
+    // keyed by file + version + SHA-256 prefix, so even a killed app
+    // picks up where it stopped. Each attempt asks the server for
+    // only the missing tail (HTTP Range); a server that ignores Range
+    // answers 200 and the part restarts from 0. Up to 5 attempts in
+    // one pass with a growing pause between them — if the net is still
+    // down after that, the pass ends, the part file stays, and the
+    // reconnect job (scheduleRetryIfIncomplete) + the 30-minute worker
+    // + the next open retry from the same part file. Returns null
+    // when the file is still incomplete after this pass.
+    private suspend fun downloadResumable(
+        context: Context,
+        key: String,
+        file: ManifestFile
+    ): ByteArray? {
+        val partFile = partFileFor(context, key, file)
+        // Stale parts (old version/sha) are dropped once per pass in
+        // syncNow, with both files' parts kept — never here, or a
+        // half-finished starter part would die while the books file
+        // downloads.
+        var downloaded = if (partFile.exists()) partFile.length() else 0L
+        if (downloaded > file.bytes) {
+            partFile.delete()
+            downloaded = 0
         }
-        try {
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP ${connection.responseCode} for $url")
+        var attempt = 0
+        while (attempt < MAX_DOWNLOAD_ATTEMPTS_PER_PASS) {
+            attempt++
+            try {
+                val connection = (URL(file.url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5_000
+                    // A ~2 MB file on a slow connection needs longer
+                    // than the 8s search budget — this runs in the
+                    // background anyway.
+                    readTimeout = 60_000
+                    instanceFollowRedirects = true
+                    if (downloaded > 0) setRequestProperty("Range", "bytes=$downloaded-")
+                }
+                try {
+                    when (val code = connection.responseCode) {
+                        HttpURLConnection.HTTP_PARTIAL -> {
+                            // 206: the server honoured the Range —
+                            // append the tail to the part file.
+                        }
+                        HttpURLConnection.HTTP_OK -> {
+                            if (downloaded > 0) {
+                                // The server ignored the Range and sent
+                                // the whole file — restart from 0.
+                                Log.i(TAG, "File $key: server ignored Range, restarting")
+                                partFile.delete()
+                                downloaded = 0
+                            }
+                        }
+                        HttpURLConnection.HTTP_REQUESTED_RANGE_NOT_SATISFIABLE -> {
+                            // 416: our Range is past the end (the file
+                            // shrank, or the part is stale) — restart.
+                            Log.i(TAG, "File $key: Range not satisfiable, restarting")
+                            partFile.delete()
+                            downloaded = 0
+                            continue
+                        }
+                        else -> throw IllegalStateException("HTTP $code for ${file.url}")
+                    }
+                    FileOutputStream(partFile, /* append = */ downloaded > 0).use { out ->
+                        connection.inputStream.use { input -> input.copyTo(out) }
+                    }
+                    downloaded = partFile.length()
+                } finally {
+                    connection.disconnect()
+                }
+                if (downloaded == file.bytes.toLong()) {
+                    val bytes = partFile.readBytes()
+                    if (sha256Hex(bytes) == file.sha256.lowercase()) {
+                        partFile.delete()
+                        return bytes
+                    }
+                    // Complete but corrupt — the part is poisoned,
+                    // restart it from 0 on the next attempt.
+                    Log.w(TAG, "File $key complete but SHA-256 mismatch, restarting")
+                    partFile.delete()
+                    downloaded = 0
+                } else if (downloaded > file.bytes) {
+                    partFile.delete()
+                    downloaded = 0
+                } else {
+                    // The stream ended short without an error (the net
+                    // dropped cleanly) — the next attempt resumes
+                    // from the part file.
+                    Log.i(TAG, "File $key short: $downloaded/${file.bytes}, will resume")
+                }
+            } catch (e: Exception) {
+                // The net dropped mid-download (or the server failed) —
+                // the part file keeps what arrived; the next attempt
+                // resumes from it.
+                Log.w(TAG, "File $key download attempt $attempt failed", e)
             }
-            val out = ByteArrayOutputStream()
-            connection.inputStream.use { input -> input.copyTo(out) }
-            return out.toByteArray()
-        } finally {
-            connection.disconnect()
+            if (attempt < MAX_DOWNLOAD_ATTEMPTS_PER_PASS) {
+                delay(DOWNLOAD_RETRY_DELAY_MILLIS * attempt)
+            }
+        }
+        Log.w(TAG, "File $key still incomplete after $MAX_DOWNLOAD_ATTEMPTS_PER_PASS attempts ($downloaded/${file.bytes}) — will resume on the next trigger")
+        return null
+    }
+
+    private fun partFileFor(context: Context, key: String, file: ManifestFile): File {
+        val dir = File(context.cacheDir, "local-data-parts").apply { mkdirs() }
+        val shaPrefix = file.sha256.take(8).ifBlank { "v${file.version}" }
+        return File(dir, "local-data-$key-v${file.version}-$shaPrefix.part")
+    }
+
+    private fun cleanStaleParts(context: Context, keep: List<File>) {
+        runCatching {
+            val dir = File(context.cacheDir, "local-data-parts")
+            dir.listFiles()
+                ?.filter { it.name.startsWith("local-data-") && it !in keep }
+                ?.forEach { it.delete() }
         }
     }
+
+    // (An `object` cannot hold a companion — these live on the
+    // object itself.)
+    private const val MAX_DOWNLOAD_ATTEMPTS_PER_PASS = 5
+    private const val DOWNLOAD_RETRY_DELAY_MILLIS = 2_000L
 
     private fun gunzipToString(gzBytes: ByteArray): String {
         GZIPInputStream(ByteArrayInputStream(gzBytes)).use { gzip ->
@@ -517,6 +701,37 @@ object LocalDataSync {
 
         companion object {
             private const val UNIQUE_LOCAL_DATA_SYNC_WORK = "one_crore_local_data_sync_30min"
+            private const val UNIQUE_LOCAL_DATA_SYNC_RETRY = "one_crore_local_data_sync_retry"
+
+            // RESUME RULE (owner spec 15:21): a one-time job that
+            // fires as soon as the net returns (CONNECTED constraint)
+            // and retries with exponential backoff. The worker calls
+            // syncNow; if the data is still incomplete, syncNow
+            // queues this again — the chain only ends on success.
+            // KEEP: one pending retry is enough, a second failure
+            // while one is queued does not stack another.
+            fun scheduleRetry(context: Context) {
+                val appContext = context.applicationContext
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+                val request = OneTimeWorkRequestBuilder<LocalDataSyncWorker>()
+                    .setConstraints(constraints)
+                    .setBackoffCriteria(
+                        BackoffPolicy.EXPONENTIAL,
+                        30, TimeUnit.SECONDS
+                    )
+                    .build()
+                try {
+                    WorkManager.getInstance(appContext).enqueueUniqueWork(
+                        UNIQUE_LOCAL_DATA_SYNC_RETRY,
+                        ExistingWorkPolicy.KEEP,
+                        request
+                    )
+                } catch (_: IllegalStateException) {
+                    // Ignored in test environments where WorkManager is intentionally uninitialized
+                }
+            }
 
             fun schedulePeriodicCheck(context: Context) {
                 val appContext = context.applicationContext
