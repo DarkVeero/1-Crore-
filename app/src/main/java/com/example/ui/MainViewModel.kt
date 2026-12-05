@@ -53,6 +53,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
@@ -307,6 +308,22 @@ class MainViewModel(
     private val lastSyncErrorFlow = MutableStateFlow<String?>(null)
     private val initializedFlow = MutableStateFlow(false)
     private val initialLoadOfflineErrorFlow = MutableStateFlow(false)
+    // Fix 304 (code 125, launch crash 5 Dec 2026): a local-database
+    // failure (e.g. a failed Room migration) must never crash the app
+    // or masquerade as "no account" — the Room observe flows below
+    // degrade to their empty fallbacks and this flag routes the user
+    // to the retry screen (OFFLINE_LOAD_ERROR) instead of Setup. The
+    // local session is kept; nothing is created or wiped. A failed
+    // cloud read is the same story: retry/offline, never "new account".
+    private val databaseErrorFlow = MutableStateFlow(false)
+
+    private fun <T> Flow<T>.catchDatabaseError(fallback: T): Flow<T> =
+        catch { e ->
+            Log.e("MainViewModel", "Local database read failed", e)
+            databaseErrorFlow.value = true
+            emit(fallback)
+        }
+
     private val updateStateFlow = MutableStateFlow(UpdateUiState())
     private val globalStatsFlow = MutableStateFlow(GlobalStatsCache.getCached(appContext))
     private val activeAnnouncementFlow = MutableStateFlow<AnnouncementItem?>(null)
@@ -425,13 +442,15 @@ class MainViewModel(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val todayStateFlow: Flow<Pair<LocalDate, Long>> = currentDateFlow.flatMapLatest { date ->
-        repository.observeDayCount(currentUserId, date.toString()).map { count -> date to count }
+        repository.observeDayCount(currentUserId, date.toString())
+            .catchDatabaseError(0L)
+            .map { count -> date to count }
     }
 
     private val pendingSummaryFlow = combine(
-        repository.observeHasPendingSync(currentUserId),
-        repository.observePendingDaysCount(currentUserId),
-        repository.observePendingDuroodTotal(currentUserId)
+        repository.observeHasPendingSync(currentUserId).catchDatabaseError(false),
+        repository.observePendingDaysCount(currentUserId).catchDatabaseError(0),
+        repository.observePendingDuroodTotal(currentUserId).catchDatabaseError(0L)
     ) { hasPending, pendingDaysCount, pendingDuroodTotal ->
         Triple(hasPending, pendingDaysCount, pendingDuroodTotal)
     }
@@ -459,15 +478,16 @@ class MainViewModel(
     // opens either tab; the empty state now only shows when there really are
     // no counts yet.
     val historyAllDaysFlow: StateFlow<List<DailyCountEntity>> = repository.observeAllDays(currentUserId)
+        .catchDatabaseError(emptyList())
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
     private val countMetricsFlow = combine(
-        repository.observeProfile(currentUserId),
-        repository.observeRecentDays(currentUserId, 366),
-        repository.observeTotalCount(currentUserId),
+        repository.observeProfile(currentUserId).catchDatabaseError(null),
+        repository.observeRecentDays(currentUserId, 366).catchDatabaseError(emptyList()),
+        repository.observeTotalCount(currentUserId).catchDatabaseError(0L),
         todayStateFlow,
         pendingSummaryFlow,
         optimisticTapDeltaFlow,
@@ -531,7 +551,7 @@ class MainViewModel(
     }
 
     private val badgeAndGroupUiFlow = combine(
-        repository.observeTotalCount(currentUserId),
+        repository.observeTotalCount(currentUserId).catchDatabaseError(0L),
         badgeRefreshTickFlow,
         pendingMilestoneBadgeFlow,
         groupUiStateFlow
@@ -576,7 +596,7 @@ class MainViewModel(
 
     private val baseDataFlow = combine(
         countMetricsFlow,
-        repository.observeCustomCounters(currentUserId),
+        repository.observeCustomCounters(currentUserId).catchDatabaseError(emptyList()),
         extraUiFlow,
         badgeAndGroupUiFlow,
         initialLoadOfflineErrorFlow
@@ -628,15 +648,16 @@ class MainViewModel(
     val uiState: StateFlow<MainUiState> = combine(
         baseDataFlow,
         NetworkMonitor.observeOnline(appContext),
-        statusAndThemeFlow
-    ) { base, isOnline, statusAndTheme ->
+        statusAndThemeFlow,
+        databaseErrorFlow
+    ) { base, isOnline, statusAndTheme, databaseError ->
         val hasExisting = (base.profile?.setupCompleted == true) ||
             base.total > 0L ||
             base.days.isNotEmpty() ||
             base.customCounters.isNotEmpty()
         MainUiState(
             isLoading = !statusAndTheme.initialized,
-            initialLoadOfflineError = base.initialLoadOfflineError && !hasExisting,
+            initialLoadOfflineError = (base.initialLoadOfflineError || databaseError) && !hasExisting,
             profile = base.profile,
             allDays = base.days,
             customCounters = base.customCounters,
@@ -836,10 +857,12 @@ class MainViewModel(
         }
 
         // Keep the home-screen widget live with Today and Total counts from the shared Room database
+        // Fix 304: the total flow is hardened like the others — a
+        // database failure must not crash this background launch.
         viewModelScope.launch {
             combine(
                 todayStateFlow,
-                repository.observeTotalCount(currentUserId)
+                repository.observeTotalCount(currentUserId).catchDatabaseError(0L)
             ) { todayPair, total ->
                 todayPair.second to total
             }.collect { (today, total) ->
@@ -944,6 +967,10 @@ class MainViewModel(
         initialLoadJob = viewModelScope.launch {
             initializedFlow.value = false
             initialLoadOfflineErrorFlow.value = false
+            // Fix 304: a retry re-arms the database-error flag too —
+            // without this, a recovered database would keep showing
+            // the error screen forever.
+            databaseErrorFlow.value = false
 
             // Fix 241 (2 Dec 2026 re-test): the body below had NO catch — any
             // throw (e.g. a Room read failing) left initializedFlow false

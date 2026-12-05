@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.qa.BookEntry
 import com.example.qa.QaEntry
@@ -40,7 +41,17 @@ internal fun keywordsFromJson(json: String): List<String> {
     }
 }
 
-@Entity(tableName = "local_books")
+// Fix 304 (code 125, launch crash 5 Dec 2026): the darja index MUST
+// be declared here — MIGRATION_7_8 creates it in the database, and
+// Room validates the schema after migration (columns + indices).
+// The index existed in the DB but not in the entity, so validation
+// failed with "Migration didn't properly handle: local_books" and the
+// app crashed on first launch after the update. Never create an
+// index in a migration without declaring it on the entity.
+@Entity(
+    tableName = "local_books",
+    indices = [Index(value = ["darja"], name = "index_local_books_darja")]
+)
 data class LocalBookEntity(
     @PrimaryKey val id: String,
     val title: String = "",
@@ -140,7 +151,13 @@ data class LocalBookEntity(
     }
 }
 
-@Entity(tableName = "local_qa")
+// Fix 304 (code 125): same as local_books — the bookName index
+// created by MIGRATION_7_8 must be declared here, or Room's
+// post-migration validation fails and the app crashes on launch.
+@Entity(
+    tableName = "local_qa",
+    indices = [Index(value = ["bookName"], name = "index_local_qa_bookName")]
+)
 data class LocalQaEntity(
     @PrimaryKey val id: String,
     val question: String = "",
