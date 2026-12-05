@@ -47,7 +47,8 @@ import java.util.zip.GZIPInputStream
 //
 // TWO files, staged (owner spec 15:06):
 //   File A (starter) — BUNDLED inside the APK as an asset
-//   (assets/local-data/starter-v1.json.gz): confirmed Q&As + notes
+//   (assets/local-data/starter-v1.json — RAW JSON, not .gz: AAPT2
+//   decompresses .gz assets at packaging): confirmed Q&As + notes
 //   metadata, so the app works from the first second with no first
 //   download. The APK grows only ~2 MB (the file is gzipped) —
 //   ~22-23 MB total. The export script copies the starter + the
@@ -92,10 +93,12 @@ object LocalDataSync {
     const val KEY_STARTER = "starter"
     const val KEY_BOOKS = "books"
 
-    // Bundled snapshot (File A). The bundled manifest carries the
-    // starter's expected SHA-256 + counts, so the asset is verified
-    // exactly like a download before it touches Room.
-    private const val BUNDLED_STARTER_ASSET = "local-data/starter-v1.json.gz"
+    // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
+    // assets at packaging, so the export script writes the raw
+    // starter-v1.json into assets (see importBundledStarter). The
+    // bundled manifest carries the expected entry counts, which is
+    // what the asset is verified against.
+    private const val BUNDLED_STARTER_ASSET = "local-data/starter-v1.json"
     private const val BUNDLED_MANIFEST_ASSET = "local-data/manifest.json"
 
     enum class Status { NOT_STARTED, DOWNLOADING, READY, ERROR }
@@ -237,10 +240,19 @@ object LocalDataSync {
             if (isStarterReady(db) && isBooksReady(db)) Status.READY else Status.ERROR
     }
 
-    // The bundled File A: read the asset, verify it against the
-    // bundled manifest's SHA-256 + counts, then import through the
-    // same path as a download. Runs only when no starter is on the
-    // phone yet (fresh install or upgrade from a pre-303 build).
+    // The bundled File A: read the asset, verify it, then import
+    // through the same path as a download. Runs only when no starter
+    // is on the phone yet (fresh install or upgrade from a pre-303
+    // build).
+    // NOTE (verified on the code-124 APK): the asset is RAW JSON
+    // (starter-v1.json), NOT the .gz — AAPT2 decompresses .gz assets
+    // at packaging time, so the file lands in the APK as raw JSON
+    // (7,714,370 bytes, deflate-compressed to ~1.9 MB inside the APK
+    // — the same total size). The code reads it directly, no gunzip.
+    // Verification here is parse + entry counts against the bundled
+    // manifest (no SHA-256: the manifest's hash is for the .gz bytes
+    // of the download, and the APK signature itself guarantees the
+    // asset's integrity).
     private suspend fun importBundledStarter(context: Context, db: AppDatabase) {
         val manifestText = context.assets.open(BUNDLED_MANIFEST_ASSET)
             .bufferedReader(Charsets.UTF_8).readText()
@@ -252,16 +264,9 @@ object LocalDataSync {
             Log.w(TAG, "Bundled manifest has no starter file")
             return
         }
-        val gzBytes = context.assets.open(BUNDLED_STARTER_ASSET).readBytes()
-        if (gzBytes.size != file.bytes) {
-            Log.w(TAG, "Bundled starter size mismatch: ${gzBytes.size} != ${file.bytes}")
-            return
-        }
-        if (sha256Hex(gzBytes) != file.sha256.lowercase()) {
-            Log.w(TAG, "Bundled starter SHA-256 mismatch")
-            return
-        }
-        val imported = importStarterData(db, gunzipToString(gzBytes), file)
+        val jsonText = context.assets.open(BUNDLED_STARTER_ASSET)
+            .bufferedReader(Charsets.UTF_8).readText()
+        val imported = importStarterData(db, jsonText, file)
         if (imported) {
             dataVersion.incrementAndGet()
             Log.i(TAG, "Bundled starter v${file.version} imported")
