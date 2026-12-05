@@ -237,9 +237,60 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             }
             val matched = normKeywords.count { it in tokens }
             if (matched <= 0) return@mapNotNull null
-            entry to matched
-        }.sortedByDescending { (_, matched) -> matched }
+            // Fix 306 (exact answer first, owner 5 Dec 2026): the
+            // keyword count alone puts a SPECIFIC question on top of
+            // the GENERAL one it was asked about ("Jumma ke din
+            // Durood ki kasrat ki fazilat" over "Durood Pak parhne
+            // ki fazilat") — both match the same keywords, and the
+            // file order breaks the tie. Three more signals, all
+            // from the entry itself:
+            // - bookHits: the query's words in the entry's BOOK name
+            //   ("durood sharif" asked -> the Durood book's entries
+            //   first, not a Muzakra entry that merely mentions it).
+            // - qHits: the query's words in the entry's question /
+            //   title, in every script the entry carries (question +
+            //   questionUr + questionEn + questionAr + title +
+            //   titleEn + titleAr) — the exact question asked.
+            // - coverage: qHits over the question's content words —
+            //   the general question is mostly the query, the
+            //   specific one carries extra specifics (Roz-e-Jumma,
+            //   80 baar). Only a tie-breaker after qHits, so a short
+            //   question matching one word never beats the exact one
+            //   matching two.
+            val qWords = (entry.question + " " + entry.questionUr + " " +
+                entry.questionEn + " " + entry.questionAr + " " +
+                entry.title + " " + entry.titleEn + " " + entry.titleAr)
+                .lowercase()
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.length >= 2 && it !in STOPWORDS }
+                .map { normalizeToken(it) }
+                .toSet()
+            val qHits = tokens.count { it in qWords }
+            val coverage = if (qWords.isEmpty()) 0.0 else qHits.toDouble() / qWords.size
+            val bWords = entry.bookName.lowercase()
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.length >= 2 && it !in STOPWORDS }
+                .map { normalizeToken(it) }
+                .toSet()
+            val bHits = tokens.count { it in bWords }
+            Quad(entry, matched, qHits, bHits, coverage)
+        }.sortedWith(
+            compareByDescending<Quad> { it.bHits }
+                .thenByDescending { it.qHits }
+                .thenByDescending { it.coverage }
+                .thenByDescending { it.matched }
+        ).map { it.entry to it.matched }
     }
+
+    // Fix 306: the four sort keys of scoreQaEntries, kept together so
+    // the pair the callers use (entry + matched) stays unchanged.
+    private data class Quad(
+        val entry: QaEntry,
+        val matched: Int,
+        val qHits: Int,
+        val bHits: Int,
+        val coverage: Double
+    )
 
     /**
      * Finds stored answers closest to [question], best match first.

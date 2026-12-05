@@ -39,6 +39,31 @@ fun buildTokenQuery(
     )
 }
 
+// Fix 306 (exact search, owner 5 Dec 2026): the type-scoped twin of
+// buildTokenQuery — when the query asks for one hard type (past
+// paper / notes / sharh), the fetch is scoped to that type, so the
+// other types can no longer crowd the wanted type out of the LIMIT
+// (a "fiqh past paper" fetch used to return 30 Fiqh notes/books and
+// zero past papers, because the LIMIT fills in row order). Same
+// whole-word LIKE, same limit — only the type gate is added.
+fun buildTokenQueryForType(
+    table: String,
+    column: String,
+    type: String,
+    tokens: List<String>,
+    limit: Int
+): SupportSQLiteQuery {
+    if (tokens.isEmpty()) {
+        return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
+    }
+    val where = tokens.joinToString(" OR ") { "$column LIKE ?" }
+    val args = tokens.map { "% $it %" }.toTypedArray()
+    return SimpleSQLiteQuery(
+        "SELECT * FROM $table WHERE type = ? AND ($where) LIMIT ?",
+        arrayOf(type, *args, limit)
+    )
+}
+
 @Dao
 interface LocalBookDao {
     // Fix 299 (darja equality fetch): the darja's newest docs first,
@@ -53,6 +78,10 @@ interface LocalBookDao {
 
     @RawQuery
     suspend fun searchByTokens(query: SupportSQLiteQuery): List<LocalBookEntity>
+
+    // Fix 306: the type-scoped twin (see buildTokenQueryForType).
+    @RawQuery
+    suspend fun searchByTokensForType(query: SupportSQLiteQuery): List<LocalBookEntity>
 
     @Query("SELECT * FROM local_books WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): LocalBookEntity?

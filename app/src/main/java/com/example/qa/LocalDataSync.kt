@@ -95,10 +95,12 @@ object LocalDataSync {
 
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
     // assets at packaging, so the export script writes the raw
-    // starter-v1.json into assets (see importBundledStarter). The
+    // starter-vN.json into assets (see importBundledStarter). The
     // bundled manifest carries the expected entry counts, which is
     // what the asset is verified against.
-    private const val BUNDLED_STARTER_ASSET = "local-data/starter-v1.json"
+    // Fix 306: the asset name is NOT hardcoded — the export writes
+    // starter-v2.json for version 2, so importBundledStarter
+    // derives it from the bundled manifest's version (read first).
     private const val BUNDLED_MANIFEST_ASSET = "local-data/manifest.json"
 
     enum class Status { NOT_STARTED, DOWNLOADING, READY, ERROR }
@@ -264,8 +266,19 @@ object LocalDataSync {
             Log.w(TAG, "Bundled manifest has no starter file")
             return
         }
-        val jsonText = context.assets.open(BUNDLED_STARTER_ASSET)
-            .bufferedReader(Charsets.UTF_8).readText()
+        // Fix 306: the asset name carries the version — derive it
+        // from the bundled manifest, so the v2 export's
+        // starter-v2.json loads (and future bumps never break a
+        // fresh install). Fall back to v1 only if the asset for
+        // this version is somehow missing (a stale asset folder).
+        val starterAsset = "local-data/starter-v${file.version}.json"
+        val jsonText = try {
+            context.assets.open(starterAsset)
+        } catch (e: Exception) {
+            if (file.version == 1) throw e
+            Log.w(TAG, "Bundled starter v${file.version} missing, falling back to v1")
+            context.assets.open("local-data/starter-v1.json")
+        }.bufferedReader(Charsets.UTF_8).readText()
         val imported = importStarterData(db, jsonText, file)
         if (imported) {
             dataVersion.incrementAndGet()

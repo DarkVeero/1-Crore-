@@ -3,6 +3,7 @@ package com.example.qa
 import android.content.Context
 import com.example.data.local.AppDatabase
 import com.example.data.local.buildTokenQuery
+import com.example.data.local.buildTokenQueryForType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -302,6 +303,98 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "takhasus", "specialization", "specialisation", "تخصص"
         )
 
+        // Fix 306 (book -> subject past papers, owner 5 Dec 2026):
+        // past papers are exam papers named by SUBJECT (Fiqh, Nahw,
+        // ...), not by book — so "Bahar-e-Shariat ka past paper"
+        // finds no paper under the book's own name. The subject's
+        // search tokens, both scripts (the papers carry both — the
+        // export enriches the Roman forms where a paper only had
+        // the Urdu one). Keys are the subject; the values are the
+        // tokens the second pass fetches on.
+        private val SUBJECT_TOKENS: Map<String, List<String>> = mapOf(
+            "FIQH" to listOf("fiqh", "fiqah", "الفقہ", "فقہ"),
+            "NAHW" to listOf("nahw", "naho", "النحو", "نحو"),
+            "SARF" to listOf("sarf", "الصرف", "صرف"),
+            "TAFSEER" to listOf("tafseer", "tafsir", "التفسیر", "تفسیر"),
+            "HADITH" to listOf("hadees", "hadith", "hadis", "الحدیث", "حدیث"),
+            "AQEEDAH" to listOf("aqeedah", "aqeeda", "aqida", "العقیدۃ", "عقیدہ", "عقائد"),
+            "MANTIQ" to listOf("mantiq", "المنطق", "منطق")
+        )
+        // A book entry's stored topic -> subject. The file carries
+        // topics once regenerated (the v1 file has them blank, so
+        // the map below does the work until then). Lowercased on
+        // lookup; both scripts.
+        private val TOPIC_TO_SUBJECT: Map<String, String> = mapOf(
+            "fiqh" to "FIQH", "فقہ" to "FIQH",
+            "tafseer" to "TAFSEER", "tafsir" to "TAFSEER", "تفسیر" to "TAFSEER",
+            "hadith" to "HADITH", "hadees" to "HADITH", "حدیث" to "HADITH",
+            "aqeedah" to "AQEEDAH", "aqaed" to "AQEEDAH", "aqaid" to "AQEEDAH",
+            "عقیدہ" to "AQEEDAH", "عقائد" to "AQEEDAH",
+            "nahw" to "NAHW", "نحو" to "NAHW",
+            "sarf" to "SARF", "صرف" to "SARF",
+            "mantiq" to "MANTIQ", "منطق" to "MANTIQ"
+        )
+        // Famous nisaab book -> subject. Keys are the book's name
+        // tokens (Roman + Urdu, both ہ/ۃ spellings where they vary);
+        // the LONGEST matching key wins, so "hidayah nahw" resolves
+        // to Nahw, not to bare "hidayah" -> Fiqh. Only books whose
+        // subject HAS past papers in the index — a book with no
+        // papers resolves to nothing and the query ends exact-empty.
+        private val BOOK_TO_SUBJECT: List<Pair<Set<String>, String>> = listOf(
+            setOf("bahar", "shariat") to "FIQH",
+            setOf("بہار", "شریعت") to "FIQH",
+            setOf("hidayah", "nahw") to "NAHW",
+            setOf("hidayat", "nahw") to "NAHW",
+            setOf("ہدایہ", "النحو") to "NAHW",
+            setOf("ہدایۃ", "النحو") to "NAHW",
+            setOf("hidayah") to "FIQH",
+            setOf("ہدایہ") to "FIQH",
+            setOf("ہدایۃ") to "FIQH",
+            setOf("quduri") to "FIQH",
+            setOf("قدوری") to "FIQH",
+            setOf("noor", "izah") to "FIQH",
+            setOf("نور", "الایضاح") to "FIQH",
+            setOf("kanz", "daqaiq") to "FIQH",
+            setOf("کنز", "الدقائق") to "FIQH",
+            setOf("jami") to "NAHW",
+            setOf("جامع") to "NAHW",
+            setOf("kafia") to "NAHW",
+            setOf("kafiyah") to "NAHW",
+            setOf("کافیہ") to "NAHW",
+            setOf("mishkat") to "HADITH",
+            setOf("mishkaat") to "HADITH",
+            setOf("مشکوٰۃ") to "HADITH",
+            setOf("bukhari") to "HADITH",
+            setOf("بخاری") to "HADITH",
+            setOf("muslim") to "HADITH",
+            setOf("مسلم") to "HADITH",
+            setOf("tirmidhi") to "HADITH",
+            setOf("ترمذی") to "HADITH",
+            setOf("abu", "dawood") to "HADITH",
+            setOf("ابو", "داؤد") to "HADITH",
+            setOf("ibn", "majah") to "HADITH",
+            setOf("ابن", "ماجہ") to "HADITH",
+            setOf("nasai") to "HADITH",
+            setOf("نسائی") to "HADITH",
+            setOf("jalalain") to "TAFSEER",
+            setOf("jalalayn") to "TAFSEER",
+            setOf("جلالین") to "TAFSEER",
+            setOf("baydawi") to "TAFSEER",
+            setOf("بیضاوی") to "TAFSEER",
+            setOf("kashaf") to "TAFSEER",
+            setOf("کشاف") to "TAFSEER",
+            setOf("madarik") to "TAFSEER",
+            setOf("مدارک") to "TAFSEER",
+            setOf("nasafi") to "AQEEDAH",
+            setOf("نسفی") to "AQEEDAH",
+            setOf("aqaid") to "AQEEDAH",
+            setOf("عقائد") to "AQEEDAH",
+            setOf("tahzeeb") to "MANTIQ",
+            setOf("تہذیب") to "MANTIQ",
+            setOf("sullam") to "MANTIQ",
+            setOf("سلم") to "MANTIQ"
+        )
+
         // Display order for a plain name: Book, Sharh, Notes, Past Paper,
         // Guide. When the query asks for one type, that type goes first.
         private fun typeRank(type: String, requested: String?): Int {
@@ -351,7 +444,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Tokens naming the book when a type is asked for
         // ("Bahar-e-Shariat ke notes" -> ["bahar", "shariat"]);
         // empty when no book is named.
-        val bookTokens: List<String> = emptyList()
+        val bookTokens: List<String> = emptyList(),
+        // Fix 306 (book -> subject fallback): the subject pass reuses
+        // the same filters but gates on the SUBJECT, not the book —
+        // the type-scoped subject fetch already guarantees the
+        // subject, so the book-token gate is skipped for that pass.
+        val skipBookGate: Boolean = false
     ) {
         // True when at least one filter actually narrows the results.
         // (Book tokens alone do NOT count — a plain name like
@@ -554,7 +652,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 if (hits.none { haystack.contains(it) }) return false
             }
         }
-        if (filters.requestedType != null && filters.bookTokens.isNotEmpty()) {
+        if (filters.requestedType != null && filters.bookTokens.isNotEmpty() && !filters.skipBookGate) {
             val haystack = (entry.bookName + " " + entry.title + " " + entry.keywords.joinToString(" "))
                 .lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
             if (!filters.bookTokens.all { tok ->
@@ -623,6 +721,83 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
         }
         return outcome
+    }
+
+    // Fix 306: the fetch itself — type-scoped when the query asks
+    // for one hard type (past paper / notes / sharh / guide), so the
+    // other types cannot crowd the wanted type out of the LIMIT (a
+    // "fiqh past paper" fetch used to return 30 Fiqh notes/books and
+    // zero past papers, because the LIMIT fills in row order). With
+    // no hard type, the plain token fetch, exactly as before.
+    private suspend fun fetchBooks(
+        tokens: List<String>,
+        limit: Int,
+        filters: SmartFilters
+    ): List<BookEntry> {
+        return if (filters.typeIsHard && filters.requestedType != null) {
+            bookDao.searchByTokensForType(
+                buildTokenQueryForType(
+                    "local_books",
+                    "keywordsText",
+                    filters.requestedType,
+                    tokens,
+                    limit
+                )
+            ).map { it.toBookEntry() }
+        } else {
+            bookDao.searchByTokens(
+                buildTokenQuery("local_books", "keywordsText", tokens, limit)
+            ).map { it.toBookEntry() }
+        }
+    }
+
+    // Fix 306: the fallback when fetchTokensFor reduces to nothing
+    // (a bare-audience / bare-type query — "girls past paper" leaves
+    // no discriminating token). The old fallback used the RAW tokens,
+    // so "paper" (on every past paper) and "notes" (on every note)
+    // filled the LIMIT with the first 30 rows and the wanted results
+    // never reached the filter. The fallback now prefers the
+    // discriminating words (audience / darja words); the generic
+    // type words are the last resort, only when nothing else exists
+    // (a bare "papers" query, where any paper will do).
+    private fun fallbackTokens(tokens: List<String>): List<String> {
+        return tokens.filter { it !in TYPE_WORDS }
+            .ifEmpty { tokens }
+            .take(MAX_QUERY_TOKENS)
+    }
+
+    // Fix 306: the named book's subject — its stored topic first
+    // (the file carries topics once regenerated; the v1 file has
+    // them blank, so the map below does the work until then), else
+    // the famous-book map (longest matching name wins). The book is
+    // found by a no-type-filter keyword pass on the query's own
+    // tokens — the top entry IS the named book. Null when the book
+    // cannot be resolved — the caller then falls through to the
+    // Gemini-miss path as before.
+    private suspend fun resolvePastPaperSubject(
+        query: String,
+        tokens: List<String>,
+        filters: SmartFilters,
+        setRequest: Boolean,
+        firstN: Int?,
+        maxResults: Int
+    ): String? {
+        // The book is found by a bare keyword pass on the query's
+        // own tokens — no filters at all (a darja in the query must
+        // not narrow the book lookup: the Bahar book carries no
+        // darja, and the darja still applies in the subject pass
+        // itself). The top scored entry IS the named book.
+        val bookPass = keywordPass(
+            query, tokens, SmartFilters(), null, setRequest, firstN, maxResults
+        )
+        bookPass.entries.firstOrNull()?.topic?.trim()?.lowercase()?.let { topic ->
+            TOPIC_TO_SUBJECT[topic]?.let { return it }
+        }
+        val bookTokens = filters.bookTokens.toSet()
+        return BOOK_TO_SUBJECT
+            .filter { (key, _) -> key.all { it in bookTokens } }
+            .maxByOrNull { (key, _) -> key.size }
+            ?.second
     }
 
     // Fix 301: one keyword pass (fetch + score + filter + order) — the
@@ -723,41 +898,45 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Fix 299 removed. Only the DISCRIMINATING tokens
                 // (named book + calendar year + other content words)
                 // go into the union fetch.
-                if (filters.bookTokens.isNotEmpty() || filters.calendarYear != null) {
+                // Fix 306: the darja branch is a fast path, never the
+                // only path — the `darja` field is blank on EVERY
+                // past paper and almost every note, so the equality
+                // fetch returns NOTHING for exactly the queries that
+                // need it ("aaliya awwal past paper"). The keyword
+                // fetch runs too whenever the equality fetch is
+                // empty; the code filters below decide, using the
+                // yearUr / year / keyword fallbacks in
+                // entryDarjaMatches (a paper's yearUr carries its
+                // darja even when the darja field is blank).
+                if (darjaEntries.isEmpty() || filters.bookTokens.isNotEmpty() || filters.calendarYear != null) {
                     val unionTokens = fetchTokensFor(filters, tokens)
                         .filter { it !in darjaFetchTokens(filters.darjaLabel) }
-                        .ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
+                        .ifEmpty { fallbackTokens(tokens) }
                     val keywordEntries = runCatching {
-                        bookDao.searchByTokens(
-                            buildTokenQuery(
-                                "local_books",
-                                "keywordsText",
-                                unionTokens,
-                                if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults
-                            )
-                        ).map { it.toBookEntry() }
+                        fetchBooks(
+                            unionTokens,
+                            if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults,
+                            filters
+                        )
                     }.getOrDefault(emptyList())
                     (darjaEntries + keywordEntries).distinctBy { it.id }
                 } else {
                     darjaEntries
                 }
             } else {
-                val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
-                bookDao.searchByTokens(
-                    buildTokenQuery(
-                        "local_books",
-                        "keywordsText",
-                        fetchTokens,
-                        // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
-                        // the whole topic reaches the scorer; a plain search
-                        // keeps MAX_RESULTS (10). Set requests keep their own
-                        // limit above. Fix 295: a filtered query is a LIST
-                        // request ("all Third Year notes") — it takes the set
-                        // limit too, so the hard filter has a full list to
-                        // narrow instead of the top 10.
-                        if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults
-                    )
-                ).map { it.toBookEntry() }
+                val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { fallbackTokens(tokens) }
+                fetchBooks(
+                    fetchTokens,
+                    // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
+                    // the whole topic reaches the scorer; a plain search
+                    // keeps MAX_RESULTS (10). Set requests keep their own
+                    // limit above. Fix 295: a filtered query is a LIST
+                    // request ("all Third Year notes") — it takes the set
+                    // limit too, so the hard filter has a full list to
+                    // narrow instead of the top 10.
+                    if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults,
+                    filters
+                )
             }
         }.getOrNull()
         // R12-B-P2-3 twin: a null list means the stored read THREW —
@@ -844,6 +1023,40 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // caller shows the downloading line instead of
             // "Not available yet" and does NOT log unanswered.
             return BookSearchOutcome(entries = emptyList(), dataNotReady = true)
+        }
+        // Fix 306 (book -> subject past papers, owner 5 Dec 2026):
+        // a past-paper query naming a BOOK ("Bahar-e-Shariat ka
+        // past paper") finds no paper under the book's own name —
+        // the papers are exam papers named by SUBJECT (Fiqh, Nahw,
+        // ...), not by book. When pass 1 is empty, resolve the
+        // named book's subject — its stored topic first (live once
+        // the file carries topics), else the famous-book map — and
+        // run a second pass for that subject's past papers. Only
+        // for past papers, only when a book was named, and only
+        // before the Gemini-miss path (exact before AI).
+        if (requested == "past_paper" && filters.bookTokens.isNotEmpty()) {
+            val subject = resolvePastPaperSubject(
+                query, tokens, filters, setRequest, firstN, maxResults
+            )
+            if (subject != null) {
+                val subjectTokens = SUBJECT_TOKENS[subject].orEmpty()
+                val subjectFilters = filters.copy(
+                    bookTokens = subjectTokens,
+                    skipBookGate = true
+                )
+                val second = keywordPass(
+                    query, subjectTokens, subjectFilters, requested,
+                    setRequest, firstN, maxResults
+                )
+                if (second.entries.isNotEmpty()) {
+                    return BookSearchOutcome(
+                        entries = second.entries,
+                        rerankable = !setRequest && !second.decisive && second.entries.size >= 2,
+                        aiFindable = !setRequest && !second.decisive && !second.storedFailed,
+                        dataNotReady = second.dataNotReady
+                    )
+                }
+            }
         }
         // Fix 303 (offline rule, owner 15:10): offline, the keyword
         // match is the whole answer — no Gemini call is attempted.
@@ -1234,6 +1447,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // lists from Room (LocalBookEntity.toBookEntry() carries the
     // doc→entry mapping — same download-link rule as before, Fix
     // 252/277/282). The filter + match + sort below are unchanged.
+    // Fix 306 (exact book first, owner 5 Dec 2026): the keyword
+    // count alone cannot tell "Hidayah" (the Fiqh book) from
+    // "Hidayat-un-Nahw" (a different book whose keywords carry the
+    // same "hidayah" transliteration) — both match one token. The
+    // tie-break is the name: the named book's own name has no extra
+    // content words beyond the query ("نوٹس ہدایہ" = 1 word), while
+    // a different book's name carries extra words ("ہدایۃ النحو" =
+    // 2). Fewer name words = more exact. Type words (notes/paper/
+    // sharh), darja words, audience words, volume words and digits
+    // never count as name words.
+    private fun nameWordCount(entry: BookEntry): Int {
+        val name = entry.bookName.ifBlank { entry.title }
+        return name.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.isNotEmpty() && it !in TYPE_WORDS &&
+                it !in AUDIENCE_WORDS && it !in DARJA_TOKEN_WORDS &&
+                it !in STOPWORDS && it !in setOf("jild", "جلد", "vol", "volume") &&
+                it.none { ch -> ch.isDigit() }
+            }
+            .distinct()
+            .size
+    }
+
     private fun scoreEntries(
         entries: List<BookEntry>,
         tokens: List<String>,
@@ -1256,10 +1492,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // asked) still wins, then matched keywords decide, then the
             // plain type order breaks ties. (Before: type rank decided
             // first, so a 1-keyword match could outrank the right book.)
+            // Fix 306: the exact book wins the TIE on keyword count —
+            // see nameWordCount above. (Matched count still decides
+            // first: a 1-word name matching half the query must never
+            // outrank the full book matching all of it.)
             compareBy<Pair<BookEntry, Int>> { (entry, _) ->
                 if (requested != null && entry.type == requested) 0 else 1
             }
                 .thenByDescending { (_, matched) -> matched }
+                .thenBy { (entry, _) -> nameWordCount(entry) }
                 .thenBy { (entry, _) -> typeRank(entry.type, requested) }
         )
     }
