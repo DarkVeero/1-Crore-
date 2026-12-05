@@ -492,9 +492,11 @@ object LocalDataSync {
                                 downloaded = 0
                             }
                         }
-                        HttpURLConnection.HTTP_REQUESTED_RANGE_NOT_SATISFIABLE -> {
-                            // 416: our Range is past the end (the file
-                            // shrank, or the part is stale) — restart.
+                        // 416 Range Not Satisfiable (no constant for
+                        // it in HttpURLConnection): our Range is past
+                        // the end (the file shrank, or the part is
+                        // stale) — restart.
+                        416 -> {
                             Log.i(TAG, "File $key: Range not satisfiable, restarting")
                             partFile.delete()
                             downloaded = 0
