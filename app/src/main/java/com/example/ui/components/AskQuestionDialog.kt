@@ -1572,6 +1572,11 @@ fun AskQuestionDialog(
                                 }
                             }
                         }
+                        // Fix 303: closes the outer `else` opened above
+                        // for the downloading line (the `if
+                        // (results.isEmpty())` / cards `else` pair
+                        // sits inside it).
+                        }
                     }
                 }
             }
