@@ -42,24 +42,31 @@ import java.util.zip.GZIPInputStream
 
 // Fix 303 (local search, owner order 5 Dec 2026, spec revised 15:06 +
 // language corrected 15:09): Book Finder + Ask search data lives in
-// versioned gzipped JSON files — Firestore's 50k/day free read quota
+// ONE versioned gzipped JSON file — Firestore's 50k/day free read quota
 // is Durood-only now, so search costs zero reads and works offline.
 //
-// TWO files, staged (owner spec 15:06):
-//   File A (starter) — BUNDLED inside the APK as an asset
-//   (assets/local-data/starter-v1.json — RAW JSON, not .gz: AAPT2
-//   decompresses .gz assets at packaging): confirmed Q&As + notes
-//   metadata, so the app works from the first second with no first
-//   download. The APK grows only ~2 MB (the file is gzipped) —
-//   ~22-23 MB total. The export script copies the starter + the
-//   manifest into the assets folder on every regeneration, so a new
-//   live file never ships a stale bundled snapshot.
-//   File B (books) — downloads in the background right after install
-//   from GitHub (raw.githubusercontent.com/DarkVeero/1-Crore-/main/
-//   local-data/): the full books catalog metadata. Later updates
-//   arrive as a new manifest version; only the changed file
-//   downloads (delta files are a later step — v1 re-downloads the
-//   whole changed file, still only ~2 MB gzipped).
+// ONE file (Fix 307 / code 127, owner order 5 Dec 2026 22:09–22:11
+// PKT — ALL student data in the single starter file):
+//   starter — BUNDLED inside the APK as an asset
+//   (assets/local-data/starter-vN.json — RAW JSON, not .gz: AAPT2
+//   decompresses .gz assets at packaging): confirmed Q&As + notes +
+//   EVERY non-notes book (books, sharh, past papers, guides), so the
+//   app works from the first second with no first download and the
+//   whole catalog is on the phone from install. The export script
+//   copies the starter + the manifest into the assets folder on every
+//   regeneration, so a new live file never ships a stale bundled
+//   snapshot. (Before v8 there were TWO files — starter + a separate
+//   books file that downloaded in the background after install. The
+//   books file is gone; the starter now carries its records too, and
+//   the manifest lists the starter only.)
+//   Later updates arrive as a new manifest version; the phone
+//   downloads the new starter (the whole file, ~2 MB gzipped).
+//
+// Safety: a file is parsed + verified (SHA-256, byte count, entry
+// count) BEFORE it touches Room, and the swap is one Room transaction
+// — a failed or killed download leaves the old data exactly as it
+// was. No Firestore, no Gemini, no auth needed here: the files are
+// public, the manifest is a plain HTTP GET.
 //
 // Safety: a file is parsed + verified (SHA-256, byte count, entry
 // count) BEFORE it touches Room, and the swap is one Room transaction
@@ -209,10 +216,14 @@ object LocalDataSync {
             )
             // Staged, in order: starter first (search works at once),
             // then the full catalog right after, still in the background.
+            // Since v8 the manifest lists the starter only (it carries
+            // the whole catalog) — the books line below is a no-op
+            // when the manifest has no books entry.
             manifest.starter?.let { file -> syncFile(appContext, db, KEY_STARTER, file) }
             manifest.books?.let { file -> syncFile(appContext, db, KEY_BOOKS, file) }
-            finishStatus(db)
-            scheduleRetryIfIncomplete(appContext, db)
+            val booksRequired = manifest.books != null
+            finishStatus(db, booksRequired)
+            scheduleRetryIfIncomplete(appContext, db, booksRequired)
         } finally {
             syncInFlight.set(false)
         }
@@ -227,19 +238,28 @@ object LocalDataSync {
     // so the retry chain only ends when the file is verified on the
     // phone. KEEP means one pending retry is enough — a second
     // failure while one is already queued does not stack another.
-    private suspend fun scheduleRetryIfIncomplete(context: Context, db: AppDatabase) {
-        if (isStarterReady(db) && isBooksReady(db)) return
+    private suspend fun scheduleRetryIfIncomplete(
+        context: Context,
+        db: AppDatabase,
+        booksRequired: Boolean = true
+    ) {
+        if (isStarterReady(db) && (!booksRequired || isBooksReady(db))) return
         runCatching {
             LocalDataSyncWorker.scheduleRetry(context)
         }.onFailure { Log.w(TAG, "Retry schedule failed", it) }
     }
 
-    // READY only when BOTH files are on the phone; otherwise ERROR —
-    // the next trigger retries. (The dialog does not read this; it
-    // reads the per-file readiness from the search outcomes.)
-    private suspend fun finishStatus(db: AppDatabase) {
+    // READY only when the starter is on the phone (and, on manifests
+    // that still list a separate books file, when the books file is
+    // on the phone too); otherwise ERROR — the next trigger retries.
+    // (The dialog does not read this; it reads the per-file
+    // readiness from the search outcomes.) Since v8 the manifest has
+    // no books entry, so booksRequired is false and the starter
+    // alone means READY — otherwise a v8 phone would queue a retry
+    // forever for a file that no longer exists.
+    private suspend fun finishStatus(db: AppDatabase, booksRequired: Boolean = true) {
         _status.value =
-            if (isStarterReady(db) && isBooksReady(db)) Status.READY else Status.ERROR
+            if (isStarterReady(db) && (!booksRequired || isBooksReady(db))) Status.READY else Status.ERROR
     }
 
     // The bundled File A: read the asset, verify it, then import
@@ -333,10 +353,14 @@ object LocalDataSync {
         }
     }
 
-    // The starter holds the Q&As + the notes. The notes merge keeps
-    // every non-notes book already on the phone (the books file may
-    // be newer than the starter, or vice versa) — a starter import
-    // must NEVER wipe the catalog.
+    // The starter holds the Q&As + the notes + EVERY non-notes book
+    // (Fix 307 / code 127, owner order 5 Dec 2026 22:09–22:11 PKT:
+    // ALL student data in the single starter file — no separate
+    // books file anymore). The notes merge keeps every non-notes book
+    // already on the phone, and the books merge keeps the notes — a
+    // starter import must NEVER wipe either side. The books array is
+    // optional: older starters (v7 and before) carry no "books" and
+    // their manifest has booksCount 0, so they still import.
     private suspend fun importStarterData(
         db: AppDatabase,
         jsonText: String,
@@ -345,6 +369,7 @@ object LocalDataSync {
         val root = JSONObject(jsonText)
         val qa = parseQaArray(root.optJSONArray("qa"))
         val notes = parseBookArray(root.optJSONArray("notes"))
+        val books = parseBookArray(root.optJSONArray("books"))
         if (file.qaCount > 0 && qa.size != file.qaCount) {
             Log.w(TAG, "Starter QA count mismatch: ${qa.size} != ${file.qaCount}")
             return false
@@ -353,17 +378,22 @@ object LocalDataSync {
             Log.w(TAG, "Starter notes count mismatch: ${notes.size} != ${file.notesCount}")
             return false
         }
+        if (file.booksCount > 0 && books.size != file.booksCount) {
+            Log.w(TAG, "Starter books count mismatch: ${books.size} != ${file.booksCount}")
+            return false
+        }
         // FALLBACK (owner spec 15:23 — corrupt delta): the whole
-        // import is ONE transaction — QA replace + notes merge + meta
-        // upsert either all land or none do. A crash or a DB error
-        // mid-import leaves the PREVIOUS good data exactly as it was
-        // (the meta version stays old, so the next trigger
-        // re-downloads and retries the import).
+        // import is ONE transaction — QA replace + notes merge +
+        // books merge + meta upsert either all land or none do. A
+        // crash or a DB error mid-import leaves the PREVIOUS good
+        // data exactly as it was (the meta version stays old, so the
+        // next trigger re-downloads and retries the import).
         db.withTransaction {
             db.localQaDao().replaceAll(qa)
             mergeNotes(db, notes)
+            if (books.isNotEmpty()) mergeBooks(db, books)
             db.localDataMetaDao().upsert(
-                LocalDataMetaEntity(KEY_STARTER, file.version, System.currentTimeMillis(), qa.size + notes.size)
+                LocalDataMetaEntity(KEY_STARTER, file.version, System.currentTimeMillis(), qa.size + notes.size + books.size)
             )
         }
         return true
