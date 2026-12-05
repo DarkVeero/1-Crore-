@@ -1,19 +1,19 @@
 {
-  "version": 4,
+  "version": 5,
   "files": {
     "starter": {
-      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/starter-v4.json.gz",
-      "sha256": "68d1aeee8a8fe733e1f93371936697e00c4832e7cf50242eba72df609da7ca12",
-      "bytes": 1942353,
+      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/starter-v5.json.gz",
+      "sha256": "1289e42906cce179934a8df81eee6e1ec6ec9fdec0c7634aa94352bf5ae965a6",
+      "bytes": 1942391,
       "entries": {
         "qa": 1600,
         "notes": 1229
       }
     },
     "books": {
-      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/books-v4.json.gz",
-      "sha256": "5ab69cdb9749938e3e7200bbc55681b0778381d4f2518ccdc14d0a3a17573c2b",
-      "bytes": 300440,
+      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/books-v5.json.gz",
+      "sha256": "5582ac769ee102bec2929e409b401725f9412090811b117c84da5172d94ff384",
+      "bytes": 300453,
       "entries": {
         "books": 3570
       }
