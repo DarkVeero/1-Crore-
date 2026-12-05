@@ -8,14 +8,21 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [UserProfileEntity::class, DailyCountEntity::class, CustomCounterEntity::class],
-    version = 7,
+    entities = [
+        UserProfileEntity::class, DailyCountEntity::class, CustomCounterEntity::class,
+        LocalBookEntity::class, LocalQaEntity::class, LocalDataMetaEntity::class
+    ],
+    version = 8,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun userProfileDao(): UserProfileDao
     abstract fun dailyCountDao(): DailyCountDao
     abstract fun customCounterDao(): CustomCounterDao
+    // Fix 303 (local search): Book Finder + Ask read Room now.
+    abstract fun localBookDao(): LocalBookDao
+    abstract fun localQaDao(): LocalQaDao
+    abstract fun localDataMetaDao(): LocalDataMetaDao
 
     companion object {
         @Volatile
@@ -94,6 +101,88 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Fix 303 (local search): the search tables are new —
+                // no existing user data moves. The sync manager fills
+                // them from the downloaded data files on first launch.
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_books` (
+                        `id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `driveUrl` TEXT NOT NULL,
+                        `downloadUrl` TEXT NOT NULL,
+                        `coverUrl` TEXT NOT NULL,
+                        `bookName` TEXT NOT NULL,
+                        `topic` TEXT NOT NULL,
+                        `darja` TEXT NOT NULL,
+                        `volume` TEXT,
+                        `year` TEXT,
+                        `yearUr` TEXT,
+                        `audience` TEXT,
+                        `language` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `sizeMB` REAL NOT NULL,
+                        `keywordsJson` TEXT NOT NULL,
+                        `keywordsText` TEXT NOT NULL,
+                        `active` INTEGER NOT NULL,
+                        `createdAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_qa` (
+                        `id` TEXT NOT NULL,
+                        `question` TEXT NOT NULL,
+                        `answer` TEXT NOT NULL,
+                        `answerEn` TEXT NOT NULL,
+                        `answerAr` TEXT NOT NULL,
+                        `questionEn` TEXT NOT NULL,
+                        `questionAr` TEXT NOT NULL,
+                        `questionUr` TEXT NOT NULL,
+                        `referenceEn` TEXT NOT NULL,
+                        `referenceAr` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `titleEn` TEXT NOT NULL,
+                        `titleAr` TEXT NOT NULL,
+                        `bookName` TEXT NOT NULL,
+                        `reference` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `duroodTextAr` TEXT NOT NULL,
+                        `linkedDuroodId` TEXT NOT NULL,
+                        `linkedDuroodLabel` TEXT NOT NULL,
+                        `bookDownloadUrl` TEXT NOT NULL,
+                        `bookPageUrl` TEXT NOT NULL,
+                        `keywordsNormJson` TEXT NOT NULL,
+                        `keywordsNormText` TEXT NOT NULL,
+                        `keywordsJson` TEXT NOT NULL,
+                        `keywordsText` TEXT NOT NULL,
+                        `active` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_data_meta` (
+                        `key` TEXT NOT NULL,
+                        `version` INTEGER NOT NULL,
+                        `updatedAtMillis` INTEGER NOT NULL,
+                        `entryCount` INTEGER NOT NULL,
+                        PRIMARY KEY(`key`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_books_darja` ON `local_books` (`darja`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_qa_bookName` ON `local_qa` (`bookName`)")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -101,7 +190,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "one_crore_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .build()
                     .also { instance = it }
             }

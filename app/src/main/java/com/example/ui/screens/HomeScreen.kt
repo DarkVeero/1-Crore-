@@ -185,11 +185,23 @@ fun HomeScreen(
     val palette = AppThemeColors.palette
     var showCustomDialog by remember { mutableStateOf(initialShowCustomDialog) }
     var showAskDialog by remember { mutableStateOf(false) }
-    // Fix 247 (Ask Any Question): cloud Q&A search — repository is cheap to
+    // Fix 247 (Ask Any Question): Q&A search — repository is cheap to
     // hold here; the dialog owns all of its own search state.
-    val qaRepository = remember { QaRepository(context) }
-    // Fix 249 (Book PDF Finder): cloud book search, same pattern.
-    val bookRepository = remember { BookRepository(context) }
+    // Fix 303 (local search): the repositories read Room now, so they
+    // take the shared AppDatabase instance.
+    val localDb = remember { com.example.data.local.AppDatabase.getInstance(context) }
+    val qaRepository = remember { QaRepository(context, localDb) }
+    // Fix 249 (Book PDF Finder): book search, same pattern.
+    val bookRepository = remember { BookRepository(context, localDb) }
+
+    // Fix 303 (owner spec 15:06 — the 40-minute promise): check the
+    // manifest on every open (Home entry). A delta with a newly added
+    // book/answer reaches the user inside the promised window.
+    // refresh() is a no-op while a sync is already running, so this
+    // costs one tiny manifest GET when nothing changed.
+    LaunchedEffect(Unit) {
+        com.example.qa.LocalDataSync.refresh(context)
+    }
 
     LaunchedEffect(initialShowCustomDialog) {
         if (initialShowCustomDialog) {

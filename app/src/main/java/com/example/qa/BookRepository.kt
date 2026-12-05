@@ -1,23 +1,23 @@
 package com.example.qa
 
 import android.content.Context
-import com.example.R
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Query
+import com.example.data.local.AppDatabase
+import com.example.data.local.buildTokenQuery
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.tasks.await
 
 // Fix 249 (Book PDF Finder, 2 Dec 2026): cloud book search.
-// The index lives in Firestore (qa_books) — tiny text records only
-// (title + Drive link + type + keywords + size). The PDFs themselves stay
-// on Drive, never in Firestore and never in the app, so the index costs
-// almost nothing and new books need no app update. Same free keyword
-// matching as QaRepository: single-field array-contains-any, Spark
-// plan, no Cloud Function, no card, no payment. (Fix 299: a darja
-// query fetches by equality on darja [+ type] + orderBy createdAt
-// desc — two composite indexes the owner created in the console.)
+// Fix 303 (local search, owner order 5 Dec 2026): the index lives on
+// the PHONE now (Room local_books), downloaded as versioned gzipped
+// JSON from GitHub — Firestore's 50k/day free read quota is Durood-
+// only, so search costs zero reads and works offline. The PDFs
+// themselves stay on Drive, never in Firestore and never in the app.
+// Same keyword matching as before (whole-word fetch + prefix scorer),
+// same filters, same order — only the fetch changed (Room instead of
+// a Firestore query), never the ranking. (Fix 299: a darja query
+// fetches by equality on darja [+ type] + orderBy createdAt desc —
+// the Room DAO mirrors it exactly.)
 //
 // Routing (owner decisions, 2 Dec 2026):
 // - A book word (pdf / kitab / book / sharh / notes / download / paper /
@@ -95,7 +95,12 @@ data class BookSearchOutcome(
     // failed read. (A miss runs Stage 2a synchronously inside
     // searchKeywordUncached instead — empty results never reach the
     // dialog's background step.)
-    val aiFindable: Boolean = false
+    val aiFindable: Boolean = false,
+    // Fix 303 (local search): true when the books file has not
+    // downloaded yet (first launch, or offline) — the caller shows
+    // the downloading line ("Downloading, please wait.") instead of
+    // "Not available yet" and does NOT log the request as unanswered.
+    val dataNotReady: Boolean = false
 )
 
 // Words that mean "I want the book / PDF itself".
@@ -125,11 +130,11 @@ fun isQuestionText(query: String): Boolean {
         QUESTION_WORDS.any { lower.contains(it) }
 }
 
-class BookRepository(private val context: Context) {
+class BookRepository(private val context: Context, private val localDb: AppDatabase) {
 
-    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(
-        context.applicationContext.getString(R.string.firestore_database_id)
-    )
+    // Fix 303: the only data source for search is Room now — no
+    // Firestore read anywhere in this file.
+    private val bookDao get() = localDb.localBookDao()
 
     // Fix 288: in-memory search cache — query -> outcome. Access-ordered
     // LRU: the eldest entry is evicted past 20 queries; entries older
@@ -148,7 +153,10 @@ class BookRepository(private val context: Context) {
     }
 
     private fun cacheKey(query: String): String =
-        query.trim().lowercase().replace(Regex("\\s+"), " ")
+        // Fix 303: the local-data version is part of the key — a fresh
+        // file never serves a result cached from the old file.
+        query.trim().lowercase().replace(Regex("\\s+"), " ") +
+            "|v${LocalDataSync.currentDataVersion()}"
 
     companion object {
         // Same stopwords as QaRepository, plus words that carry no meaning
@@ -599,14 +607,18 @@ class BookRepository(private val context: Context) {
      * the already-filtered entries and cannot bring a filtered-out
      * book back.
      */
-    suspend fun searchKeyword(query: String): BookSearchOutcome {
+    // Fix 303 (offline rule, owner 15:10): isOnline skips the Gemini
+    // miss path — offline, the keyword match shows directly and no
+    // network call is attempted. Defaults to true so existing callers
+    // keep working; the dialog passes its own connectivity state.
+    suspend fun searchKeyword(query: String, isOnline: Boolean = true): BookSearchOutcome {
         val key = cacheKey(query)
         searchCache[key]?.let { cached ->
             if (System.currentTimeMillis() - cached.atMillis < SEARCH_CACHE_TTL_MILLIS) {
                 return cached.outcome
             }
         }
-        val outcome = searchKeywordUncached(query)
+        val outcome = searchKeywordUncached(query, isOnline = isOnline)
         if (!outcome.searchFailed) {
             searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
         }
@@ -621,7 +633,8 @@ class BookRepository(private val context: Context) {
     private data class KeywordPass(
         val entries: List<BookEntry> = emptyList(),
         val decisive: Boolean = false,
-        val storedFailed: Boolean = false
+        val storedFailed: Boolean = false,
+        val dataNotReady: Boolean = false
     )
 
     private suspend fun keywordPass(
@@ -633,11 +646,15 @@ class BookRepository(private val context: Context) {
         firstN: Int?,
         maxResults: Int
     ): KeywordPass {
-        // The keyword fetch below is a single-field
-        // array-contains-any, covered by the built-in single-field
-        // index — no composite index needed for it. The active flag
-        // is filtered in code below. (Fix 299: a darja query takes
-        // the equality branch instead — see below.)
+        // Fix 303: the books file may not have landed yet (first
+        // launch, or offline) — the caller shows "Books are
+        // downloading…" instead of "Not available yet".
+        val dataNotReady = !LocalDataSync.isBooksReady(localDb)
+        // The keyword fetch below is a whole-word LIKE over the
+        // padded keyword text (Fix 303 — the Room equivalent of the
+        // old single-field array-contains-any). The active flag is
+        // filtered in code below. (Fix 299: a darja query takes the
+        // equality branch instead — see below.)
         // Fix 282 (Round 13, R12-B-P2-2): the Firestore read is wrapped
         // — a Firestore failure (permission, timeout, outage) used to
         // throw out of search() and the caller showed a generic error.
@@ -656,29 +673,35 @@ class BookRepository(private val context: Context) {
         // gets "Not available yet" although matching books exist. Fall
         // back to the raw tokens in that case; the code filters below
         // still apply, so nothing unfiltered leaks through.
-        val snapshot = runCatching {
+        // Fix 303 (local search): the fetch is Room now — same shapes
+        // as the Firestore branches used to be, same limits, same
+        // union. The keyword fetch is a whole-word LIKE over the
+        // padded keyword text (the Room equivalent of
+        // array-contains-any). The scorer + filters below are
+        // untouched, so the ranking is exactly as before.
+        // Fix 282 (Round 13, R12-B-P2-2): the local read is wrapped
+        // — a Room failure used to throw out of search() and the
+        // caller showed a generic error. A null list (throw) is
+        // treated as empty, so execution falls through to Gemini
+        // below — the same pattern QaRepository got in Fix 277
+        // (B-NEW-23).
+        // Fix 298: a bare-audience/bare-type query ("boys books")
+        // reduces fetchTokensFor to [] — the DAO returns nothing for
+        // an empty token list, so fall back to the raw tokens; the
+        // code filters below still apply, so nothing unfiltered leaks
+        // through.
+        val entries: List<BookEntry>? = runCatching {
             if (filters.darjaLabel != null) {
                 // Fix 299: a darja query fetches by EQUALITY, not
-                // keyword — the keyword fetch returns qb_di_* docs
-                // first and the new qb_wa_* notes sort last, so they
-                // never reached the list (limit 30 showed 1-2 of 7).
-                // Two composite indexes on qa_books (darja +
-                // createdAt; darja + type + createdAt — created by
-                // the owner in the console, 4 Dec) let the query
-                // fetch the darja's NEWEST docs directly. The scorer
+                // keyword — the Room DAO mirrors it (darja [+ type],
+                // orderBy createdAtMillis desc, limit 30). The scorer
                 // + code filters below still run, so nothing
                 // unfiltered leaks through; only the FETCH changes.
-                var darjaQuery = firestore.collection("qa_books")
-                    .whereEqualTo("darja", filters.darjaLabel)
-                if (filters.typeIsHard && filters.requestedType != null) {
-                    darjaQuery = darjaQuery.whereEqualTo("type", filters.requestedType)
-                }
-                val darjaDocs = darjaQuery
-                    .orderBy("createdAt", Query.Direction.DESCENDING)
-                    .limit(MAX_SET_RESULTS.toLong())
-                    .get()
-                    .await()
-                    .documents
+                val darjaEntries = bookDao.getByDarja(
+                    filters.darjaLabel,
+                    if (filters.typeIsHard) filters.requestedType else null,
+                    MAX_SET_RESULTS
+                ).map { it.toBookEntry() }
                 // Fix 300: the darja branch above ignores bookTokens
                 // and calendarYear — a darja + named-book/year query
                 // ("2019 ke papers darja sadisa", "Hidayah ke notes
@@ -690,7 +713,7 @@ class BookRepository(private val context: Context) {
                 // before. When neither is present, behaviour is
                 // exactly Fix 299 (equality fetch only). The keyword
                 // fetch has its own runCatching — if it throws, the
-                // darja docs still stand (Fix 282 pattern).
+                // darja entries still stand (Fix 282 pattern).
                 // NOTE: the union fetch uses fetchTokensFor MINUS the
                 // darja stage word — every darja doc carries
                 // "aaliya"/"عالیہ" (backfill), and the keyword fetch
@@ -704,42 +727,46 @@ class BookRepository(private val context: Context) {
                     val unionTokens = fetchTokensFor(filters, tokens)
                         .filter { it !in darjaFetchTokens(filters.darjaLabel) }
                         .ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
-                    val keywordDocs = runCatching {
-                        firestore.collection("qa_books")
-                            .whereArrayContainsAny("keywords", unionTokens)
-                            .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
-                            .get()
-                            .await()
-                            .documents
+                    val keywordEntries = runCatching {
+                        bookDao.searchByTokens(
+                            buildTokenQuery(
+                                "local_books",
+                                "keywordsText",
+                                unionTokens,
+                                if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults
+                            )
+                        ).map { it.toBookEntry() }
                     }.getOrDefault(emptyList())
-                    (darjaDocs + keywordDocs).distinctBy { it.id }
+                    (darjaEntries + keywordEntries).distinctBy { it.id }
                 } else {
-                    darjaDocs
+                    darjaEntries
                 }
             } else {
                 val fetchTokens = fetchTokensFor(filters, tokens).ifEmpty { tokens.take(MAX_QUERY_TOKENS) }
-                firestore.collection("qa_books")
-                    .whereArrayContainsAny("keywords", fetchTokens)
-                    // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
-                    // the whole topic reaches the scorer; a plain search
-                    // keeps MAX_RESULTS (10). Set requests keep their own
-                    // limit above. Fix 295: a filtered query is a LIST
-                    // request ("all Third Year notes") — it takes the set
-                    // limit too, so the hard filter has a full list to
-                    // narrow instead of the top 10.
-                    .limit((if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults).toLong())
-                    .get()
-                    .await()
-                    .documents
+                bookDao.searchByTokens(
+                    buildTokenQuery(
+                        "local_books",
+                        "keywordsText",
+                        fetchTokens,
+                        // Fix 294: a topic tap passes MAX_TOPIC_RESULTS (30) so
+                        // the whole topic reaches the scorer; a plain search
+                        // keeps MAX_RESULTS (10). Set requests keep their own
+                        // limit above. Fix 295: a filtered query is a LIST
+                        // request ("all Third Year notes") — it takes the set
+                        // limit too, so the hard filter has a full list to
+                        // narrow instead of the top 10.
+                        if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults
+                    )
+                ).map { it.toBookEntry() }
             }
         }.getOrNull()
-        // R12-B-P2-3 twin: a null snapshot means the stored read THREW
-        // (get() never returns null) — remember it, so the outcome can
-        // tell "read failed" from "read empty" and the caller skips the
-        // unanswered log on infra failure.
-        val storedFailed = snapshot == null
+        // R12-B-P2-3 twin: a null list means the stored read THREW —
+        // remember it, so the outcome can tell "read failed" from
+        // "read empty" and the caller skips the unanswered log on
+        // infra failure.
+        val storedFailed = entries == null
         val requestedVol = requestedVolume(query)
-        val scored = scoreDocs(snapshot.orEmpty(), tokens, requested)
+        val scored = scoreEntries(entries.orEmpty(), tokens, requested)
         // Fix 295: hard filters narrow the scored list in code (same
         // pattern as the `active` filter). The decisive check below
         // runs on the FILTERED list — the list the user actually sees.
@@ -774,10 +801,11 @@ class BookRepository(private val context: Context) {
             return KeywordPass(
                 entries = ordered,
                 decisive = decisive,
-                storedFailed = storedFailed
+                storedFailed = storedFailed,
+                dataNotReady = dataNotReady
             )
         }
-        return KeywordPass(storedFailed = storedFailed)
+        return KeywordPass(storedFailed = storedFailed, dataNotReady = dataNotReady)
     }
 
     // Fix 295: applyFilters=false is for getBooksByTopic only — a
@@ -786,7 +814,11 @@ class BookRepository(private val context: Context) {
     private suspend fun searchKeywordUncached(
         query: String,
         maxResults: Int = MAX_RESULTS,
-        applyFilters: Boolean = true
+        applyFilters: Boolean = true,
+        // Fix 303 (offline rule, owner 15:10): the Gemini-miss path
+        // below is skipped offline — the keyword match is the whole
+        // answer and no network call is attempted.
+        isOnline: Boolean = true
     ): BookSearchOutcome {
         val tokens = tokenize(query)
         if (tokens.isEmpty()) return BookSearchOutcome()
@@ -802,10 +834,20 @@ class BookRepository(private val context: Context) {
             return BookSearchOutcome(
                 entries = pass.entries,
                 rerankable = !setRequest && !pass.decisive && pass.entries.size >= 2,
-                aiFindable = !setRequest && !pass.decisive && !pass.storedFailed
+                aiFindable = !setRequest && !pass.decisive && !pass.storedFailed,
+                dataNotReady = pass.dataNotReady
             )
         }
-        if (!GeminiBookSuggest.isAvailable()) {
+        if (pass.dataNotReady) {
+            // Fix 303: the books file has not landed yet — Gemini
+            // would only search an empty index, so stop here; the
+            // caller shows the downloading line instead of
+            // "Not available yet" and does NOT log unanswered.
+            return BookSearchOutcome(entries = emptyList(), dataNotReady = true)
+        }
+        // Fix 303 (offline rule, owner 15:10): offline, the keyword
+        // match is the whole answer — no Gemini call is attempted.
+        if (!isOnline || !GeminiBookSuggest.isAvailable()) {
             // Round 13 (owner order 3 Dec 15:17 PKT — DI live search
             // OFF): no Gemini either — nothing more to try; the caller
             // shows "Not available yet".
@@ -841,7 +883,8 @@ class BookRepository(private val context: Context) {
                     return BookSearchOutcome(
                         entries = second.entries,
                         rerankable = !setRequest && !second.decisive && second.entries.size >= 2,
-                        aiFindable = !setRequest && !second.decisive && !second.storedFailed
+                        aiFindable = !setRequest && !second.decisive && !second.storedFailed,
+                        dataNotReady = second.dataNotReady
                     )
                 }
             }
@@ -861,14 +904,17 @@ class BookRepository(private val context: Context) {
                     // failed title lookup is skipped (other titles still try);
                     // only when every title fails does execution reach the
                     // final empty result below.
-                    val titleSnapshot = runCatching {
-                        firestore.collection("qa_books")
-                            .whereArrayContainsAny("keywords", titleTokens)
-                            .limit(MAX_RESULTS.toLong())
-                            .get()
-                            .await()
+                    val titleEntries = runCatching {
+                        bookDao.searchByTokens(
+                            buildTokenQuery(
+                                "local_books",
+                                "keywordsText",
+                                titleTokens,
+                                MAX_RESULTS
+                            )
+                        ).map { it.toBookEntry() }
                     }.getOrNull() ?: return@async emptyList<BookEntry>()
-                    scoreDocs(titleSnapshot.documents, titleTokens, requestedType(title))
+                    scoreEntries(titleEntries, titleTokens, requestedType(title))
                         .map { (entry, _) -> entry }
                 }
             }.awaitAll()
@@ -1109,11 +1155,13 @@ class BookRepository(private val context: Context) {
     // book's `topic` field when filled, otherwise from its first two
     // title words (topicQueryFor below). The Gemini-miss path still
     // applies when the keyword search finds nothing for the topic.
-    suspend fun getBooksByTopic(topic: String): BookSearchOutcome {
+    suspend fun getBooksByTopic(topic: String, isOnline: Boolean = true): BookSearchOutcome {
         if (topic.isBlank()) return BookSearchOutcome()
         // Fix 295: no filter parsing on a topic string — it is a
         // subject, not a user query (see applyFilters above).
-        return searchKeywordUncached(topic, MAX_TOPIC_RESULTS, applyFilters = false)
+        // Fix 303 (offline rule): Topic is a Room query and works
+        // offline; only the Gemini-miss path needs the flag.
+        return searchKeywordUncached(topic, MAX_TOPIC_RESULTS, applyFilters = false, isOnline = isOnline)
     }
 
     // Fix 294: the topic of a book, as a search query. The stored
@@ -1182,64 +1230,19 @@ class BookRepository(private val context: Context) {
         return ranked + leftOut
     }
 
-    private fun scoreDocs(
-        documents: List<com.google.firebase.firestore.DocumentSnapshot>,
+    // Fix 303 (local search): the scorer now runs over BookEntry
+    // lists from Room (LocalBookEntity.toBookEntry() carries the
+    // doc→entry mapping — same download-link rule as before, Fix
+    // 252/277/282). The filter + match + sort below are unchanged.
+    private fun scoreEntries(
+        entries: List<BookEntry>,
         tokens: List<String>,
         requested: String?
     ): List<Pair<BookEntry, Int>> {
-        return documents.mapNotNull { doc ->
-            val data = doc.data ?: return@mapNotNull null
-            val fileId = doc.id.removePrefix("qb_")
-            val source = data["source"] as? String ?: "drive"
-            val storedDriveUrl = data["driveUrl"] as? String ?: ""
-            val entry = BookEntry(
-                id = doc.id,
-                title = data["title"] as? String ?: "",
-                type = data["type"] as? String ?: "book",
-                source = source,
-                driveUrl = storedDriveUrl,
-                // Fix 252: Dawat-e-Islami books carry their own direct
-                // download link; Drive books keep the uc-built link.
-                // Fix 277 (B-NEW-10): the Drive download link is built
-                // from the STORED driveUrl (file id parsed out of it),
-                // not from the doc id — the old code assumed every doc
-                // id was "qb_<DriveFileId>", so any other doc id yielded
-                // a wrong/missing file. Falls back to the doc id only
-                // when the stored URL carries no parseable file id.
-                downloadUrl = if (source == "dawateislami") {
-                    data["downloadUrl"] as? String ?: ""
-                } else {
-                    val driveFileId = Regex("/file/d/([^/]+)")
-                        .find(storedDriveUrl)?.groupValues?.getOrNull(1)
-                        // Fix 282 (R12-B-P3-4): also accept /open?id=
-                        // and /uc?id= stored-URL forms before falling
-                        // back to the doc id.
-                        ?: Regex("[?&]id=([^&]+)")
-                            .find(storedDriveUrl)?.groupValues?.getOrNull(1)
-                        ?: fileId
-                    "https://drive.google.com/uc?export=download&id=$driveFileId"
-                },
-                coverUrl = data["coverUrl"] as? String ?: "",
-                bookName = data["bookName"] as? String ?: "",
-                // Fix 294: read the stored topic (blank until the
-                // backfill lands — the dialog derives it meanwhile).
-                topic = data["topic"] as? String ?: "",
-                // Fix 295: read the stored darja (blank until the
-                // backfill lands — the filter falls back meanwhile).
-                darja = data["darja"] as? String ?: "",
-                volume = data["volume"] as? String?,
-                year = data["year"] as? String?,
-                yearUr = data["yearUr"] as? String?,
-                audience = data["audience"] as? String?,
-                language = data["language"] as? String ?: "ur",
-                sizeBytes = (data["sizeBytes"] as? Number)?.toLong() ?: 0L,
-                sizeMB = (data["sizeMB"] as? Number)?.toDouble() ?: 0.0,
-                keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-                active = data["active"] as? Boolean ?: false
-            )
+        return entries.mapNotNull { entry ->
             // Fix 252: a valid link depends on the source — a Dawat-e-Islami
             // book needs its downloadUrl, a Drive book needs its driveUrl.
-            val hasLink = if (source == "dawateislami") entry.downloadUrl.isNotEmpty() else entry.driveUrl.isNotEmpty()
+            val hasLink = if (entry.source == "dawateislami") entry.downloadUrl.isNotEmpty() else entry.driveUrl.isNotEmpty()
             if (!entry.active || entry.title.isEmpty() || !hasLink) {
                 return@mapNotNull null
             }

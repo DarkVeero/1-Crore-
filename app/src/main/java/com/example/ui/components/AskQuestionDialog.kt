@@ -326,6 +326,12 @@ fun AskQuestionDialog(
     var bookTopicLoading by remember { mutableStateOf(false) }
     var page by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    // Fix 303 (owner spec 15:06): while File B is still downloading,
+    // every search shows this line ("Downloading, please wait.") above
+    // the results — it never hides them, and it never replaces the
+    // "Not available yet" state (that state only shows once the
+    // download is complete). Set fresh on every search.
+    var downloadingNotice by remember { mutableStateOf<String?>(null) }
     // Fix 248: the language the answers show in. Defaults to Urdu (exact
     // book text); the question's language picks it automatically below.
     var answerLang by remember { mutableStateOf(QaAnswerLang.URDU) }
@@ -464,6 +470,14 @@ fun AskQuestionDialog(
     }
 
     fun shareAnswer(entry: QaEntry) {
+        // Fix 303 (offline rule, owner 15:10): Share needs the
+        // internet (WhatsApp + the Drive app link in the message) —
+        // offline it says so instead of opening a chooser that goes
+        // nowhere. Copy stays offline (local text).
+        if (!isOnline) {
+            Toast.makeText(context, "Internet is not available", Toast.LENGTH_SHORT).show()
+            return
+        }
         val message = formatAnswerText(entry)
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -492,6 +506,14 @@ fun AskQuestionDialog(
     // Fix 277 (B-NEW-24): a failed open is no longer silent — the user
     // gets a toast instead of a dead tap on a bad link.
     fun openLink(url: String) {
+        // Fix 303 (offline rule, owner 15:10): every internet link —
+        // book download, Read More page, Drive file — checks first.
+        // Offline it says so instead of opening a browser that goes
+        // nowhere. (Copy, local search and Topic stay offline.)
+        if (!isOnline) {
+            Toast.makeText(context, "Internet is not available", Toast.LENGTH_SHORT).show()
+            return
+        }
         val opened = runCatching {
             context.startActivity(
                 Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
@@ -596,10 +618,13 @@ fun AskQuestionDialog(
         val token = searchToken
         scope.launch {
             try {
-                val outcome = bookRepository.getBooksByTopic(query)
+                // Fix 303 (offline rule, owner 15:10): Topic is a Room
+                // query and works offline; the topic rerank below is
+                // skipped offline (the keyword order shows directly).
+                val outcome = bookRepository.getBooksByTopic(query, isOnline = isOnline)
                 bookTopicResults = outcome.entries
                 bookTopicLoading = false
-                if (outcome.rerankable && outcome.entries.size >= 2) {
+                if (isOnline && outcome.rerankable && outcome.entries.size >= 2) {
                     val reranked = runCatching {
                         bookRepository.rerankTopicBooks(query, outcome.entries)
                     }.getOrNull()
@@ -634,11 +659,14 @@ fun AskQuestionDialog(
     fun runSearch(queryOverride: String? = null) {
         val question = (queryOverride ?: queryText).trim()
         if (question.isEmpty() || isSearching) return
-        if (!isOnline) {
-            errorMessage = "Internet needed to search answers."
-            return
-        }
+        // Fix 303 (local search): the keyword search runs on the phone
+        // now, so offline searching works — the internet gate is gone.
+        // When the data file has not downloaded yet, the outcome below
+        // says dataNotReady and the message names the real blocker
+        // (downloading vs no internet). Gemini rerank / Stage 2 still
+        // need internet and fail soft on their own (isAvailable).
         errorMessage = null
+        downloadingNotice = null
         // Fix 289: a new search starts with every card collapsed.
         expandedAnswers = emptySet()
         // Fix 293: a new search leaves the topic view too — the topic
@@ -668,7 +696,7 @@ fun AskQuestionDialog(
                     // A rerank failure can never clobber the shown
                     // list — it is swallowed here (rerankBooks already
                     // keeps keyword order on any Gemini failure).
-                    val books = bookRepository.searchKeyword(question)
+                    val books = bookRepository.searchKeyword(question, isOnline = isOnline)
                     bookResults = books.entries
                     results = emptyList()
                     showBooks = true
@@ -680,10 +708,24 @@ fun AskQuestionDialog(
                     // Fix 298: mirror the QUESTION branch — a genuine
                     // outage shows "Could not search right now", not
                     // "Not available yet / We will add this book soon".
-                    if (books.searchFailed) {
+                    // Fix 303 (owner spec 15:06): while File B is
+                    // still downloading, the search shows the
+                    // downloading line (proper English) above the
+                    // results — never "Not available yet", and never
+                    // logged as unanswered. Once the download is
+                    // complete, a genuine miss shows "Not available
+                    // yet — please wait 40 minutes" AND is logged
+                    // with type=book.
+                    if (books.dataNotReady) {
+                        downloadingNotice = if (isOnline) {
+                            "Downloading, please wait."
+                        } else {
+                            "Internet needed to download the data. Please connect and try again."
+                        }
+                    } else if (books.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
                     } else if (books.entries.isEmpty()) {
-                        qaRepository.logUnanswered(question)
+                        qaRepository.logUnanswered(question, type = "book")
                     }
                     history = AskHistoryStore.save(context, askMode, question)
                     isSearching = false
@@ -691,7 +733,10 @@ fun AskQuestionDialog(
                     // rerankBooks (AI terms → second keyword pass →
                     // rerank); the miss path already ran it
                     // synchronously, so empty results never reach here.
-                    if (books.aiFindable && books.entries.isNotEmpty()) {
+                    // Fix 303 (offline rule, owner 15:10): the AI
+                    // rerank is skipped offline — the keyword match
+                    // shows directly.
+                    if (isOnline && books.aiFindable && books.entries.isNotEmpty()) {
                         val reranked = runCatching {
                             bookRepository.rerankBooks(question, books.entries)
                         }.getOrNull()
@@ -713,12 +758,26 @@ fun AskQuestionDialog(
                     // scope change: no live read any more — DI live
                     // search OFF by owner order 3 Dec 15:17 PKT — so
                     // the flag is the stored read alone.)
-                    if (outcome.searchFailed) {
+                    // Fix 303 (owner spec 15:06): while the data is
+                    // still downloading (starter import, or File B),
+                    // the search shows the downloading line (proper
+                    // English) above the results — never "Not
+                    // available yet", and never logged as unanswered.
+                    if (outcome.dataNotReady || outcome.downloading) {
+                        downloadingNotice = if (isOnline) {
+                            "Downloading, please wait."
+                        } else {
+                            "Internet needed to download the data. Please connect and try again."
+                        }
+                    } else if (outcome.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
                     }
                     history = AskHistoryStore.save(context, askMode, question)
                     isSearching = false
-                    if (outcome.aiFindable) {
+                    // Fix 303 (offline rule, owner 15:10): Stage 2
+                    // (AI find) is skipped offline — the keyword
+                    // match shows directly.
+                    if (isOnline && outcome.aiFindable) {
                         // Fix 301: Stage 2 — AI find in the background
                         // (same token/page guards as the rerank): 2a
                         // second keyword pass with AI terms, 2b
@@ -736,7 +795,13 @@ fun AskQuestionDialog(
                     }
                     // A normal empty result logs — after Stage 2, so a
                     // question Stage 2 answered is never logged.
-                    if (!outcome.searchFailed && results.isEmpty()) {
+                    // Fix 303 (owner spec 15:06): never log while the
+                    // download is still running — the answer may be in
+                    // the file, the phone just does not have it yet.
+                    // Once the download is complete, a genuine miss is
+                    // logged (type=question) and the empty state shows
+                    // the 40-minute promise below.
+                    if (!outcome.searchFailed && !outcome.dataNotReady && !outcome.downloading && results.isEmpty()) {
                         qaRepository.logUnanswered(question)
                     }
                 }
@@ -1284,24 +1349,45 @@ fun AskQuestionDialog(
                                 }
                             }
                         } else if (showBooks) {
+                            // Fix 303 (owner spec 15:06): the
+                            // downloading line sits above the results
+                            // and never hides them — while File B is
+                            // still coming, the user waits instead of
+                            // thinking the book is missing.
+                            downloadingNotice?.let { notice ->
+                                Text(
+                                    text = notice,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.onCard,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ask_dialog_downloading")
+                                )
+                            }
                             if (filteredBookResults.isEmpty()) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Not available yet",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = palette.onCard,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.testTag("ask_dialog_not_available")
-                                    )
-                                    Text(
-                                        text = "We will add this book soon, اِنْ شَاءَ اللّٰہ.",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = palette.onCardSubtext
-                                    )
+                                // Fix 303: "Not available yet" only
+                                // shows once the download is complete —
+                                // while it is still downloading, the
+                                // line above is the whole message.
+                                if (downloadingNotice == null) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Not available yet",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = palette.onCard,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.testTag("ask_dialog_not_available")
+                                        )
+                                        Text(
+                                            text = "Please wait 40 minutes, اِنْ شَاءَ اللّٰہ.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.onCardSubtext
+                                        )
+                                    }
                                 }
                             } else {
                                 bookPageEntries.forEach { entry ->
@@ -1350,26 +1436,52 @@ fun AskQuestionDialog(
                                     }
                                 }
                             }
-                        } else if (results.isEmpty()) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                        } else {
+                            // Fix 303 (owner spec 15:06): the
+                            // downloading line sits above the results
+                            // and never hides them — while the data is
+                            // still coming, the user waits instead of
+                            // thinking the answer is missing.
+                            downloadingNotice?.let { notice ->
                                 Text(
-                                    text = "Not available yet",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.onCard,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.testTag("ask_dialog_not_available")
-                                )
-                                Text(
-                                    text = qaConfig.emptyStateText,
+                                    text = notice,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.onCardSubtext
+                                    color = palette.onCard,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ask_dialog_downloading")
                                 )
                             }
-                        } else {
+                            if (results.isEmpty()) {
+                                // Fix 303: "Not available yet" only
+                                // shows once the download is complete —
+                                // while it is still downloading, the
+                                // line above is the whole message. The
+                                // 40-minute promise is the empty-state
+                                // text now (owner spec 15:06, proper
+                                // English; اِنْ شَاءَ اللّٰہ stays
+                                // Arabic with airaab, never Roman).
+                                if (downloadingNotice == null) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Not available yet",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = palette.onCard,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.testTag("ask_dialog_not_available")
+                                        )
+                                        Text(
+                                            text = "Please wait 40 minutes, اِنْ شَاءَ اللّٰہ.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.onCardSubtext
+                                        )
+                                    }
+                                }
+                            } else {
                             pageEntries.forEachIndexed { index, entry ->
                                 QaAnswerCard(
                                     entry = entry,

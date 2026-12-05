@@ -1,0 +1,132 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.RawQuery
+import androidx.room.Transaction
+import androidx.sqlite.db.SimpleSQLiteQuery
+import androidx.sqlite.db.SupportSQLiteQuery
+
+// Fix 303 (local search): the Room side of Book Finder + Ask. The
+// keyword fetch is a whole-word LIKE over the space-padded keyword
+// text — the Room equivalent of Firestore's array-contains-any
+// (whole-value equality, never substring). Tokens come from the
+// repositories' own tokenize(), already lowercased and split on
+// non-letters/digits, so they can never carry a LIKE wildcard
+// ('%' / '_'). The fetch returns candidates only — the scorers in
+// BookRepository / QaRepository still rank in code, exactly as they
+// did on Firestore snapshots.
+
+fun buildTokenQuery(
+    table: String,
+    column: String,
+    tokens: List<String>,
+    limit: Int
+): SupportSQLiteQuery {
+    // Empty token list must return nothing (never "all rows") — the
+    // callers fall back to the raw tokens first (same guard as the
+    // Firestore branch), so this is a belt-and-braces check.
+    if (tokens.isEmpty()) {
+        return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
+    }
+    val where = tokens.joinToString(" OR ") { "$column LIKE ?" }
+    val args = tokens.map { "% $it %" }.toTypedArray()
+    return SimpleSQLiteQuery(
+        "SELECT * FROM $table WHERE ($where) LIMIT ?",
+        arrayOf(*args, limit)
+    )
+}
+
+@Dao
+interface LocalBookDao {
+    // Fix 299 (darja equality fetch): the darja's newest docs first,
+    // newest = createdAtMillis desc. Same shape as the Firestore
+    // branch (equality on darja [+ type], limit 30).
+    @Query(
+        "SELECT * FROM local_books WHERE darja = :darja " +
+            "AND (:type IS NULL OR type = :type) " +
+            "ORDER BY createdAtMillis DESC LIMIT :limit"
+    )
+    suspend fun getByDarja(darja: String, type: String?, limit: Int): List<LocalBookEntity>
+
+    @RawQuery
+    suspend fun searchByTokens(query: SupportSQLiteQuery): List<LocalBookEntity>
+
+    @Query("SELECT * FROM local_books WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): LocalBookEntity?
+
+    // Fix 303: the books file holds every non-notes book; the notes
+    // live in the starter file. The merge keeps the starter's notes
+    // and swaps the rest (see LocalDataSync.mergeBooks).
+    @Query("SELECT * FROM local_books WHERE type = :type")
+    suspend fun getByType(type: String): List<LocalBookEntity>
+
+    // Fix 303 (bundled starter, owner spec 15:06): the starter import
+    // must NOT wipe the books catalog — it keeps every non-notes book
+    // and swaps only the notes (see LocalDataSync.mergeNotes).
+    @Query("SELECT * FROM local_books WHERE type != 'notes'")
+    suspend fun getNonNotes(): List<LocalBookEntity>
+
+    @Query("SELECT COUNT(*) FROM local_books")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<LocalBookEntity>)
+
+    @Query("DELETE FROM local_books")
+    suspend fun deleteAll()
+
+    // Atomic swap: the new file replaces the old table in one
+    // transaction — a killed import rolls back and the old data stays
+    // (the sync manager parses + verifies the file BEFORE calling
+    // this, so a half-written file never reaches here).
+    @Transaction
+    suspend fun replaceAll(entities: List<LocalBookEntity>) {
+        deleteAll()
+        insertAll(entities)
+    }
+}
+
+@Dao
+interface LocalQaDao {
+    @Query("SELECT * FROM local_qa WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): LocalQaEntity?
+
+    // Fix 293 ("More on this topic"): every question of one book,
+    // limit 300 (largest book is 230). The caller sorts by the
+    // numeric id suffix in code, exactly as before.
+    @Query("SELECT * FROM local_qa WHERE bookName = :bookName LIMIT :limit")
+    suspend fun getByBookName(bookName: String, limit: Int): List<LocalQaEntity>
+
+    @RawQuery
+    suspend fun searchByTokens(query: SupportSQLiteQuery): List<LocalQaEntity>
+
+    @Query("SELECT COUNT(*) FROM local_qa")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<LocalQaEntity>)
+
+    @Query("DELETE FROM local_qa")
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun replaceAll(entities: List<LocalQaEntity>) {
+        deleteAll()
+        insertAll(entities)
+    }
+}
+
+@Dao
+interface LocalDataMetaDao {
+    @Query("SELECT * FROM local_data_meta WHERE `key` = :key LIMIT 1")
+    suspend fun getMeta(key: String): LocalDataMetaEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(meta: LocalDataMetaEntity)
+
+    @Query("SELECT * FROM local_data_meta")
+    suspend fun getAll(): List<LocalDataMetaEntity>
+}

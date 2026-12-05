@@ -1,0 +1,18 @@
+<!-- Fix 303 (local search build, owner order 5 Dec 2026): hand-drawn
+     WhatsApp chat-bubble outline for the "Rza Official" channel button
+     in Settings. A stroked bubble + tail only — the phone handset is
+     overlaid in Compose (Icons.Filled.Call inside a Box), so the glyph
+     stays crisp at any size and takes the theme tint (strict B&W). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#000000"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,3 C7,3 3,7 3,12 C3,14.5 4,16.7 5.6,18.3 L4.5,21 L7.4,19.9 C8.8,20.6 10.3,21 12,21 C17,21 21,17 21,12 C21,7 17,3 12,3 Z" />
+</vector>

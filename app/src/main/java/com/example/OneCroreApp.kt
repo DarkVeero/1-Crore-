@@ -42,6 +42,18 @@ class OneCroreApp : Application(), Configuration.Provider {
             runCatching {
                 UpdateCheckWorker.scheduleDailyCheck(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: daily update check schedule failed", it) }
+            // Fix 303 (local search): start the staged download of the
+            // search data files (starter first, then the full catalog)
+            // and schedule the daily check for newer versions. Both are
+            // idempotent and guarded — a failure here never blocks the
+            // other startup steps, and the Durood counter works
+            // regardless (search is the only thing that waits).
+            runCatching {
+                com.example.qa.LocalDataSync.ensureStarted(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: local data sync start failed", it) }
+            runCatching {
+                com.example.qa.LocalDataSync.LocalDataSyncWorker.schedulePeriodicCheck(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: periodic local data sync schedule failed", it) }
             runCatching {
                 com.example.sync.SyncWorker.enqueuePeriodicSync(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: periodic sync enqueue failed", it) }

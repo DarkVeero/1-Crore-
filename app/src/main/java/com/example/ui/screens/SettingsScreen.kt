@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -26,7 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -56,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -544,27 +549,90 @@ fun SettingsScreen(
 
             // Support & Feedback
             SettingsSectionCard(title = "SUPPORT & FEEDBACK") {
-                SettingsActionRow(
-                    title = "Email Support",
-                    subtitle = "1croresupport@gmail.com",
-                    actionLabel = "Open",
-                    onClick = {
-                        try {
-                            val mailtoUri = Uri.parse(
-                                "mailto:1croresupport@gmail.com?subject=" +
-                                    Uri.encode("1 Crore App — Feedback")
-                            )
-                            val intent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
-                                putExtra(Intent.EXTRA_EMAIL, arrayOf("1croresupport@gmail.com"))
-                                putExtra(Intent.EXTRA_SUBJECT, "1 Crore App — Feedback")
+                // Fix 303 (owner order 5 Dec 2026): the Email Support row
+                // is SPLIT into two half-width buttons side by side —
+                // like Home's Open Counter / Custom Add pills. Left:
+                // Email Support (same mail action as before). Right:
+                // the "Rza Official" WhatsApp channel (title bold,
+                // subtitle "WhatsApp Channel", action "Follow",
+                // WhatsApp icon so users recognise it at a glance).
+                // "Share this app" stays as-is below.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SupportHalfButton(
+                        title = "Email Support",
+                        subtitle = "1croresupport@gmail.com",
+                        actionLabel = "Open",
+                        onClick = {
+                            try {
+                                val mailtoUri = Uri.parse(
+                                    "mailto:1croresupport@gmail.com?subject=" +
+                                        Uri.encode("1 Crore App — Feedback")
+                                )
+                                val intent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
+                                    putExtra(Intent.EXTRA_EMAIL, arrayOf("1croresupport@gmail.com"))
+                                    putExtra(Intent.EXTRA_SUBJECT, "1 Crore App — Feedback")
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                                localNotice = "No email app found on this device."
                             }
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
-                            localNotice = "No email app found on this device."
+                        },
+                        testTag = "settings_email_support_row",
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Email,
+                            contentDescription = null,
+                            tint = palette.onCard,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    SupportHalfButton(
+                        title = "𝗥𝘇𝗮 𝗢𝗳𝗳𝗶𝗰𝗶𝗮𝗹",
+                        subtitle = "WhatsApp Channel",
+                        actionLabel = "Follow",
+                        onClick = {
+                            try {
+                                val intent = Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse("https://whatsapp.com/channel/0029VbASCFE4tRs0xSB7E61B")
+                                )
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                                localNotice = "Could not open the WhatsApp channel."
+                            }
+                        },
+                        testTag = "settings_whatsapp_channel_row",
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        // Hand-drawn bubble (ic_whatsapp_bubble) with
+                        // the phone handset inside — the WhatsApp glyph
+                        // in the app's strict B&W palette.
+                        Box(
+                            modifier = Modifier.size(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_whatsapp_bubble),
+                                contentDescription = null,
+                                tint = palette.onCard,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.Call,
+                                contentDescription = null,
+                                tint = palette.onCard,
+                                modifier = Modifier.size(12.dp)
+                            )
                         }
-                    },
-                    testTag = "settings_email_support_row"
-                )
+                    }
+                }
                 HorizontalDivider(color = palette.hairline)
                 SettingsActionRow(
                     title = "Share this app",
@@ -1059,6 +1127,64 @@ private fun SettingsSectionCard(
             Column(modifier = Modifier.fillMaxWidth()) {
                 content()
             }
+        }
+    }
+}
+
+// Fix 303 (owner order 5 Dec 2026): one half of the split
+// SUPPORT & FEEDBACK row — Email Support | WhatsApp Channel, side by
+// side like Home's Open Counter / Custom Add pills. A bordered mini
+// card: icon + action label on top, bold title, subtitle below.
+@Composable
+private fun SupportHalfButton(
+    title: String,
+    subtitle: String,
+    actionLabel: String,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    icon: @Composable () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Surface(
+        color = palette.cardSurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, palette.hairline),
+        modifier = modifier
+            .testTag(testTag)
+            .clickable(onClick = onClick)
+            .minimumInteractiveComponentSize()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                icon()
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.accent,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.onCard,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCardSubtext,
+                maxLines = 1
+            )
         }
     }
 }

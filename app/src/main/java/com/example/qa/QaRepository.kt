@@ -2,17 +2,22 @@ package com.example.qa
 
 import android.content.Context
 import com.example.R
-import com.google.firebase.firestore.DocumentSnapshot
+import com.example.data.local.AppDatabase
+import com.example.data.local.buildTokenQuery
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
 
 // Fix 247 (Ask Any Question, 2 Dec 2026): cloud Q&A search.
-// Knowledge lives in Firestore (qa_knowledge) — never in the app — so new
-// answers reach every user with no app update and the APK size never grows.
-// Phase 1 matching is keyword based and runs on direct Firestore queries:
-// free on the Spark plan, no Cloud Function, no card, no payment.
-// The search NEVER invents an answer — it only returns stored entries.
-// No match at all means the caller shows "Not available yet".
+// Fix 303 (local search, owner order 5 Dec 2026): knowledge lives on
+// the PHONE now (Room local_qa), downloaded as versioned gzipped JSON
+// from GitHub — Firestore's 50k/day free read quota is Durood-only,
+// so search costs zero reads and works offline. Phase 1 matching is
+// keyword based and runs on Room queries: same normalized-keyword
+// scoring, same decisive gate, same rerank — only the fetch changed,
+// never the ranking. The search NEVER invents an answer — it only
+// returns stored entries. No match at all means the caller shows
+// "Not available yet". (logUnanswered below is the one Firestore
+// piece left — a write, only on a genuine miss.)
 
 data class QaEntry(
     val id: String = "",
@@ -91,7 +96,19 @@ data class QaSearchOutcome(
     // (aiFindAnswers: second keyword pass with AI terms, then the
     // wider-pool rerank). False on a decisive result and on a failed
     // read (a second pass would fail the same way).
-    val aiFindable: Boolean = false
+    val aiFindable: Boolean = false,
+    // Fix 303 (local search): true when the starter file has not
+    // landed yet (first seconds after install — it is bundled, so
+    // this is only the import window) — the caller shows the
+    // downloading line instead of "Not available yet" and does NOT
+    // log the question as unanswered.
+    val dataNotReady: Boolean = false,
+    // Fix 303 (owner spec 15:06): true while File B (the books
+    // catalog) is still downloading — the caller shows the
+    // downloading line on ANY search, book or question, and does
+    // NOT log the question as unanswered until the download is
+    // complete.
+    val downloading: Boolean = false
 )
 
 // Fix 293 (owner 4 Dec 2026): "More on this topic" — one row of the
@@ -108,7 +125,12 @@ data class QaTopicRow(
     val questionUr: String
 )
 
-class QaRepository(private val context: Context) {
+class QaRepository(private val context: Context, private val localDb: AppDatabase) {
+
+    // Fix 303: the only data source for search is Room now. The
+    // Firestore instance below serves ONE write — logUnanswered —
+    // and nothing else in this file.
+    private val qaDao get() = localDb.localQaDao()
 
     private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(
         context.applicationContext.getString(R.string.firestore_database_id)
@@ -131,7 +153,10 @@ class QaRepository(private val context: Context) {
     }
 
     private fun cacheKey(question: String): String =
-        question.trim().lowercase().replace(Regex("\\s+"), " ")
+        // Fix 303: the local-data version is part of the key — a fresh
+        // file never serves a result cached from the old file.
+        question.trim().lowercase().replace(Regex("\\s+"), " ") +
+            "|v${LocalDataSync.currentDataVersion()}"
 
     companion object {
         // Words that carry no meaning for matching — dropped before the query.
@@ -185,45 +210,35 @@ class QaRepository(private val context: Context) {
         return if (stripped.length >= 2) stripped else lower
     }
 
-    // Fix 293: one mapping from a Firestore doc to QaEntry — shared by
+    // Fix 293: one mapping from a stored row to QaEntry — shared by
     // searchKeywordUncached(), getById(), getEntryById() and
     // getQuestionsByBook(), so the field list is written once and new
     // fields (bookDownloadUrl, bookPageUrl, keywordsNorm) reach every
-    // reader. Returns null when the doc has no data.
-    private fun docToEntry(doc: DocumentSnapshot): QaEntry? {
-        val data = doc.data ?: return null
-        return QaEntry(
-            id = doc.id,
-            question = data["question"] as? String ?: "",
-            answer = data["answer"] as? String ?: "",
-            answerEn = data["answerEn"] as? String ?: "",
-            answerAr = data["answerAr"] as? String ?: "",
-            questionEn = data["questionEn"] as? String ?: "",
-            questionAr = data["questionAr"] as? String ?: "",
-            // Fix 267: Urdu-script question for the Urdu-mode share.
-            questionUr = data["questionUr"] as? String ?: "",
-            referenceEn = data["referenceEn"] as? String ?: "",
-            referenceAr = data["referenceAr"] as? String ?: "",
-            title = data["title"] as? String ?: "",
-            titleEn = data["titleEn"] as? String ?: "",
-            titleAr = data["titleAr"] as? String ?: "",
-            bookName = data["bookName"] as? String ?: "",
-            reference = data["reference"] as? String ?: "",
-            category = data["category"] as? String ?: "",
-            // Fix 270: the Durood's own Arabic text + the link that
-            // shows the "View Durood-e-Taj" button on an answer card.
-            duroodTextAr = data["duroodTextAr"] as? String ?: "",
-            linkedDuroodId = data["linkedDuroodId"] as? String ?: "",
-            linkedDuroodLabel = data["linkedDuroodLabel"] as? String ?: "",
-            // Fix 292: the source book's download link + the
-            // normalized keywords for spelling-variant search.
-            // Fix 293: the exact reader page the answer came from.
-            bookDownloadUrl = data["bookDownloadUrl"] as? String ?: "",
-            bookPageUrl = data["bookPageUrl"] as? String ?: "",
-            keywordsNorm = (data["keywordsNorm"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-            keywords = (data["keywords"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-            active = data["active"] as? Boolean ?: false
-        )
+    // reader. Fix 303: the mapping now lives on the Room entity
+    // (LocalQaEntity.toQaEntry()) — same fields, same values.
+    // Fix 303: the keyword fetch + score, split out so Stage 2a can
+    // run a SECOND pass with AI-understood terms through the exact
+    // same scorer — the pass is decisive by the same gate (Fix 296).
+    private fun scoreQaEntries(
+        entries: List<QaEntry>,
+        tokens: List<String>
+    ): List<Pair<QaEntry, Int>> {
+        return entries.mapNotNull { entry ->
+            if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) {
+                return@mapNotNull null
+            }
+            // Fix 292: score on the normalized keywords — the query
+            // tokens are normalized in tokenize(), so "chnda" meets the
+            // stored "chanda" as "chnd". Entries seeded before
+            // keywordsNorm existed fall back to normalizing their
+            // keywords here, so nothing silently scores zero.
+            val normKeywords = entry.keywordsNorm.ifEmpty {
+                entry.keywords.map { normalizeToken(it) }.distinct()
+            }
+            val matched = normKeywords.count { it in tokens }
+            if (matched <= 0) return@mapNotNull null
+            entry to matched
+        }.sortedByDescending { (_, matched) -> matched }
     }
 
     /**
@@ -269,56 +284,47 @@ class QaRepository(private val context: Context) {
     // read did not fail), including an empty result — the dialog's
     // background Stage 2 runs on it.
     private suspend fun searchWithTokens(tokens: List<String>): QaSearchOutcome {
-        // Single-field array-contains-any only: covered by the built-in
-        // single-field index, so no composite index is ever needed. The
-        // active flag is filtered in code below.
-        // Fix 277 (B-NEW-23): the Firestore read is wrapped — a
-        // Firestore failure (offline, permission, timeout) used to throw
-        // out of search(). Now it returns an empty outcome with
-        // searchFailed = true (below), so the caller shows "Could not
-        // search right now" instead of "Not available yet" and skips
-        // the unanswered log. (Round 13 scope change, owner order
-        // 3 Dec 15:17 PKT — DI live search OFF: the old live-DI
-        // fallback this comment pointed at is removed.)
-        val snapshot = runCatching {
-            firestore.collection("qa_knowledge")
-                // Fix 292: match on the NORMALIZED keywords — the query
-                // tokens are normalized in tokenize(), so "chnda" meets
-                // the stored "chanda" as "chnd" instead of matching
-                // nothing and letting a generic token ("jaiz") hijack
-                // the results with off-topic answers.
-                .whereArrayContainsAny("keywordsNorm", tokens)
-                .limit(MAX_RESULTS.toLong())
-                .get()
-                .await()
+        // Fix 303: the starter file may not have landed yet (first
+        // seconds after install — it is bundled, so this is only the
+        // import window) — the caller shows the downloading line
+        // instead of "Not available yet" and does NOT log the question
+        // as unanswered.
+        val dataNotReady = !LocalDataSync.isStarterReady(localDb)
+        // Fix 303 (owner spec 15:06): while File B (books catalog)
+        // is still downloading, ANY search shows the downloading line.
+        val downloading = !LocalDataSync.isBooksReady(localDb)
+        // Single-field whole-word LIKE over the padded keywordsNorm
+        // text only (Fix 303 — the Room equivalent of the old
+        // single-field array-contains-any). The active flag is
+        // filtered in code below.
+        // Fix 277 (B-NEW-23): the stored read is wrapped — a read
+        // failure used to throw out of search(). Now it returns an
+        // empty outcome with searchFailed = true (below), so the
+        // caller shows "Could not search right now" instead of "Not
+        // available yet" and skips the unanswered log. (Round 13
+        // scope change, owner order 3 Dec 15:17 PKT — DI live search
+        // OFF: the old live-DI fallback this comment pointed at is
+        // removed.)
+        val fetched: List<QaEntry>? = runCatching {
+            qaDao.searchByTokens(
+                buildTokenQuery("local_qa", "keywordsNormText", tokens, MAX_RESULTS)
+            ).map { it.toQaEntry() }
         }.getOrNull()
-        // Fix 282 (R12-B-P2-3): a null snapshot means the stored read
-        // THREW (get() never returns null) — remember it, so the
-        // outcome below can tell "read failed" from "read empty".
-        val storedFailed = snapshot == null
-        val scored = snapshot?.documents?.mapNotNull { doc ->
-            val entry = docToEntry(doc) ?: return@mapNotNull null
-            if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) {
-                return@mapNotNull null
-            }
-            // Fix 292: score on the normalized keywords — the query
-            // tokens are normalized in tokenize(), so "chnda" meets the
-            // stored "chanda" as "chnd". Entries seeded before
-            // keywordsNorm existed fall back to normalizing their
-            // keywords here, so nothing silently scores zero.
-            val normKeywords = entry.keywordsNorm.ifEmpty {
-                entry.keywords.map { normalizeToken(it) }.distinct()
-            }
-            val matched = normKeywords.count { it in tokens }
-            if (matched <= 0) return@mapNotNull null
-            entry to matched
-        }?.sortedByDescending { (_, matched) -> matched }
+        // Fix 282 (R12-B-P2-3): a null list means the stored read
+        // THREW — remember it, so the outcome below can tell "read
+        // failed" from "read empty".
+        val storedFailed = fetched == null
+        // Fix 292: match on the NORMALIZED keywords — the query tokens
+        // are normalized in tokenize(), so "chnda" meets the stored
+        // "chanda" as "chnd" instead of matching nothing and letting a
+        // generic token ("jaiz") hijack the results with off-topic
+        // answers. The scorer is scoreQaEntries (shared with Stage 2a).
+        val scoredList = scoreQaEntries(fetched.orEmpty(), tokens)
         // Fix 288: no rerank here — the caller shows this keyword order
         // at once and reranks in the background (rerankAnswers). A
         // decisive keyword result skips the rerank entirely: top score
         // at least 2x the second, or a top match of 4+ keywords, means
         // Gemini has nothing to add. < 2 entries never reranks either.
-        val scoredList = scored.orEmpty()
         val entries = scoredList.map { (entry, _) -> entry }
         if (entries.isNotEmpty()) {
             val top = scoredList.first().second
@@ -333,7 +339,9 @@ class QaRepository(private val context: Context) {
             return QaSearchOutcome(
                 entries = entries,
                 rerankable = !decisive && entries.size >= 2,
-                aiFindable = !decisive
+                aiFindable = !decisive,
+                dataNotReady = dataNotReady,
+                downloading = downloading
             )
         }
         // Round 13 (owner order 3 Dec 15:17 PKT — DI live search OFF):
@@ -342,10 +350,15 @@ class QaRepository(private val context: Context) {
         // only when the stored read above failed, so the caller can
         // show "Could not search right now" and skip the unanswered
         // log instead of treating an infra failure as "no answer".
+        // Fix 303: when the starter file has not landed, the answer
+        // is "downloading" — aiFindable is false so Stage 2 does not
+        // run on an empty index.
         return QaSearchOutcome(
             entries = emptyList(),
             searchFailed = storedFailed,
-            aiFindable = !storedFailed
+            aiFindable = !storedFailed && !dataNotReady,
+            dataNotReady = dataNotReady,
+            downloading = downloading
         )
     }
 
@@ -356,10 +369,10 @@ class QaRepository(private val context: Context) {
      */
     suspend fun getById(id: String): QaEntry? {
         if (id.isBlank()) return null
-        val doc = runCatching {
-            firestore.collection("qa_knowledge").document(id).get().await()
+        // Fix 303 (local search): Room single-row fetch.
+        val entry = runCatching {
+            qaDao.getById(id)?.toQaEntry()
         }.getOrNull() ?: return null
-        val entry = docToEntry(doc) ?: return null
         if (!entry.active || entry.duroodTextAr.isBlank()) return null
         return entry
     }
@@ -374,30 +387,27 @@ class QaRepository(private val context: Context) {
     // "Not available yet"); it never throws out of the dialog.
     suspend fun getQuestionsByBook(bookName: String): List<QaTopicRow> {
         if (bookName.isBlank()) return emptyList()
-        val snapshot = runCatching {
-            firestore.collection("qa_knowledge")
-                .whereEqualTo("bookName", bookName)
-                .limit(300)
-                .get()
-                .await()
+        // Fix 303 (local search): Room equality fetch on bookName,
+        // limit 300 (largest book is 230). Light rows only — answers
+        // stay out of the list and load on tap, so opening a topic
+        // never carries megabytes of answers.
+        val rows = runCatching {
+            qaDao.getByBookName(bookName, 300)
         }.getOrNull() ?: return emptyList()
-        // Fix 298: Firestore guarantees no order — sort the rows by
-        // their numeric suffix in code, or "More on this topic" shows
+        // Fix 298: Room guarantees no order — sort the rows by their
+        // numeric suffix in code, or "More on this topic" shows
         // jumbled. (Plain lexicographic sort misorders _999 vs _1000;
         // the suffix is the book's own question number.)
-        return snapshot.documents.mapNotNull { doc ->
-            val data = doc.data ?: return@mapNotNull null
-            val question = data["question"] as? String ?: ""
-            val answer = data["answer"] as? String ?: ""
-            val active = data["active"] as? Boolean ?: false
-            if (!active || question.isEmpty() || answer.isEmpty()) return@mapNotNull null
+        return rows.mapNotNull { row ->
+            val entry = row.toQaEntry()
+            if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) return@mapNotNull null
             QaTopicRow(
-                id = doc.id,
-                title = data["title"] as? String ?: "",
-                titleEn = data["titleEn"] as? String ?: "",
-                titleAr = data["titleAr"] as? String ?: "",
-                question = question,
-                questionUr = data["questionUr"] as? String ?: ""
+                id = entry.id,
+                title = entry.title,
+                titleEn = entry.titleEn,
+                titleAr = entry.titleAr,
+                question = entry.question,
+                questionUr = entry.questionUr
             )
         }.sortedBy { it.id.substringAfterLast("_").toIntOrNull() ?: Int.MAX_VALUE }
     }
@@ -408,10 +418,10 @@ class QaRepository(private val context: Context) {
     // opens its answer card.
     suspend fun getEntryById(id: String): QaEntry? {
         if (id.isBlank()) return null
-        val doc = runCatching {
-            firestore.collection("qa_knowledge").document(id).get().await()
+        // Fix 303 (local search): Room single-row fetch.
+        val entry = runCatching {
+            qaDao.getById(id)?.toQaEntry()
         }.getOrNull() ?: return null
-        val entry = docToEntry(doc) ?: return null
         if (!entry.active) return null
         return entry
     }
@@ -494,13 +504,20 @@ class QaRepository(private val context: Context) {
      * identity — so the owners see what to add next. Best effort: a logging
      * failure must never block the answer screen.
      */
-    suspend fun logUnanswered(question: String) {
+    // Fix 303 (owner spec 15:06): the 40-minute promise — a genuine
+    // miss is logged so the owner + Muse can see what was asked and
+    // add it within 30 minutes. type is "question" for an Ask miss
+    // and "book" for a Book Finder miss (same collection, same
+    // fields). Only ever called once the download is complete — a
+    // miss during the download is a "wait" state, not a miss.
+    suspend fun logUnanswered(question: String, type: String = "question") {
         runCatching {
             val logId = "qa_" + System.currentTimeMillis()
             firestore.collection("qa_unanswered").document(logId).set(
                 mapOf(
                     "questionText" to question.take(500),
-                    "askedAtMillis" to System.currentTimeMillis()
+                    "askedAtMillis" to System.currentTimeMillis(),
+                    "type" to type
                 )
             ).await()
         }
