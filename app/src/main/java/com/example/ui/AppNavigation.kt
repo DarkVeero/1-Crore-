@@ -102,6 +102,7 @@ import com.example.ui.screens.CustomCountersScreen
 import com.example.ui.screens.GroupDetailScreen
 import com.example.ui.screens.GroupsHubScreen
 import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.MemberHistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MessagesHistoryScreen
 import com.example.ui.screens.ScheduledAnnouncementsScreen
@@ -127,6 +128,8 @@ private const val ROUTE_MESSAGES_HISTORY = "messages_history"
 private const val ROUTE_SCHEDULED_ANNOUNCEMENTS = "scheduled_announcements"
 private const val ROUTE_GROUPS = "groups"
 private const val ROUTE_GROUP_DETAIL = "group_detail/{groupId}"
+// Fix 313: a member's Durood history inside a group.
+private const val ROUTE_GROUP_MEMBER_HISTORY = "group_member_history/{groupId}/{memberId}"
 
 internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_MESSAGES_HISTORY,
@@ -134,6 +137,7 @@ internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_CUSTOM_COUNTER_DETAIL,
     ROUTE_CUSTOM_COUNTERS,
     ROUTE_GROUP_DETAIL,
+    ROUTE_GROUP_MEMBER_HISTORY,
     ROUTE_GROUPS
 )
 
@@ -676,7 +680,8 @@ internal fun MainTabScaffold(
     val isCustomCountersRoute = currentRoute == ROUTE_CUSTOM_COUNTERS ||
         currentRoute.startsWith("custom_counter_detail")
     val isGroupsRoute = currentRoute == ROUTE_GROUPS ||
-        currentRoute.startsWith("group_detail")
+        currentRoute.startsWith("group_detail") ||
+        currentRoute.startsWith("group_member_history")
     val isMessagesHistoryRoute = currentRoute == ROUTE_MESSAGES_HISTORY
 
     fun navigateToTab(route: String) {
@@ -1109,7 +1114,53 @@ internal fun MainTabScaffold(
                                 viewModel.onDeleteGroup(id)
                             },
                             onAdjustMainGroupCount = viewModel::onAdjustMainGroupCount,
-                            onIncrementCustomZikr = viewModel::onIncrementCustomZikrGroup
+                            onIncrementCustomZikr = viewModel::onIncrementCustomZikrGroup,
+                            // Fix 313: tap a member to open their Durood history.
+                            onOpenMemberHistory = { gid, mid ->
+                                navController.navigate("group_member_history/$gid/$mid")
+                            }
+                        )
+                    }
+                    // Fix 313: a member's Durood history, opened by tapping
+                    // the member inside a group. Group-members only (the
+                    // ViewModel re-checks membership before fetching; the
+                    // rules enforce it server-side).
+                    composable(
+                        route = ROUTE_GROUP_MEMBER_HISTORY,
+                        arguments = listOf(
+                            navArgument("groupId") { type = NavType.StringType },
+                            navArgument("memberId") { type = NavType.StringType }
+                        )
+                    ) { entry ->
+                        val groupId = entry.arguments?.getString("groupId").orEmpty()
+                        val memberId = entry.arguments?.getString("memberId").orEmpty()
+                        val memberHistoryState by viewModel.memberHistoryState.collectAsStateWithLifecycle()
+                        androidx.compose.runtime.LaunchedEffect(groupId, memberId) {
+                            viewModel.openMemberHistory(groupId, memberId)
+                        }
+                        val state = memberHistoryState
+                        // The name is known immediately from the local
+                        // group (the tap came from there); the fetched
+                        // doc's name is the fallback.
+                        val memberName = uiState.userGroups.firstOrNull { it.id == groupId }
+                            ?.members?.firstOrNull { it.userId == memberId }?.displayName
+                            ?.takeIf { it.isNotBlank() }
+                            ?: state?.displayName?.takeIf { it.isNotBlank() }
+                            ?: ""
+                        MemberHistoryScreen(
+                            memberDisplayName = memberName,
+                            days = state?.days.orEmpty(),
+                            dailyTarget = state?.dailyTarget ?: 0,
+                            currentDate = uiState.currentDate,
+                            isLoading = state?.isLoading ?: true,
+                            errorMessage = state?.errorMessage,
+                            onBack = {
+                                viewModel.closeMemberHistory()
+                                if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_MEMBER_HISTORY) {
+                                    navController.popBackStack()
+                                }
+                            },
+                            onRetry = { viewModel.openMemberHistory(groupId, memberId) }
                         )
                     }
                 }

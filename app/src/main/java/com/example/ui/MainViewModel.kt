@@ -53,6 +53,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
@@ -280,6 +281,20 @@ data class MainUiState(
         get() = (dailyTarget.toLong() - todayCount).coerceAtLeast(0L)
 }
 
+// Fix 313 (6 Dec 2026): one member's Durood history inside a group.
+// days = the member's daily counts (dateKey -> count) as DailyCountEntity
+// rows, rendered with the same Year → Month → Week → Day blocks as the
+// own History screen. Null = no member-history screen open.
+data class MemberHistoryUiState(
+    val groupId: String,
+    val memberId: String,
+    val displayName: String,
+    val days: List<DailyCountEntity>,
+    val dailyTarget: Int,
+    val isLoading: Boolean,
+    val errorMessage: String?
+)
+
 class MainViewModel(
     private val repository: DuroodRepository,
     private val currentUserId: String,
@@ -358,6 +373,9 @@ class MainViewModel(
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
     private val isJoiningGroupFlow = MutableStateFlow(false)
+    // Fix 313: the open member-history screen's state (null when closed).
+    private val memberHistoryStateFlow = MutableStateFlow<MemberHistoryUiState?>(null)
+    val memberHistoryState: StateFlow<MemberHistoryUiState?> = memberHistoryStateFlow.asStateFlow()
     // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
     // is in flight (null when idle).
     private val groupOwnerActionUserIdFlow = MutableStateFlow<String?>(null)
@@ -1471,6 +1489,10 @@ class MainViewModel(
                 // entirely with no error shown. Its result drives the
                 // status message below.
                 val groupPushOk = pushDirtyGroupStatsDuringBatchSync()
+                // Fix 313: mirror this member's daily history into every
+                // MAIN_DUROOD group (best-effort; a failure is silent
+                // and the next sync retries it).
+                runCatching { pushMemberHistoryForAllGroups() }
                 // R1 sync-error surfacing: record the failure persistently
                 // (silent or not). Cleared on the next success. A sync that
                 // failed only because another sync is already running is not
@@ -3488,6 +3510,122 @@ class MainViewModel(
         }
     }
 
+    // Fix 313 (6 Dec 2026): opens a member's Durood history inside a
+    // group. Group-members only: the viewer must be a member of the
+    // group (checked here against the local registry) and the member
+    // must belong to it; the Firestore rules enforce the same check
+    // server-side, so a non-member can never read another member's
+    // history even by forging the route. Tapping yourself reads the
+    // local Room history (no network, always fresh).
+    fun openMemberHistory(groupId: String, memberId: String) {
+        if (groupId.isBlank() || memberId.isBlank()) return
+        val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
+        val member = group?.members?.firstOrNull { it.userId == memberId }
+        val isViewerMember = group?.members?.any { it.userId == currentUserId } == true
+        if (group == null || member == null || !isViewerMember) {
+            memberHistoryStateFlow.value = MemberHistoryUiState(
+                groupId = groupId,
+                memberId = memberId,
+                displayName = member?.displayName.orEmpty(),
+                days = emptyList(),
+                dailyTarget = 0,
+                isLoading = false,
+                errorMessage = "This history is only available to group members."
+            )
+            return
+        }
+        val displayName = member.displayName.trim().ifBlank { "Friend" }
+        if (memberId == currentUserId) {
+            // Own history: the local Room rows, exactly what the History
+            // screen shows.
+            memberHistoryStateFlow.value = MemberHistoryUiState(
+                groupId = groupId,
+                memberId = memberId,
+                displayName = displayName,
+                days = historyAllDaysFlow.value,
+                dailyTarget = uiState.value.dailyTarget,
+                isLoading = false,
+                errorMessage = null
+            )
+            return
+        }
+        memberHistoryStateFlow.value = MemberHistoryUiState(
+            groupId = groupId,
+            memberId = memberId,
+            displayName = displayName,
+            days = emptyList(),
+            dailyTarget = 0,
+            isLoading = true,
+            errorMessage = null
+        )
+        viewModelScope.launch {
+            val result = GroupRepository.fetchMemberHistory(appContext, groupId, memberId)
+            result.fold(
+                onSuccess = { doc ->
+                    val days = doc.days.entries.map { (dateKey, count) ->
+                        DailyCountEntity(
+                            userId = memberId,
+                            dateKey = dateKey,
+                            count = count,
+                            pendingSync = false,
+                            dailyTarget = doc.dailyTarget
+                        )
+                    }
+                    memberHistoryStateFlow.value = MemberHistoryUiState(
+                        groupId = groupId,
+                        memberId = memberId,
+                        displayName = doc.displayName.trim().ifBlank { displayName },
+                        days = days,
+                        dailyTarget = doc.dailyTarget,
+                        isLoading = false,
+                        errorMessage = null
+                    )
+                },
+                onFailure = { err ->
+                    memberHistoryStateFlow.value = MemberHistoryUiState(
+                        groupId = groupId,
+                        memberId = memberId,
+                        displayName = displayName,
+                        days = emptyList(),
+                        dailyTarget = 0,
+                        isLoading = false,
+                        errorMessage = err.localizedMessage?.takeIf { it.isNotBlank() }
+                            ?: "Could not load history. Check your connection and try again."
+                    )
+                }
+            )
+        }
+    }
+
+    fun closeMemberHistory() {
+        memberHistoryStateFlow.value = null
+    }
+
+    // Fix 313: mirrors this member's full daily record into one group
+    // (groups/{groupId}/member_history/{userId}) so the other members
+    // can open it. Best-effort — a failure is silent; the next sync
+    // retries it. Only MAIN_DUROOD groups (custom-zikr groups have no
+    // daily history).
+    private suspend fun pushMemberHistoryForGroup(groupId: String) {
+        val group = GroupRepository.getGroupById(appContext, groupId) ?: return
+        if (group.type != GroupType.MAIN_DUROOD) return
+        val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull() ?: return
+        val displayName = profile.displayName.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+        GroupRepository.pushMemberHistoryToCloud(
+            context = appContext,
+            userId = currentUserId,
+            displayName = displayName,
+            groupId = groupId,
+            days = historyAllDaysFlow.value,
+            dailyTarget = profile.dailyTarget
+        )
+    }
+
+    private suspend fun pushMemberHistoryForAllGroups() {
+        val groups = runCatching { GroupRepository.getGroupsForUser(appContext, currentUserId) }.getOrNull() ?: return
+        groups.filter { it.type == GroupType.MAIN_DUROOD }.forEach { pushMemberHistoryForGroup(it.id) }
+    }
+
     /**
      * Triggered when opening manual header Refresh or resuming while Group Detail is open.
      */
@@ -3664,6 +3802,9 @@ class MainViewModel(
                 GroupRepository.GroupStatsPushOutcome.SYNCED -> {
                     dirtyGroupSyncIds.remove(groupId)
                     GroupRepository.clearGroupDirtyForSync(appContext, groupId)
+                    // Fix 313: the member's counts just landed in the
+                    // group — mirror the daily history alongside them.
+                    runCatching { pushMemberHistoryForGroup(groupId) }
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
                     GroupRepository.markGroupDirtyForSync(appContext, groupId)
@@ -3697,6 +3838,9 @@ class MainViewModel(
                 GroupRepository.GroupStatsPushOutcome.SYNCED -> {
                     dirtyGroupSyncIds.remove(dirtyGroupId)
                     GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
+                    // Fix 313: mirror the daily history alongside the
+                    // group stats (best-effort).
+                    runCatching { pushMemberHistoryForGroup(dirtyGroupId) }
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
                     GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
@@ -3756,6 +3900,11 @@ class MainViewModel(
                 onSuccess = { created ->
                     reloadUserGroupsAndCelebrations()
                     statusMessageFlow.value = "Group created · Code: ${created.inviteCode}"
+                    // Fix 313: seed this member's history doc in the new
+                    // group so the other members can open it.
+                    if (created.type == GroupType.MAIN_DUROOD) {
+                        viewModelScope.launch { runCatching { pushMemberHistoryForGroup(created.id) } }
+                    }
                     onCreated(created)
                 },
                 onFailure = { err ->
@@ -3793,6 +3942,11 @@ class MainViewModel(
                     onSuccess = { joined ->
                         reloadUserGroupsAndCelebrations()
                         statusMessageFlow.value = "Joined ${joined.name}"
+                        // Fix 313: seed this member's history doc in the
+                        // joined group so the other members can open it.
+                        if (joined.type == GroupType.MAIN_DUROOD) {
+                            viewModelScope.launch { runCatching { pushMemberHistoryForGroup(joined.id) } }
+                        }
                         onJoined(joined)
                     },
                     onFailure = { err ->

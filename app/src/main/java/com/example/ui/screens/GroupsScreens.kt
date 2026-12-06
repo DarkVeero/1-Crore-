@@ -597,7 +597,10 @@ fun GroupDetailScreen(
     onLeaveGroup: (String) -> Unit,
     onDeleteGroup: (String) -> Unit = {},
     onAdjustMainGroupCount: (groupId: String, delta: Long) -> Unit = { _, _ -> },
-    onIncrementCustomZikr: (groupId: String, delta: Long) -> Unit
+    onIncrementCustomZikr: (groupId: String, delta: Long) -> Unit,
+    // Fix 313: tap a member to open their Durood history (MAIN_DUROOD
+    // groups only — custom-zikr groups have no daily history).
+    onOpenMemberHistory: (groupId: String, memberUserId: String) -> Unit = { _, _ -> }
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
@@ -1017,7 +1020,13 @@ fun GroupDetailScreen(
                                 member = member,
                                 todayKey = todayKey,
                                 isSelf = member.userId == currentUserId,
-                                isOwner = memberIsOwner
+                                isOwner = memberIsOwner,
+                                // Fix 313: tap a member to open their Durood
+                                // history. Custom-zikr groups have no daily
+                                // history, so their rows stay non-tappable.
+                                onHistoryClick = if (group != null && group.type == GroupType.MAIN_DUROOD) {
+                                    { onOpenMemberHistory(group.id, member.userId) }
+                                } else null
                             )
                             // Multi-owner: owners manage owners from the
                             // member list. Kept outside the merged-semantics
@@ -1610,7 +1619,9 @@ private fun GroupMemberLeaderboardRow(
     member: GroupMemberProgress,
     todayKey: String,
     isSelf: Boolean,
-    isOwner: Boolean = false
+    isOwner: Boolean = false,
+    // Fix 313: non-null = the row opens this member's Durood history.
+    onHistoryClick: (() -> Unit)? = null
 ) {
     val palette = AppThemeColors.palette
     val todayVal = member.effectiveTodayCount(todayKey)
@@ -1618,6 +1629,7 @@ private fun GroupMemberLeaderboardRow(
         modifier = Modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) {}
+            .then(if (onHistoryClick != null) Modifier.clickable { onHistoryClick() } else Modifier)
             .padding(horizontal = 16.dp, vertical = 14.dp)
             .testTag("group_member_row_${member.userId}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -1673,6 +1685,18 @@ private fun GroupMemberLeaderboardRow(
                 text = "total",
                 style = MaterialTheme.typography.labelSmall,
                 color = palette.onCardSubtext
+            )
+        }
+
+        // Fix 313: the chevron marks the row as tappable — it opens the
+        // member's Durood history. Non-tappable rows (custom-zikr groups)
+        // show no chevron.
+        if (onHistoryClick != null) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "View history",
+                tint = palette.onCardSubtext,
+                modifier = Modifier.testTag("group_member_history_${member.userId}")
             )
         }
     }

@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,19 +17,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -85,55 +78,33 @@ fun HistoryScreen(
     // once months pile up. Days group under their month; the current month
     // stays open, past months collapse into one row each, and past years
     // collapse into one row per year (tap a year -> its months, tap a month
-    // -> its days). Grouping is computed from the sorted list, so no stored
-    // data changes shape.
+    // -> its weeks, tap a week -> its days). Fix 313 adds the week level
+    // (Week 1 = days 1–7 ... Week 5 = days 29–31) to this screen and the
+    // group member history. Grouping is computed from the sorted list, so
+    // no stored data changes shape.
     val currentYearMonth = remember(uiState.currentDate) { YearMonth.from(uiState.currentDate) }
-    val groupedByMonth = remember(sortedDays) {
-        val months = linkedMapOf<YearMonth, MutableList<DailyCountEntity>>()
-        val ungrouped = mutableListOf<DailyCountEntity>()
-        for (day in sortedDays) {
-            val yearMonth = try {
-                YearMonth.from(LocalDate.parse(day.dateKey))
-            } catch (_: Exception) {
-                null
-            }
-            if (yearMonth == null) ungrouped.add(day)
-            else months.getOrPut(yearMonth) { mutableListOf() }.add(day)
-        }
-        months to ungrouped
-    }
-    val (monthsMap, ungroupedDays) = groupedByMonth
+    // Fix 313: grouping lives in HistoryGrouping.kt now (shared with the
+    // group member history screen) — Year → Month → Week → Day.
+    val (monthsMap, ungroupedDays) = remember(sortedDays) { groupHistoryDays(sortedDays) }
+
+    // Fix 243: only the current month stays open; past months collapse to
+    // one row each. Fix 313 adds the year level (past years collapse to
+    // one row each) and the week level (only the current week stays open).
     var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
     var expandedYears by remember { mutableStateOf(setOf<Int>()) }
+    var expandedWeeks by remember {
+        mutableStateOf(setOf(HistoryWeekKey(currentYearMonth, weekOfMonth(uiState.currentDate))))
+    }
 
-    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, uiState.currentDate) {
-        buildList<HistoryListItem> {
-            val yearsDesc = monthsMap.keys.map { it.year }.distinct().sortedDescending()
-            for (year in yearsDesc) {
-                val monthsInYear = monthsMap.keys.filter { it.year == year }.sortedDescending()
-                if (year == uiState.currentDate.year) {
-                    for (yearMonth in monthsInYear) {
-                        val days = monthsMap.getValue(yearMonth)
-                        val expanded = yearMonth in expandedMonths
-                        add(HistoryListItem.MonthHeader(yearMonth, days.sumOf { it.count }, days.size, expanded))
-                        if (expanded) days.forEach { add(HistoryListItem.Day(it)) }
-                    }
-                } else {
-                    val yearTotal = monthsInYear.sumOf { yearMonth -> monthsMap.getValue(yearMonth).sumOf { it.count } }
-                    val expanded = year in expandedYears
-                    add(HistoryListItem.YearHeader(year, yearTotal, monthsInYear.size, expanded))
-                    if (expanded) {
-                        for (yearMonth in monthsInYear) {
-                            val days = monthsMap.getValue(yearMonth)
-                            val monthExpanded = yearMonth in expandedMonths
-                            add(HistoryListItem.MonthHeader(yearMonth, days.sumOf { it.count }, days.size, monthExpanded))
-                            if (monthExpanded) days.forEach { add(HistoryListItem.Day(it)) }
-                        }
-                    }
-                }
-            }
-            ungroupedDays.forEach { add(HistoryListItem.Day(it)) }
-        }
+    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, expandedWeeks, uiState.currentDate) {
+        buildHistoryListItems(
+            monthsMap = monthsMap,
+            ungroupedDays = ungroupedDays,
+            expandedYears = expandedYears,
+            expandedMonths = expandedMonths,
+            expandedWeeks = expandedWeeks,
+            currentYear = uiState.currentDate.year
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -228,6 +199,7 @@ fun HistoryScreen(
                                 when (item) {
                                     is HistoryListItem.YearHeader -> "year_${item.year}"
                                     is HistoryListItem.MonthHeader -> "month_${item.yearMonth}"
+                                    is HistoryListItem.WeekHeader -> "week_${item.yearMonth}_w${item.week}"
                                     is HistoryListItem.Day -> item.day.dateKey
                                 }
                             }
@@ -257,7 +229,19 @@ fun HistoryScreen(
                                             else expandedMonths + item.yearMonth
                                     }
                                 )
-                                is HistoryListItem.Day -> HistoryRow(
+                                is HistoryListItem.WeekHeader -> HistoryGroupHeader(
+                                    title = "Week ${item.week}",
+                                    subtitle = "${weekRangeLabel(item.yearMonth, item.week)} · ${if (item.dayCount == 1) "1 day" else "${item.dayCount} days"}",
+                                    total = item.total,
+                                    expanded = item.expanded,
+                                    onClick = {
+                                        val weekKey = HistoryWeekKey(item.yearMonth, item.week)
+                                        expandedWeeks =
+                                            if (weekKey in expandedWeeks) expandedWeeks - weekKey
+                                            else expandedWeeks + weekKey
+                                    }
+                                )
+                                is HistoryListItem.Day -> HistoryDayRow(
                                     day = item.day,
                                     today = uiState.currentDate,
                                     dailyTarget = uiState.dailyTarget,
@@ -278,13 +262,15 @@ fun HistoryScreen(
 
     val activeEditKey = editingDateKey
     // Fix 246 (2 Dec 2026): after a date is added or edited, reveal it —
-    // expand its month (and its year, when it belongs to a past year) so
-    // the row is visible instead of landing silently inside a collapsed
-    // group. A no-op when the month is already open.
+    // expand its month, its week and (when it belongs to a past year) its
+    // year so the row is visible instead of landing silently inside a
+    // collapsed group. A no-op when the groups are already open.
     fun revealDate(dateKey: String) {
         try {
-            val month = YearMonth.from(LocalDate.parse(dateKey))
+            val date = LocalDate.parse(dateKey)
+            val month = YearMonth.from(date)
             expandedMonths = expandedMonths + month
+            expandedWeeks = expandedWeeks + HistoryWeekKey(month, weekOfMonth(date))
             if (month.year != uiState.currentDate.year) expandedYears = expandedYears + month.year
         } catch (_: Exception) { /* unparseable: renders in the trailing flat rows */ }
     }
@@ -389,122 +375,9 @@ fun HistoryScreen(
     }
 }
 
-// Fix 243: one flat list item per day grows without end; months and years
-// collapse into a single tappable row each.
-private sealed interface HistoryListItem {
-    data class YearHeader(val year: Int, val total: Long, val monthCount: Int, val expanded: Boolean) : HistoryListItem
-    data class MonthHeader(val yearMonth: YearMonth, val total: Long, val dayCount: Int, val expanded: Boolean) : HistoryListItem
-    data class Day(val day: DailyCountEntity) : HistoryListItem
-}
-
-@Composable
-private fun HistoryGroupHeader(
-    title: String,
-    subtitle: String,
-    total: Long,
-    expanded: Boolean,
-    onClick: () -> Unit
-) {
-    val palette = AppThemeColors.palette
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .minimumInteractiveComponentSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = palette.onCard,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.onCardSubtext
-            )
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = formatNumber(total),
-                style = MaterialTheme.typography.titleLarge,
-                color = palette.onCard,
-                fontWeight = FontWeight.Bold
-            )
-            Icon(
-                imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
-                tint = palette.onCard
-            )
-        }
-    }
-}
-
-@Composable
-private fun HistoryRow(
-    day: DailyCountEntity,
-    today: LocalDate,
-    dailyTarget: Int,
-    onEdit: () -> Unit
-) {
-    val palette = AppThemeColors.palette
-    val dateLabel = formatDateLabel(day.dateKey, today)
-    // R4-C9: judge this day by the target in force on THAT day; only fall back
-    // to today's target for old rows that never recorded one.
-    val dayTarget = day.dailyTarget.takeIf { it > 0 } ?: dailyTarget
-    val targetMet = day.count >= dayTarget.toLong()
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onEdit)
-            .minimumInteractiveComponentSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .testTag("history_row_${day.dateKey}"),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = dateLabel,
-                style = MaterialTheme.typography.titleMedium,
-                color = palette.onCard,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = buildString {
-                    append(if (targetMet) "Target complete" else "${formatNumber((dayTarget - day.count).coerceAtLeast(0L))} short of target")
-                    if (day.pendingSync) append(" · Pending sync")
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.onCardSubtext
-            )
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = formatNumber(day.count),
-                style = MaterialTheme.typography.titleLarge,
-                color = palette.onCard,
-                fontWeight = FontWeight.Bold
-            )
-            IconButton(
-                onClick = onEdit,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("edit_day_${day.dateKey}")
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Edit,
-                    contentDescription = "Edit count for ${day.dateKey}",
-                    tint = palette.onCard
-                )
-            }
-        }
-    }
-}
+// Fix 313: HistoryListItem (now with the WeekHeader level), HistoryGroupHeader
+// and HistoryDayRow live in HistoryGrouping.kt, shared with the group member
+// history screen so both render exactly the same blocks.
 
 @Composable
 private fun EditDayCountDialog(

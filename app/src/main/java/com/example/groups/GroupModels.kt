@@ -67,6 +67,19 @@ data class GroupCelebrationNotice(
     val createdAtMillis: Long = 0L
 )
 
+// Fix 313 (6 Dec 2026): one member's Durood daily record inside a group,
+// mirrored at groups/{groupId}/member_history/{userId}. The days map is
+// dateKey -> count (every day the member has recorded, including today);
+// the reader renders it with the same Year → Month → Week → Day blocks
+// as the own History screen. Readable only by group members (rules).
+data class MemberHistoryDoc(
+    val userId: String = "",
+    val displayName: String = "",
+    val dailyTarget: Int = 0,
+    val days: Map<String, Long> = emptyMap(),
+    val updatedAtMillis: Long = 0L
+)
+
 data class GroupItem(
     val id: String,
     val name: String,

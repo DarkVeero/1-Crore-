@@ -1,0 +1,274 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.data.local.DailyCountEntity
+import com.example.ui.components.formatNumber
+import com.example.ui.theme.AppThemeColors
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+// Fix 313 (6 Dec 2026): shared history hierarchy — Year → Month → Week →
+// Day — used by HistoryScreen (own Durood) and MemberHistoryScreen
+// (group member's Durood) so both render exactly the same blocks.
+// Owner order (10:02 PKT): yearly blocks on top, month blocks inside
+// each year, week blocks inside each month — Week 1 = days 1–7,
+// Week 2 = 8–14, Week 3 = 15–21, Week 4 = 22–28, Week 5 = leftover
+// days 29–31 (any extra days land in week 5, never a 6th).
+
+data class HistoryWeekKey(val yearMonth: YearMonth, val week: Int)
+
+/** Week of the month for a date: 1–7 → 1, 8–14 → 2, 15–21 → 3, 22–28 → 4, 29–31 → 5. */
+fun weekOfMonth(date: LocalDate): Int = ((date.dayOfMonth - 1) / 7 + 1).coerceAtMost(5)
+
+/** Short range label for a week block, e.g. "1–7 Dec", "29–31 Dec". */
+fun weekRangeLabel(yearMonth: YearMonth, week: Int): String {
+    val startDay = (week - 1) * 7 + 1
+    val endDay = minOf(week * 7, yearMonth.lengthOfMonth())
+    val monthShort = yearMonth.format(DateTimeFormatter.ofPattern("MMM", Locale.US))
+    return "$startDay–$endDay $monthShort"
+}
+
+// Fix 243: one flat list item per day grows without end; months and years
+// collapse into a single tappable row each. Fix 313 adds the week level.
+sealed interface HistoryListItem {
+    data class YearHeader(val year: Int, val total: Long, val monthCount: Int, val expanded: Boolean) : HistoryListItem
+    data class MonthHeader(val yearMonth: YearMonth, val total: Long, val dayCount: Int, val expanded: Boolean) : HistoryListItem
+    data class WeekHeader(val yearMonth: YearMonth, val week: Int, val total: Long, val dayCount: Int, val expanded: Boolean) : HistoryListItem
+    data class Day(val day: DailyCountEntity) : HistoryListItem
+}
+
+/**
+ * Groups days (already sorted newest-first) by YearMonth. Days whose
+ * dateKey does not parse fall through to the trailing flat rows.
+ * Same grouping HistoryScreen has used since Fix 243.
+ */
+fun groupHistoryDays(
+    days: List<DailyCountEntity>
+): Pair<LinkedHashMap<YearMonth, MutableList<DailyCountEntity>>, List<DailyCountEntity>> {
+    val months = linkedMapOf<YearMonth, MutableList<DailyCountEntity>>()
+    val ungrouped = mutableListOf<DailyCountEntity>()
+    for (day in days) {
+        val yearMonth = try {
+            YearMonth.from(LocalDate.parse(day.dateKey))
+        } catch (_: Exception) {
+            null
+        }
+        if (yearMonth == null) ungrouped.add(day)
+        else months.getOrPut(yearMonth) { mutableListOf() }.add(day)
+    }
+    return months to ungrouped
+}
+
+/**
+ * Builds the flat list for the LazyColumn: years newest-first; the
+ * current year shows its months directly, past years collapse to one row
+ * each; an open month shows its weeks (newest first), an open week shows
+ * its days. Ungroupable days trail at the end, as before.
+ */
+fun buildHistoryListItems(
+    monthsMap: Map<YearMonth, List<DailyCountEntity>>,
+    ungroupedDays: List<DailyCountEntity>,
+    expandedYears: Set<Int>,
+    expandedMonths: Set<YearMonth>,
+    expandedWeeks: Set<HistoryWeekKey>,
+    currentYear: Int
+): List<HistoryListItem> {
+    return buildList {
+        val yearsDesc = monthsMap.keys.map { it.year }.distinct().sortedDescending()
+        for (year in yearsDesc) {
+            val monthsInYear = monthsMap.keys.filter { it.year == year }.sortedDescending()
+            if (year == currentYear) {
+                for (yearMonth in monthsInYear) {
+                    addMonth(yearMonth, monthsMap.getValue(yearMonth), expandedMonths, expandedWeeks)
+                }
+            } else {
+                val yearTotal = monthsInYear.sumOf { yearMonth -> monthsMap.getValue(yearMonth).sumOf { it.count } }
+                val expanded = year in expandedYears
+                add(HistoryListItem.YearHeader(year, yearTotal, monthsInYear.size, expanded))
+                if (expanded) {
+                    for (yearMonth in monthsInYear) {
+                        addMonth(yearMonth, monthsMap.getValue(yearMonth), expandedMonths, expandedWeeks)
+                    }
+                }
+            }
+        }
+        ungroupedDays.forEach { add(HistoryListItem.Day(it)) }
+    }
+}
+
+private fun MutableList<HistoryListItem>.addMonth(
+    yearMonth: YearMonth,
+    days: List<DailyCountEntity>,
+    expandedMonths: Set<YearMonth>,
+    expandedWeeks: Set<HistoryWeekKey>
+) {
+    val expanded = yearMonth in expandedMonths
+    add(HistoryListItem.MonthHeader(yearMonth, days.sumOf { it.count }, days.size, expanded))
+    if (!expanded) return
+    // Weeks newest-first, like months and days: week 5 (29–31) on top.
+    val weeksDesc = days.groupBy { day ->
+        try {
+            weekOfMonth(LocalDate.parse(day.dateKey))
+        } catch (_: Exception) {
+            0
+        }
+    }.toSortedMap(compareByDescending { it })
+    for ((week, weekDays) in weeksDesc) {
+        if (week == 0) {
+            weekDays.forEach { add(HistoryListItem.Day(it)) }
+            continue
+        }
+        val weekKey = HistoryWeekKey(yearMonth, week)
+        val weekExpanded = weekKey in expandedWeeks
+        add(
+            HistoryListItem.WeekHeader(
+                yearMonth = yearMonth,
+                week = week,
+                total = weekDays.sumOf { it.count },
+                dayCount = weekDays.size,
+                expanded = weekExpanded
+            )
+        )
+        if (weekExpanded) weekDays.forEach { add(HistoryListItem.Day(it)) }
+    }
+}
+
+@Composable
+fun HistoryGroupHeader(
+    title: String,
+    subtitle: String,
+    total: Long,
+    expanded: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.onCard,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCardSubtext
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = formatNumber(total),
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.onCard,
+                fontWeight = FontWeight.Bold
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                tint = palette.onCard
+            )
+        }
+    }
+}
+
+/**
+ * One day row: date label + count, with the target subtitle.
+ * [onEdit] null = read-only (no tap, no edit icon) — used by the group
+ * member history; the own History screen passes its edit handler.
+ */
+@Composable
+fun HistoryDayRow(
+    day: DailyCountEntity,
+    today: LocalDate,
+    dailyTarget: Int,
+    onEdit: (() -> Unit)? = null
+) {
+    val palette = AppThemeColors.palette
+    val dateLabel = formatDateLabel(day.dateKey, today)
+    // R4-C9: judge this day by the target in force on THAT day; only fall back
+    // to today's target for old rows that never recorded one.
+    val dayTarget = day.dailyTarget.takeIf { it > 0 } ?: dailyTarget
+    val targetMet = day.count >= dayTarget.toLong()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onEdit != null) Modifier.clickable(onClick = onEdit) else Modifier)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("history_row_${day.dateKey}"),
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = dateLabel,
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.onCard,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = buildString {
+                    append(if (targetMet) "Target complete" else "${formatNumber((dayTarget - day.count).coerceAtLeast(0L))} short of target")
+                    if (day.pendingSync) append(" · Pending sync")
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCardSubtext
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = formatNumber(day.count),
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.onCard,
+                fontWeight = FontWeight.Bold
+            )
+            if (onEdit != null) {
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("edit_day_${day.dateKey}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Edit,
+                        contentDescription = "Edit count for ${day.dateKey}",
+                        tint = palette.onCard
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Fix 313: formatDateLabel lives in HistoryScreen.kt (same package) and
+// is shared by both history screens.

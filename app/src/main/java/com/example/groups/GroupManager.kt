@@ -5,11 +5,13 @@ import android.content.Intent
 import android.util.Log
 import com.example.R
 import com.example.data.DuroodRepository
+import com.example.data.local.DailyCountEntity
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -1523,6 +1525,91 @@ object GroupRepository {
                 MemberStatsTxResult.GroupMissing -> GroupStatsPushOutcome.SYNCED
                 MemberStatsTxResult.Failed -> GroupStatsPushOutcome.FAILED
             }
+        }
+    }
+
+    // Fix 313 (6 Dec 2026): group member history — the mirror write.
+    // Every member's app writes its own full daily record (dateKey ->
+    // count) into each MAIN_DUROOD group they belong to, so any other
+    // member can open it from the group. One small doc per member per
+    // group; set(merge) rewrites the whole days map, which backfills
+    // every local day on the first push with no marker bookkeeping.
+    // Best-effort (returns false on any failure) — a failed mirror
+    // never blocks counting or the group stats push; the next sync
+    // retries it. Only the member themself may write their doc (rules).
+    suspend fun pushMemberHistoryToCloud(
+        context: Context,
+        userId: String,
+        displayName: String,
+        groupId: String,
+        days: List<DailyCountEntity>,
+        dailyTarget: Int
+    ): Boolean {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
+        if (userId.isBlank() || groupId.isBlank()) return false
+        val db = firestoreOrNull(context) ?: return false
+        return try {
+            val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
+            val daysMap = days.associate { it.dateKey to it.count.coerceAtLeast(0L) }
+            val data = mapOf(
+                "userId" to userId,
+                "displayName" to cleanName,
+                "dailyTarget" to dailyTarget.coerceAtLeast(1),
+                "days" to daysMap,
+                "updatedAtMillis" to System.currentTimeMillis()
+            )
+            withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
+                db.collection("groups").document(groupId)
+                    .collection("member_history").document(userId)
+                    .set(data, SetOptions.merge()).await()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // Fix 313: reads one member's history doc (one doc read). The caller
+    // (MainViewModel) checks group membership locally first; the rules
+    // enforce it again server-side. Returns failure on any error so the
+    // screen can show Retry instead of an empty list.
+    suspend fun fetchMemberHistory(
+        context: Context,
+        groupId: String,
+        memberId: String
+    ): Result<MemberHistoryDoc> {
+        if (groupId.isBlank() || memberId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Group or member missing."))
+        }
+        val db = firestoreOrNull(context)
+            ?: return Result.failure(IllegalStateException("Cloud is not available right now."))
+        return try {
+            val snapshot = withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
+                db.collection("groups").document(groupId)
+                    .collection("member_history").document(memberId)
+                    .get().await()
+            }
+            if (!snapshot.exists()) {
+                return Result.success(MemberHistoryDoc(userId = memberId))
+            }
+            val data = snapshot.data.orEmpty()
+            val daysRaw = data["days"] as? Map<*, *> ?: emptyMap<String, Any>()
+            val days = daysRaw.entries.mapNotNull { (key, value) ->
+                val dateKey = key as? String ?: return@mapNotNull null
+                val count = (value as? Number)?.toLong() ?: return@mapNotNull null
+                dateKey to count.coerceAtLeast(0L)
+            }.toMap()
+            Result.success(
+                MemberHistoryDoc(
+                    userId = memberId,
+                    displayName = (data["displayName"] as? String).orEmpty(),
+                    dailyTarget = (data["dailyTarget"] as? Number)?.toInt() ?: 0,
+                    days = days,
+                    updatedAtMillis = (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+                )
+            )
+        } catch (_: Exception) {
+            Result.failure(IllegalStateException("Could not load history. Check your connection and try again."))
         }
     }
 

@@ -99,34 +99,38 @@ service cloud.firestore {
     // every user with no app update and the APK size never grows.
     // Reads: any signed-in user. Writes: owner emails only.
     function isValidQaEntry(data) {
-      return data.question is string && data.question.size() >= 1 && data.question.size() <= 500 &&
-             data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 8000 &&
+      // Caps raised 5 Dec 2026 (owner decision 4 Dec 07:43: long answers stay
+      // WHOLE with Read More, never split) — answers 8000->20000 (longest
+      // answerAr 19,083), questions 500->2000 (longest question 1,380),
+      // titles 200->2000 (longest title 234). keywordsNorm is NOT capped.
+      return data.question is string && data.question.size() >= 1 && data.question.size() <= 2000 &&
+             data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 20000 &&
              // Fix 251: optional translations — English + Arabic (Roman Urdu
              // removed by owner order). The Urdu `answer` stays the exact
              // book text; Arabic quotes inside any language version stay
              // Arabic, never translated.
-             (!("answerEn" in data) || (data.answerEn is string && data.answerEn.size() <= 8000)) &&
-             (!("answerAr" in data) || (data.answerAr is string && data.answerAr.size() <= 8000)) &&
+             (!("answerEn" in data) || (data.answerEn is string && data.answerEn.size() <= 20000)) &&
+             (!("answerAr" in data) || (data.answerAr is string && data.answerAr.size() <= 20000)) &&
              // Fix 251: per-language question + reference, and a card title.
-             (!("questionEn" in data) || (data.questionEn is string && data.questionEn.size() <= 500)) &&
-             (!("questionAr" in data) || (data.questionAr is string && data.questionAr.size() <= 500)) &&
+             (!("questionEn" in data) || (data.questionEn is string && data.questionEn.size() <= 2000)) &&
+             (!("questionAr" in data) || (data.questionAr is string && data.questionAr.size() <= 2000)) &&
              // Fix 267: Urdu-script question, same limit as the others.
-             (!("questionUr" in data) || (data.questionUr is string && data.questionUr.size() <= 500)) &&
+             (!("questionUr" in data) || (data.questionUr is string && data.questionUr.size() <= 2000)) &&
              // Fix 277 (B-NEW-22): the Fix 270 Durood fields were never
              // validated — a mistyped seed (e.g. numeric linkedDuroodId)
              // passed rules and silently hid the button (the app reads
              // them with `as? String ?: ""`). Optional, typed, capped:
-             // Arabic Durood text like the answers (<= 8000), id like a
+             // Arabic Durood text like the answers (<= 20000), id like a
              // doc id (<= 128), button label like a title (<= 200).
-             (!("duroodTextAr" in data) || (data.duroodTextAr is string && data.duroodTextAr.size() <= 8000)) &&
+             (!("duroodTextAr" in data) || (data.duroodTextAr is string && data.duroodTextAr.size() <= 20000)) &&
              (!("linkedDuroodId" in data) || (data.linkedDuroodId is string && data.linkedDuroodId.size() <= 128)) &&
              (!("linkedDuroodLabel" in data) || (data.linkedDuroodLabel is string && data.linkedDuroodLabel.size() <= 200)) &&
              (!("referenceEn" in data) || (data.referenceEn is string && data.referenceEn.size() <= 1000)) &&
              (!("referenceAr" in data) || (data.referenceAr is string && data.referenceAr.size() <= 1000)) &&
-             (!("title" in data) || (data.title is string && data.title.size() <= 200)) &&
+             (!("title" in data) || (data.title is string && data.title.size() <= 2000)) &&
              // Fix 262: per-language titles, same limit as the Urdu title.
-             (!("titleEn" in data) || (data.titleEn is string && data.titleEn.size() <= 200)) &&
-             (!("titleAr" in data) || (data.titleAr is string && data.titleAr.size() <= 200)) &&
+             (!("titleEn" in data) || (data.titleEn is string && data.titleEn.size() <= 2000)) &&
+             (!("titleAr" in data) || (data.titleAr is string && data.titleAr.size() <= 2000)) &&
              data.bookName is string && data.bookName.size() >= 1 && data.bookName.size() <= 200 &&
              data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 1000 &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
@@ -447,6 +451,39 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() && isValidId(groupId) &&
                        request.auth.uid in existing().ownerUserIds;
+    }
+
+    // Fix 313 (6 Dec 2026): group member history — each member's Durood
+    // daily record, mirrored into every MAIN_DUROOD group they belong to
+    // (one doc per member per group, days map: dateKey -> count). Reads
+    // are group-members only: the reader's uid must be in the parent
+    // group doc's memberIds, proven with a single get() — nobody outside
+    // the group can read it, and there is no list (one member at a time,
+    // by id). Writes are the member themself, only while they are a
+    // member. The days map is self-written counts (same trust level as
+    // the members[] stats the client already pushes); the rule checks
+    // shape + bounds, not each day's value.
+    function isGroupMember(groupId) {
+      return request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds;
+    }
+
+    function isValidMemberHistory(data, memberId) {
+      return data.userId is string && data.userId == memberId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.dailyTarget is int && data.dailyTarget >= 1 && data.dailyTarget <= 10000000 &&
+             data.days is map && data.days.size() <= 4000 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.keys().hasOnly(['userId', 'displayName', 'dailyTarget', 'days', 'updatedAtMillis']);
+    }
+
+    match /groups/{groupId}/member_history/{memberId} {
+      allow get: if isSignedIn() && isValidId(groupId) && isValidId(memberId) && isGroupMember(groupId);
+      allow list: if false;
+      allow create, update: if isSignedIn() && isValidId(groupId) && isValidId(memberId) &&
+                       request.auth.uid == memberId && isGroupMember(groupId) &&
+                       isValidMemberHistory(incoming(), memberId);
+      allow delete: if isSignedIn() && isValidId(groupId) && isValidId(memberId) &&
+                       request.auth.uid == memberId && isGroupMember(groupId);
     }
 
     // Invite-code lookup: code -> group id. The code IS the capability —
