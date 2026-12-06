@@ -955,14 +955,15 @@ fun AskQuestionDialog(
                 // Fix 309: the two header lines live in their own Column
                 // with a 4dp gap (the outer Column stays 12dp) so the
                 // Want row sits a bit higher, right under the Found line.
-                // Fix 310 (owner 6 Dec 2026, phone test 06:54 PKT — the
-                // fading animation IS now visible to him): BOTH header
-                // lines are BOLD (fontWeight Bold on all four spans) —
-                // thicker text, same size, colour, layout and animation.
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    // Fix 310 (owner 6 Dec 2026, phone test 06:54 PKT —
+                    // the fading animation IS now visible to him): BOTH
+                    // header lines are slightly BOLDER (Bold on all four
+                    // spans — "thoda sa mota", same size, colour, layout
+                    // and animation).
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
