@@ -1,10 +1,10 @@
 {
-  "version": 9,
+  "version": 10,
   "files": {
     "starter": {
-      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/starter-v9.json.gz",
-      "sha256": "621d631086dbc4f02640cd2171f27650c85e987bf41bb3bcd33ebf77f194eea1",
-      "bytes": 2361573,
+      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/starter-v10.json.gz",
+      "sha256": "1c9b2ad9171006c579214ef6085f5125a925f574d8cebf50f568100eb8aa9d16",
+      "bytes": 2361572,
       "entries": {
         "qa": 1600,
         "notes": 1553,
