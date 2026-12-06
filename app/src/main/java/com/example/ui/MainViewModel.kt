@@ -874,7 +874,9 @@ class MainViewModel(
         loadInitialUserSession()
         reloadUserGroupsAndCelebrations()
         viewModelScope.launch {
-            restoreDownloadedUpdateIfAvailable()
+            // Fix 316 (BUG-8): this init launch must never crash the app —
+            // restoreDownloadedUpdateIfAvailable reads DataStore/DownloadManager.
+            runCatching { restoreDownloadedUpdateIfAvailable() }
         }
 
         // Background ticker while app remains open: re-checks every minute
@@ -1601,6 +1603,9 @@ class MainViewModel(
 
     fun restoreBackupJson(jsonText: String) {
         viewModelScope.launch {
+            // Fix 316 (BUG-10): a Room throw during a user-initiated backup
+            // restore must never crash the app — guard the whole restore.
+            runCatching {
             // Fix 129 (Round 8 P3-5): the backup JSON parse ran on Main.
             val result = withContext(Dispatchers.IO) {
                 repository.restoreBackupJson(currentUserId, jsonText)
@@ -1650,6 +1655,7 @@ class MainViewModel(
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
+            }
             }
         }
     }
@@ -3489,8 +3495,13 @@ class MainViewModel(
         if (downloadedApkFile != null) return
         if (activeDownloadJob?.isActive == true) return
         viewModelScope.launch {
-            if (AppUpdateManager.findResumableDownloadId(appContext) > 0L) {
-                startDownloadObservation(update, isResume = true)
+            // Fix 316 (BUG-9): the nested launch escapes the outer BUG-1 try
+            // in checkForAppUpdate, so guard it here — a DataStore throw
+            // must never crash the app on Home entry.
+            runCatching {
+                if (AppUpdateManager.findResumableDownloadId(appContext) > 0L) {
+                    startDownloadObservation(update, isResume = true)
+                }
             }
         }
     }

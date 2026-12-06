@@ -894,7 +894,11 @@ object AppUpdateManager {
         context: Context,
         installedVersionCode: Int = BuildConfig.VERSION_CODE
     ): AppUpdateInfo? {
-        val prefs = context.updatePrefs.data.first()
+        // Fix 316 (BUG-8): a corrupt/unreadable updatePrefs DataStore file
+        // throws on .data.first() — that used to escape the ViewModel-init
+        // launch and crash the app on open. Return null (no cached update)
+        // instead; every caller is safe.
+        val prefs = try { context.updatePrefs.data.first() } catch (_: Exception) { return null }
         val raw = prefs[KEY_CACHED_UPDATE_JSON] ?: return null
         val parsed = DriveVersionJsonUpdateSource.parseVersionJson(raw)
         if (parsed != null && parsed.downloadUrl.startsWith("https://")) {
@@ -914,7 +918,9 @@ object AppUpdateManager {
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean {
         if (update.isForced) return true
-        val prefs = context.updatePrefs.data.first()
+        // Fix 316: same DataStore-read guard as getCachedAvailableUpdate —
+        // on a corrupt prefs file behave as "no dismissal recorded" (show).
+        val prefs = try { context.updatePrefs.data.first() } catch (_: Exception) { return true }
         val dismissedVersion = prefs[KEY_DISMISSED_VERSION] ?: 0
         val dismissedAtMillis = prefs[KEY_DISMISSED_AT_MILLIS] ?: 0L
         // Fix 298: the in-session flag must not outlive the 10-min
@@ -1028,7 +1034,9 @@ object AppUpdateManager {
     ): Pair<Long, File>? = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return@withContext null
-        val persistedId = appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID] ?: return@withContext null
+        // Fix 316 (BUG-8): guard the DataStore read — corrupt updatePrefs
+        // must not crash the init launch that calls this.
+        val persistedId = try { appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID] } catch (_: Exception) { null } ?: return@withContext null
         if (persistedId <= 0L) return@withContext null
 
         var status = -1
@@ -1083,7 +1091,9 @@ object AppUpdateManager {
     // in-progress download when the app reopens after being killed mid-download.
     suspend fun findResumableDownloadId(context: Context): Long {
         val dm = context.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return -1L
-        val persistedId = context.applicationContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID] ?: return -1L
+        // Fix 316 (BUG-9): guard the DataStore read — corrupt updatePrefs
+        // must not crash the nested launch that calls this.
+        val persistedId = try { context.applicationContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID] } catch (_: Exception) { null } ?: return -1L
         if (persistedId <= 0L) return -1L
         var status = -1
         dm.query(DownloadManager.Query().setFilterById(persistedId))?.use { cursor ->

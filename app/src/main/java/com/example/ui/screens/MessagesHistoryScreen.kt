@@ -412,7 +412,14 @@ private fun AnnouncementHistoryCard(
     }
 }
 
+// Fix 316 (smoothness): the timestamp formatter was allocated on every
+// call — formatHistoryTimestamp runs per announcement-history row on every
+// recomposition while scrolling. One shared instance, same pattern as
+// Fix 122 (MonochromeComponents) — callers are all on the main thread.
+private val HISTORY_TIMESTAMP_FORMAT: SimpleDateFormat =
+    SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US)
+
 internal fun formatHistoryTimestamp(timestampMillis: Long): String {
     if (timestampMillis <= 0L) return ""
-    return SimpleDateFormat("dd MMM yyyy, h:mm a", Locale.US).format(Date(timestampMillis))
+    return HISTORY_TIMESTAMP_FORMAT.format(Date(timestampMillis))
 }

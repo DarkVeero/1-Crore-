@@ -45,6 +45,12 @@ import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+// Fix 316 (smoothness): the month-title formatter was allocated on every
+// month-header row during scroll, on every recomposition. One shared
+// instance; DateTimeFormatter is immutable and thread-safe.
+private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+
 // Fix 313 (6 Dec 2026): a group member's Durood history — opened by
 // tapping a member inside a group. Renders the EXACT same Year → Month →
 // Week → Day blocks as the own History screen (same shared grouping in
@@ -237,9 +243,7 @@ fun MemberHistoryScreen(
                                     }
                                 )
                                 is HistoryListItem.MonthHeader -> HistoryGroupHeader(
-                                    title = item.yearMonth.format(
-                                        DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
-                                    ),
+                                    title = item.yearMonth.format(MONTH_YEAR_FORMATTER),
                                     subtitle = if (item.dayCount == 1) "1 day" else "${item.dayCount} days",
                                     total = item.total,
                                     expanded = item.expanded,

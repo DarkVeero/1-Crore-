@@ -48,6 +48,15 @@ import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+// Fix 316 (smoothness): these formatters were allocated on every row
+// during scroll — formatDateLabel runs per day row and the month title
+// per month header, on every recomposition. One shared instance each;
+// DateTimeFormatter is immutable and thread-safe.
+private val DATE_LABEL_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)
+private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+
 private data class PendingReduction(
     val dateKey: String,
     val newCount: Long,
@@ -217,9 +226,7 @@ fun HistoryScreen(
                                     }
                                 )
                                 is HistoryListItem.MonthHeader -> HistoryGroupHeader(
-                                    title = item.yearMonth.format(
-                                        DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
-                                    ),
+                                    title = item.yearMonth.format(MONTH_YEAR_FORMATTER),
                                     subtitle = if (item.dayCount == 1) "1 day" else "${item.dayCount} days",
                                     total = item.total,
                                     expanded = item.expanded,
@@ -513,7 +520,7 @@ private fun AddPastDateDialog(
 fun formatDateLabel(dateKey: String, today: LocalDate = LocalDate.now()): String {
     return try {
         val date = LocalDate.parse(dateKey)
-        val formatted = date.format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US))
+        val formatted = date.format(DATE_LABEL_FORMATTER)
         when (date) {
             today -> "Today · $formatted"
             today.minusDays(1) -> "Yesterday · $formatted"
