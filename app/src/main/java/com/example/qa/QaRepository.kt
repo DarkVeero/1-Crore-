@@ -173,6 +173,25 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             "کون", "کونسا", "کیسا", "کتنا"
         )
 
+        // Fix 312 (owner 6 Dec 2026 — rivers Q ranked below the karamat
+        // Q): number words are numbers — "5" in the query must meet
+        // "paanch" / "five" / "پانچ" in the question. Both sides
+        // canonicalize to the digit in normalizeToken(), so the numeral
+        // is never dropped and never missed. Checked before the Latin
+        // test so the Urdu forms work too.
+        private val NUMBER_WORDS = mapOf(
+            "one" to "1", "ek" to "1", "aik" to "1", "ایک" to "1",
+            "two" to "2", "دو" to "2",
+            "three" to "3", "teen" to "3", "tin" to "3", "تین" to "3",
+            "four" to "4", "chaar" to "4", "char" to "4", "چار" to "4",
+            "five" to "5", "paanch" to "5", "panch" to "5", "پانچ" to "5",
+            "six" to "6", "chay" to "6", "che" to "6", "چھ" to "6",
+            "seven" to "7", "saat" to "7", "سات" to "7",
+            "eight" to "8", "aath" to "8", "آٹھ" to "8",
+            "nine" to "9", "nau" to "9", "نو" to "9",
+            "ten" to "10", "das" to "10", "دس" to "10"
+        )
+
         // array-contains-any accepts at most 10 values.
         private const val MAX_QUERY_TOKENS = 10
         // Fix 277 (B-NEW-11): raised from 10 to 30 — the old unordered
@@ -189,7 +208,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     internal fun tokenize(question: String): List<String> {
         return question.lowercase()
             .split(Regex("[^\\p{L}\\p{N}]+"))
-            .filter { it.length >= 2 && it !in STOPWORDS }
+            // Fix 312: a lone digit IS a token ("5" in "5 Nehry") —
+            // the old length>=2 rule dropped every numeral, so the
+            // rivers question never got credit for its "paanch".
+            .filter { (it.length >= 2 || it.all { c -> c.isDigit() }) && it !in STOPWORDS }
             .distinct()
             .take(MAX_QUERY_TOKENS)
             .map { normalizeToken(it) }
@@ -204,6 +226,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // original is kept when the stripped form would be under 2 chars.
     internal fun normalizeToken(token: String): String {
         val lower = token.lowercase()
+        // Fix 312: number words canonicalize to their digit — see
+        // NUMBER_WORDS above.
+        NUMBER_WORDS[lower]?.let { return it }
         if (!lower.matches(Regex("^[a-z0-9\\- ]+$"))) return lower
         var stripped = lower.replace(Regex("[aeiou]"), "")
         if (stripped.endsWith("y")) stripped = stripped.dropLast(1)
@@ -274,6 +299,20 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 .toSet()
             val bHits = tokens.count { it in bWords }
             Quad(entry, matched, qHits, bHits, coverage)
+            // Fix 312 (owner 6 Dec 2026 — "wazu ka tareeqa" showed
+            // "shukr ke tareeqe", "ghusl ka tareeqa" the same): a
+            // single shared generic token ("tareeqa" -> "trq") is NOT
+            // an answer. An entry only reaches the results when its
+            // own question shares at least two words with the question
+            // asked (one, for a one-word query) — or when two of its
+            // keywords hit. Below that floor the result is empty and
+            // the dialog shows "Not available yet", exactly as the
+            // owner ordered for the no-answer queries. The floor lives
+            // in the shared scorer, so the Stage 2a second pass gets
+            // it too; the Fix 296 gate below still only decides the
+            // rerank / AI-find.
+        }.filter { quad ->
+            quad.qHits >= minOf(2, tokens.size) || quad.matched >= 2
         }.sortedWith(
             compareByDescending<Quad> { it.bHits }
                 .thenByDescending { it.qHits }
@@ -430,13 +469,19 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
 
     // Fix 293 (owner 4 Dec 2026): "More on this topic" — every
     // question of one book, for the topic button under an answer card.
+    // Fix 312: filtered to the asked topic when a query is passed —
+    // see the filter below; a blank query keeps every question.
     // Single-field where, no orderBy (ids are numbered, so doc order is
     // natural; no composite index needed), limit 300 (largest book is
     // 230). Light rows only — answers stay out of the list and load on
     // tap, so opening a topic never carries megabytes of answers.
     // A failed read returns an empty list (the caller shows
     // "Not available yet"); it never throws out of the dialog.
-    suspend fun getQuestionsByBook(bookName: String): List<QaTopicRow> {
+    suspend fun getQuestionsByBook(
+        bookName: String,
+        query: String = "",
+        currentId: String = ""
+    ): List<QaTopicRow> {
         if (bookName.isBlank()) return emptyList()
         // Fix 303 (local search): Room equality fetch on bookName,
         // limit 300 (largest book is 230). Light rows only — answers
@@ -449,7 +494,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // numeric suffix in code, or "More on this topic" shows
         // jumbled. (Plain lexicographic sort misorders _999 vs _1000;
         // the suffix is the book's own question number.)
-        return rows.mapNotNull { row ->
+        val all = rows.mapNotNull { row ->
             val entry = row.toQaEntry()
             if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) return@mapNotNull null
             QaTopicRow(
@@ -461,6 +506,35 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 questionUr = entry.questionUr
             )
         }.sortedBy { it.id.substringAfterLast("_").toIntOrNull() ?: Int.MAX_VALUE }
+        // Fix 312 (owner 6 Dec 2026 — the topic list showed the
+        // rivers-of-Jannah question for a "namaz ka tareeqa" search):
+        // the topic list is the book's questions, but only the ones ON
+        // the asked topic. A row stays when the query's words hit its
+        // own question/title, or when it is the entry the user just
+        // opened (so the list is never empty around the open answer).
+        // A blank query keeps the old unfiltered list. Zero on-topic
+        // rows is an empty list — the dialog shows "Not available yet"
+        // there, never an off-topic question.
+        if (query.isBlank()) return all
+        val tokens = tokenize(query)
+        if (tokens.isEmpty()) return all
+        return all.filter { row ->
+            row.id == currentId || topicRowHits(row, tokens) >= 1
+        }
+    }
+
+    // Fix 312: how many query tokens appear in a topic row's own
+    // question/title words — the same normalized words the scorer
+    // uses, minus the keyword list the light rows do not carry.
+    private fun topicRowHits(row: QaTopicRow, tokens: List<String>): Int {
+        val words = (row.question + " " + row.questionUr + " " +
+            row.title + " " + row.titleEn + " " + row.titleAr)
+            .lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 && it !in STOPWORDS }
+            .map { normalizeToken(it) }
+            .toSet()
+        return tokens.count { it in words }
     }
 
     // Fix 293: one stored entry by id, for a topic-list tap. Unlike
