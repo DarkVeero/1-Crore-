@@ -473,6 +473,15 @@ service cloud.firestore {
       return request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds;
     }
 
+    // Fix 315 (6 Dec 2026): an owner of the parent group may delete a
+    // member's history doc (group removal deletes the removed member's
+    // group data — the owner is the one doing the removal, and the old
+    // uid == memberId check denied them). Owners are always members, so
+    // this is checked alongside isGroupMember in the delete rule.
+    function isGroupOwner(groupId) {
+      return request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.ownerUserIds;
+    }
+
     function isValidMemberHistory(data, memberId) {
       return data.userId is string && data.userId == memberId &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -489,7 +498,12 @@ service cloud.firestore {
                        request.auth.uid == memberId && isGroupMember(groupId) &&
                        isValidMemberHistory(incoming(), memberId);
       allow delete: if isSignedIn() && isValidId(groupId) && isValidId(memberId) &&
-                       request.auth.uid == memberId && isGroupMember(groupId);
+                       // Fix 315 (6 Dec 2026): the member themself (leave) OR
+                       // an owner of the parent group (owner-remove) may
+                       // delete the history doc — removal deletes the removed
+                       // member's group data. Reads stay member-only above.
+                       (request.auth.uid == memberId || isGroupOwner(groupId)) &&
+                       isGroupMember(groupId);
     }
 
     // Invite-code lookup: code -> group id. The code IS the capability —

@@ -18,6 +18,12 @@ class ReminderReceiver : BroadcastReceiver() {
                     slotOverride = slot,
                     allowCatchUp = false
                 )
+            } catch (e: Exception) {
+                // Bug-hunt 6 Dec 2026: the receiver coroutine had
+                // try/finally but no catch — a throw in the reminder
+                // evaluation crashed the whole app process when the
+                // alarm fired. A failed reminder is a log line.
+                android.util.Log.w("ReminderReceiver", "Reminder evaluation failed", e)
             } finally {
                 pendingResult.finish()
             }

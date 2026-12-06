@@ -199,7 +199,11 @@ object GroupRepository {
     // next tap in that group (or forever, on clear data). The push now
     // reports whether the pushed snapshot is still current; callers
     // keep the flag (silently — the push itself landed) when it is not.
-    enum class GroupStatsPushOutcome { SYNCED, PUSHED_STALE, FAILED }
+    enum class GroupStatsPushOutcome { SYNCED, PUSHED_STALE, FAILED,
+        // Fix 315 (6 Dec 2026): the member is gone from the cloud group
+        // (removed, no join pending) — clear the dirty flag, push
+        // nothing, mirror no history.
+        MEMBER_GONE }
     private const val KEY_GROUP_FLOATING_UNSYNCED_TAPS = "group_floating_unsynced_taps"
     private const val GROUP_FLOATING_BATCH_SYNC_THRESHOLD = 100L
     private const val FIRESTORE_OP_TIMEOUT_MS = 8_000L
@@ -626,7 +630,11 @@ object GroupRepository {
                     // still current — a tap landing mid-push keeps the
                     // flag (and the batch counter) instead of stranding.
                     when (pushGroupMemberSnapshotToCloud(context, userId, groupId)) {
-                        GroupStatsPushOutcome.SYNCED -> clearGroupDirtyForSync(context, groupId)
+                        GroupStatsPushOutcome.SYNCED,
+                        // Fix 315: removed from the cloud group — the
+                        // dirty flag clears (nothing left to push), the
+                        // floating batch counter may reset with it.
+                        GroupStatsPushOutcome.MEMBER_GONE -> clearGroupDirtyForSync(context, groupId)
                         GroupStatsPushOutcome.PUSHED_STALE,
                         GroupStatsPushOutcome.FAILED -> allFlushed = false
                     }
@@ -1317,6 +1325,13 @@ object GroupRepository {
         // Groups sync: drop the invite lookup too (best-effort; a stale
         // invite only fails a join with "Invalid code").
         val inviteCode = allGroups[groupId]?.inviteCode.orEmpty()
+        // Fix 315 (6 Dec 2026): capture the member list BEFORE the
+        // local removal — the cloud delete below also deletes every
+        // member's member_history doc for this group (a parent-doc
+        // delete never deletes its subcollections, and the last-member
+        // leave reaches the cloud through this path, not the removal
+        // transaction).
+        val memberUserIds = allGroups[groupId]?.members?.map { it.userId } ?: emptyList()
         markGroupDeletedLocally(context, groupId)
         markPendingDeleteSync(context, groupId, pending = true)
         clearGroupDirtyForSync(context, groupId)
@@ -1326,7 +1341,7 @@ object GroupRepository {
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
-        deleteGroupInFirestoreBestEffort(context, groupId)
+        deleteGroupInFirestoreBestEffort(context, groupId, memberUserIds)
         if (inviteCode.isNotBlank()) deleteGroupInviteBestEffort(context, inviteCode)
     }
 
@@ -1731,6 +1746,7 @@ object GroupRepository {
                     if (current == result.member) GroupStatsPushOutcome.SYNCED else GroupStatsPushOutcome.PUSHED_STALE
                 }
                 MemberStatsTxResult.GroupMissing -> GroupStatsPushOutcome.SYNCED
+                MemberStatsTxResult.MemberGone -> GroupStatsPushOutcome.MEMBER_GONE
                 MemberStatsTxResult.Failed -> GroupStatsPushOutcome.FAILED
             }
         }
@@ -2899,7 +2915,18 @@ object GroupRepository {
 
     private suspend fun deleteGroupInFirestoreBestEffort(
         context: Context,
-        groupId: String
+        groupId: String,
+        // Fix 315 (6 Dec 2026): member_history docs for these members
+        // (the whole member list when the group is deleted, the single
+        // leaver when the last member leaves). Deleted BEFORE the group
+        // doc — the delete rule needs the group doc to still exist to
+        // prove membership/ownership. Best-effort per doc (a failed
+        // history delete never blocks the group delete); an orphaned
+        // history doc is unreadable once its parent group doc is gone
+        // (reads require the group doc), and the pending-delete retry
+        // re-runs the group-doc delete only. Defaults empty so the
+        // pending-delete retry call site is unaffected.
+        historyUserIds: List<String> = emptyList()
     ): Boolean {
         val db = firestoreOrNull(context) ?: return false
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
@@ -2913,6 +2940,16 @@ object GroupRepository {
         var succeeded = false
         runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                // Fix 315: group data first, group doc last.
+                for (memberUserId in historyUserIds) {
+                    runCatching {
+                        db.collection("groups").document(groupId)
+                            .collection("member_history").document(memberUserId)
+                            .delete().await()
+                    }.onFailure { err ->
+                        Log.i(LOG_TAG, "Group $groupId member_history $memberUserId cloud delete deferred (${err.message})")
+                    }
+                }
                 db.collection("groups").document(groupId).delete().await()
                 succeeded = true
             }
@@ -2959,6 +2996,13 @@ object GroupRepository {
     private sealed interface MemberStatsTxResult {
         data class Pushed(val group: GroupItem, val member: GroupMemberProgress) : MemberStatsTxResult
         data object GroupMissing : MemberStatsTxResult
+        // Fix 315 (6 Dec 2026): the member is NOT in the cloud group
+        // and no join is pending — they were removed (or left) while
+        // this phone still lists them locally with dirty taps. The
+        // caller must clear the dirty flag WITHOUT pushing or
+        // mirroring history, or the push re-adds them to the cloud
+        // and the mirror re-creates their deleted member_history doc.
+        data object MemberGone : MemberStatsTxResult
         data object Failed : MemberStatsTxResult
     }
 
@@ -2983,6 +3027,15 @@ object GroupRepository {
         val docRef = db.collection("groups").document(groupId)
         val groupMissing = java.util.concurrent.atomic.AtomicBoolean(false)
         val parseFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Fix 315 (6 Dec 2026): set inside the transaction when the
+        // member is absent from the cloud base with no join pending.
+        val memberGone = java.util.concurrent.atomic.AtomicBoolean(false)
+        // A join that has not landed on the cloud yet is the ONLY legit
+        // case for the member being absent from the cloud base — the
+        // join flow marks it pending before its transaction and clears
+        // it when the join lands. Read once, before the transaction,
+        // so retries of the transaction lambda cannot flip it.
+        val hasPendingJoin = groupId in readStringSet(context, KEY_PENDING_JOIN_SYNC_IDS)
         val attemptedMember = java.util.concurrent.atomic.AtomicReference<GroupMemberProgress?>(null)
         val mergedGroup = try {
             // Fix 138 (Round 9 L1-P1-2): 8 s, like every other Firestore
@@ -2996,6 +3049,20 @@ object GroupRepository {
                         return@runTransaction null
                     }
                     val baseMember = base.members.firstOrNull { it.userId == member.userId }
+                    // Fix 315 (6 Dec 2026): the member is NOT in the
+                    // cloud base and no join is pending — they were
+                    // removed (or left) while this phone still lists
+                    // them locally with dirty taps. The old code fell
+                    // through to `base.members + newMember` below and
+                    // re-added them to the cloud, resurrecting the
+                    // removal — and the history mirror then re-created
+                    // their deleted member_history doc. Do NOT append;
+                    // signal MemberGone so the caller clears the dirty
+                    // flag without pushing or mirroring.
+                    if (baseMember == null && !hasPendingJoin) {
+                        memberGone.set(true)
+                        return@runTransaction null
+                    }
                     // Fix 188: delta against the baseline (seeded from
                     // the cloud base on first push, clamped ≥ 0 — see the
                     // header note). Today/weekly deltas are day/week
@@ -3145,6 +3212,15 @@ object GroupRepository {
             // nothing left to sync for it.
             lastMemberStatsError = null
             return MemberStatsTxResult.GroupMissing
+        } else if (memberGone.get()) {
+            // Fix 315: removed from the cloud group with no join
+            // pending — there is nothing to sync to. Drop the delta
+            // baseline (same as GroupMissing) so a later rejoin starts
+            // clean; the caller clears the dirty flag without pushing
+            // or mirroring history.
+            clearLastSyncedMember(context, groupId, member.userId)
+            lastMemberStatsError = null
+            return MemberStatsTxResult.MemberGone
         } else if (groupMissing.get()) {
             // Fix 127 (Round 8 S-P3-3): the group is gone on the server
             // (deleted elsewhere) — there is nothing to sync to. Report
@@ -3175,6 +3251,13 @@ object GroupRepository {
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
+        // Fix 315 (6 Dec 2026): the removed member's group data goes
+        // with them — their member_history doc for THIS group is
+        // deleted inside the same transaction (atomic: member gone +
+        // history gone together, or neither). Only this doc is ever
+        // deleted here — never the member's personal Durood (user doc,
+        // daily_counts, lifetime counts stay untouched).
+        val historyRef = docRef.collection("member_history").document(userId)
         // NEW-5: report success so the caller only clears the pending-leave
         // flag when the cloud removal actually landed. (A missing doc means
         // the member is already gone, so the transaction completing counts
@@ -3195,6 +3278,10 @@ object GroupRepository {
                     if (remaining.isEmpty()) {
                         // Last member out — delete the group instead of
                         // leaving an ownerless empty doc behind.
+                        // Fix 315: their member_history doc goes with
+                        // them, in the same transaction (a parent-doc
+                        // delete never deletes its subcollections).
+                        tx.delete(historyRef)
                         tx.delete(docRef)
                         return@runTransaction null
                     }
@@ -3219,6 +3306,10 @@ object GroupRepository {
                         serverTotalCount = remaining.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
                         updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
                     )
+                    // Fix 315: the removed member's member_history doc
+                    // for this group is deleted in the same transaction
+                    // as the members[] drop (atomic together-or-neither).
+                    tx.delete(historyRef)
                     tx.set(docRef, toFirestoreMap(updated))
                     updated
                 }.await()

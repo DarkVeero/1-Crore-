@@ -994,20 +994,30 @@ object AppUpdateManager {
     }
 
     private suspend fun saveCachedUpdate(context: Context, update: AppUpdateInfo) {
-        context.updatePrefs.edit { mutable ->
-            mutable[KEY_CACHED_UPDATE_JSON] = DriveVersionJsonUpdateSource.serialize(update)
-            if (update.downloadUrl.startsWith("https://")) {
-                mutable[KEY_LATEST_APK_URL] = update.downloadUrl
-                if (update.versionName.isNotBlank()) {
-                    mutable[KEY_LATEST_APK_VERSION_NAME] = update.versionName.trim()
+        // Bug-hunt 6 Dec 2026: guard the DataStore write like
+        // saveLatestApkInfo above — a corrupt prefs file must never
+        // throw out of the update check and crash the app.
+        try {
+            context.updatePrefs.edit { mutable ->
+                mutable[KEY_CACHED_UPDATE_JSON] = DriveVersionJsonUpdateSource.serialize(update)
+                if (update.downloadUrl.startsWith("https://")) {
+                    mutable[KEY_LATEST_APK_URL] = update.downloadUrl
+                    if (update.versionName.isNotBlank()) {
+                        mutable[KEY_LATEST_APK_VERSION_NAME] = update.versionName.trim()
+                    }
                 }
             }
+        } catch (_: Exception) {
         }
     }
 
     private suspend fun clearCachedUpdate(context: Context) {
-        context.updatePrefs.edit { mutable ->
-            mutable.remove(KEY_CACHED_UPDATE_JSON)
+        // Bug-hunt 6 Dec 2026: same guard as saveCachedUpdate.
+        try {
+            context.updatePrefs.edit { mutable ->
+                mutable.remove(KEY_CACHED_UPDATE_JSON)
+            }
+        } catch (_: Exception) {
         }
     }
 

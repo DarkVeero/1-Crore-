@@ -35,6 +35,12 @@ class ScheduledAnnouncementReceiver : BroadcastReceiver() {
                     context = context.applicationContext,
                     specificAnnouncementId = announcementId
                 )
+            } catch (e: Exception) {
+                // Bug-hunt 6 Dec 2026: the receiver coroutine had
+                // try/finally but no catch — a throw in the dispatch
+                // (Room read in the audience resolution) crashed the
+                // whole app process when the alarm fired.
+                android.util.Log.w("ScheduledAnnouncementReceiver", "Dispatch failed", e)
             } finally {
                 pendingResult.finish()
             }

@@ -110,9 +110,14 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                             announcementId = deletedId
                         )
                     }
-                    AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
-                        applicationContext, deletedId
-                    )
+                    // Bug-hunt 6 Dec 2026: this dispatcher call was the
+                    // one unguarded line in the branch — a throw here
+                    // crashed the process on push receipt.
+                    runCatching {
+                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                            applicationContext, deletedId
+                        )
+                    }
                 }
             }
             return
@@ -142,9 +147,14 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     // notification too — otherwise tapping it resurrects
                     // the paused announcement.
                     cancelTrayNotification(applicationContext, pausedId)
-                    AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
-                        applicationContext, pausedId
-                    )
+                    // Bug-hunt 6 Dec 2026: both dispatcher/store calls
+                    // below were unguarded — a throw in either crashed
+                    // the process on push receipt.
+                    runCatching {
+                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                            applicationContext, pausedId
+                        )
+                    }
                     // Fix 135 (Round 9 A1): do NOT call
                     // AnnouncementScheduleStore.removeAnnouncement again
                     // here — cancelScheduledAnnouncement already removed
@@ -153,7 +163,9 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     // dispatched flag Fix 128 just re-marked — so a
                     // redelivered pre-pause push re-posted the paused
                     // announcement. One removal is the whole fix.
-                    AnnouncementHistoryStore.emitPausedAnnouncementId(pausedId)
+                    runCatching {
+                        AnnouncementHistoryStore.emitPausedAnnouncementId(pausedId)
+                    }
                 }
             }
             return

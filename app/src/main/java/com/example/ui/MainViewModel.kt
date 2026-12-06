@@ -1118,19 +1118,25 @@ class MainViewModel(
     }
 
     fun ensureRemindersScheduled() {
+        // Bug-hunt 6 Dec 2026: this launch runs at ViewModel init with
+        // no catch — a Room read throw (or a schedule throw) crashed
+        // the app on open. A failed reminder schedule is a log line,
+        // never a crash.
         viewModelScope.launch {
-            val profile = repository.getProfileOnce(currentUserId)
-            if (profile != null && profile.setupCompleted) {
-                ReminderScheduler.scheduleReminders(
-                    context = appContext,
-                    enabled = profile.remindersEnabled,
-                    r1Hour = profile.reminder1Hour,
-                    r1Minute = profile.reminder1Minute,
-                    r2Hour = profile.reminder2Hour,
-                    r2Minute = profile.reminder2Minute,
-                    userId = currentUserId
-                )
-            }
+            runCatching {
+                val profile = repository.getProfileOnce(currentUserId)
+                if (profile != null && profile.setupCompleted) {
+                    ReminderScheduler.scheduleReminders(
+                        context = appContext,
+                        enabled = profile.remindersEnabled,
+                        r1Hour = profile.reminder1Hour,
+                        r1Minute = profile.reminder1Minute,
+                        r2Hour = profile.reminder2Hour,
+                        r2Minute = profile.reminder2Minute,
+                        userId = currentUserId
+                    )
+                }
+            }.onFailure { Log.w("MainViewModel", "ensureRemindersScheduled failed", it) }
         }
     }
 
@@ -1563,6 +1569,12 @@ class MainViewModel(
                         "Change to $days$more not uploaded — the count changed on another device. Edit that day again to apply your change."
                 }
                 refreshGlobalStats()
+            } catch (e: Exception) {
+                // Bug-hunt 6 Dec 2026: the sync job had try/finally but no catch —
+                // a Room/DataStore throw inside crashed the app on open. A failed
+                // sync is a status message, never a crash.
+                Log.w("MainViewModel", "Sync failed with an unexpected error", e)
+                lastSyncErrorFlow.value = "Sync failed — will retry automatically"
             } finally {
                 // Fix 135 (Round 9 B4): only the latest generation clears
                 // the flags — a cancelled job's late finally must not wipe
@@ -2935,7 +2947,11 @@ class MainViewModel(
                     openUpdateDialog()
                 } else {
                     viewModelScope.launch {
-                        val latest = AppUpdateManager.checkForUpdate(appContext)
+                        // Bug-hunt 6 Dec 2026: checkForUpdate can throw
+                        // (DataStore failure) — an unguarded call here
+                        // crashed the app when an UPDATE announcement
+                        // was tapped with no update cached.
+                        val latest = runCatching { AppUpdateManager.checkForUpdate(appContext) }.getOrNull()
                         if (latest != null) {
                             updateStateFlow.value = updateStateFlow.value.copy(
                                 availableUpdate = latest,
@@ -3103,6 +3119,13 @@ class MainViewModel(
                     restoreDownloadedUpdateIfAvailable(latest)
                     resumeInProgressDownloadIfAny(latest)
                 }
+            } catch (e: Exception) {
+                // Bug-hunt 6 Dec 2026: an update-check throw (DataStore read/write
+                // failure, DownloadManager failure) used to escape this launch and
+                // crash the app ("1 Crore keeps stopping") on every Home entry.
+                // An update check must never crash the app — settle and stay silent.
+                Log.w("MainViewModel", "App update check failed", e)
+                updateStateFlow.value = updateStateFlow.value.copy(isCheckSettled = true)
             } finally {
                 settleWatchdog.cancel()
                 if (!updateStateFlow.value.isCheckSettled) {
@@ -3635,6 +3658,11 @@ class MainViewModel(
     private suspend fun pushMemberHistoryForGroup(groupId: String) {
         val group = GroupRepository.getGroupById(appContext, groupId) ?: return
         if (group.type != GroupType.MAIN_DUROOD) return
+        // Fix 315 (6 Dec 2026): mirror ONLY while still a member of
+        // this group — after a removal the local copy can briefly
+        // still list the group, and mirroring then would re-create
+        // the member_history doc the removal just deleted.
+        if (group.members.none { it.userId == currentUserId }) return
         val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull() ?: return
         val displayName = profile.displayName.takeIf { it.isNotBlank() } ?: fallbackDisplayName
         GroupRepository.pushMemberHistoryToCloud(
@@ -3877,6 +3905,13 @@ class MainViewModel(
                     // group — mirror the daily history alongside them.
                     runCatching { pushMemberHistoryForGroup(groupId) }
                 }
+                GroupRepository.GroupStatsPushOutcome.MEMBER_GONE -> {
+                    // Fix 315: removed from the cloud group — clear the
+                    // dirty flag and mirror NOTHING (mirroring would
+                    // re-create the deleted member_history doc).
+                    dirtyGroupSyncIds.remove(groupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, groupId)
+                }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
                     GroupRepository.markGroupDirtyForSync(appContext, groupId)
                     SyncWorker.enqueueWhenOnline(appContext)
@@ -3912,6 +3947,13 @@ class MainViewModel(
                     // Fix 313: mirror the daily history alongside the
                     // group stats (best-effort).
                     runCatching { pushMemberHistoryForGroup(dirtyGroupId) }
+                }
+                GroupRepository.GroupStatsPushOutcome.MEMBER_GONE -> {
+                    // Fix 315: removed from the cloud group — clear the
+                    // dirty flag and mirror NOTHING (mirroring would
+                    // re-create the deleted member_history doc).
+                    dirtyGroupSyncIds.remove(dirtyGroupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
                     GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
