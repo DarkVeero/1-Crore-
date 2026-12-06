@@ -1,0 +1,203 @@
+package com.example.groups
+
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.time.temporal.WeekFields
+import java.util.Locale
+
+// Fix 314 (6 Dec 2026): group period totals — pure functions over the
+// per-member daily records (groups/{groupId}/member_history/{userId},
+// mirrored in Fix 313). The group screen sums the SAME daily records
+// for every period, so Week / Month / Custom are just different lenses
+// on one source of truth — nothing is ever deleted, and a new period
+// always starts at 0 while finished periods stay as history blocks.
+// Week = ISO Mon–Sun (the codebase convention: WeekFields.ISO, same as
+// members[].weeklyCount). Month = calendar month. Custom = an inclusive
+// start..end range the user picks.
+
+enum class GroupPeriodKind {
+    WEEK,
+    MONTH,
+    CUSTOM
+}
+
+/** One finished period (a week or a month that has closed). */
+data class FinishedPeriod(
+    /** e.g. "8 Dec – 14 Dec" or "December 2026". */
+    val label: String,
+    /** e.g. "Week 49 · 2026 · 5 days" or "31 days". */
+    val sublabel: String,
+    val total: Long,
+    /** Merged per-day totals, newest first. */
+    val days: List<Pair<LocalDate, Long>>
+)
+
+/** Monday..Sunday of the ISO week containing [today]. */
+fun isoWeekRange(today: LocalDate = LocalDate.now()): Pair<LocalDate, LocalDate> {
+    val monday = today.with(WeekFields.ISO.dayOfWeek(), 1L)
+    return monday to monday.plusDays(6)
+}
+
+/**
+ * Monday..Sunday of an ISO week key ("2026-W49"). Jan 4 is always in
+ * ISO week 1, so it is the safe anchor for setting the week-based year.
+ * Returns null for a malformed key.
+ */
+fun isoWeekRangeForKey(weekKey: String): Pair<LocalDate, LocalDate>? {
+    return try {
+        val parts = weekKey.split("-W")
+        if (parts.size != 2) return null
+        val year = parts[0].toInt()
+        val week = parts[1].toInt()
+        if (week < 1 || week > 53) return null
+        val monday = LocalDate.of(year, 1, 4)
+            .with(WeekFields.ISO.weekBasedYear(), year.toLong())
+            .with(WeekFields.ISO.weekOfWeekBasedYear(), week.toLong())
+            .with(WeekFields.ISO.dayOfWeek(), 1L)
+        monday to monday.plusDays(6)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** Sum of the days map inside [start, endInclusive]; unparseable keys are skipped. */
+fun sumDaysInRange(
+    days: Map<String, Long>,
+    start: LocalDate,
+    endInclusive: LocalDate
+): Long {
+    var total = 0L
+    for ((dateKey, count) in days) {
+        val date = try {
+            LocalDate.parse(dateKey)
+        } catch (_: Exception) {
+            continue
+        }
+        if (!date.isBefore(start) && !date.isAfter(endInclusive)) {
+            total += count.coerceAtLeast(0L)
+        }
+    }
+    return total
+}
+
+/**
+ * Group total + per-member totals for a date range, summed over every
+ * member's history doc. Members with no doc (or no days in range)
+ * contribute 0 and are still listed, so the leaderboard never drops a
+ * member for having no history yet.
+ */
+fun periodTotals(
+    histories: Map<String, MemberHistoryDoc>,
+    memberIds: List<String>,
+    start: LocalDate,
+    endInclusive: LocalDate
+): Pair<Long, Map<String, Long>> {
+    val perMember = LinkedHashMap<String, Long>()
+    var groupTotal = 0L
+    for (userId in memberIds) {
+        val total = sumDaysInRange(histories[userId]?.days ?: emptyMap(), start, endInclusive)
+        perMember[userId] = total
+        groupTotal += total
+    }
+    return groupTotal to perMember
+}
+
+/** Merged per-day totals across all members (dateKey -> group total). */
+fun mergedDays(histories: Map<String, MemberHistoryDoc>): Map<String, Long> {
+    val merged = LinkedHashMap<String, Long>()
+    for (doc in histories.values) {
+        for ((dateKey, count) in doc.days) {
+            merged[dateKey] = (merged[dateKey] ?: 0L) + count.coerceAtLeast(0L)
+        }
+    }
+    return merged
+}
+
+private val shortMonthFormatter = DateTimeFormatter.ofPattern("MMM", Locale.US)
+private val longMonthFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+
+/** "8 Dec – 14 Dec" for an ISO week range. */
+fun weekRangeLabel(start: LocalDate, endInclusive: LocalDate): String {
+    return "${start.dayOfMonth} ${start.format(shortMonthFormatter)} – ${endInclusive.dayOfMonth} ${endInclusive.format(shortMonthFormatter)}"
+}
+
+/**
+ * Finished ISO weeks (all weeks present in the data strictly before the
+ * current one — future-dated days never count as finished), newest first,
+ * capped at [maxPeriods]. A week that straddles a year boundary is keyed
+ * by its ISO week-based year, so late-December days never land in the
+ * wrong year's block.
+ */
+fun finishedIsoWeeks(
+    histories: Map<String, MemberHistoryDoc>,
+    today: LocalDate = LocalDate.now(),
+    maxPeriods: Int = 12
+): List<FinishedPeriod> {
+    val currentWeekKey = GroupLogic.currentIsoWeekKey(today)
+    val byWeek = LinkedHashMap<String, MutableList<Pair<LocalDate, Long>>>()
+    for ((dateKey, total) in mergedDays(histories)) {
+        val date = try {
+            LocalDate.parse(dateKey)
+        } catch (_: Exception) {
+            continue
+        }
+        val weekKey = GroupLogic.currentIsoWeekKey(date)
+        // Finished means strictly before the current week: a future-dated
+        // day (wrong phone clock / corrupt record) must never show as a
+        // finished week.
+        if (weekKey >= currentWeekKey) continue
+        byWeek.getOrPut(weekKey) { mutableListOf() }.add(date to total)
+    }
+    return byWeek.entries
+        .sortedByDescending { it.key }
+        .take(maxPeriods)
+        .mapNotNull { (weekKey, days) ->
+            val (start, end) = isoWeekRangeForKey(weekKey) ?: return@mapNotNull null
+            val sortedDays = days.sortedByDescending { it.first }
+            val weekNumber = weekKey.substringAfter("-W").toIntOrNull() ?: 0
+            FinishedPeriod(
+                label = weekRangeLabel(start, end),
+                sublabel = "Week $weekNumber · ${start.year} · ${if (sortedDays.size == 1) "1 day" else "${sortedDays.size} days"}",
+                total = sortedDays.sumOf { it.second },
+                days = sortedDays
+            )
+        }
+}
+
+/**
+ * Finished calendar months (all months present in the data strictly
+ * before the current one), newest first, capped at [maxPeriods].
+ */
+fun finishedMonths(
+    histories: Map<String, MemberHistoryDoc>,
+    today: LocalDate = LocalDate.now(),
+    maxPeriods: Int = 12
+): List<FinishedPeriod> {
+    val currentMonth = YearMonth.from(today)
+    val byMonth = LinkedHashMap<YearMonth, MutableList<Pair<LocalDate, Long>>>()
+    for ((dateKey, total) in mergedDays(histories)) {
+        val date = try {
+            LocalDate.parse(dateKey)
+        } catch (_: Exception) {
+            continue
+        }
+        val yearMonth = YearMonth.from(date)
+        // Finished means strictly before the current month: a future-dated
+        // day must never show as a finished month.
+        if (yearMonth >= currentMonth) continue
+        byMonth.getOrPut(yearMonth) { mutableListOf() }.add(date to total)
+    }
+    return byMonth.entries
+        .sortedByDescending { it.key }
+        .take(maxPeriods)
+        .map { (yearMonth, days) ->
+            val sortedDays = days.sortedByDescending { it.first }
+            FinishedPeriod(
+                label = yearMonth.format(longMonthFormatter),
+                sublabel = if (sortedDays.size == 1) "1 day" else "${sortedDays.size} days",
+                total = sortedDays.sumOf { it.second },
+                days = sortedDays
+            )
+        }
+}

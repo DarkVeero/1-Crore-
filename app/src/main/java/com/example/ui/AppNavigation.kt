@@ -1077,6 +1077,9 @@ internal fun MainTabScaffold(
                         val uid = uiState.profile?.userId
                             ?: com.google.firebase.Firebase.auth.currentUser?.uid
                             ?: ""
+                        // Fix 314: period histories for the Week / Month /
+                        // Custom totals on the detail screen.
+                        val periodHistoriesState by viewModel.groupPeriodHistoriesState.collectAsStateWithLifecycle()
                         GroupDetailScreen(
                             group = selectedGroup,
                             currentUserId = uid,
@@ -1118,7 +1121,13 @@ internal fun MainTabScaffold(
                             // Fix 313: tap a member to open their Durood history.
                             onOpenMemberHistory = { gid, mid ->
                                 navController.navigate("group_member_history/$gid/$mid")
-                            }
+                            },
+                            // Fix 314: period histories + weekly target.
+                            periodHistories = periodHistoriesState.histories,
+                            periodHistoriesLoading = periodHistoriesState.isLoading,
+                            periodHistoriesError = periodHistoriesState.errorMessage,
+                            onRetryPeriodHistories = { viewModel.retryGroupPeriodHistories(groupId) },
+                            onSetWeeklyTarget = viewModel::onSetWeeklyTarget
                         )
                     }
                     // Fix 313: a member's Durood history, opened by tapping

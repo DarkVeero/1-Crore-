@@ -35,6 +35,7 @@ import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
+import com.example.groups.MemberHistoryDoc
 import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
@@ -295,6 +296,19 @@ data class MemberHistoryUiState(
     val errorMessage: String?
 )
 
+// Fix 314 (6 Dec 2026): every member's Durood daily record for the
+// open group, so the detail screen can sum Week / Month / Custom
+// periods without another fetch per period. Self comes from the local
+// Room rows (always fresh, no network); other members come from
+// groups/{groupId}/member_history/{userId} (group-members only, same
+// as Fix 313). Empty map + no error = no history loaded yet.
+data class GroupPeriodHistoriesUiState(
+    val groupId: String = "",
+    val histories: Map<String, MemberHistoryDoc> = emptyMap(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null
+)
+
 class MainViewModel(
     private val repository: DuroodRepository,
     private val currentUserId: String,
@@ -376,6 +390,11 @@ class MainViewModel(
     // Fix 313: the open member-history screen's state (null when closed).
     private val memberHistoryStateFlow = MutableStateFlow<MemberHistoryUiState?>(null)
     val memberHistoryState: StateFlow<MemberHistoryUiState?> = memberHistoryStateFlow.asStateFlow()
+
+    // Fix 314: period histories for the open group detail screen.
+    private val groupPeriodHistoriesFlow = MutableStateFlow(GroupPeriodHistoriesUiState())
+    val groupPeriodHistoriesState: StateFlow<GroupPeriodHistoriesUiState> = groupPeriodHistoriesFlow.asStateFlow()
+    private var openGroupPeriodHistoriesJob: Job? = null
     // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
     // is in flight (null when idle).
     private val groupOwnerActionUserIdFlow = MutableStateFlow<String?>(null)
@@ -3482,6 +3501,9 @@ class MainViewModel(
         openGroupRefreshJob = viewModelScope.launch {
             performOpenGroupRefresh(groupId, reason = "open_refresh", forceCloudFlush = false)
         }
+        // Fix 314: load every member's daily record so the detail screen
+        // can sum Week / Month / Custom periods.
+        loadGroupPeriodHistories(groupId)
     }
 
     /**
@@ -3504,6 +3526,10 @@ class MainViewModel(
             openGroupListenerRemover?.invoke()
             openGroupListenerRemover = null
             openGroupListenerGroupId = null
+            // Fix 314: stop the period-histories load and clear it.
+            openGroupPeriodHistoriesJob?.cancel()
+            openGroupPeriodHistoriesJob = null
+            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState()
             viewModelScope.launch {
                 flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = true)
             }
@@ -3625,6 +3651,51 @@ class MainViewModel(
         val groups = runCatching { GroupRepository.getGroupsForUser(appContext, currentUserId) }.getOrNull() ?: return
         groups.filter { it.type == GroupType.MAIN_DUROOD }.forEach { pushMemberHistoryForGroup(it.id) }
     }
+
+    // Fix 314: loads every member's daily record for the open group, so
+    // the detail screen can sum Week / Month / Custom periods. Self comes
+    // from the local Room rows (no network, always fresh); other members
+    // come from their member_history docs (group-members only, same as
+    // Fix 313). A failed member keeps the others — the screen shows
+    // Retry instead of an empty list.
+    fun loadGroupPeriodHistories(groupId: String) {
+        if (groupId.isBlank()) return
+        openGroupPeriodHistoriesJob?.cancel()
+        openGroupPeriodHistoriesJob = viewModelScope.launch {
+            val group = GroupRepository.getGroupById(appContext, groupId)
+            if (group == null || group.type != GroupType.MAIN_DUROOD) {
+                groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
+                return@launch
+            }
+            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, isLoading = true)
+            val histories = LinkedHashMap<String, MemberHistoryDoc>()
+            var failures = 0
+            val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+            histories[currentUserId] = MemberHistoryDoc(
+                userId = currentUserId,
+                displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
+                dailyTarget = profile?.dailyTarget ?: 0,
+                days = historyAllDaysFlow.value.associate { it.dateKey to it.count.coerceAtLeast(0L) },
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            for (member in group.members) {
+                if (member.userId == currentUserId) continue
+                val result = GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+                result.fold(
+                    onSuccess = { doc -> histories[member.userId] = doc },
+                    onFailure = { failures++ }
+                )
+            }
+            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(
+                groupId = groupId,
+                histories = histories,
+                isLoading = false,
+                errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null
+            )
+        }
+    }
+
+    fun retryGroupPeriodHistories(groupId: String) = loadGroupPeriodHistories(groupId)
 
     /**
      * Triggered when opening manual header Refresh or resuming while Group Detail is open.
@@ -3974,6 +4045,27 @@ class MainViewModel(
                 },
                 onFailure = { err ->
                     statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not rename group."
+                }
+            )
+        }
+    }
+
+    // Fix 314: an owner sets (or removes) the group's weekly target.
+    fun onSetWeeklyTarget(groupId: String, targetCount: Long?) {
+        viewModelScope.launch {
+            val result = GroupRepository.setWeeklyTarget(
+                context = appContext,
+                userId = currentUserId,
+                groupId = groupId,
+                targetCount = targetCount
+            )
+            result.fold(
+                onSuccess = {
+                    reloadUserGroupsAndCelebrations()
+                    statusMessageFlow.value = if (targetCount == null) "Weekly target removed" else "Weekly target set"
+                },
+                onFailure = { err ->
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not set weekly target."
                 }
             )
         }

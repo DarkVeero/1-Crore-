@@ -344,6 +344,10 @@ service cloud.firestore {
              data.type is string && data.type in ['main_durood', 'custom_zikr'] &&
              data.zikrName is string && data.zikrName.size() <= 80 &&
              data.targetCount is int && data.targetCount >= 1 && data.targetCount <= 100000000 &&
+             // Fix 314 (6 Dec 2026): the weekly target (owner-set, repeats
+             // every week). Optional so old clients keep working; 0 = no
+             // target (the app writes 0 for null, same as toFirestoreMap).
+             (!('weeklyTargetCount' in data) || (data.weeklyTargetCount is int && data.weeklyTargetCount >= 0 && data.weeklyTargetCount <= 100000000)) &&
              data.creatorUserId is string && data.creatorUserId.size() >= 1 &&
              data.ownerUserIds is list && data.ownerUserIds.size() >= 1 && data.ownerUserIds.size() <= 5 &&
              data.memberIds is list && data.memberIds.size() >= 1 &&
@@ -412,8 +416,9 @@ service cloud.firestore {
 
     function groupOwnerUpdate() {
       // An owner renames / retargets / changes zikr / adds or removes owners.
+      // Fix 314: an owner also sets / removes the weekly target.
       return request.auth.uid in existing().ownerUserIds &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetCount', 'zikrName', 'ownerUserIds', 'updatedAtMillis']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetCount', 'weeklyTargetCount', 'zikrName', 'ownerUserIds', 'updatedAtMillis']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0;
     }
@@ -437,6 +442,7 @@ service cloud.firestore {
                        incoming().ownerUserIds == [request.auth.uid] &&
                        incoming().keys().hasOnly([
                          'id', 'name', 'inviteCode', 'type', 'zikrName', 'targetCount',
+                         'weeklyTargetCount',
                          'creatorUserId', 'ownerUserIds', 'memberIds', 'serverTotalCount',
                          'createdAtMillis', 'updatedAtMillis', 'members'
                        ]) &&

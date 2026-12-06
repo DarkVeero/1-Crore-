@@ -64,16 +64,89 @@ object GroupCelebrationStore {
     ): GroupCelebrationNotice? {
         val seen = getSeenIds(context, userId)
         val allNotices = groups.flatMap { group ->
-            GroupLogic.computeCelebrations(
+            // Fix 314: a just-closed week's notice (complete or missed)
+            // comes first — it is older than this week's live notices.
+            val rollover = evaluateWeeklyTargetRollover(context, userId, group, today, nowMillis)
+            val live = GroupLogic.computeCelebrations(
                 group = group,
                 currentUserId = userId,
                 today = today,
                 nowMillis = nowMillis
             )
+            listOfNotNull(rollover) + live
         }
         return allNotices.firstOrNull { notice ->
             notice.id !in seen && (notice.targetUserId == null || notice.targetUserId == userId)
         }
+    }
+
+    // Fix 314: the last-known (week key, week total) per (user, group),
+    // so a week that closes can be judged once it is over. The total is
+    // the highest week total this phone has seen for that week — the
+    // members[] weekly totals are updated by every member's own sync,
+    // so a phone that opens the app during the week sees a fresh
+    // figure; a phone that never opened the app that week has no
+    // snapshot and gets no closed-week notice (never a guessed one).
+    // The snapshot advances past a closed week ONLY after that week's
+    // notice has been seen — otherwise a notice queued behind another
+    // celebration would be lost when the snapshot moved on.
+    private const val KEY_WEEK_SNAPSHOT_PREFIX = "week_snapshot_"
+
+    private fun weekSnapshotKey(userId: String, groupId: String): String {
+        val safeUser = userId.trim().ifBlank { "default" }
+        return "$KEY_WEEK_SNAPSHOT_PREFIX${safeUser}_$groupId"
+    }
+
+    internal fun readWeekSnapshot(context: Context, userId: String, groupId: String): Pair<String, Long>? {
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(weekSnapshotKey(userId, groupId), null) ?: return null
+        val parts = raw.split("|")
+        if (parts.size != 2) return null
+        val total = parts[1].toLongOrNull() ?: return null
+        return parts[0] to total
+    }
+
+    internal fun writeWeekSnapshot(context: Context, userId: String, groupId: String, weekKey: String, weekTotal: Long) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(weekSnapshotKey(userId, groupId), "$weekKey|${weekTotal.coerceAtLeast(0L)}")
+            .apply()
+    }
+
+    private fun evaluateWeeklyTargetRollover(
+        context: Context,
+        userId: String,
+        group: GroupItem,
+        today: LocalDate,
+        nowMillis: Long
+    ): GroupCelebrationNotice? {
+        val target = group.weeklyTargetCount ?: return null
+        if (target <= 0L || group.type != GroupType.MAIN_DUROOD) return null
+        val currentWeekKey = GroupLogic.currentIsoWeekKey(today)
+        val currentTotal = group.members.sumOf { it.effectiveWeeklyCount(currentWeekKey) }
+        val snapshot = readWeekSnapshot(context, userId, group.id)
+        if (snapshot == null) {
+            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal)
+            return null
+        }
+        val (snapWeekKey, snapTotal) = snapshot
+        if (snapWeekKey == currentWeekKey) {
+            if (currentTotal > snapTotal) {
+                writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal)
+            }
+            return null
+        }
+        // The week rolled over: judge the closed week by its last-known
+        // total and the target in force now (the app stores one target).
+        val notice = GroupLogic.weeklyTargetRolloverNotice(group, snapWeekKey, snapTotal, nowMillis)
+            ?: return null
+        if (notice.id in getSeenIds(context, userId)) {
+            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal)
+            return null
+        }
+        return notice
     }
 
     fun clearUser(context: Context, userId: String) {
@@ -110,6 +183,10 @@ object GroupRepository {
     private const val KEY_PENDING_OWNER_REMOVE_SYNC_IDS = "pending_owner_remove_sync_ids"
     private const val KEY_PENDING_DELETE_SYNC_IDS = "pending_delete_sync_ids"
     private const val KEY_PENDING_RENAME_SYNC_IDS = "pending_rename_sync_ids"
+    // Fix 314: owner-set weekly targets whose cloud write hasn't landed
+    // yet — same pattern as the pending renames below.
+    private const val KEY_PENDING_WEEKLY_TARGET_SYNC_IDS = "pending_weekly_target_sync_ids"
+    private const val KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX = "pending_weekly_target_value_"
     private const val KEY_PENDING_OWNER_SYNC_IDS = "pending_owner_sync_ids"
     private const val KEY_PENDING_RENAME_NAME_PREFIX = "pending_rename_name_"
     private const val KEY_DIRTY_GROUP_SYNC_IDS = "dirty_group_sync_ids"
@@ -339,6 +416,33 @@ object GroupRepository {
         return context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_PENDING_RENAME_NAME_PREFIX + groupId, null)
+    }
+
+    // Fix 314: pending weekly-target sync — mirrors the pending-rename
+    // pair above. The value is the target (null = remove); stored as a
+    // string so "remove" survives (0 = remove, > 0 = the target).
+    private fun markPendingWeeklyTargetSync(context: Context, groupId: String, target: Long?, pending: Boolean) {
+        if (groupId.isBlank()) return
+        val pendingSet = readStringSet(context, KEY_PENDING_WEEKLY_TARGET_SYNC_IDS)
+        val changed = if (pending) pendingSet.add(groupId) else pendingSet.remove(groupId)
+        if (changed) {
+            writeStringSet(context, KEY_PENDING_WEEKLY_TARGET_SYNC_IDS, pendingSet)
+        }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (pending) {
+            prefs.edit().putString(KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX + groupId, (target ?: 0L).toString()).apply()
+        } else {
+            prefs.edit().remove(KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX + groupId).apply()
+        }
+    }
+
+    private fun readPendingWeeklyTarget(context: Context, groupId: String): Long? {
+        if (groupId.isBlank()) return null
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX + groupId, null) ?: return null
+        val value = raw.toLongOrNull() ?: return null
+        return value.takeIf { it > 0L }
     }
 
     fun markGroupDirtyForSync(context: Context, groupId: String) {
@@ -1067,6 +1171,110 @@ object GroupRepository {
         }
         markPendingRenameSync(context, groupId, cleanName, pending = true)
     return Result.success(renamedLocal)
+    }
+
+    // Fix 314 (6 Dec 2026): an owner sets (or removes) the group's
+    // WEEKLY target — one target that repeats every week automatically.
+    // Mirrors renameGroup: owner-only, local copy first (updatedAt +1),
+    // cloud transaction best-effort, pending-retry flag when the cloud
+    // write cannot land yet. targetCount null = remove the target.
+    suspend fun setWeeklyTarget(
+        context: Context,
+        userId: String,
+        groupId: String,
+        targetCount: Long?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<GroupItem> {
+        return groupWriteMutex.withLock {
+            setWeeklyTargetLocked(
+                context = context,
+                userId = userId,
+                groupId = groupId,
+                targetCount = targetCount,
+                nowMillis = nowMillis
+            )
+        }
+    }
+
+    suspend fun setWeeklyTargetLocked(
+        context: Context,
+        userId: String,
+        groupId: String,
+        targetCount: Long?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<GroupItem> {
+        if (targetCount != null && (targetCount < 1L || targetCount > 100_000_000L)) {
+            return Result.failure(IllegalArgumentException("Enter a target between 1 and 100,000,000."))
+        }
+        val allGroups = readAllGroups(context)
+        val group = allGroups[groupId]
+            ?: return Result.failure(IllegalStateException("Group not found."))
+        if (!group.isOwner(userId)) {
+            return Result.failure(IllegalStateException("Only a group owner can set the weekly target."))
+        }
+        if (group.weeklyTargetCount == targetCount) return Result.success(group)
+
+        val nextUpdatedAt = maxOf(nowMillis, group.updatedAtMillis + 1L)
+        val updatedLocal = group.copy(
+            weeklyTargetCount = targetCount,
+            updatedAtMillis = nextUpdatedAt
+        )
+        allGroups[groupId] = updatedLocal
+        writeAllGroups(context, allGroups)
+
+        val remoteUpdated = setWeeklyTargetInFirestoreTransactionBestEffort(
+            context = context,
+            groupId = groupId,
+            targetCount = targetCount,
+            fallbackGroup = updatedLocal,
+            nowMillis = nextUpdatedAt
+        )
+        if (remoteUpdated != null) {
+            val latestAll = readAllGroups(context)
+            latestAll[groupId] = remoteUpdated
+            writeAllGroups(context, latestAll)
+            return Result.success(remoteUpdated)
+        }
+        markPendingWeeklyTargetSync(context, groupId, targetCount, pending = true)
+        return Result.success(updatedLocal)
+    }
+
+    private suspend fun setWeeklyTargetInFirestoreTransactionBestEffort(
+        context: Context,
+        groupId: String,
+        targetCount: Long?,
+        fallbackGroup: GroupItem,
+        nowMillis: Long
+    ): GroupItem? {
+        val db = firestoreOrNull(context) ?: return null
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
+        if (authUser.uid.isBlank()) return null
+
+        cloudGroupWritesForTest.incrementAndGet()
+        val docRef = db.collection("groups").document(groupId)
+        return runCatching {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    val snap = tx.get(docRef)
+                    val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
+                    if (base == null) return@runTransaction null
+                    // Owner-only: the requester must be an owner of the
+                    // cloud copy (multi-owner, same as the rename guard
+                    // but against the owner list, not just the creator).
+                    if (authUser.uid !in base.effectiveOwnerUserIds()) {
+                        return@runTransaction null
+                    }
+                    val updated = base.copy(
+                        weeklyTargetCount = targetCount,
+                        updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
+                    )
+                    tx.set(docRef, toFirestoreMap(updated))
+                    updated
+                }.await()
+            }
+        }.onFailure { err ->
+            Log.i(LOG_TAG, "Group $groupId weekly target deferred (${err.message})")
+        }.getOrNull()
     }
 
     suspend fun deleteGroup(
@@ -2153,6 +2361,35 @@ object GroupRepository {
         }
     }
 
+    // Fix 314: retry owner-set weekly targets whose cloud write hasn't
+    // landed yet — same shape as the pending renames above. The retry
+    // re-reads the pending value (null = remove) and only clears the
+    // flag when the transaction lands.
+    run {
+        val pendingTargets = readStringSet(context, KEY_PENDING_WEEKLY_TARGET_SYNC_IDS).toList()
+        if (pendingTargets.isNotEmpty()) {
+            val allLocal = readAllGroups(context)
+            pendingTargets.forEach { pendingId ->
+                val pendingGroup = allLocal[pendingId]
+                if (pendingGroup == null || !pendingGroup.isOwner(userId)) {
+                    markPendingWeeklyTargetSync(context, pendingId, null, pending = false)
+                } else {
+                    val pendingTarget = readPendingWeeklyTarget(context, pendingId)
+                    val written = setWeeklyTargetInFirestoreTransactionBestEffort(
+                        context = context,
+                        groupId = pendingId,
+                        targetCount = pendingTarget,
+                        fallbackGroup = pendingGroup,
+                        nowMillis = System.currentTimeMillis()
+                    )
+                    if (written != null) {
+                        markPendingWeeklyTargetSync(context, pendingId, null, pending = false)
+                    }
+                }
+            }
+        }
+    }
+
         // Groups sync: retry owner changes whose cloud write hasn't landed
         // yet. If the group is still pending creation, the create upload
         // carries the new owners — clear the flag instead of retrying.
@@ -3127,6 +3364,8 @@ object GroupRepository {
             "type" to group.type.wireValue,
             "zikrName" to (group.zikrName ?: ""),
             "targetCount" to group.targetCount,
+            // Fix 314: 0 = no weekly target (rules validate int 0..100M).
+            "weeklyTargetCount" to (group.weeklyTargetCount ?: 0L),
             "creatorUserId" to group.creatorUserId,
             "ownerUserIds" to group.effectiveOwnerUserIds(),
             "memberIds" to group.members.map { it.userId },
@@ -3157,6 +3396,8 @@ object GroupRepository {
         val type = GroupType.fromWire(data["type"] as? String)
         val zikrName = (data["zikrName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val targetCount = (data["targetCount"] as? Number)?.toLong() ?: DuroodRepository.ONE_CRORE
+        // Fix 314: 0 / missing = no weekly target.
+        val weeklyTargetCount = (data["weeklyTargetCount"] as? Number)?.toLong()?.takeIf { it > 0L }
         val creatorUserId = (data["creatorUserId"] as? String).orEmpty()
         val ownerUserIds = (data["ownerUserIds"] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } } ?: emptyList()
         val serverTotalCount = (data["serverTotalCount"] as? Number)?.toLong()
@@ -3189,7 +3430,8 @@ object GroupRepository {
             members = members,
             serverTotalCount = serverTotalCount,
             createdAtMillis = createdAt,
-            updatedAtMillis = updatedAt
+            updatedAtMillis = updatedAt,
+            weeklyTargetCount = weeklyTargetCount
         )
     }
 
@@ -3216,6 +3458,8 @@ object GroupRepository {
             put("type", group.type.wireValue)
             if (group.zikrName != null) put("zikrName", group.zikrName)
             put("targetCount", group.targetCount)
+            // Fix 314: only written when set — old clients keep working.
+            if (group.weeklyTargetCount != null) put("weeklyTargetCount", group.weeklyTargetCount)
             put("creatorUserId", group.creatorUserId)
             val ownersArr = JSONArray()
             group.effectiveOwnerUserIds().forEach { ownersArr.put(it) }
@@ -3273,7 +3517,13 @@ object GroupRepository {
             members = members,
             serverTotalCount = serverTotal,
             createdAtMillis = obj.optLong("createdAtMillis", 0L),
-            updatedAtMillis = obj.optLong("updatedAtMillis", 0L)
+            updatedAtMillis = obj.optLong("updatedAtMillis", 0L),
+            // Fix 314: 0 / missing = no weekly target.
+            weeklyTargetCount = if (obj.has("weeklyTargetCount")) {
+                obj.optLong("weeklyTargetCount", 0L).takeIf { it > 0L }
+            } else {
+                null
+            }
         )
     }
 

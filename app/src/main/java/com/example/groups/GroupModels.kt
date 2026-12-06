@@ -27,7 +27,14 @@ enum class GroupCelebrationType(val wireValue: String) {
     WEEKLY_TOP_3_GROUP("weekly_top_3_group"),
     WEEKLY_TOP_3_PRIVATE("weekly_top_3_private"),
     TARGET_1_LAKH("target_1_lakh"),
-    TARGET_1_CRORE("target_1_crore");
+    TARGET_1_CRORE("target_1_crore"),
+    // Fix 314 (6 Dec 2026): the group's weekly target (owner-set, repeats
+    // every week). COMPLETE fires when the week's total reaches the target;
+    // MISSED fires when a week closes below it. Both carry the group name
+    // (members are in different groups) and show on app open, once per
+    // week per group per member (seen-ids in GroupCelebrationStore).
+    WEEKLY_TARGET_COMPLETE("weekly_target_complete"),
+    WEEKLY_TARGET_MISSED("weekly_target_missed");
 
     companion object {
         fun fromWire(raw: String?): GroupCelebrationType {
@@ -93,7 +100,11 @@ data class GroupItem(
     val members: List<GroupMemberProgress>,
     val serverTotalCount: Long? = null,
     val createdAtMillis: Long = 0L,
-    val updatedAtMillis: Long = 0L
+    val updatedAtMillis: Long = 0L,
+    // Fix 314 (6 Dec 2026): the group's WEEKLY target (owner-set, repeats
+    // every week automatically). null = no target set. Appended last so
+    // existing positional GroupItem(...) calls keep compiling.
+    val weeklyTargetCount: Long? = null
 ) {
     val memberCount: Int
         get() = members.size
@@ -268,6 +279,35 @@ object GroupLogic {
             )
         }
 
+        // Fix 314 (6 Dec 2026): the WEEKLY target (owner-set, repeats
+        // every week). Trigger uses the synced members[] ISO-week totals
+        // — the same Mon–Sun week from the same underlying daily counts
+        // as the group screen's member_history sums — because
+        // computeCelebrations only receives the GroupItem at app open,
+        // and fetching every member's history doc on every cold start
+        // would burn Firestore reads per open (quota-sensitive). The
+        // group screen's member_history-based weekly total stays the
+        // authoritative figure. MAIN_DUROOD only: custom-zikr groups
+        // have no weekly target to set.
+        val weeklyTarget = group.weeklyTargetCount
+        if (group.type == GroupType.MAIN_DUROOD && weeklyTarget != null && weeklyTarget > 0L) {
+            val weekKey = currentIsoWeekKey(today)
+            val weekTotal = group.members.sumOf { it.effectiveWeeklyCount(weekKey) }
+            if (weekTotal >= weeklyTarget) {
+                notices.add(
+                    GroupCelebrationNotice(
+                        id = "${group.id}_weekly_target_${weekKey}_complete",
+                        groupId = group.id,
+                        groupName = group.name,
+                        type = GroupCelebrationType.WEEKLY_TARGET_COMPLETE,
+                        title = "مَاشَاءَ اللّٰہ",
+                        message = "Congratulations! Your group ${group.name} completed its weekly target of ${formatCount(weeklyTarget)} Durood Shareef!",
+                        createdAtMillis = nowMillis
+                    )
+                )
+            }
+        }
+
         val top3 = group.weeklyTopThree()
         if (top3.isNotEmpty()) {
             val weekKey = currentIsoWeekKey(today)
@@ -308,5 +348,47 @@ object GroupLogic {
         }
 
         return notices
+    }
+
+    /**
+     * Fix 314: the notice for a week that has JUST closed, judged by the
+     * last-known total for that week (the snapshot GroupCelebrationStore
+     * keeps). The target in force NOW judges the closed week — the app
+     * stores only one weekly target. Returns null when there is no
+     * weekly target or the group is not MAIN_DUROOD. The id is
+     * deterministic per (group, closed week), so the seen-ids store
+     * shows it once per week per group per member — and the COMPLETE
+     * and MISSED ids differ, so a week never shows both.
+     */
+    fun weeklyTargetRolloverNotice(
+        group: GroupItem,
+        closedWeekKey: String,
+        closedWeekTotal: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): GroupCelebrationNotice? {
+        val target = group.weeklyTargetCount ?: return null
+        if (target <= 0L || group.type != GroupType.MAIN_DUROOD) return null
+        val safeTotal = closedWeekTotal.coerceAtLeast(0L)
+        return if (safeTotal >= target) {
+            GroupCelebrationNotice(
+                id = "${group.id}_weekly_target_${closedWeekKey}_complete",
+                groupId = group.id,
+                groupName = group.name,
+                type = GroupCelebrationType.WEEKLY_TARGET_COMPLETE,
+                title = "مَاشَاءَ اللّٰہ",
+                message = "Congratulations! Your group ${group.name} completed its weekly target of ${formatCount(target)} Durood Shareef!",
+                createdAtMillis = nowMillis
+            )
+        } else {
+            GroupCelebrationNotice(
+                id = "${group.id}_weekly_target_${closedWeekKey}_missed",
+                groupId = group.id,
+                groupName = group.name,
+                type = GroupCelebrationType.WEEKLY_TARGET_MISSED,
+                title = "Target Not Completed",
+                message = "This week's target was not completed. Your group ${group.name} read ${formatCount(safeTotal)} of ${formatCount(target)} Durood. Don't lose heart — try again next week, اِنْ شَاءَ اللّٰہ!",
+                createdAtMillis = nowMillis
+            )
+        }
     }
 }
