@@ -554,8 +554,18 @@ object AnnouncementParser {
                 ?: data["announcement_id"]
                 ?: messageId
             )?.trim().orEmpty()
-        val title = (notificationTitle ?: data["title"] ?: data["heading"])?.trim().orEmpty()
-        val body = (notificationBody ?: data["body"] ?: data["message"] ?: data["description"])?.trim().orEmpty()
+        // Fix 311 (owner 6 Dec 2026): DATA wins over the notification
+        // payload — our sender is data-only, and a notification block
+        // (e.g. a Firebase console test message) must never override
+        // the data's title/body. The notification is only a fallback
+        // when the data field is absent or blank.
+        val title = (data["title"]?.takeIf { it.isNotBlank() }
+            ?: data["heading"]?.takeIf { it.isNotBlank() }
+            ?: notificationTitle)?.trim().orEmpty()
+        val body = (data["body"]?.takeIf { it.isNotBlank() }
+            ?: data["message"]?.takeIf { it.isNotBlank() }
+            ?: data["description"]?.takeIf { it.isNotBlank() }
+            ?: notificationBody)?.trim().orEmpty()
         if (id.isEmpty() && title.isEmpty() && body.isEmpty()) return null
         val effectiveId = id.ifEmpty { "push_${System.currentTimeMillis()}_${("$title:$body").hashCode()}" }
 
