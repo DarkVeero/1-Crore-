@@ -2623,8 +2623,18 @@ class MainViewModel(
 
             // Always fetch the live Firestore announcement doc directly (no stale cache)
             val byIdResult = repository.fetchAnnouncementByIdDetailed(request.announcementId)
-            val listResult = if (byIdResult is DuroodRepository.AnnouncementByIdResult.Found) null
-            else repository.fetchActiveAnnouncementsDetailed()
+            // Fix 317 (code 137): the full-collection re-read below used
+            // to run whenever the single-doc read was not Found — one
+            // billed read per doc in the collection, just to look up one
+            // id. A server-confirmed Missing or Tombstoned result already
+            // decides the purge below, so the list buys nothing there.
+            // Only an Unavailable result (transient failure / unparseable
+            // doc) still falls back to the list, which may rescue the
+            // item or prove the tombstone via its deletedIds.
+            val listResult = if (byIdResult is DuroodRepository.AnnouncementByIdResult.Found ||
+                byIdResult is DuroodRepository.AnnouncementByIdResult.Missing ||
+                byIdResult is DuroodRepository.AnnouncementByIdResult.Tombstoned
+            ) null else repository.fetchActiveAnnouncementsDetailed()
             val fetched = (byIdResult as? DuroodRepository.AnnouncementByIdResult.Found)?.item
                 ?: listResult?.items?.firstOrNull { it.id == request.announcementId }
 
@@ -2666,9 +2676,10 @@ class MainViewModel(
                         "Notification open Loaded id=${fetched.id} hasButton=${fetched.hasActionButton}"
                     )
                 }
-            } else if ((byIdResult is DuroodRepository.AnnouncementByIdResult.Missing ||
-                    request.announcementId in (listResult?.deletedIds ?: emptyList())) &&
-                listResult?.hadTransientError == false
+            } else if (byIdResult is DuroodRepository.AnnouncementByIdResult.Missing ||
+                byIdResult is DuroodRepository.AnnouncementByIdResult.Tombstoned ||
+                (listResult?.hadTransientError == false &&
+                    request.announcementId in (listResult?.deletedIds ?: emptyList()))
             ) {
                 // A-P3-2 + Fix 74 (Round 2): the server confirmed the doc is
                 // gone (deleted) — clear the local fallback instead of showing
@@ -2700,8 +2711,16 @@ class MainViewModel(
             } else if (localSaved == null && !hasFallbackContent && activeAnnouncementFlow.value == null) {
                 // Retry once more briefly after Auth warmup in case notification launched from killed state
                 delay(1_200L)
+                // Fix 317 (code 137): a second single-doc read, NOT the
+                // old full-collection fallback — fetchAnnouncementById
+                // already retries internally (3 server attempts + default
+                // fallback), so a second call covers the same transient
+                // blip the list used to rescue, for at most 1 read
+                // instead of one read per doc in the collection. A
+                // tombstoned / unparseable doc returns null from both,
+                // exactly like the list fallback did.
                 val retryFetched = repository.fetchAnnouncementById(request.announcementId)
-                    ?: repository.fetchActiveAnnouncements().firstOrNull { it.id == request.announcementId }
+                    ?: repository.fetchAnnouncementById(request.announcementId)
                 if (retryFetched != null) {
                     // Fix 126 (Round 8 A-P2-1): the retry branch had no
                     // active/expiry guard — a paused/expired announcement

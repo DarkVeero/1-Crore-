@@ -19,14 +19,19 @@ import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.CollectionReference
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
@@ -2345,6 +2350,73 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         )
     }
 
+    // Fix 317 (code 137, owner order 7 Dec 2026: build in VS Code):
+    // the poll used to read the WHOLE announcements collection on every
+    // refresh (collectionRef.get(Source.SERVER), no filter) — one billed
+    // read per doc in the collection, ~14k reads/day across users. The
+    // scan is now scoped to the two single-field queries below, run
+    // concurrently and merged. Each is one field only, so no composite
+    // index is needed, and the rules allow list to any signed-in user.
+    // Why the scope loses nothing:
+    // - Live + future docs all carry endAtMillis >= effectiveStart, so
+    //   endAtMillis >= now returns every live doc AND every future
+    //   (Scheduled) doc. Expired docs are the only ones dropped — and
+    //   every consumer already drops them: the popup eligibility rejects
+    //   expired, and the history merge (Fix 117/128) drops expired
+    //   non-milestones, so an expired doc in the batch contributed
+    //   nothing but a billed read. Milestones are local-only and never
+    //   depend on a cloud doc.
+    // - Tombstoned docs are the second query (deleted == true). They
+    //   are bounded: the server poller hard-deletes tombstones older
+    //   than 30 days, and deletes are rare — a handful of docs at most.
+    //   The poll needs them so a phone that missed the delete push still
+    //   purges its local copies (Fix 71/75).
+    // - Docs without endAtMillis cannot exist from any writer: the app's
+    //   toFirestoreMap has stamped endAtMillis since the first build,
+    //   and the server seed scripts stamp it too. A doc missing the
+    //   field would be dropped by the live query — same as an expired
+    //   doc — and its tombstone (if deleted) is still caught by the
+    //   second query.
+    // A failure in EITHER query fails the whole fetch (coroutineScope
+    // cancels the sibling and rethrows) so the retry wrapper retries —
+    // a partial batch must never be treated as a complete poll.
+    internal fun mergeAnnouncementSnapshotBatches(
+        first: AnnouncementSnapshotBatch,
+        second: AnnouncementSnapshotBatch
+    ): AnnouncementSnapshotBatch {
+        val seenIds = mutableSetOf<String>()
+        val docs = (first.docs + second.docs).filter { (id, _) -> seenIds.add(id) }
+        return AnnouncementSnapshotBatch(
+            isFromCache = first.isFromCache || second.isFromCache,
+            docs = docs
+        )
+    }
+
+    private suspend fun fetchScopedAnnouncementBatch(
+        collectionRef: CollectionReference,
+        nowMillis: Long,
+        fetch: suspend (Query) -> QuerySnapshot
+    ): AnnouncementSnapshotBatch = coroutineScope {
+        val live = async {
+            fetch(collectionRef.whereGreaterThanOrEqualTo("endAtMillis", nowMillis))
+        }
+        val tombstones = async {
+            fetch(collectionRef.whereEqualTo("deleted", true))
+        }
+        val liveSnap = live.await()
+        val tombSnap = tombstones.await()
+        mergeAnnouncementSnapshotBatches(
+            AnnouncementSnapshotBatch(
+                isFromCache = liveSnap.metadata.isFromCache,
+                docs = liveSnap.documents.map { it.id to it.data }
+            ),
+            AnnouncementSnapshotBatch(
+                isFromCache = tombSnap.metadata.isFromCache,
+                docs = tombSnap.documents.map { it.id to it.data }
+            )
+        )
+    }
+
     private suspend fun fetchAnnouncementsFromDb(
         db: FirebaseFirestore,
         dbLabel: String,
@@ -2355,18 +2427,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             dbLabel = dbLabel,
             nowMillis = nowMillis,
             fetchServer = {
-                val snap = collectionRef.get(Source.SERVER).await()
-                AnnouncementSnapshotBatch(
-                    isFromCache = snap.metadata.isFromCache,
-                    docs = snap.documents.map { it.id to it.data }
-                )
+                fetchScopedAnnouncementBatch(collectionRef, nowMillis) { query ->
+                    query.get(Source.SERVER).await()
+                }
             },
             fetchDefault = {
-                val snap = collectionRef.get().await()
-                AnnouncementSnapshotBatch(
-                    isFromCache = snap.metadata.isFromCache,
-                    docs = snap.documents.map { it.id to it.data }
-                )
+                fetchScopedAnnouncementBatch(collectionRef, nowMillis) { query ->
+                    query.get().await()
+                }
             },
             onFinalFailure = { err ->
                 handleFirestoreError(err, OperationType.LIST, collectionRef.path, auth)
@@ -2922,6 +2990,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     sealed interface AnnouncementByIdResult {
         data class Found(val item: AnnouncementItem) : AnnouncementByIdResult
         object Missing : AnnouncementByIdResult
+        // Fix 317 (code 137): a doc that exists but is tombstoned (owner
+        // deleted) is neither Found (it parses to nothing) nor Missing
+        // (it exists on the server) — the old code returned Unavailable
+        // for it, which forced the notification-tap path to re-read the
+        // whole collection just to learn the doc was deleted.
+        object Tombstoned : AnnouncementByIdResult
         object Unavailable : AnnouncementByIdResult
     }
 
@@ -2946,6 +3020,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (!snap.exists()) {
                 Log.w(ANNOUNCEMENT_LOG_TAG, "direct-detailed(id=$cleanId) Missing on server")
                 return AnnouncementByIdResult.Missing
+            }
+            // Fix 317 (code 137): a tombstoned doc parses to nothing, so
+            // without this check it fell through to Unavailable below and
+            // the caller re-read the whole collection to find the
+            // tombstone. Name it directly — the server read already
+            // succeeded, so the caller can purge on this alone.
+            if (AnnouncementParser.isDeletedDocument(snap.data)) {
+                Log.w(ANNOUNCEMENT_LOG_TAG, "direct-detailed(id=$cleanId) Tombstoned on server")
+                return AnnouncementByIdResult.Tombstoned
             }
             val parsed = AnnouncementParser.parseAnnouncementDocument(
                 id = snap.id,

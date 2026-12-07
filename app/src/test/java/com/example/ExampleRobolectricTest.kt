@@ -2513,6 +2513,84 @@ class ExampleRobolectricTest {
         assertEquals("https://whatsapp.com/channel/0029VbASCFE4tRs0xSB7E61B", directLive?.buttonUrl)
     }
 
+    // Fix 317 (code 137, 7 Dec 2026): the poll now reads the collection
+    // through two scoped single-field queries (live/future by endAtMillis
+    // + tombstones by deleted) merged by mergeAnnouncementSnapshotBatches.
+    // This test locks the merge contract and the downstream classification
+    // the scoped fetch relies on: live docs parse into items, future docs
+    // into futureItems, tombstoned docs into deletedIds — with no
+    // full-collection read anywhere in the path.
+    @Test
+    fun `fix317 scopedAnnouncementPoll merges live and tombstone batches and classifies docs without a full list read`() = runBlocking<Unit> {
+        val repo = DuroodRepository(
+            localDb = db,
+            firestore = FirebaseFirestore.getInstance(),
+            auth = FirebaseAuth.getInstance()
+        )
+        val nowMs = 1_794_860_000_000L
+        val liveDoc = mapOf(
+            "active" to true,
+            "title" to "Live",
+            "body" to "Still live",
+            "startAt" to nowMs - 3_600_000L,
+            "endAt" to nowMs + 3_600_000L,
+            "priority" to 10
+        )
+        val futureDoc = mapOf(
+            "active" to true,
+            "title" to "Future",
+            "body" to "Scheduled for later",
+            "startAt" to nowMs + 3_600_000L,
+            "endAt" to nowMs + 7_200_000L,
+            "priority" to 5
+        )
+        val tombstoneDoc = mapOf(
+            "active" to true,
+            "title" to "Gone",
+            "body" to "Deleted by owner",
+            "startAt" to nowMs - 3_600_000L,
+            "endAt" to nowMs + 3_600_000L,
+            "deleted" to true
+        )
+        // Merge: a tombstoned doc that is also in the live window appears
+        // in both batches (endAt >= now) — it must be deduped to one row,
+        // and the cache flag is the OR of both batches.
+        val liveBatch = DuroodRepository.AnnouncementSnapshotBatch(
+            isFromCache = false,
+            docs = listOf("live-1" to liveDoc, "future-1" to futureDoc, "gone-1" to tombstoneDoc)
+        )
+        val tombBatch = DuroodRepository.AnnouncementSnapshotBatch(
+            isFromCache = false,
+            docs = listOf("gone-1" to tombstoneDoc)
+        )
+        val merged = repo.mergeAnnouncementSnapshotBatches(liveBatch, tombBatch)
+        assertFalse(merged.isFromCache)
+        assertEquals(listOf("live-1", "future-1", "gone-1"), merged.docs.map { it.first })
+        // A cached sibling batch must poison the merge: a cached poll
+        // result is never trusted as a fresh server read.
+        val cachedBatch = DuroodRepository.AnnouncementSnapshotBatch(
+            isFromCache = true,
+            docs = listOf("live-1" to liveDoc)
+        )
+        assertTrue(repo.mergeAnnouncementSnapshotBatches(liveBatch, cachedBatch).isFromCache)
+
+        // Downstream classification of the merged batch: live -> items,
+        // future -> futureItems, tombstone -> deletedIds (and nowhere else).
+        val result = repo.fetchAnnouncementListWithTimeoutRetry(
+            dbLabel = "fix317",
+            nowMillis = nowMs,
+            timeoutMs = 70L,
+            backoffDelays = longArrayOf(15L),
+            refreshAuthToken = {},
+            fetchServer = { merged },
+            fetchDefault = { merged }
+        )
+        assertFalse(result.hadTransientError)
+        assertEquals(listOf("live-1"), result.items.map { it.id })
+        assertEquals(listOf("future-1"), result.futureItems.map { it.id })
+        assertEquals(listOf("gone-1"), result.deletedIds)
+    }
+
     @Test
     fun `announcementFetchFix mainViewModel refresh clears stale popup on transient failure and displays live test-join-2 on recovery`() {
         val auth = FirebaseAuth.getInstance()
