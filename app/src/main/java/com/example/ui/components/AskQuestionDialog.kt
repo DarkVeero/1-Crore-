@@ -298,6 +298,15 @@ fun AskQuestionDialog(
     LaunchedEffect(Unit) {
         qaConfig = QaConfigStore.fetch(context)
     }
+    // Fix 319 (owner 8 Dec 2026 — "app band he na karna parry"):
+    // Ask never triggered a sync — only app start + Home open did —
+    // so a user sitting in Ask watched "Downloading, please wait."
+    // while nothing retried until the next app open. Start a pass
+    // when the popup opens; refresh() is a no-op while a sync is
+    // already in flight, so this is safe on every open.
+    LaunchedEffect(Unit) {
+        com.example.qa.LocalDataSync.refresh(context)
+    }
 
     var queryText by remember { mutableStateOf("") }
     // Fix 312: the last question actually searched (queryText can hold
@@ -811,6 +820,11 @@ fun AskQuestionDialog(
                         } else {
                             "Internet needed to download the data. Please connect and try again."
                         }
+                        // Fix 319: the data is not ready — start a sync
+                        // pass now instead of waiting for the next app
+                        // open (refresh() no-ops if a sync is already
+                        // running).
+                        com.example.qa.LocalDataSync.refresh(context)
                     } else if (books.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
                     } else if (books.entries.isEmpty()) {
@@ -858,6 +872,11 @@ fun AskQuestionDialog(
                         } else {
                             "Internet needed to download the data. Please connect and try again."
                         }
+                        // Fix 319: the data is not ready — start a sync
+                        // pass now instead of waiting for the next app
+                        // open (refresh() no-ops if a sync is already
+                        // running).
+                        com.example.qa.LocalDataSync.refresh(context)
                     } else if (outcome.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
                     }

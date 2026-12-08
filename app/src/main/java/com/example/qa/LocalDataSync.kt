@@ -184,6 +184,13 @@ object LocalDataSync {
                 runCatching { importBundledStarter(appContext, db) }
                     .onFailure { Log.w(TAG, "Bundled starter import failed", it) }
             }
+            // Fix 319: backfill KEY_BOOKS for phones that imported a
+            // starter before this fix (their KEY_BOOKS row is missing,
+            // so Ask shows "Downloading" forever). Runs before the
+            // manifest fetch, so it works even offline / when the
+            // fetch fails — it only touches the local DB.
+            runCatching { backfillBooksMeta(db) }
+                .onFailure { Log.w(TAG, "Books meta backfill failed", it) }
             val manifest = try {
                 fetchManifest()
             } catch (e: Exception) {
@@ -247,6 +254,34 @@ object LocalDataSync {
         runCatching {
             LocalDataSyncWorker.scheduleRetry(context)
         }.onFailure { Log.w(TAG, "Retry schedule failed", it) }
+    }
+
+    // Fix 319 (8 Dec 2026 — owner: "Downloading, please wait."
+    // never leaves Ask): since Fix 307 / code 127 the starter
+    // carries the whole catalog and the manifest lists no separate
+    // books file, so importBooksData never runs and KEY_BOOKS is
+    // never written — yet QaRepository/BookRepository gate their
+    // "downloading" flag on isBooksReady() = KEY_BOOKS meta
+    // exists. On any phone whose DB was (re)created after v8
+    // (fresh install, app-data clear, bundled-starter rebuild)
+    // the flag is false forever and every search shows the
+    // downloading line even though the starter is fully
+    // downloaded and searchable. The starter import now writes
+    // KEY_BOOKS too; this backfills phones that already imported
+    // one, from the starter meta's version — no re-download,
+    // no network needed, idempotent (no-op once the row exists).
+    private suspend fun backfillBooksMeta(db: AppDatabase) {
+        val starter = db.localDataMetaDao().getMeta(KEY_STARTER) ?: return
+        if (db.localDataMetaDao().getMeta(KEY_BOOKS) != null) return
+        db.localDataMetaDao().upsert(
+            LocalDataMetaEntity(
+                KEY_BOOKS,
+                starter.version,
+                System.currentTimeMillis(),
+                db.localBookDao().count()
+            )
+        )
+        Log.i(TAG, "Backfilled KEY_BOOKS meta from starter v${starter.version}")
     }
 
     // READY only when the starter is on the phone (and, on manifests
@@ -394,6 +429,17 @@ object LocalDataSync {
             if (books.isNotEmpty()) mergeBooks(db, books)
             db.localDataMetaDao().upsert(
                 LocalDataMetaEntity(KEY_STARTER, file.version, System.currentTimeMillis(), qa.size + notes.size + books.size)
+            )
+            // Fix 319 (8 Dec 2026): since Fix 307 / code 127 the
+            // starter carries the whole catalog (qa + notes + books)
+            // and the manifest lists no separate books file, so
+            // importBooksData never runs. Record here that the books
+            // arrived with the starter — otherwise isBooksReady()
+            // stays false forever and Ask shows "Downloading, please
+            // wait." on every search (QaRepository + BookRepository
+            // both gate their downloading flag on it).
+            db.localDataMetaDao().upsert(
+                LocalDataMetaEntity(KEY_BOOKS, file.version, System.currentTimeMillis(), books.size)
             )
         }
         return true
