@@ -1443,37 +1443,64 @@ object GroupRepository {
         allGroups[groupId] = updatedLocal
         writeAllGroups(context, allGroups)
 
-        val remoteUpdated = setWeeklyTargetInFirestoreTransactionBestEffort(
+        // Fix 323 Item D: the cloud check is the authority — the local
+        // owner list can be stale (owner demoted in the cloud). A cloud
+        // rejection rolls the local write back (target + owners); only a
+        // transient failure keeps the optimistic local change pending.
+        return when (val outcome = setWeeklyTargetInFirestoreTransactionBestEffort(
             context = context,
             groupId = groupId,
             targetCount = targetCount,
             fallbackGroup = updatedLocal,
             nowMillis = nextUpdatedAt
-        )
-        if (remoteUpdated != null) {
-            val latestAll = readAllGroups(context)
-            latestAll[groupId] = remoteUpdated
-            writeAllGroups(context, latestAll)
-            return Result.success(remoteUpdated)
+        )) {
+            is OwnerWriteOutcome.Written -> {
+                val latestAll = readAllGroups(context)
+                latestAll[groupId] = outcome.group
+                writeAllGroups(context, latestAll)
+                Result.success(outcome.group)
+            }
+            is OwnerWriteOutcome.NotOwnerInCloud -> {
+                // Roll back: restore the cloud copy's target and correct
+                // the stale local owner list. Never mark pending — no
+                // retry of this write can ever land.
+                val latestAll = readAllGroups(context)
+                latestAll[groupId]?.let { local ->
+                    latestAll[groupId] = local.copy(weeklyTargetCount = outcome.cloudGroup.weeklyTargetCount)
+                }
+                writeAllGroups(context, latestAll)
+                markPendingWeeklyTargetSync(context, groupId, null, pending = false)
+                correctLocalOwnersFromCloud(context, groupId, outcome.cloudGroup.effectiveOwnerUserIds())
+                Result.failure(IllegalStateException("Only a group owner can set the weekly target."))
+            }
+            OwnerWriteOutcome.Failed -> {
+                markPendingWeeklyTargetSync(context, groupId, targetCount, pending = true)
+                Result.success(updatedLocal)
+            }
         }
-        markPendingWeeklyTargetSync(context, groupId, targetCount, pending = true)
-        return Result.success(updatedLocal)
     }
 
+    // Fix 323 Item D: tri-state outcome (mirrors the Fix 153 owner-write
+    // pattern) — a cloud rejection (caller is no longer an owner in the
+    // cloud copy) must be distinguishable from a transient failure
+    // (offline/timeout). The old GroupItem?-null collapsed both, so a
+    // rejected write stayed applied locally forever behind "will sync".
     private suspend fun setWeeklyTargetInFirestoreTransactionBestEffort(
         context: Context,
         groupId: String,
         targetCount: Long?,
         fallbackGroup: GroupItem,
         nowMillis: Long
-    ): GroupItem? {
-        val db = firestoreOrNull(context) ?: return null
-        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
-        if (authUser.uid.isBlank()) return null
+    ): OwnerWriteOutcome {
+        val db = firestoreOrNull(context) ?: return OwnerWriteOutcome.Failed
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return OwnerWriteOutcome.Failed
+        if (authUser.uid.isBlank()) return OwnerWriteOutcome.Failed
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
-        return runCatching {
+        val notOwnerInCloud = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cloudBase = java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
+        val written = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
@@ -1482,7 +1509,11 @@ object GroupRepository {
                     // Owner-only: the requester must be an owner of the
                     // cloud copy (multi-owner, same as the rename guard
                     // but against the owner list, not just the creator).
+                    // Fix 323 Item D: record the rejection distinctly —
+                    // no retry of this write can ever land.
                     if (authUser.uid !in base.effectiveOwnerUserIds()) {
+                        notOwnerInCloud.set(true)
+                        cloudBase.set(base)
                         return@runTransaction null
                     }
                     val updated = base.copy(
@@ -1496,6 +1527,11 @@ object GroupRepository {
         }.onFailure { err ->
             Log.i(LOG_TAG, "Group $groupId weekly target deferred (${err.message})")
         }.getOrNull()
+        if (notOwnerInCloud.get()) {
+            val base = cloudBase.get()
+            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
+        }
+        return if (written != null) OwnerWriteOutcome.Written(written) else OwnerWriteOutcome.Failed
     }
 
     suspend fun deleteGroup(
@@ -2707,15 +2743,30 @@ object GroupRepository {
                     markPendingWeeklyTargetSync(context, pendingId, null, pending = false)
                 } else {
                     val pendingTarget = readPendingWeeklyTarget(context, pendingId)
-                    val written = setWeeklyTargetInFirestoreTransactionBestEffort(
+                    when (val outcome = setWeeklyTargetInFirestoreTransactionBestEffort(
                         context = context,
                         groupId = pendingId,
                         targetCount = pendingTarget,
                         fallbackGroup = pendingGroup,
                         nowMillis = System.currentTimeMillis()
-                    )
-                    if (written != null) {
-                        markPendingWeeklyTargetSync(context, pendingId, null, pending = false)
+                    )) {
+                        is OwnerWriteOutcome.Written -> {
+                            markPendingWeeklyTargetSync(context, pendingId, null, pending = false)
+                        }
+                        is OwnerWriteOutcome.NotOwnerInCloud -> {
+                            // Fix 323 Item D: the pending change is void —
+                            // the caller lost ownership in the cloud. Clear
+                            // the flag, correct the stale local owners, and
+                            // roll the local target back to the cloud's.
+                            markPendingWeeklyTargetSync(context, pendingId, null, pending = false)
+                            correctLocalOwnersFromCloud(context, pendingId, outcome.cloudGroup.effectiveOwnerUserIds())
+                            val latestAll = readAllGroups(context)
+                            latestAll[pendingId]?.let { local ->
+                                latestAll[pendingId] = local.copy(weeklyTargetCount = outcome.cloudGroup.weeklyTargetCount)
+                            }
+                            writeAllGroups(context, latestAll)
+                        }
+                        OwnerWriteOutcome.Failed -> { /* keep the flag; retry on the next refresh */ }
                     }
                 }
             }

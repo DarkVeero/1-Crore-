@@ -351,6 +351,33 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix323 nonOwnerCannotSetWeeklyTarget_localTargetUnchanged`() = runBlocking {
+        // Fix 323 Item D (owner repro 9 Dec 2026): a non-owner must not be
+        // able to change the weekly target — the call fails and the local
+        // target is unchanged. Local-gate test only (no Firestore in this
+        // cell); the cloud-rejection rollback path is reasoning-verified.
+        val ownerId = "fix323_d_owner_${System.nanoTime()}"
+        val nonOwnerId = "fix323_d_nonowner_${System.nanoTime()}"
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = ownerId,
+            creatorDisplayName = "Owner",
+            name = "Halqa D",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        val beforeTarget = group.weeklyTargetCount
+        val result = com.example.groups.GroupRepository.setWeeklyTarget(
+            context = context,
+            userId = nonOwnerId,
+            groupId = group.id,
+            targetCount = 50_000L
+        )
+        assertTrue(result.isFailure)
+        val after = com.example.groups.GroupRepository.getGroupById(context, group.id)
+        assertEquals(beforeTarget, after?.weeklyTargetCount)
+    }
+
+    @Test
     fun `fix322 bookSearchTwoStageFetchFindsVolumes`() = runBlocking {
         // 12 excerpts in file order first (keywords match both tokens,
         // long chapter bookNames), then the 2 volumes last — the old
