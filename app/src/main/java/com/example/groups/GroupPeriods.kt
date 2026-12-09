@@ -1,7 +1,9 @@
 package com.example.groups
 
+import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.WeekFields
 import java.util.Locale
@@ -61,6 +63,29 @@ fun isoWeekRangeForKey(weekKey: String): Pair<LocalDate, LocalDate>? {
         monday to monday.plusDays(6)
     } catch (_: Exception) {
         null
+    }
+}
+
+/**
+ * Fix 321 (9 Dec 2026): drops every day before the group was created.
+ * A member_history doc written by an OLD app (Fix 313 mirror) carries
+ * the member's PERSONAL history — days from before the group existed
+ * (e.g. a 7 Dec day in a group created 9 Dec). Those days are never
+ * group history, so they never reach any consumer (period totals,
+ * finished periods, member detail). Groups without a creation date
+ * (legacy, createdAtMillis == 0) keep all days. Unparseable keys are
+ * dropped too — the sums skip them anyway.
+ */
+fun filterDaysFromGroupCreation(
+    days: Map<String, Long>,
+    createdAtMillis: Long
+): Map<String, Long> {
+    if (createdAtMillis <= 0L) return days
+    val creationDate = Instant.ofEpochMilli(createdAtMillis)
+        .atZone(ZoneId.systemDefault()).toLocalDate()
+    return days.filterKeys { dateKey ->
+        runCatching { LocalDate.parse(dateKey) }.getOrNull()
+            ?.let { !it.isBefore(creationDate) } ?: false
     }
 }
 

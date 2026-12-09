@@ -757,6 +757,34 @@ object GroupRepository {
         return readGroupDailyLedger(context)[groupId] ?: emptyMap()
     }
 
+    // Fix 321 (9 Dec 2026): one-time seeding — counts added on the old
+    // build (before the ledger existed) live only in members[].todayCount
+    // (e.g. the owner's 9 group counts added on code 139, which show as
+    // This week 0 because the ledger starts empty). On the first mirror
+    // push of the new build, seed today's ledger entry from it.
+    // Idempotent: only when the ledger has NO entry for today AND
+    // todayCount > 0 AND todayDateKey is today; an existing entry is
+    // never touched, so nothing double-counts. Personal Durood never
+    // enters — the source is this group's members[] row only.
+    fun seedGroupDailyLedgerTodayIfMissing(
+        context: Context,
+        groupId: String,
+        group: GroupItem,
+        userId: String,
+        todayDateKey: String = LocalDate.now().toString()
+    ) {
+        if (groupId.isBlank() || userId.isBlank()) return
+        val member = group.members.firstOrNull { it.userId == userId } ?: return
+        if (member.todayDateKey != todayDateKey) return
+        val todayCount = member.todayCount
+        if (todayCount <= 0L) return
+        val ledger = readGroupDailyLedger(context)
+        val days = ledger.getOrPut(groupId) { linkedMapOf() }
+        if (days.containsKey(todayDateKey)) return
+        days[todayDateKey] = todayCount
+        writeGroupDailyLedger(context, ledger)
+    }
+
     private fun readGroupDailyLedger(context: Context): MutableMap<String, MutableMap<String, Long>> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_GROUP_DAILY_LEDGER_JSON, null).orEmpty()

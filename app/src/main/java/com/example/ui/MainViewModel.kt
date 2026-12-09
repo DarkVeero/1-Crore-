@@ -36,6 +36,7 @@ import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
+import com.example.groups.filterDaysFromGroupCreation
 import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
@@ -3622,7 +3623,13 @@ class MainViewModel(
         if (memberId == currentUserId) {
             // Fix 320: own GROUP history only — this group's daily
             // ledger, never the local Room personal rows.
-            val ledgerDays = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId)
+            // Fix 321: drop days before the group was created — a
+            // ledger written on the old build can carry personal days
+            // from before the group existed; they never show here.
+            val ledgerDays = filterDaysFromGroupCreation(
+                GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
+                group.createdAtMillis
+            )
             val days = ledgerDays.entries.map { (dateKey, count) ->
                 DailyCountEntity(
                     userId = memberId,
@@ -3656,7 +3663,10 @@ class MainViewModel(
             val result = GroupRepository.fetchMemberHistory(appContext, groupId, memberId)
             result.fold(
                 onSuccess = { doc ->
-                    val days = doc.days.entries.map { (dateKey, count) ->
+                    // Fix 321: same creation-date guard — a doc written
+                    // by the member's OLD app carries personal days from
+                    // before the group existed; they never show here.
+                    val days = filterDaysFromGroupCreation(doc.days, group.createdAtMillis).entries.map { (dateKey, count) ->
                         DailyCountEntity(
                             userId = memberId,
                             dateKey = dateKey,
@@ -3709,6 +3719,12 @@ class MainViewModel(
         // still list the group, and mirroring then would re-create
         // the member_history doc the removal just deleted.
         if (group.members.none { it.userId == currentUserId }) return
+        // Fix 321: one-time seeding — counts added on the old build
+        // (before the ledger existed) live only in members[].todayCount.
+        // Seed today's ledger entry BEFORE the mirror reads it, so the
+        // first push of the new build carries them. Idempotent — an
+        // existing entry is never touched.
+        GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
         val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull() ?: return
         val displayName = profile.displayName.takeIf { it.isNotBlank() } ?: fallbackDisplayName
         GroupRepository.pushMemberHistoryToCloud(
@@ -3755,7 +3771,11 @@ class MainViewModel(
                 userId = currentUserId,
                 displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
                 dailyTarget = profile?.dailyTarget ?: 0,
-                days = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
+                // Fix 321: creation-date guard (see openMemberHistory).
+                days = filterDaysFromGroupCreation(
+                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
+                    group.createdAtMillis
+                ),
                 updatedAtMillis = System.currentTimeMillis()
             )
             val fetched = group.members
@@ -3767,7 +3787,10 @@ class MainViewModel(
                 }.awaitAll()
             for ((userId, result) in fetched) {
                 result.fold(
-                    onSuccess = { doc -> histories[userId] = doc },
+                    // Fix 321: creation-date guard — a member's OLD app
+                    // mirrored personal days from before the group
+                    // existed; they never reach the totals.
+                    onSuccess = { doc -> histories[userId] = doc.copy(days = filterDaysFromGroupCreation(doc.days, group.createdAtMillis)) },
                     onFailure = { failures++ }
                 )
             }
