@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -8,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,21 +44,36 @@ class MainActivity : ComponentActivity() {
         pendingOpenUpdateInstall = intent?.getBooleanExtra(
             UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
         ) == true
-        val initialBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        // Fix 323 Item F: the status/nav bars follow the SYSTEM theme —
+        // light icons on a dark phone, dark icons on a light phone. The
+        // Activity has no uiMode configChanges, so it recreates on a
+        // theme switch and this runs fresh.
+        val isDarkMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val initialBarStyle = if (isDarkMode) {
+            SystemBarStyle.dark(Color.TRANSPARENT, Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        }
         enableEdgeToEdge(
             statusBarStyle = initialBarStyle,
             navigationBarStyle = initialBarStyle
         )
         setContent {
             val activeTheme by ThemePreferenceStore.themeModeFlow(this).collectAsStateWithLifecycle()
-            LaunchedEffect(activeTheme) {
-                val barStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            val isDark = isSystemInDarkTheme()
+            LaunchedEffect(activeTheme, isDark) {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(Color.TRANSPARENT, Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
                 enableEdgeToEdge(
                     statusBarStyle = barStyle,
                     navigationBarStyle = barStyle
                 )
             }
-            OneCroreTheme(themeMode = activeTheme) {
+            OneCroreTheme(themeMode = activeTheme, darkTheme = isDark) {
                 AppNavigation(
                     pendingVerificationCode = pendingVerificationCode,
                     onConsumeVerificationCode = { pendingVerificationCode = null },

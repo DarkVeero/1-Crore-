@@ -1585,6 +1585,42 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun fix323_darkPalette_hasReadableContrast() {
+        // Fix 323 Item F: the dark palette is strict inverted B&W —
+        // white text on black surfaces, and the subtext grey is light
+        // enough to read on black (the light 0xFF6B6B6B would not be).
+        val dark = com.example.ui.theme.DarkBlackAndWhiteAppPalette
+        val light = com.example.ui.theme.BlackAndWhiteAppPalette
+        // Inverted: dark canvas is black, light canvas is white.
+        assertEquals(com.example.ui.theme.PureBlack, dark.canvasBackground)
+        assertEquals(com.example.ui.theme.PureWhite, light.canvasBackground)
+        assertEquals(com.example.ui.theme.PureWhite, dark.onCanvas)
+        assertEquals(com.example.ui.theme.PureWhite, dark.onCard)
+        // Text contrast (WCAG AA, 4.5:1) on the surfaces it sits on.
+        assertTrue(contrastRatio(dark.onCanvas, dark.canvasBackground) >= 4.5)
+        assertTrue(contrastRatio(dark.onCanvasSubtext, dark.canvasBackground) >= 4.5)
+        assertTrue(contrastRatio(dark.onCard, dark.cardSurface) >= 4.5)
+        assertTrue(contrastRatio(dark.onCardSubtext, dark.cardSurface) >= 4.5)
+        assertTrue(contrastRatio(light.onCanvas, light.canvasBackground) >= 4.5)
+        assertTrue(contrastRatio(light.onCanvasSubtext, light.canvasBackground) >= 4.5)
+    }
+
+    // WCAG relative-luminance contrast ratio (1.0–21.0).
+    private fun contrastRatio(a: androidx.compose.ui.graphics.Color, b: androidx.compose.ui.graphics.Color): Double {
+        fun luminance(color: androidx.compose.ui.graphics.Color): Double {
+            fun channel(value: Float): Double {
+                val s = value.toDouble()
+                return if (s <= 0.03928) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * channel(color.red) + 0.7152 * channel(color.green) + 0.0722 * channel(color.blue)
+        }
+        val lumA = luminance(a)
+        val lumB = luminance(b)
+        val (lighter, darker) = if (lumA >= lumB) lumA to lumB else lumB to lumA
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    @Test
     fun fix133_groupFirestoreMapNeverSendsNullZikrName_mainDuroodSendsEmptyString() {
         // Fix 133 (30 Nov 2026): the Firestore rules require `zikrName is
         // string` — a null (every MAIN_DUROOD group) denied every groups

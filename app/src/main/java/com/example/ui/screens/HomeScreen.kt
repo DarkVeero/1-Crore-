@@ -14,6 +14,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,6 +71,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -1446,6 +1448,11 @@ private fun AkQurbatBrandCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    // Fix 323 Item F: the card is transparent (Fix 271, grid shows
+    // through), so its text must follow the palette — the hardcoded
+    // black was invisible on a dark phone. The black logo is tinted
+    // white in dark mode below.
+    val palette = AppThemeColors.palette
     // Fix 260: the website pill reads its text + link from qa_config so
     // the owner flips "Coming Soon" to "Visit" with no app update.
     var websiteConfig by remember { mutableStateOf(QaConfig()) }
@@ -1545,6 +1552,10 @@ private fun AkQurbatBrandCard(
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
                     contentDescription = "AK Qurbat",
+                    // Fix 323 Item F: the only logo drawable is black —
+                    // tint it white on a dark phone (the art is black on
+                    // transparent, so the tint inverts it cleanly).
+                    colorFilter = if (isSystemInDarkTheme()) ColorFilter.tint(Color.White) else null,
                     modifier = Modifier.width(96.dp).height(96.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
@@ -1557,7 +1568,7 @@ private fun AkQurbatBrandCard(
                             text = "AK Qurbat",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Black,
-                            color = Color.Black,
+                            color = palette.onCanvas,
                             // Round 11 Lane D (D-NEW-2): overflow guard.
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -1601,7 +1612,7 @@ private fun AkQurbatBrandCard(
                                     if (websiteConfig.websiteUrl.isBlank()) ".".repeat(comingSoonDots) else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
-                                color = Color.Black,
+                                color = palette.onCanvas,
                                 // Round 11 Lane D (D-NEW-2): overflow guard.
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -1613,7 +1624,7 @@ private fun AkQurbatBrandCard(
                         text = "ہر سانس میں قربت کا احساس",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Medium,
-                        color = Color.Black.copy(alpha = 0.85f),
+                        color = palette.onCanvas.copy(alpha = 0.85f),
                         maxLines = 1,
                         // Round 11 Lane D (D-NEW-2): was maxLines = 1 with
                         // default Clip — now ellipsises instead of clipping
@@ -1623,7 +1634,7 @@ private fun AkQurbatBrandCard(
                     Text(
                         text = flyLabel.substring(0, flyVisibleChars),
                         style = MaterialTheme.typography.labelMedium,
-                        color = Color.Black.copy(alpha = 0.75f),
+                        color = palette.onCanvas.copy(alpha = 0.75f),
                         modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
                     )
                 }
