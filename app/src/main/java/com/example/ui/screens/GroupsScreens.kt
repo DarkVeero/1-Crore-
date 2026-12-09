@@ -765,10 +765,15 @@ fun GroupDetailScreen(
         val instantWeekPerMember = remember(group, currentWeekKey) {
             group.members.associate { it.userId to it.effectiveWeeklyCount(currentWeekKey) }
         }
-        val displayPeriodTotal = when {
+        // Fix 322 Step 5: Month / Custom show "—" while the first load
+        // is still in flight with no previous histories — the old code
+        // showed a false 0 (periodGroupTotal starts at 0). Week always
+        // has the instant members[] value, so it is never null.
+        val displayPeriodTotal: Long? = when {
             !periodHistoriesLoading -> periodGroupTotal
             selectedPeriod == GroupPeriodKind.WEEK -> instantWeekTotal
-            else -> periodGroupTotal
+            periodHistories.isNotEmpty() -> periodGroupTotal
+            else -> null
         }
         // Fix 320: one member's count for this period; null while the
         // histories are still loading (Month / Custom) so a 0 is never
@@ -1111,7 +1116,7 @@ fun GroupDetailScreen(
                                 }
                             }
                             Text(
-                                text = formatNumber(displayPeriodTotal),
+                                text = displayPeriodTotal?.let { formatNumber(it) } ?: "—",
                                 style = MaterialTheme.typography.displayMedium,
                                 color = palette.onCard,
                                 fontWeight = FontWeight.Bold,
@@ -1120,7 +1125,7 @@ fun GroupDetailScreen(
 
                             if (selectedPeriod == GroupPeriodKind.WEEK) {
                                 if (weeklyTarget != null && weeklyTarget > 0L) {
-                                    val fraction = (displayPeriodTotal.toDouble() / weeklyTarget.toDouble())
+                                    val fraction = ((displayPeriodTotal ?: 0L).toDouble() / weeklyTarget.toDouble())
                                         .toFloat().coerceIn(0f, 1f)
                                     val percent = String.format(Locale.US, "%.2f%%", fraction * 100f)
                                     Box(
@@ -1132,17 +1137,17 @@ fun GroupDetailScreen(
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth(
-                                                    fraction.coerceAtLeast(if (displayPeriodTotal > 0L) 0.02f else 0f)
+                                                    fraction.coerceAtLeast(if ((displayPeriodTotal ?: 0L) > 0L) 0.02f else 0f)
                                                 )
                                                 .fillMaxHeight()
                                                 .background(palette.accent, RoundedCornerShape(999.dp))
                                         )
                                     }
                                     Text(
-                                        text = if (displayPeriodTotal >= weeklyTarget) {
+                                        text = if ((displayPeriodTotal ?: 0L) >= weeklyTarget) {
                                             "Target: ${formatNumber(weeklyTarget)} ($percent) — Target complete"
                                         } else {
-                                            "Target: ${formatNumber(weeklyTarget)} ($percent) — ${formatNumber(weeklyTarget - displayPeriodTotal)} to go"
+                                            "Target: ${formatNumber(weeklyTarget)} ($percent) — ${formatNumber(weeklyTarget - (displayPeriodTotal ?: 0L))} to go"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.onCardSubtext,

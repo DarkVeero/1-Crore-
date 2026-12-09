@@ -3568,10 +3568,16 @@ class MainViewModel(
             openGroupListenerRemover?.invoke()
             openGroupListenerRemover = null
             openGroupListenerGroupId = null
-            // Fix 314: stop the period-histories load and clear it.
+            // Fix 314: stop the period-histories load.
             openGroupPeriodHistoriesJob?.cancel()
             openGroupPeriodHistoriesJob = null
-            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState()
+            // Fix 322 Step 5: do NOT clear the histories here — the
+            // Group History screen opens from the detail screen and
+            // would otherwise re-fetch from scratch behind a
+            // full-screen spinner. The last-loaded histories stay
+            // (keyed by groupId; loadGroupPeriodHistories only reuses
+            // them when the group matches, and the reload on entry
+            // refreshes them in the background).
             viewModelScope.launch {
                 flushPendingCountsForGroup(groupId, reason = "close_flush", forceCloudFlush = true)
             }
@@ -3610,6 +3616,9 @@ class MainViewModel(
             // Fix 321: drop days before the group was created — a
             // ledger written on the old build can carry personal days
             // from before the group existed; they never show here.
+            // Fix 322 Step 5: seed today's missing delta first, so
+            // your own history shows the counts added on the old build.
+            GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
             val ledgerDays = filterDaysFromGroupCreation(
                 GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
                 group.createdAtMillis
@@ -3751,6 +3760,10 @@ class MainViewModel(
             val histories = LinkedHashMap<String, MemberHistoryDoc>()
             var failures = 0
             val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+            // Fix 322 Step 5: seed today's missing delta BEFORE reading
+            // the ledger, so history shows the counts added on the old
+            // build right away (not only after the next mirror push).
+            GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
             histories[currentUserId] = MemberHistoryDoc(
                 userId = currentUserId,
                 displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,

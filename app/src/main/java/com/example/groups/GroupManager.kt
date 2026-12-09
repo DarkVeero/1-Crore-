@@ -762,10 +762,14 @@ object GroupRepository {
     // (e.g. the owner's 9 group counts added on code 139, which show as
     // This week 0 because the ledger starts empty). On the first mirror
     // push of the new build, seed today's ledger entry from it.
-    // Idempotent: only when the ledger has NO entry for today AND
-    // todayCount > 0 AND todayDateKey is today; an existing entry is
-    // never touched, so nothing double-counts. Personal Durood never
-    // enters — the source is this group's members[] row only.
+    // Fix 322 Step 5: seed the MISSING DELTA, not only when the entry
+    // is absent — a mixed day (old-build counts + new-build taps) used
+    // to skip seeding entirely, so the old-build counts never entered
+    // the ledger/history and the This-week total visibly dropped after
+    // load. todayCount is group-only on all builds (group taps only —
+    // see adjustMainGroupCountLocked), so taking the max can never
+    // launder personal counts. Idempotent: only raises the entry to
+    // todayCount, never lowers it, so nothing double-counts.
     fun seedGroupDailyLedgerTodayIfMissing(
         context: Context,
         groupId: String,
@@ -780,7 +784,8 @@ object GroupRepository {
         if (todayCount <= 0L) return
         val ledger = readGroupDailyLedger(context)
         val days = ledger.getOrPut(groupId) { linkedMapOf() }
-        if (days.containsKey(todayDateKey)) return
+        val existing = days[todayDateKey] ?: 0L
+        if (todayCount <= existing) return
         days[todayDateKey] = todayCount
         writeGroupDailyLedger(context, ledger)
     }

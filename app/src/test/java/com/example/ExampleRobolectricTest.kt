@@ -9362,7 +9362,8 @@ class ExampleRobolectricTest {
             delta = 5L, todayDateKey = todayKey, pushToCloud = false
         )
         assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
-        // Seeding never overwrites an existing entry.
+        // Seeding never lowers an existing entry (Fix 322 Step 5: it
+        // raises it to todayCount when todayCount is higher).
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
         assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
         // A stale todayDateKey (yesterday) never seeds.
@@ -9379,6 +9380,34 @@ class ExampleRobolectricTest {
         com.example.groups.GroupRepository.upsertGroupLocally(context, stale)
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group2.id, stale, userId)
         assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group2.id).isEmpty())
+        // Fix 322 Step 5: mixed day — the ledger already holds today's
+        // new-build taps (5) while members[] also carries the old-build
+        // counts (todayCount 9). Seeding must raise the ledger to the
+        // missing delta, not skip it because an entry exists.
+        val group3 = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 322 Mixed",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group3.id,
+            delta = 5L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id))
+        val mixed = group3.copy(
+            members = group3.members.map { it.copy(todayCount = 9L, todayDateKey = todayKey) }
+        )
+        com.example.groups.GroupRepository.upsertGroupLocally(context, mixed)
+        com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group3.id, mixed, userId)
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id))
+        // And a stale todayCount below the ledger never lowers it.
+        val staleLower = mixed.copy(
+            members = mixed.members.map { it.copy(todayCount = 3L, todayDateKey = todayKey) }
+        )
+        com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group3.id, staleLower, userId)
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id))
     }
 
     @Test

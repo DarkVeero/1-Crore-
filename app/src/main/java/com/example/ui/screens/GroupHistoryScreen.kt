@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -115,6 +116,19 @@ fun GroupHistoryScreen(
                         text = group?.name.orEmpty(),
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.onCanvasSubtext
+                    )
+                }
+                // Fix 322 Step 5: the cached histories render at once
+                // now (closeGroupDetail no longer clears them) — show a
+                // small spinner while the background reload runs, instead
+                // of the old full-screen spinner.
+                if (isLoading && histories.isNotEmpty()) {
+                    CircularProgressIndicator(
+                        color = palette.onCanvas,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .testTag("group_history_loading")
                     )
                 }
             }
