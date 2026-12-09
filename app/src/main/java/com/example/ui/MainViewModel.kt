@@ -4356,12 +4356,6 @@ class MainViewModel(
         }
     }
 
-    fun onInviteGroupWhatsApp(group: GroupItem) {
-        viewModelScope.launch {
-            GroupRepository.launchMergedWhatsAppInvite(appContext, group)
-        }
-    }
-
     fun onAdjustMainGroupCount(groupId: String, delta: Long) {
         if (delta == 0L) return
         viewModelScope.launch {

@@ -606,7 +606,6 @@ fun GroupDetailScreen(
     onScreenClose: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onBack: () -> Unit,
-    onInviteWhatsApp: (GroupItem) -> Unit,
     onRenameGroup: (groupId: String, newName: String) -> Unit = { _, _ -> },
     onAddGroupOwner: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
     onRemoveGroupOwner: (groupId: String, memberUserId: String, memberDisplayName: String) -> Unit = { _, _, _ -> },
@@ -1323,16 +1322,11 @@ fun GroupDetailScreen(
                 }
             )
 
-            // Fix 323 (owner order 9 Dec 2026): the two weekly ranking
-            // cards — "You Ranked #1 This Week!" and "Weekly Top 3
-            // Readers" — are removed from the detail screen. Only a
-            // target-complete notice may still show here. The app-open
-            // celebration popup is a different surface; untouched.
-            val visibleCelebrations = celebrations.filter { notice ->
-                notice.type != GroupCelebrationType.WEEKLY_TOP_3_PRIVATE &&
-                    notice.type != GroupCelebrationType.WEEKLY_TOP_3_GROUP
-            }
-            if (visibleCelebrations.isNotEmpty()) {
+            // Fix 323 (owner order 9 Dec 2026, Q1): the two weekly ranking
+            // cards are removed everywhere — computeCelebrations no longer
+            // generates them. Only a target-complete notice may still show
+            // here (and in the app-open popup).
+            if (celebrations.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1344,7 +1338,7 @@ fun GroupDetailScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCanvasSubtext
                     )
-                    visibleCelebrations.forEach { notice ->
+                    celebrations.forEach { notice ->
                         GroupCelebrationCard(notice = notice)
                     }
                 }

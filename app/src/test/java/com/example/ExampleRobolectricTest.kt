@@ -4968,7 +4968,6 @@ class ExampleRobolectricTest {
                             currentUserId = uidA,
                             currentDate = LocalDate.now(),
                             onBack = {},
-                            onInviteWhatsApp = {},
                             onLeaveGroup = {},
                             onIncrementCustomZikr = { _, _ -> }
                         )
@@ -5264,7 +5263,6 @@ class ExampleRobolectricTest {
                             onScreenClose = { viewModel.closeGroupDetail(initialGroup.id) },
                             onRefresh = { viewModel.refreshOpenGroupDetailNow(initialGroup.id) },
                             onBack = { showDetail = false },
-                            onInviteWhatsApp = {},
                             onLeaveGroup = {},
                             onIncrementCustomZikr = { _, _ -> }
                         )
@@ -5913,7 +5911,6 @@ class ExampleRobolectricTest {
                         currentUserId = "uid_1",
                         currentDate = LocalDate.now(),
                         onBack = { screenMode = 0 },
-                        onInviteWhatsApp = {},
                         onLeaveGroup = {
                             leaveInvokedCount++
                             groupForDetail = null
@@ -5929,7 +5926,6 @@ class ExampleRobolectricTest {
                             autoBackCount++
                             screenMode = 0
                         },
-                        onInviteWhatsApp = {},
                         onLeaveGroup = {},
                         onIncrementCustomZikr = { _, _ -> }
                     )
@@ -6145,7 +6141,6 @@ class ExampleRobolectricTest {
                             currentUserId = viewingUserId,
                             currentDate = java.time.LocalDate.now(),
                             onBack = { activeDetailGroupId = null },
-                            onInviteWhatsApp = {},
                             onRenameGroup = { gId, newName ->
                                 runBlocking {
                                     com.example.groups.GroupRepository.renameGroup(context, viewingUserId, gId, newName)
@@ -6472,7 +6467,6 @@ class ExampleRobolectricTest {
                             currentUserId = uid,
                             currentDate = today,
                             onBack = {},
-                            onInviteWhatsApp = {},
                             onLeaveGroup = {},
                             onAdjustMainGroupCount = vm::onAdjustMainGroupCount,
                             onIncrementCustomZikr = vm::onIncrementCustomZikrGroup
@@ -6937,7 +6931,6 @@ class ExampleRobolectricTest {
                         currentUserId = userId,
                         currentDate = LocalDate.now(),
                         onBack = {},
-                        onInviteWhatsApp = {},
                         onLeaveGroup = {},
                         onIncrementCustomZikr = { _, _ -> }
                     )
@@ -7210,7 +7203,6 @@ class ExampleRobolectricTest {
                             currentUserId = userId,
                             currentDate = LocalDate.now(),
                             onBack = { selectedGroupId = null },
-                            onInviteWhatsApp = {},
                             onLeaveGroup = {},
                             onAdjustMainGroupCount = { gid, delta ->
                                 testScope.launch {
@@ -7660,7 +7652,6 @@ class ExampleRobolectricTest {
             ),
             serverTotalCount = 120L
         )
-        var invitedViaWhatsApp: com.example.groups.GroupItem? = null
 
         composeTestRule.setContent {
             OneCroreTheme {
@@ -7669,7 +7660,6 @@ class ExampleRobolectricTest {
                     currentUserId = "u_creator",
                     currentDate = LocalDate.now(),
                     onBack = {},
-                    onInviteWhatsApp = { invitedViaWhatsApp = it },
                     onLeaveGroup = {},
                     onIncrementCustomZikr = { _, _ -> }
                 )

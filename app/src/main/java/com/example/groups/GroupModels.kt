@@ -310,44 +310,12 @@ object GroupLogic {
             }
         }
 
-        val top3 = group.weeklyTopThree()
-        if (top3.isNotEmpty()) {
-            val weekKey = currentIsoWeekKey(today)
-            val summary = top3.mapIndexed { index, m ->
-                "#${index + 1} ${m.displayName} (${formatCount(m.weeklyCount)})"
-            }.joinToString(" · ")
-
-            val myRankIndex = top3.indexOfFirst { it.userId == currentUserId }
-            if (myRankIndex >= 0) {
-                val me = top3[myRankIndex]
-                notices.add(
-                    GroupCelebrationNotice(
-                        id = "${group.id}_weekly_${weekKey}_private_$currentUserId",
-                        groupId = group.id,
-                        groupName = group.name,
-                        type = GroupCelebrationType.WEEKLY_TOP_3_PRIVATE,
-                        title = "You Ranked #${myRankIndex + 1} This Week!",
-                        message = "Private celebration: مَا شَاءَ اللَّهُ ${me.displayName}, you read ${formatCount(me.weeklyCount)} $metricLabel this week in ${group.name}.",
-                        targetUserId = currentUserId,
-                        topMemberNames = top3.map { it.displayName },
-                        createdAtMillis = nowMillis
-                    )
-                )
-            }
-
-            notices.add(
-                GroupCelebrationNotice(
-                    id = "${group.id}_weekly_${weekKey}_group",
-                    groupId = group.id,
-                    groupName = group.name,
-                    type = GroupCelebrationType.WEEKLY_TOP_3_GROUP,
-                    title = "Weekly Top 3 Readers",
-                    message = "$summary — جَزَاكُمُ اللَّهُ خَيْرًا for leading ${group.name} this week!",
-                    topMemberNames = top3.map { it.displayName },
-                    createdAtMillis = nowMillis
-                )
-            )
-        }
+        // Fix 323 (owner order 9 Dec 2026, Q1): the weekly Top 3
+        // notices are removed everywhere — detail screen AND the
+        // app-open celebration popup. The ranking cards are gone;
+        // only the weekly-target complete/missed notices remain.
+        // (weeklyTopThree() stays — it is unit-tested and the new
+        // week-end Top 3 notification ranks from the same data.)
 
         return notices
     }

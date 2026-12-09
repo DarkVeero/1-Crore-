@@ -1102,7 +1102,6 @@ internal fun MainTabScaffold(
                                     navController.popBackStack()
                                 }
                             },
-                            onInviteWhatsApp = viewModel::onInviteGroupWhatsApp,
                             onRenameGroup = viewModel::onRenameGroup,
                             onAddGroupOwner = viewModel::onAddGroupOwner,
                             onRemoveGroupOwner = viewModel::onRemoveGroupOwner,
