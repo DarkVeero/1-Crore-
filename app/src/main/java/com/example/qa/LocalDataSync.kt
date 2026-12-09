@@ -734,7 +734,13 @@ object LocalDataSync {
                     topic = obj.optString("topic", ""),
                     darja = obj.optString("darja", ""),
                     volume = obj.optString("volume", "").takeIf { it.isNotBlank() },
-                    year = obj.optString("year", "").takeIf { it.isNotBlank() },
+                    // Fix 322 Step 12: a bare 4-digit calendar year
+                    // ("2022", 157 books in v12) is not a course year —
+                    // it used to land in the course-year slot of the
+                    // BookCard subtitle ("2022 • Book"). Course years
+                    // are words ("Second year", "General"), never bare
+                    // digits, so drop pure 4-digit years at import.
+                    year = obj.optString("year", "").takeIf { it.isNotBlank() && !(it.length == 4 && it.all { c -> c.isDigit() }) },
                     yearUr = obj.optString("yearUr", "").takeIf { it.isNotBlank() },
                     audience = obj.optString("audience", "").takeIf { it.isNotBlank() },
                     language = obj.optString("language", "ur"),

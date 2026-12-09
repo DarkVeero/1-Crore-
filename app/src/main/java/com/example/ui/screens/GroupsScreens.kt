@@ -728,8 +728,9 @@ fun GroupDetailScreen(
         }
 
         // Fix 314: period totals summed from every member's daily record
-        // (self from Room, others from member_history). One source of
-        // truth — Week / Month / Custom are just different lenses.
+        // (self from the local group ledger, others from member_history).
+        // One source of truth — Week / Month / Custom are just different
+        // lenses.
         val (periodStart, periodEnd, periodLabel) = remember(selectedPeriod, customStart, customEnd, currentDate) {
             when (selectedPeriod) {
                 GroupPeriodKind.WEEK -> {
@@ -1549,7 +1550,12 @@ fun GroupDetailScreen(
             },
             text = {
                 Text(
-                    "Leaving frees a group slot (up to ${GroupLogic.MAX_GROUPS_PER_USER} groups). You can rejoin later with the invite code.",
+                    // Fix 322 Step 12: an owner tapping Leave used to
+                    // find out only from the failure after tapping —
+                    // owners cannot leave directly. Say so up front,
+                    // in the same words as the failure itself.
+                    "Leaving frees a group slot (up to ${GroupLogic.MAX_GROUPS_PER_USER} groups). You can rejoin later with the invite code." +
+                        if (isOwner) " You are an owner — owners cannot leave directly. Make someone else an owner first, or delete the group." else "",
                     color = palette.onCardSubtext
                 )
             },

@@ -240,8 +240,11 @@ data class MainUiState(
     val bestDay: DailyCountEntity? by lazy {
         allDays.filter { it.count > 0L }.maxByOrNull { it.count }
     }
+    // Fix 322 Step 12: round instead of truncating — 101 over 3 days is
+    // 34 a day, not 33. (Exact averages are unchanged.)
     val averagePerActiveDay: Long by lazy {
-        if (activeDaysCount == 0) 0L else allDays.sumOf { it.count } / activeDaysCount
+        if (activeDaysCount == 0) 0L
+        else (allDays.sumOf { it.count } + activeDaysCount / 2) / activeDaysCount
     }
     val currentStreak: Int by lazy { computeCurrentStreak(allDays, profile, currentDate) }
     val startDateFormatted: String? by lazy {

@@ -462,10 +462,13 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // Fix 303: when the starter file has not landed, the answer
         // is "downloading" — aiFindable is false so Stage 2 does not
         // run on an empty index.
+        // Fix 322 Step 12: the gate above missed the books-download
+        // case — dataNotReady can be false while downloading is true,
+        // and Stage 2 would run on an empty index. Gate on both.
         return QaSearchOutcome(
             entries = emptyList(),
             searchFailed = storedFailed,
-            aiFindable = !storedFailed && !dataNotReady,
+            aiFindable = !storedFailed && !dataNotReady && !downloading,
             dataNotReady = dataNotReady,
             downloading = downloading
         )
