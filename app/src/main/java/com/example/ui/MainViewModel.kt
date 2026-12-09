@@ -1049,10 +1049,15 @@ class MainViewModel(
             if (online) {
                 isSyncingFlow.value = true
                 val hadPendingSyncBefore = repository.getProfileOnce(currentUserId)?.pendingSync == true
+                // Fix 322 Step 1 (9 Dec 2026, full A–Z audit): the 2 s
+                // wrapper cancelled the repo sync (own timeout 10 s)
+                // on slow data, then the null branch fired a SECOND
+                // full sync — double reads exactly when the
+                // connection is worst. Let syncWithCloud own its
+                // 10 s bound; a failure below still retries in the
+                // background via the failure branches.
                 val syncResult = try {
-                    withTimeoutOrNull(INITIAL_CLOUD_SYNC_TIMEOUT_MS) {
-                        repository.syncWithCloud()
-                    }
+                    repository.syncWithCloud()
                 } finally {
                     isSyncingFlow.value = false
                 }
@@ -1064,7 +1069,7 @@ class MainViewModel(
                         fallbackName = effectiveFallbackName,
                         accountCreatedAtMillis = accountCreatedAtMillis
                     )
-                    if (!hadPendingSyncBefore && syncResult?.isSuccess == true) {
+                    if (!hadPendingSyncBefore && syncResult.isSuccess) {
                         val syncedProfile = repository.getProfileOnce(currentUserId)
                         if (syncedProfile != null && !syncedProfile.pendingSync) {
                             ThemePreferenceStore.setThemeMode(
@@ -1074,15 +1079,14 @@ class MainViewModel(
                         }
                     }
                     AuthFlowStore.clearNewEmailSignup(appContext, currentUserId)
-                    if (syncResult == null) {
+                    if (syncResult.isFailure) {
+                        // Initial sync failed but local data exists: keep
+                        // syncing in the background so cloud data still
+                        // arrives (same intent as the old null branch,
+                        // without the cancelled-then-re-run double sync).
                         triggerSync(silent = true)
                         SyncWorker.enqueueWhenOnline(appContext)
                     }
-                } else if (syncResult == null) {
-                    // Initial cloud sync timed out: proceed without setting offline error and
-                    // keep syncing in the background so cloud data still arrives.
-                    triggerSync(silent = true)
-                    SyncWorker.enqueueWhenOnline(appContext)
                 } else if (syncResult.isFailure) {
                     if (syncResult.exceptionOrNull() is TimeoutException) {
                         // S-P2-2: the cloud sync timed out, or another sync was
@@ -4526,7 +4530,6 @@ class MainViewModel(
         const val BATCH_SYNC_TAP_THRESHOLD = 100
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
-        const val INITIAL_CLOUD_SYNC_TIMEOUT_MS = 2_000L
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"

@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class SyncWorker(
@@ -31,6 +32,20 @@ class SyncWorker(
     override suspend fun doWork(): Result {
         val currentUser = Firebase.auth.currentUser ?: return Result.success()
         val repository = DuroodRepository(applicationContext)
+
+        // Fix 322 Step 1 (9 Dec 2026, full A–Z audit): the 15-min
+        // periodic worker ran a FULL sync (profile + every daily_counts
+        // doc + every custom counter) even when nothing was pending —
+        // ~300 reads per run × 96 runs/day ≈ 29k reads/day for one
+        // user, most of the 50k quota. Gate on pending work, exactly
+        // like the 5-min foreground loop: personal pending
+        // (daily/profile/custom) or dirty groups. Pulls still happen
+        // on app open (init sync) and foreground triggers.
+        val hasPendingWork = runCatching {
+            repository.observeHasPendingSync(currentUser.uid).first()
+        }.getOrDefault(false) ||
+            com.example.groups.GroupRepository.getDirtyGroupSyncIds(applicationContext).isNotEmpty()
+        if (!hasPendingWork) return Result.success()
 
         val syncResult: kotlin.Result<Unit> = runCatching {
             // Fix 115 (Round 6 S6-P3-3): no outer timeout here — syncWithCloud
