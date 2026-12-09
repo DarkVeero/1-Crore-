@@ -2595,7 +2595,7 @@ class MainViewModel(
             // expired announcement as shown. The popup still displays
             // offline; the history write waits for confirmation (see
             // onAnnouncementShown).
-            if (localSaved != null && localSaved.active && System.currentTimeMillis() >= localSaved.effectiveStartAtMillis && System.currentTimeMillis() <= localSaved.endAtMillis && !AnnouncementFrequencyStore.isShowOnceExpired(localSaved)) {
+            if (localSaved != null && localSaved.active && System.currentTimeMillis() >= localSaved.effectiveStartAtMillis && System.currentTimeMillis() <= localSaved.endAtMillis && !AnnouncementFrequencyStore.isShowOnceExpired(localSaved) && !AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, localSaved)) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
             } else if (localSaved == null && hasFallbackContent) {
@@ -2620,7 +2620,8 @@ class MainViewModel(
                 )
                 // Fix 298: a stale tray tap must not resurrect a show-once
                 // announcement after its start day (PKT).
-                if (!AnnouncementFrequencyStore.isShowOnceExpired(fallbackItem)) {
+                // Fix 322 Step 3: nor one whose version was already shown.
+                if (!AnnouncementFrequencyStore.isShowOnceExpired(fallbackItem) && !AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, fallbackItem)) {
                     isDirectAnnouncementFlow.value = true
                     activeAnnouncementFlow.value = fallbackItem
                 }
@@ -2652,7 +2653,7 @@ class MainViewModel(
                 // must not resurrect from a tray tap — the retract may have
                 // been missed, so the cloud copy is the authority. Clear
                 // the stale local copy like the delete rescue below.
-                if (!fetched.active || System.currentTimeMillis() < fetched.effectiveStartAtMillis || System.currentTimeMillis() > fetched.endAtMillis || AnnouncementFrequencyStore.isShowOnceExpired(fetched)) {
+                if (!fetched.active || System.currentTimeMillis() < fetched.effectiveStartAtMillis || System.currentTimeMillis() > fetched.endAtMillis || AnnouncementFrequencyStore.isShowOnceExpired(fetched) || AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, fetched)) {
                     // Fix 298: cancel the stale tray notification for an
                     // expired show-once item, so a next-day tap has
                     // nothing to open. (Notification id formula, same as
@@ -2735,7 +2736,7 @@ class MainViewModel(
                     // active/expiry guard — a paused/expired announcement
                     // resurrected from a tray tap when the first fetch failed
                     // transiently. Same refusal as the main path above.
-                    if (!retryFetched.active || System.currentTimeMillis() < retryFetched.effectiveStartAtMillis || System.currentTimeMillis() > retryFetched.endAtMillis) {
+                    if (!retryFetched.active || System.currentTimeMillis() < retryFetched.effectiveStartAtMillis || System.currentTimeMillis() > retryFetched.endAtMillis || AnnouncementFrequencyStore.isShowOnceExpired(retryFetched) || AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, retryFetched)) {
                         if (activeAnnouncementFlow.value?.id == request.announcementId) {
                             isDirectAnnouncementFlow.value = false
                             activeAnnouncementFlow.value = null
@@ -2788,6 +2789,12 @@ class MainViewModel(
             return
         }
         isCurrentAnnouncementShownRecorded = true
+        // Fix 322 Step 3: stamp the shown version for show-once —
+        // direct shows never touch the daily/weekly budget, but the
+        // version stamp is what stops a second tray tap showing it
+        // again. (The dismiss path stamps it too, for offline taps
+        // where this confirmed-show path never runs.)
+        AnnouncementFrequencyStore.recordVersionSeen(appContext, currentUserId, announcement)
         if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(announcement.id)) {
             MilestoneAnnouncementManager.markMilestoneCompletedForUser(appContext, currentUserId, announcement.id)
         }
@@ -2861,6 +2868,13 @@ class MainViewModel(
                     announcement = current,
                     nowMillis = nowMillis
                 )
+            }
+            // Fix 322 Step 3: a direct (tray-tap) show never stamped
+            // the version — stamp it on dismiss too, so an offline tap
+            // (no live confirmation, no recordDisplayedDirectAnnouncement)
+            // still counts as shown for show-once.
+            if (wasDirect) {
+                AnnouncementFrequencyStore.recordVersionSeen(appContext, currentUserId, current)
             }
             if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(current.id)) {
                 MilestoneAnnouncementManager.markMilestoneCompletedForUser(appContext, currentUserId, current.id)

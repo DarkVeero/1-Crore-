@@ -834,6 +834,58 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix322 urgent announcement respects the 10-minute gap but still bypasses daily-weekly ceilings`() {
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        store.resetForTest(context)
+        val zone = ZoneId.of("UTC")
+        val day1Noon = LocalDate.of(2026, 12, 9).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val announcement = com.example.announcements.AnnouncementItem(
+            id = "ann_urgent_gap_test",
+            title = "Urgent",
+            body = "Urgent announcement.",
+            startAtMillis = day1Noon - 3_600_000L,
+            endAtMillis = day1Noon + 24 * 3_600_000L,
+            isUrgent = true
+        )
+        // First show -> eligible, then record it (push + popup share the doc record).
+        assertTrue(store.isEligibleToShow(context, "u1", announcement, nowMillis = day1Noon, zoneId = zone))
+        store.recordPushShown(context, "u1", announcement, nowMillis = day1Noon)
+        // One minute later the popup must NOT fire — the 10-min gap applies to urgent too.
+        assertFalse(store.isEligibleToShow(context, "u1", announcement, nowMillis = day1Noon + 60_000L, zoneId = zone))
+        // Eleven minutes later it may show again (ceilings still bypassed for urgent).
+        assertTrue(store.isEligibleToShow(context, "u1", announcement, nowMillis = day1Noon + 11 * 60_000L, zoneId = zone))
+        // ... and the push side obeys the same gap.
+        assertFalse(store.isEligibleForPush(context, "u1", announcement, nowMillis = day1Noon + 60_000L, zoneId = zone))
+        assertTrue(store.isEligibleForPush(context, "u1", announcement, nowMillis = day1Noon + 11 * 60_000L, zoneId = zone))
+    }
+
+    @Test
+    fun `fix322 show-once version stamp blocks a second tray-tap show`() {
+        val store = com.example.announcements.AnnouncementFrequencyStore
+        store.resetForTest(context)
+        val zone = ZoneId.of("Asia/Karachi")
+        val startDay = LocalDate.of(2026, 12, 9).atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        val sameDay = startDay + 3 * 3_600_000L
+        val announcement = com.example.announcements.AnnouncementItem(
+            id = "ann_showonce_stamp_test",
+            title = "One time",
+            body = "Show once.",
+            startAtMillis = startDay,
+            endAtMillis = startDay + 24 * 3_600_000L,
+            showOnce = true,
+            updatedAtMillis = startDay
+        )
+        // Not shown yet on the start day -> eligible, version not shown.
+        assertFalse(store.hasShownVersion(context, "u1", announcement))
+        assertTrue(store.isEligibleToShow(context, "u1", announcement, nowMillis = sameDay, zoneId = zone))
+        // A direct (tray-tap) show stamps the version — without touching the budget.
+        store.recordVersionSeen(context, "u1", announcement)
+        assertTrue(store.hasShownVersion(context, "u1", announcement))
+        // A second show on the same day is refused.
+        assertFalse(store.isEligibleToShow(context, "u1", announcement, nowMillis = sameDay, zoneId = zone))
+    }
+
+    @Test
     fun `fix109 edited announcement reaches everyone — actedOn and caps stop suppressing a new version`() {
         val store = com.example.announcements.AnnouncementFrequencyStore
         store.resetForTest(context)

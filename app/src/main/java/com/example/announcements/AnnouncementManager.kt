@@ -1018,6 +1018,57 @@ object AnnouncementFrequencyStore {
         return pktLocalDate(announcement.effectiveStartAtMillis) != pktLocalDate(nowMillis)
     }
 
+    // Fix 322 Step 3 (9 Dec 2026, full A–Z audit): the tray-tap path
+    // deliberately bypasses the eligibility caps (a tap is a fresh show
+    // cycle) — but show-once is not a cap, it is a once-ever promise.
+    // The tap path never checked it, and direct shows never stamped
+    // the version, so a show-once announcement could show twice via
+    // tray tap + dismiss. These two helpers close that hole without
+    // touching the daily/weekly budget (direct shows still never
+    // consume it — only the version stamp is written).
+    fun hasShownVersion(
+        context: Context,
+        userId: String,
+        announcement: AnnouncementItem
+    ): Boolean {
+        if (!announcement.showOnce) return false
+        val record = readRecord(context, userId, announcement.id)
+        return if (announcement.updatedAtMillis > 0L) {
+            record.lastSeenVersionMillis >= announcement.updatedAtMillis
+        } else {
+            record.impressionTimestamps.isNotEmpty()
+        }
+    }
+
+    fun recordVersionSeen(
+        context: Context,
+        userId: String,
+        announcement: AnnouncementItem
+    ) {
+        if (!announcement.showOnce) return
+        val current = readRecord(context, userId, announcement.id)
+        val nowMillis = System.currentTimeMillis()
+        // Stamped docs: the version stamp alone is the proof of show.
+        // Unstamped (legacy) docs: there is no version to stamp, so
+        // record one impression instead — the same fallback the
+        // show-once gate in isEligibleToShow uses. No global record
+        // is touched either way: the shared budget is unaffected.
+        val updatedTimestamps = if (announcement.updatedAtMillis > 0L) {
+            current.impressionTimestamps
+        } else {
+            (current.impressionTimestamps + nowMillis).filter { it >= nowMillis - SEVEN_DAYS_MILLIS }
+        }
+        writeRecord(
+            context = context,
+            userId = userId,
+            announcementId = announcement.id,
+            record = current.copy(
+                impressionTimestamps = updatedTimestamps,
+                lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, announcement.updatedAtMillis)
+            )
+        )
+    }
+
     private fun stateKey(userId: String, announcementId: String): String {
         val safeUser = userId.trim().ifBlank { "default" }
         return "ann_state_${safeUser}_$announcementId"
@@ -1201,12 +1252,6 @@ object AnnouncementFrequencyStore {
             return false
         }
 
-        // Urgent owner announcements bypass all 10-min, 3/day, and 21/week caps while still
-        // respecting schedule windows, audience targeting, and once-dismissed/acted suppression.
-        if (announcement.isUrgent) {
-            return true
-        }
-
         val weekStartMillis = nowMillis - SEVEN_DAYS_MILLIS
         // Fix 167 (Round 10 L4-P3-1): "today" is bucketed in UTC, not in
         // the device-local zone (see utcLocalDate). The zoneId parameter
@@ -1245,6 +1290,36 @@ object AnnouncementFrequencyStore {
         ) {
             return false
         }
+        // 2. Per-announcement cooldown.
+        // Fix 167 (Round 10 L4-P3-1): elapsed-aware gap (see isWithinGap).
+        if (isWithinGap(
+                record.lastShownAtMillis,
+                record.lastShownAtElapsedRealtime,
+                nowMillis,
+                minIntervalMillis
+            )
+        ) {
+            return false
+        }
+
+        // Fix 322 Step 3 (9 Dec 2026, full A–Z audit): urgent used to
+        // return true BEFORE the gap checks, so one urgent item could
+        // push AND pop up within the same minute and re-show on every
+        // open. Urgent still bypasses the daily/weekly CEILINGS below
+        // — but the 10-min gaps above apply to urgent too, exactly as
+        // the Fix 109 comment promises ("The 10-min cooldowns are NOT
+        // bypassed"). The per-doc gap works for urgent because
+        // recordShown/recordPushShown stamp the doc record for urgent
+        // as well; the global gap bites when the previous show was a
+        // normal one (urgent shows deliberately do not consume the
+        // shared budget).
+        // Urgent owner announcements bypass the 3/day and 21/week caps
+        // while still respecting schedule windows, audience targeting,
+        // and once-dismissed/acted suppression.
+        if (announcement.isUrgent) {
+            return true
+        }
+
         // Fix 109: a version the user has never seen bypasses the
         // daily/weekly ceilings (global + per-announcement) once — the
         // correction must reach everyone, including users at the cap. The
@@ -1266,18 +1341,8 @@ object AnnouncementFrequencyStore {
             }
         }
 
-        // 2. Per-announcement cooldown & daily/weekly ceilings
-        // Fix 167 (Round 10 L4-P3-1): elapsed-aware gap (see isWithinGap).
-        if (isWithinGap(
-                record.lastShownAtMillis,
-                record.lastShownAtElapsedRealtime,
-                nowMillis,
-                minIntervalMillis
-            )
-        ) {
-            return false
-        }
-
+        // Per-announcement daily/weekly ceilings (the cooldown moved
+        // above, next to the global gap — see Fix 322 Step 3).
         if (!isNewVersion) {
             val docDailyCap = announcement.maxShowsPerDay.coerceAtLeast(1)
             val docWeeklyCap = announcement.maxShowsPerWeek.coerceAtLeast(1)
@@ -1325,11 +1390,11 @@ object AnnouncementFrequencyStore {
         ) {
             return false
         }
-        if (announcement.isUrgent) {
-            return true
-        }
         val pushRecord = readPushGlobalRecord(context, userId)
         // Fix 167 (Round 10 L4-P3-1): elapsed-aware gap (see isWithinGap).
+        // Fix 322 Step 3: this gap applies to urgent too — an urgent
+        // push must not fire within 10 min of the last push. Urgent
+        // still bypasses the push ceilings below.
         if (isWithinGap(
                 pushRecord.lastShownAtMillis,
                 pushRecord.lastShownAtElapsedRealtime,
@@ -1338,6 +1403,9 @@ object AnnouncementFrequencyStore {
             )
         ) {
             return false
+        }
+        if (announcement.isUrgent) {
+            return true
         }
         // Fix 109: a version the user has never seen bypasses the push
         // weekly/daily caps once — otherwise the correction's push would be
