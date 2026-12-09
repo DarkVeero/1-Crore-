@@ -78,16 +78,19 @@ object GroupCelebrationStore {
         }
     }
 
-    // Fix 314: the last-known (week key, week total) per (user, group),
-    // so a week that closes can be judged once it is over. The total is
-    // the highest week total this phone has seen for that week — the
-    // members[] weekly totals are updated by every member's own sync,
-    // so a phone that opens the app during the week sees a fresh
-    // figure; a phone that never opened the app that week has no
-    // snapshot and gets no closed-week notice (never a guessed one).
-    // The snapshot advances past a closed week ONLY after that week's
-    // notice has been seen — otherwise a notice queued behind another
-    // celebration would be lost when the snapshot moved on.
+    // Fix 314: the last-known (week key, week total, last-seen time)
+    // per (user, group), so a week that closes can be judged once it
+    // is over. The total is the highest week total this phone has seen
+    // for that week — the members[] weekly totals are updated by every
+    // member's own sync, so a phone that opens the app during the week
+    // sees a fresh figure; a phone that never opened the app that week
+    // has no snapshot and gets no closed-week notice (never a guessed
+    // one). The snapshot advances past a closed week ONLY after that
+    // week's notice has been seen — otherwise a notice queued behind
+    // another celebration would be lost when the snapshot moved on.
+    // Fix 322 Step 9: lastSeenMillis records every look at the group
+    // (not only a higher total), so a MISSED judgement can tell a
+    // fresh snapshot from a stale one — see evaluateWeeklyTargetRollover.
     private const val KEY_WEEK_SNAPSHOT_PREFIX = "week_snapshot_"
 
     private fun weekSnapshotKey(userId: String, groupId: String): String {
@@ -95,22 +98,50 @@ object GroupCelebrationStore {
         return "$KEY_WEEK_SNAPSHOT_PREFIX${safeUser}_$groupId"
     }
 
-    internal fun readWeekSnapshot(context: Context, userId: String, groupId: String): Pair<String, Long>? {
+    // Fix 322 Step 9: Triple now — (week key, week total, last-seen
+    // millis). Old 2-part snapshots ("week|total", pre-142) still parse
+    // with lastSeen 0, i.e. stale: their week can still yield a COMPLETE
+    // (a snapshot at/above target proves completion) but never a MISSED.
+    internal fun readWeekSnapshot(context: Context, userId: String, groupId: String): Triple<String, Long, Long>? {
         val raw = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(weekSnapshotKey(userId, groupId), null) ?: return null
         val parts = raw.split("|")
-        if (parts.size != 2) return null
+        if (parts.size < 2) return null
         val total = parts[1].toLongOrNull() ?: return null
-        return parts[0] to total
+        val lastSeenMillis = if (parts.size >= 3) parts[2].toLongOrNull() ?: 0L else 0L
+        return Triple(parts[0], total, lastSeenMillis)
     }
 
-    internal fun writeWeekSnapshot(context: Context, userId: String, groupId: String, weekKey: String, weekTotal: Long) {
+    internal fun writeWeekSnapshot(
+        context: Context,
+        userId: String,
+        groupId: String,
+        weekKey: String,
+        weekTotal: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(weekSnapshotKey(userId, groupId), "$weekKey|${weekTotal.coerceAtLeast(0L)}")
+            .putString(weekSnapshotKey(userId, groupId), "$weekKey|${weekTotal.coerceAtLeast(0L)}|$nowMillis")
             .apply()
+    }
+
+    // Fix 322 Step 9: a snapshot is fresh for a MISSED judgement only
+    // if this phone last looked at the group on the last weekend
+    // (Saturday/Sunday) of the closed week — earlier than that, counts
+    // added after the last look could have flipped the outcome. A
+    // missing timestamp (pre-142 snapshot) or an unparseable week key
+    // is stale.
+    private fun isWeekSnapshotFresh(lastSeenMillis: Long, closedWeekKey: String): Boolean {
+        if (lastSeenMillis <= 0L) return false
+        val weekEnd = isoWeekRangeForKey(closedWeekKey)?.second ?: return false
+        val freshFromMillis = weekEnd.minusDays(1)
+            .atStartOfDay(java.time.ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
+        return lastSeenMillis >= freshFromMillis
     }
 
     private fun evaluateWeeklyTargetRollover(
@@ -126,22 +157,42 @@ object GroupCelebrationStore {
         val currentTotal = group.members.sumOf { it.effectiveWeeklyCount(currentWeekKey) }
         val snapshot = readWeekSnapshot(context, userId, group.id)
         if (snapshot == null) {
-            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal)
+            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal, nowMillis)
             return null
         }
-        val (snapWeekKey, snapTotal) = snapshot
+        val (snapWeekKey, snapTotal, snapLastSeenMillis) = snapshot
         if (snapWeekKey == currentWeekKey) {
-            if (currentTotal > snapTotal) {
-                writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal)
-            }
+            // Fix 322 Step 9: record every look, not only a higher total —
+            // lastSeen must mean "the phone last looked at this group",
+            // or a quiet week (no taps after Wednesday) would look stale
+            // and lose its MISSED notice even though the snapshot is the
+            // true final total.
+            writeWeekSnapshot(context, userId, group.id, currentWeekKey, maxOf(currentTotal, snapTotal), nowMillis)
             return null
         }
         // The week rolled over: judge the closed week by its last-known
         // total and the target in force now (the app stores one target).
         val notice = GroupLogic.weeklyTargetRolloverNotice(group, snapWeekKey, snapTotal, nowMillis)
             ?: return null
+        // Fix 322 Step 9: a MISSED notice states a fact ("your group read
+        // X of Y") — but the snapshot is only a lower bound (the highest
+        // total this phone SAW). A phone that was closed most of the week
+        // judges the closed week on an old total and can fire a false
+        // MISSED even though the group completed after the phone last
+        // looked. COMPLETE is always safe (a snapshot at/above target
+        // proves the group completed); MISSED needs a fresh snapshot —
+        // the phone must have looked at the group on the last weekend of
+        // the closed week. A stale snapshot's week is closed without a
+        // notice (the snapshot advances, so it is judged once, never
+        // re-tried).
+        if (notice.type == GroupCelebrationType.WEEKLY_TARGET_MISSED &&
+            !isWeekSnapshotFresh(snapLastSeenMillis, snapWeekKey)
+        ) {
+            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal, nowMillis)
+            return null
+        }
         if (notice.id in getSeenIds(context, userId)) {
-            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal)
+            writeWeekSnapshot(context, userId, group.id, currentWeekKey, currentTotal, nowMillis)
             return null
         }
         return notice

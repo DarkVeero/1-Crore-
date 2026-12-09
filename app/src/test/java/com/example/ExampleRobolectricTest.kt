@@ -272,6 +272,85 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix322 weeklyTargetRolloverMissedNeedsFreshSnapshot`() {
+        val userId = "fix322_rollover_${System.nanoTime()}"
+        // Wednesday 9 Dec 2026 — current week 2026-W50, closed week
+        // 2026-W49 (Mon 30 Nov – Sun 6 Dec).
+        val today = LocalDate.of(2026, 12, 9)
+        val zone = java.time.ZoneId.systemDefault()
+        val nowMillis = today.atStartOfDay(zone).toInstant().toEpochMilli()
+        val groupId = "grp_322_rollover"
+        val group = com.example.groups.GroupItem(
+            id = groupId,
+            name = "Halqa 322",
+            inviteCode = "HLQ322",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            creatorUserId = userId,
+            members = listOf(
+                com.example.groups.GroupMemberProgress(
+                    userId = userId,
+                    displayName = "Ahmad",
+                    todayCount = 0L,
+                    todayDateKey = today.toString(),
+                    lifetimeTotalCount = 0L,
+                    weeklyCount = 0L,
+                    weeklyDateKey = "2026-W50",
+                    updatedAtMillis = nowMillis
+                )
+            ),
+            serverTotalCount = 0L,
+            weeklyTargetCount = 100L,
+            createdAtMillis = nowMillis - 86_400_000L,
+            updatedAtMillis = nowMillis
+        )
+        val prefs = context.applicationContext.getSharedPreferences(
+            "one_crore_group_celebration_prefs", Context.MODE_PRIVATE
+        )
+        val snapshotKey = "week_snapshot_${userId}_$groupId"
+        fun seedSnapshot(raw: String) {
+            prefs.edit().putString(snapshotKey, raw).commit()
+        }
+        fun readSnapshotRaw(): String? = prefs.getString(snapshotKey, null)
+        fun millisOn(day: LocalDate, hour: Int): Long =
+            day.atStartOfDay(zone).toInstant().toEpochMilli() + hour * 3_600_000L
+        val missedId = "${groupId}_weekly_target_2026-W49_missed"
+        val completeId = "${groupId}_weekly_target_2026-W49_complete"
+
+        // 1. Stale snapshot (last looked Monday 30 Nov), total 50 < 100:
+        // NO false MISSED — and the week is closed (snapshot advances).
+        seedSnapshot("2026-W49|50|${millisOn(LocalDate.of(2026, 11, 30), 12)}")
+        val stale = com.example.groups.GroupCelebrationStore.getNextUnseenCelebration(
+            context, userId, listOf(group), today, nowMillis
+        )
+        assertNull(stale)
+        assertTrue(readSnapshotRaw()?.startsWith("2026-W50|") == true)
+
+        // 2. Fresh snapshot (last looked Sunday 6 Dec), total 50 < 100:
+        // the MISSED notice fires.
+        seedSnapshot("2026-W49|50|${millisOn(LocalDate.of(2026, 12, 6), 12)}")
+        val fresh = com.example.groups.GroupCelebrationStore.getNextUnseenCelebration(
+            context, userId, listOf(group), today, nowMillis
+        )
+        assertEquals(missedId, fresh?.id)
+
+        // 3. Stale snapshot but total 150 >= 100: COMPLETE is always safe
+        // (a snapshot at/above target proves the group completed).
+        seedSnapshot("2026-W49|150|${millisOn(LocalDate.of(2026, 11, 30), 12)}")
+        val complete = com.example.groups.GroupCelebrationStore.getNextUnseenCelebration(
+            context, userId, listOf(group), today, nowMillis
+        )
+        assertEquals(completeId, complete?.id)
+
+        // 4. Old-format snapshot (no timestamp): treated as stale — no MISSED.
+        seedSnapshot("2026-W49|50")
+        val oldFormat = com.example.groups.GroupCelebrationStore.getNextUnseenCelebration(
+            context, userId, listOf(group), today, nowMillis
+        )
+        assertNull(oldFormat)
+        assertTrue(readSnapshotRaw()?.startsWith("2026-W50|") == true)
+    }
+
+    @Test
     fun `versionJsonParser parses valid release json and rejects non-https urls`() {
         val validJson = """
             {
