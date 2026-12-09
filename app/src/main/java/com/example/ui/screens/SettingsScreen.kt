@@ -865,7 +865,13 @@ fun SettingsScreen(
             title = { Text("Logout?", color = palette.onCard) },
             text = {
                 Text(
-                    "Make sure pending counts are synced first. Your local data stays safe on this phone.",
+                    // Fix 322 Step 8: the old text told the user to sync
+                    // first but the dialog offered no way to do it — and
+                    // logout never synced. Sync now runs the manual sync
+                    // (same as Settings → DATA & BACKUP) and closes this
+                    // dialog, so the "Synced" message is visible before
+                    // logging out. UI only — sign-out itself is untouched.
+                    "Tap Sync now, wait for the 'Synced' message, then log out — otherwise counts added on this phone may stay unsynced. Your local data stays safe on this phone.",
                     color = palette.onCardSubtext
                 )
             },
@@ -873,6 +879,12 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { showLogoutDialog = false }) {
                         Text("Cancel", color = palette.onCardSubtext)
+                    }
+                    TextButton(onClick = {
+                        showLogoutDialog = false
+                        onSyncNow()
+                    }) {
+                        Text("Sync now", color = palette.onCard)
                     }
                     BlackPillButton(
                         text = "Logout",
