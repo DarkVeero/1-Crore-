@@ -100,6 +100,7 @@ import com.example.ui.screens.CounterScreen
 import com.example.ui.screens.CustomCounterDetailScreen
 import com.example.ui.screens.CustomCountersScreen
 import com.example.ui.screens.GroupDetailScreen
+import com.example.ui.screens.GroupHistoryScreen
 import com.example.ui.screens.GroupsHubScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.MemberHistoryScreen
@@ -130,6 +131,8 @@ private const val ROUTE_GROUPS = "groups"
 private const val ROUTE_GROUP_DETAIL = "group_detail/{groupId}"
 // Fix 313: a member's Durood history inside a group.
 private const val ROUTE_GROUP_MEMBER_HISTORY = "group_member_history/{groupId}/{memberId}"
+// Fix 321: the GROUP's history (combined + per-member blocks).
+private const val ROUTE_GROUP_HISTORY = "group_history/{groupId}"
 
 internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_MESSAGES_HISTORY,
@@ -138,6 +141,7 @@ internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_CUSTOM_COUNTERS,
     ROUTE_GROUP_DETAIL,
     ROUTE_GROUP_MEMBER_HISTORY,
+    ROUTE_GROUP_HISTORY,
     ROUTE_GROUPS
 )
 
@@ -1122,6 +1126,10 @@ internal fun MainTabScaffold(
                             onOpenMemberHistory = { gid, mid ->
                                 navController.navigate("group_member_history/$gid/$mid")
                             },
+                            // Fix 321: the GROUP history button.
+                            onOpenGroupHistory = { gid ->
+                                navController.navigate("group_history/$gid")
+                            },
                             // Fix 314: period histories + weekly target.
                             periodHistories = periodHistoriesState.histories,
                             periodHistoriesLoading = periodHistoriesState.isLoading,
@@ -1170,6 +1178,34 @@ internal fun MainTabScaffold(
                                 }
                             },
                             onRetry = { viewModel.openMemberHistory(groupId, memberId) }
+                        )
+                    }
+                    // Fix 321: the GROUP's history — all members
+                    // together + each member separately. Same period
+                    // histories the detail screen loads; reloaded here
+                    // because closing the detail screen clears them.
+                    composable(
+                        route = ROUTE_GROUP_HISTORY,
+                        arguments = listOf(navArgument("groupId") { type = NavType.StringType })
+                    ) { entry ->
+                        val groupId = entry.arguments?.getString("groupId").orEmpty()
+                        val selectedGroup = uiState.userGroups.firstOrNull { it.id == groupId }
+                        val periodHistoriesState by viewModel.groupPeriodHistoriesState.collectAsStateWithLifecycle()
+                        androidx.compose.runtime.LaunchedEffect(groupId) {
+                            viewModel.loadGroupPeriodHistories(groupId)
+                        }
+                        GroupHistoryScreen(
+                            group = selectedGroup,
+                            currentDate = uiState.currentDate,
+                            histories = periodHistoriesState.histories,
+                            isLoading = periodHistoriesState.isLoading,
+                            errorMessage = periodHistoriesState.errorMessage,
+                            onBack = {
+                                if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_HISTORY) {
+                                    navController.popBackStack()
+                                }
+                            },
+                            onRetry = { viewModel.retryGroupPeriodHistories(groupId) }
                         )
                     }
                 }

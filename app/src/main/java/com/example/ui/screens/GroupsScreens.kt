@@ -618,6 +618,10 @@ fun GroupDetailScreen(
     // Fix 313: tap a member to open their Durood history (MAIN_DUROOD
     // groups only — custom-zikr groups have no daily history).
     onOpenMemberHistory: (groupId: String, memberUserId: String) -> Unit = { _, _ -> },
+    // Fix 321: the GROUP history button (owner order 9 Dec 2026) —
+    // combined totals + per-member blocks. The "Members' history"
+    // button from Fix 320 was never asked for and is deleted.
+    onOpenGroupHistory: (groupId: String) -> Unit = {},
     // Fix 314: period histories for the Week / Month / Custom totals +
     // the weekly-target setter (owner only, enforced in the ViewModel).
     periodHistories: Map<String, MemberHistoryDoc> = emptyMap(),
@@ -645,9 +649,6 @@ fun GroupDetailScreen(
 
     var showLeaveConfirm by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    // Fix 320: the per-member history picker (one button on the main
-    // screen opens this list; a tap opens that member's group history).
-    var showMembersHistory by remember { mutableStateOf(false) }
     // Fix 155 (Round 10 L2-P3-1): the member whose Make/Remove owner tap
     // is awaiting confirmation (null when no dialog is open).
     var pendingOwnerAction by remember { mutableStateOf<PendingOwnerAction?>(null) }
@@ -1194,16 +1195,17 @@ fun GroupDetailScreen(
                                 }
                             }
 
-                            // Fix 320 (owner order 9 Dec 2026): each
-                            // member's history lives under ONE button
-                            // below "Change weekly target" — the main
-                            // screen shows only combined group totals.
+                            // Fix 321 (owner order 9 Dec 2026): GROUP
+                            // history — combined totals + per-member
+                            // blocks. The per-member history is the
+                            // ranking rows below; there is no separate
+                            // "Members' history" list.
                             WhiteBorderPillButton(
-                                text = "Members' history",
-                                onClick = { showMembersHistory = true },
+                                text = "Group history",
+                                onClick = { group?.let { onOpenGroupHistory(it.id) } },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("group_members_history_button")
+                                    .testTag("group_history_button")
                             )
 
                             if (periodHistoriesError != null) {
@@ -1521,74 +1523,6 @@ fun GroupDetailScreen(
                 }
             }
         }
-        // Fix 320: one button opens the member list; a tap opens that
-        // member's GROUP-ONLY history (the existing member-history screen).
-        if (showMembersHistory && group != null) {
-            AlertDialog(
-                onDismissRequest = { showMembersHistory = false },
-                containerColor = palette.cardSurface,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .border(1.dp, palette.strongBorder, RoundedCornerShape(16.dp))
-                    .testTag("group_members_history_dialog"),
-                title = {
-                    Text(
-                        text = "Members' history",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = palette.onCard,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.testTag("group_members_history_dialog_title")
-                    )
-                },
-                text = {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        rankedMembers.forEachIndexed { index, member ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showMembersHistory = false
-                                        onOpenMemberHistory(group.id, member.userId)
-                                    }
-                                    .padding(vertical = 12.dp)
-                                    .testTag("group_members_history_row_${member.userId}"),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = member.displayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.onCard,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                val count = memberPeriodCount(member.userId)
-                                if (count != null) {
-                                    Text(
-                                        text = formatNumber(count),
-                                        style = MaterialTheme.typography.titleLarge,
-                                        color = palette.onCard,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                            if (index < rankedMembers.lastIndex) {
-                                HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                            }
-                        }
-                    }
-                },
-                confirmButton = {},
-                dismissButton = {
-                    TextButton(
-                        onClick = { showMembersHistory = false },
-                        modifier = Modifier.testTag("group_members_history_close_button")
-                    ) {
-                        Text("Close", color = palette.onCardSubtext)
-                    }
-                }
-            )
-        }
-
     }
 
     if (showLeaveConfirm && group != null) {
