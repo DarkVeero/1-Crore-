@@ -351,6 +351,98 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix322 bookSearchTwoStageFetchFindsVolumes`() = runBlocking {
+        // 12 excerpts in file order first (keywords match both tokens,
+        // long chapter bookNames), then the 2 volumes last — the old
+        // OR + LIMIT 10 fetch returned only the excerpts, so the volumes
+        // never reached the scorer at all.
+        val excerpts = (1..12).map { i ->
+            com.example.data.local.LocalBookEntity(
+                id = "fix322_book_excerpt_$i",
+                title = "کفن کا بیان بہار شریعت 04 سے $i",
+                type = "book",
+                source = "dawateislami",
+                downloadUrl = "https://example.com/excerpt$i.pdf",
+                bookName = "تجہیز و تکفین",
+                keywordsJson = "[\"bahar\",\"shariat\",\"kafan\"]",
+                keywordsText = " bahar shariat kafan ",
+                active = true
+            )
+        }
+        val volumes = listOf(
+            com.example.data.local.LocalBookEntity(
+                id = "fix322_book_vol_1",
+                title = "Bahar-e-Shariat jild-1",
+                type = "book",
+                source = "dawateislami",
+                downloadUrl = "https://example.com/vol1.pdf",
+                bookName = "بہار شریعت",
+                keywordsJson = "[\"bahar\",\"shariat\",\"jild\"]",
+                keywordsText = " bahar shariat jild ",
+                active = true
+            ),
+            com.example.data.local.LocalBookEntity(
+                id = "fix322_book_vol_2",
+                title = "Bahar-e-Shariat jild-2",
+                type = "book",
+                source = "dawateislami",
+                downloadUrl = "https://example.com/vol2.pdf",
+                bookName = "بہار شریعت",
+                keywordsJson = "[\"bahar\",\"shariat\",\"jild\"]",
+                keywordsText = " bahar shariat jild ",
+                active = true
+            )
+        )
+        db.localBookDao().insertAll(excerpts + volumes)
+        val repo = com.example.qa.BookRepository(context, db)
+        val outcome = repo.searchKeyword("Bahar-e-Shariat", isOnline = false)
+        val ids = outcome.entries.map { it.id }
+        assertTrue(ids.contains("fix322_book_vol_1"))
+        assertTrue(ids.contains("fix322_book_vol_2"))
+        // The volumes rank first (fewest book-name words) and the shown
+        // list is still capped at the old 10.
+        assertEquals("fix322_book_vol_1", ids.first())
+        assertTrue(ids.size <= 10)
+    }
+
+    @Test
+    fun `fix322 qaSearchTwoStageFetchFindsExactAnswer`() = runBlocking {
+        // 31 single-token rows first (only "tareeqa" in keywords — each
+        // fails the Fix 312 floor alone), then the exact 2-token answer
+        // last: the old OR + LIMIT 30 fetch returned only the first 30
+        // fillers, so the result was empty although the exact answer
+        // exists in the file.
+        val fillers = (1..31).map { i ->
+            com.example.data.local.LocalQaEntity(
+                id = "fix322_qa_filler_$i",
+                question = "Ghusl ka tareeqa kya hai? ($i)",
+                answer = "Ghusl ka tareeqa yeh hai. ($i)",
+                bookName = "Bahar-e-Shariat",
+                keywordsNormJson = "[\"trq\"]",
+                keywordsNormText = " trq ",
+                keywordsJson = "[\"tareeqa\"]",
+                keywordsText = " tareeqa ",
+                active = true
+            )
+        }
+        val exact = com.example.data.local.LocalQaEntity(
+            id = "fix322_qa_exact",
+            question = "Wuzu karne ka tareeqa kya hai?",
+            answer = "Wuzu karne ka tareeqa yeh hai.",
+            bookName = "Bahar-e-Shariat",
+            keywordsNormJson = "[\"wz\",\"trq\"]",
+            keywordsNormText = " wz trq ",
+            keywordsJson = "[\"wuzu\",\"tareeqa\"]",
+            keywordsText = " wuzu tareeqa ",
+            active = true
+        )
+        db.localQaDao().insertAll(fillers + exact)
+        val repo = com.example.qa.QaRepository(context, db)
+        val outcome = repo.searchKeyword("wazu ka tareeqa")
+        assertTrue(outcome.entries.any { it.id == "fix322_qa_exact" })
+    }
+
+    @Test
     fun `versionJsonParser parses valid release json and rejects non-https urls`() {
         val validJson = """
             {

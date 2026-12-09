@@ -396,9 +396,28 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // OFF: the old live-DI fallback this comment pointed at is
         // removed.)
         val fetched: List<QaEntry>? = runCatching {
-            qaDao.searchByTokens(
-                buildTokenQuery("local_qa", "keywordsNormText", tokens, MAX_RESULTS)
+            // Fix 322 Step 10: two-stage fetch — the OR + LIMIT 30 fetch
+            // in file order crowded exact answers out ("wazu ka tareeqa":
+            // 58 OR matches, the only 2-token match sits past position
+            // 30, so the result was empty). Stage 1 fetches the
+            // ALL-tokens matches first; stage 2 fills with the old OR
+            // fetch only when stage 1 is short. Single-token queries skip
+            // stage 2 (AND == OR there). A stage 2 throw never loses
+            // stage 1 (its own runCatching); a stage 1 throw still
+            // reports the read as failed, exactly as before.
+            val stage1 = qaDao.searchByTokens(
+                buildTokenQuery("local_qa", "keywordsNormText", tokens, MAX_RESULTS, matchAll = true)
             ).map { it.toQaEntry() }
+            if (tokens.size <= 1 || stage1.size >= MAX_RESULTS) {
+                stage1
+            } else {
+                val stage2 = runCatching {
+                    qaDao.searchByTokens(
+                        buildTokenQuery("local_qa", "keywordsNormText", tokens, MAX_RESULTS - stage1.size)
+                    ).map { it.toQaEntry() }
+                }.getOrDefault(emptyList())
+                (stage1 + stage2).distinctBy { it.id }
+            }
         }.getOrNull()
         // Fix 282 (R12-B-P2-3): a null list means the stored read
         // THREW — remember it, so the outcome below can tell "read

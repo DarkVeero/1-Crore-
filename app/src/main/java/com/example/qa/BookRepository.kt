@@ -734,6 +734,30 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         limit: Int,
         filters: SmartFilters
     ): List<BookEntry> {
+        // Fix 322 Step 10: two-stage fetch — a plain-name search
+        // ("Bahar-e-Shariat") used to fetch OR + LIMIT 10 in file order,
+        // so the first 10 excerpts/summaries crowded the actual volumes
+        // (file positions 2200+) out of the scorer entirely. Stage 1
+        // fetches the ALL-tokens matches with a wider pool (30, the set
+        // limit) so the volumes reach the scorer; stage 2 fills with the
+        // old OR fetch only when stage 1 is short of the caller's limit.
+        // Single-token queries skip stage 2 (AND == OR there). A stage 2
+        // throw never loses stage 1 (its own runCatching).
+        val stage1Limit = maxOf(limit, MAX_SET_RESULTS)
+        val stage1 = fetchBooksStage(tokens, stage1Limit, filters, matchAll = true)
+        if (tokens.size <= 1 || stage1.size >= limit) return stage1
+        val stage2 = runCatching {
+            fetchBooksStage(tokens, limit - stage1.size, filters, matchAll = false)
+        }.getOrDefault(emptyList())
+        return (stage1 + stage2).distinctBy { it.id }
+    }
+
+    private suspend fun fetchBooksStage(
+        tokens: List<String>,
+        limit: Int,
+        filters: SmartFilters,
+        matchAll: Boolean
+    ): List<BookEntry> {
         return if (filters.typeIsHard && filters.requestedType != null) {
             bookDao.searchByTokensForType(
                 buildTokenQueryForType(
@@ -741,12 +765,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "keywordsText",
                     filters.requestedType,
                     tokens,
-                    limit
+                    limit,
+                    matchAll
                 )
             ).map { it.toBookEntry() }
         } else {
             bookDao.searchByTokens(
-                buildTokenQuery("local_books", "keywordsText", tokens, limit)
+                buildTokenQuery("local_books", "keywordsText", tokens, limit, matchAll)
             ).map { it.toBookEntry() }
         }
     }
@@ -963,7 +988,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // keep volume order and never rerank; a decisive keyword
             // result skips the rerank entirely (top score >= 2x the
             // second, or a top match of 4+ keywords).
-            val ordered = if (setRequest) {
+            // Fix 322 Step 10: the two-stage fetch widens the pool to 30
+            // for a plain search (the old pool was 10) — cap the shown
+            // list back to the old output size, so a plain search still
+            // shows at most 10 and a set/topic/filtered one at most 30.
+            val ordered = (if (setRequest) {
                 // Round 13 (DI live search OFF): no mergeLiveSet any
                 // more — the set is Drive-only. The same-volume dedup
                 // lives inside orderSet (books only — Fix 295: notes
@@ -973,7 +1002,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Fix 277 (B-NEW-4): a single-volume request keeps only
                 // that volume (when the index holds it), best match first.
                 filterToVolume(filtered.map { (entry, _) -> entry }, requestedVol)
-            }
+            }).take(if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults)
             val top = filtered.first().second
             val second = filtered.getOrNull(1)?.second ?: 0
             val decisive = top >= 4 || (filtered.size >= 2 && top >= 3 && top >= 2 * second)

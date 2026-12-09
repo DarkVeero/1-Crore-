@@ -23,7 +23,12 @@ fun buildTokenQuery(
     table: String,
     column: String,
     tokens: List<String>,
-    limit: Int
+    limit: Int,
+    // Fix 322 Step 10: two-stage fetch — the exact pass matches ALL
+    // tokens (AND), so the exact book/answer reaches the scorer instead
+    // of being crowded out of the LIMIT by single-token matches in file
+    // order. The OR fill (matchAll=false, the old behaviour) runs second.
+    matchAll: Boolean = false
 ): SupportSQLiteQuery {
     // Empty token list must return nothing (never "all rows") — the
     // callers fall back to the raw tokens first (same guard as the
@@ -31,7 +36,7 @@ fun buildTokenQuery(
     if (tokens.isEmpty()) {
         return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
     }
-    val where = tokens.joinToString(" OR ") { "$column LIKE ?" }
+    val where = tokens.joinToString(if (matchAll) " AND " else " OR ") { "$column LIKE ?" }
     val args = tokens.map { "% $it %" }.toTypedArray()
     return SimpleSQLiteQuery(
         "SELECT * FROM $table WHERE ($where) LIMIT ?",
@@ -51,12 +56,14 @@ fun buildTokenQueryForType(
     column: String,
     type: String,
     tokens: List<String>,
-    limit: Int
+    limit: Int,
+    // Fix 322 Step 10: same ALL-tokens exact pass as buildTokenQuery.
+    matchAll: Boolean = false
 ): SupportSQLiteQuery {
     if (tokens.isEmpty()) {
         return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
     }
-    val where = tokens.joinToString(" OR ") { "$column LIKE ?" }
+    val where = tokens.joinToString(if (matchAll) " AND " else " OR ") { "$column LIKE ?" }
     val args = tokens.map { "% $it %" }.toTypedArray()
     return SimpleSQLiteQuery(
         "SELECT * FROM $table WHERE type = ? AND ($where) LIMIT ?",
