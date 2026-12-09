@@ -6,12 +6,15 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.WeekFields
 import java.util.Locale
 
-// Fix 314 (6 Dec 2026): group period totals — pure functions over the
-// per-member daily records (groups/{groupId}/member_history/{userId},
-// mirrored in Fix 313). The group screen sums the SAME daily records
-// for every period, so Week / Month / Custom are just different lenses
-// on one source of truth — nothing is ever deleted, and a new period
-// always starts at 0 while finished periods stay as history blocks.
+// Fix 320 (9 Dec 2026, replaces Fix 314's data source): group period
+// totals — pure functions over the per-member GROUP-ONLY daily records
+// (groups/{groupId}/member_history/{userId}, mirrored from each
+// member's own per-group ledger — never the personal Durood history).
+// The group screen sums the SAME daily records for every period, so
+// Week / Month / Custom are just different lenses on one source of
+// truth — nothing is ever deleted, and a new period always starts at 0
+// while finished periods stay as history blocks. A new group therefore
+// starts at 0 even when its members have long personal histories.
 // Week = ISO Mon–Sun (the codebase convention: WeekFields.ISO, same as
 // members[].weeklyCount). Month = calendar month. Custom = an inclusive
 // start..end range the user picks.

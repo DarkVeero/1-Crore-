@@ -74,11 +74,13 @@ data class GroupCelebrationNotice(
     val createdAtMillis: Long = 0L
 )
 
-// Fix 313 (6 Dec 2026): one member's Durood daily record inside a group,
-// mirrored at groups/{groupId}/member_history/{userId}. The days map is
-// dateKey -> count (every day the member has recorded, including today);
-// the reader renders it with the same Year → Month → Week → Day blocks
-// as the own History screen. Readable only by group members (rules).
+// Fix 320 (9 Dec 2026, owner order — replaces Fix 313): one member's
+// GROUP-ONLY Durood daily record inside a group, mirrored at
+// groups/{groupId}/member_history/{userId}. The days map is dateKey ->
+// count for counts added INSIDE this group only — the member's personal
+// (main) Durood history NEVER enters it, so a group owner opening a
+// member's history sees group counts only. Readable only by group
+// members (rules).
 data class MemberHistoryDoc(
     val userId: String = "",
     val displayName: String = "",

@@ -9021,6 +9021,231 @@ class ExampleRobolectricTest {
             com.example.ui.components.setLowRamDeviceOverrideForTest(null)
         }
     }
+
+    // Fix 320 (9 Dec 2026, owner order): group fully separate from main
+    // Durood — the per-group ledger holds ONLY counts added inside the
+    // group; personal history never enters it, so a new group starts at
+    // 0 even with a long personal history.
+    @Test
+    fun `fix320 groupLedgerHoldsOnlyGroupAdds_newGroupTotalsZeroDespitePersonalHistory`() = runBlocking {
+        val userId = "fix320_user_${System.nanoTime()}"
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userId,
+                displayName = "Ahmad",
+                dailyTarget = 2600,
+                setupCompleted = true
+            )
+        )
+        val today = LocalDate.now()
+        val yesterday = today.minusDays(1)
+        db.dailyCountDao().incrementDay(userId, today.toString(), 500L, System.currentTimeMillis())
+        db.dailyCountDao().incrementDay(userId, yesterday.toString(), 300L, System.currentTimeMillis())
+
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 320",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+
+        // New group: ledger empty, period totals 0, no finished weeks —
+        // even though the personal history has 500 + 300.
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id).isEmpty())
+        val (weekStart, weekEnd) = com.example.groups.isoWeekRange(today)
+        val emptyHist = mapOf(userId to com.example.groups.MemberHistoryDoc(userId = userId, days = emptyMap()))
+        val (total0, _) = com.example.groups.periodTotals(emptyHist, listOf(userId), weekStart, weekEnd)
+        assertEquals(0L, total0)
+        assertTrue(com.example.groups.finishedIsoWeeks(emptyHist, today).isEmpty())
+
+        // Group adds only.
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context,
+            userId = userId,
+            displayName = "Ahmad",
+            groupId = group.id,
+            delta = 120L,
+            todayDateKey = today.toString(),
+            pushToCloud = false
+        )
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context,
+            userId = userId,
+            displayName = "Ahmad",
+            groupId = group.id,
+            delta = 30L,
+            todayDateKey = yesterday.toString(),
+            pushToCloud = false
+        )
+        val ledger = com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id)
+        // Exactly the group days — the personal 500 / 300 never enter.
+        assertEquals(mapOf(today.toString() to 120L, yesterday.toString() to 30L), ledger)
+        val hist = mapOf(userId to com.example.groups.MemberHistoryDoc(userId = userId, displayName = "Ahmad", days = ledger))
+        val (totalWeek, perMember) = com.example.groups.periodTotals(hist, listOf(userId), weekStart, weekEnd)
+        val expectedWeek = ledger.entries
+            .filter { (dateKey, _) ->
+                val d = LocalDate.parse(dateKey)
+                !d.isBefore(weekStart) && !d.isAfter(weekEnd)
+            }
+            .sumOf { it.value }
+        assertEquals(expectedWeek, totalWeek)
+        assertEquals(expectedWeek, perMember[userId])
+        assertTrue(totalWeek < 500L)
+        // A finished week (when yesterday falls outside this week)
+        // carries the group-only 30, never the personal 300.
+        for (period in com.example.groups.finishedIsoWeeks(hist, today)) {
+            assertTrue(period.total <= 30L)
+        }
+    }
+
+    @Test
+    fun `fix320 groupReduceClampsLedgerAndDropsZeroDay`() = runBlocking {
+        val userId = "fix320_reduce_${System.nanoTime()}"
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userId,
+                displayName = "Ahmad",
+                dailyTarget = 2600,
+                setupCompleted = true
+            )
+        )
+        val todayKey = LocalDate.now().toString()
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 320 R",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 50L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 50L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = -20L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 30L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        // Reducing past zero clamps the member count and drops the day
+        // from the ledger instead of storing a negative.
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = -70L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id).isEmpty())
+        val member = com.example.groups.GroupRepository.getGroupById(context, group.id)
+            ?.members?.firstOrNull { it.userId == userId }
+        assertEquals(0L, member?.todayCount)
+    }
+
+    @Test
+    fun `fix320 selfMemberHistoryComesFromGroupLedgerNotRoom`() = runBlocking {
+        val userId = "fix320_self_${System.nanoTime()}"
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userId,
+                displayName = "Ahmad",
+                dailyTarget = 2600,
+                setupCompleted = true
+            )
+        )
+        val today = LocalDate.now()
+        db.dailyCountDao().incrementDay(userId, today.toString(), 500L, System.currentTimeMillis())
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 320 S",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 120L, todayDateKey = today.toString(), pushToCloud = false
+        )
+        val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
+        auth.signOut()
+        val repo = DuroodRepository(
+            localDb = db,
+            firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(),
+            auth = auth
+        )
+        val viewModel = com.example.ui.MainViewModel(
+            repository = repo,
+            currentUserId = userId,
+            fallbackDisplayName = "Ahmad",
+            accountCreatedAtMillis = 1_700_000_000_000L,
+            appContext = context
+        )
+        // Wait for the init load of the user's groups (bounded).
+        val deadline = System.currentTimeMillis() + 15_000L
+        while (viewModel.uiState.value.userGroups.none { it.id == group.id } && System.currentTimeMillis() < deadline) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(50L)
+        }
+        assertTrue(viewModel.uiState.value.userGroups.any { it.id == group.id })
+        viewModel.openMemberHistory(group.id, userId)
+        val state = viewModel.memberHistoryState.value
+        assertNotNull(state)
+        assertFalse(state!!.isLoading)
+        assertNull(state.errorMessage)
+        // Exactly the group ledger: one day, 120 — never the Room 500.
+        assertEquals(listOf(today.toString()), state.days.map { it.dateKey })
+        assertEquals(listOf(120L), state.days.map { it.count })
+    }
+
+    @Test
+    fun `fix320 ownerCannotLeave_nonOwnerCanLeave_accountDeleteBypassWorks`() = runBlocking {
+        val ownerId = "fix320_owner_${System.nanoTime()}"
+        val memberId = "fix320_member_${System.nanoTime()}"
+        val todayKey = LocalDate.now().toString()
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = ownerId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 320 O",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        // An owner can never leave/remove himself.
+        val blocked = com.example.groups.GroupRepository.leaveGroup(context, ownerId, group.id)
+        assertTrue(blocked.isFailure)
+        assertTrue(blocked.exceptionOrNull()?.message?.contains("owner") == true)
+        assertNotNull(com.example.groups.GroupRepository.getGroupById(context, group.id))
+        // A plain member CAN leave.
+        val joined = com.example.groups.GroupRepository.joinGroupByCode(
+            context = context,
+            userId = memberId,
+            displayName = "Yusuf",
+            rawInviteCode = group.inviteCode,
+            userTodayCount = 0L,
+            userLifetimeTotal = 0L,
+            userWeeklyCount = 0L,
+            todayDateKey = todayKey
+        )
+        assertTrue(joined.isSuccess)
+        val left = com.example.groups.GroupRepository.leaveGroup(context, memberId, group.id)
+        assertTrue(left.isSuccess)
+        assertTrue(
+            com.example.groups.GroupRepository.getGroupById(context, group.id)
+                ?.members?.none { it.userId == memberId } == true
+        )
+        // The delete-account bypass still removes an owner (sole owner:
+        // the group is deleted with the last member out).
+        val group2 = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = ownerId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 320 P",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        val forced = com.example.groups.GroupRepository.leaveGroup(
+            context, ownerId, group2.id, allowOwnerLeave = true
+        )
+        assertTrue(forced.isSuccess)
+        assertNull(com.example.groups.GroupRepository.getGroupById(context, group2.id))
+    }
 }
 
 

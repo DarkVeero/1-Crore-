@@ -51,6 +51,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -282,10 +284,12 @@ data class MainUiState(
         get() = (dailyTarget.toLong() - todayCount).coerceAtLeast(0L)
 }
 
-// Fix 313 (6 Dec 2026): one member's Durood history inside a group.
-// days = the member's daily counts (dateKey -> count) as DailyCountEntity
-// rows, rendered with the same Year → Month → Week → Day blocks as the
-// own History screen. Null = no member-history screen open.
+// Fix 320 (9 Dec 2026): one member's GROUP-ONLY Durood history inside
+// a group. days = the member's daily counts (dateKey -> count) as
+// DailyCountEntity rows, rendered with the same Year → Month → Week →
+// Day blocks as the own History screen. The days come from the group's
+// own daily ledger / member_history doc — never the personal Room
+// history. Null = no member-history screen open.
 data class MemberHistoryUiState(
     val groupId: String,
     val memberId: String,
@@ -296,12 +300,12 @@ data class MemberHistoryUiState(
     val errorMessage: String?
 )
 
-// Fix 314 (6 Dec 2026): every member's Durood daily record for the
-// open group, so the detail screen can sum Week / Month / Custom
-// periods without another fetch per period. Self comes from the local
-// Room rows (always fresh, no network); other members come from
-// groups/{groupId}/member_history/{userId} (group-members only, same
-// as Fix 313). Empty map + no error = no history loaded yet.
+// Fix 320 (9 Dec 2026): every member's GROUP-ONLY Durood daily record
+// for the open group, so the detail screen can sum Week / Month /
+// Custom periods without another fetch per period. Self comes from
+// this group's own daily ledger (local, always fresh, no network);
+// other members come from groups/{groupId}/member_history/{userId}
+// (group-members only). Empty map + no error = no history loaded yet.
 data class GroupPeriodHistoriesUiState(
     val groupId: String = "",
     val histories: Map<String, MemberHistoryDoc> = emptyMap(),
@@ -3589,13 +3593,14 @@ class MainViewModel(
         }
     }
 
-    // Fix 313 (6 Dec 2026): opens a member's Durood history inside a
-    // group. Group-members only: the viewer must be a member of the
-    // group (checked here against the local registry) and the member
-    // must belong to it; the Firestore rules enforce the same check
-    // server-side, so a non-member can never read another member's
-    // history even by forging the route. Tapping yourself reads the
-    // local Room history (no network, always fresh).
+    // Fix 320 (9 Dec 2026): opens a member's GROUP-ONLY Durood history
+    // inside a group. Group-members only: the viewer must be a member
+    // of the group (checked here against the local registry) and the
+    // member must belong to it; the Firestore rules enforce the same
+    // check server-side, so a non-member can never read another
+    // member's history even by forging the route. Tapping yourself
+    // reads this group's own daily ledger (local, no network, always
+    // fresh) — never the personal Room history.
     fun openMemberHistory(groupId: String, memberId: String) {
         if (groupId.isBlank() || memberId.isBlank()) return
         val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
@@ -3615,13 +3620,23 @@ class MainViewModel(
         }
         val displayName = member.displayName.trim().ifBlank { "Friend" }
         if (memberId == currentUserId) {
-            // Own history: the local Room rows, exactly what the History
-            // screen shows.
+            // Fix 320: own GROUP history only — this group's daily
+            // ledger, never the local Room personal rows.
+            val ledgerDays = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId)
+            val days = ledgerDays.entries.map { (dateKey, count) ->
+                DailyCountEntity(
+                    userId = memberId,
+                    dateKey = dateKey,
+                    count = count,
+                    pendingSync = false,
+                    dailyTarget = uiState.value.dailyTarget
+                )
+            }.sortedByDescending { it.dateKey }
             memberHistoryStateFlow.value = MemberHistoryUiState(
                 groupId = groupId,
                 memberId = memberId,
                 displayName = displayName,
-                days = historyAllDaysFlow.value,
+                days = days,
                 dailyTarget = uiState.value.dailyTarget,
                 isLoading = false,
                 errorMessage = null
@@ -3680,11 +3695,12 @@ class MainViewModel(
         memberHistoryStateFlow.value = null
     }
 
-    // Fix 313: mirrors this member's full daily record into one group
-    // (groups/{groupId}/member_history/{userId}) so the other members
-    // can open it. Best-effort — a failure is silent; the next sync
-    // retries it. Only MAIN_DUROOD groups (custom-zikr groups have no
-    // daily history).
+    // Fix 320 (9 Dec 2026): mirrors this member's GROUP-ONLY daily
+    // ledger into one group (groups/{groupId}/member_history/{userId})
+    // so the other members can open it. Best-effort — a failure is
+    // silent; the next sync retries it. Only MAIN_DUROOD groups
+    // (custom-zikr groups have no daily history). The personal (main)
+    // Durood history is never mirrored.
     private suspend fun pushMemberHistoryForGroup(groupId: String) {
         val group = GroupRepository.getGroupById(appContext, groupId) ?: return
         if (group.type != GroupType.MAIN_DUROOD) return
@@ -3700,7 +3716,7 @@ class MainViewModel(
             userId = currentUserId,
             displayName = displayName,
             groupId = groupId,
-            days = historyAllDaysFlow.value,
+            days = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
             dailyTarget = profile.dailyTarget
         )
     }
@@ -3710,12 +3726,16 @@ class MainViewModel(
         groups.filter { it.type == GroupType.MAIN_DUROOD }.forEach { pushMemberHistoryForGroup(it.id) }
     }
 
-    // Fix 314: loads every member's daily record for the open group, so
-    // the detail screen can sum Week / Month / Custom periods. Self comes
-    // from the local Room rows (no network, always fresh); other members
-    // come from their member_history docs (group-members only, same as
-    // Fix 313). A failed member keeps the others — the screen shows
-    // Retry instead of an empty list.
+    // Fix 320 (9 Dec 2026): loads every member's GROUP-ONLY daily
+    // record for the open group, so the detail screen can sum Week /
+    // Month / Custom periods. Self comes from this group's own daily
+    // ledger (local, always fresh, no network — works offline); other
+    // members come from their member_history docs (group-members only).
+    // The other members are fetched IN PARALLEL — the old sequential
+    // loop waited up to 8 s per member on slow data. A failed member
+    // keeps the others — the screen shows Retry instead of an empty
+    // list. The last-loaded totals stay on screen while reloading, so
+    // the card never blanks to a full-card spinner.
     fun loadGroupPeriodHistories(groupId: String) {
         if (groupId.isBlank()) return
         openGroupPeriodHistoriesJob?.cancel()
@@ -3725,7 +3745,9 @@ class MainViewModel(
                 groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
                 return@launch
             }
-            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, isLoading = true)
+            val previous = groupPeriodHistoriesFlow.value
+            val previousHistories = if (previous.groupId == groupId) previous.histories else emptyMap()
+            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, histories = previousHistories, isLoading = true)
             val histories = LinkedHashMap<String, MemberHistoryDoc>()
             var failures = 0
             val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
@@ -3733,14 +3755,19 @@ class MainViewModel(
                 userId = currentUserId,
                 displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
                 dailyTarget = profile?.dailyTarget ?: 0,
-                days = historyAllDaysFlow.value.associate { it.dateKey to it.count.coerceAtLeast(0L) },
+                days = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
                 updatedAtMillis = System.currentTimeMillis()
             )
-            for (member in group.members) {
-                if (member.userId == currentUserId) continue
-                val result = GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+            val fetched = group.members
+                .filter { it.userId != currentUserId }
+                .map { member ->
+                    async {
+                        member.userId to GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+                    }
+                }.awaitAll()
+            for ((userId, result) in fetched) {
                 result.fold(
-                    onSuccess = { doc -> histories[member.userId] = doc },
+                    onSuccess = { doc -> histories[userId] = doc },
                     onFailure = { failures++ }
                 )
             }
@@ -4345,7 +4372,10 @@ class MainViewModel(
             val groupsSnapshot = GroupRepository.snapshotLocalGroups(appContext)
             val currentGroups = GroupRepository.getGroupsForUser(appContext, currentUserId)
             for (group in currentGroups) {
-                val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id)
+                // Fix 320: account deletion removes the user from every
+                // group even as an owner — this is deleting the whole
+                // account, not "leaving" a group.
+                val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id, allowOwnerLeave = true)
                 if (leaveResult.isFailure) {
                     GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
                     statusMessageFlow.value = leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."

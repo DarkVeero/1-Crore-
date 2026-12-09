@@ -5,13 +5,11 @@ import android.content.Intent
 import android.util.Log
 import com.example.R
 import com.example.data.DuroodRepository
-import com.example.data.local.DailyCountEntity
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
-import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -168,6 +166,11 @@ object GroupRepository {
     private const val LOG_TAG = "Groups"
     private const val PREFS_NAME = "one_crore_groups_store_prefs"
     private const val KEY_GROUPS_JSON = "groups_registry_json"
+    // Fix 320 (9 Dec 2026): the per-group daily ledger — the ONLY source
+    // for a member's history inside a group. One JSON object:
+    // { groupId: { dateKey: count } }. Only days with group activity are
+    // stored, so the mirror map stays small and the group screen stays
+    // fast. The personal (main) Durood history NEVER enters it.
     // R3-P2-20: raw JSON of registry entries the reader could not decode,
     // kept verbatim so a later write never deletes them.
     private const val KEY_GROUPS_JSON_PRESERVED_RAW = "groups_registry_preserved_raw"
@@ -740,6 +743,91 @@ object GroupRepository {
             .sortedByDescending { it.createdAtMillis }
     }
 
+    // Fix 320 (9 Dec 2026): the per-group daily ledger. Every count
+    // added or reduced INSIDE a group lands here under (groupId,
+    // dateKey); the personal (main) Durood history never does, so a
+    // group can never show a member's main Durood. Same SharedPreferences
+    // file as the groups registry (no third storage system); corrupt
+    // ledger JSON is ignored, never the groups registry.
+    private const val KEY_GROUP_DAILY_LEDGER_JSON = "group_daily_ledger_json"
+
+    /** This user's group-only days for one group (dateKey -> count). */
+    fun readGroupDailyLedgerForGroup(context: Context, groupId: String): Map<String, Long> {
+        if (groupId.isBlank()) return emptyMap()
+        return readGroupDailyLedger(context)[groupId] ?: emptyMap()
+    }
+
+    private fun readGroupDailyLedger(context: Context): MutableMap<String, MutableMap<String, Long>> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_GROUP_DAILY_LEDGER_JSON, null).orEmpty()
+        if (raw.isBlank()) return linkedMapOf()
+        val result = linkedMapOf<String, MutableMap<String, Long>>()
+        runCatching {
+            val root = JSONObject(raw)
+            val groupIds = root.keys()
+            while (groupIds.hasNext()) {
+                val gid = groupIds.next()
+                val daysObj = root.optJSONObject(gid) ?: continue
+                val days = linkedMapOf<String, Long>()
+                val dateKeys = daysObj.keys()
+                while (dateKeys.hasNext()) {
+                    val dateKey = dateKeys.next()
+                    val count = daysObj.optLong(dateKey, 0L)
+                    if (count > 0L) days[dateKey] = count
+                }
+                if (days.isNotEmpty()) result[gid] = days
+            }
+        }.onFailure { err ->
+            Log.w(LOG_TAG, "Group daily ledger JSON is corrupt; ignoring it (groups registry untouched).", err)
+        }
+        return result
+    }
+
+    private fun writeGroupDailyLedger(context: Context, ledger: Map<String, Map<String, Long>>) {
+        val root = JSONObject()
+        for ((groupId, days) in ledger) {
+            if (days.isEmpty()) continue
+            val daysObj = JSONObject()
+            for ((dateKey, count) in days) {
+                if (count > 0L) daysObj.put(dateKey, count)
+            }
+            if (daysObj.length() > 0) root.put(groupId, daysObj)
+        }
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GROUP_DAILY_LEDGER_JSON, root.toString())
+            .apply()
+    }
+
+    /**
+     * Applies [delta] to one day of one group's ledger (clamped >= 0; a
+     * day that reaches 0 drops out so the map stays small). Returns the
+     * group's days map after the update. Only call while holding
+     * groupWriteMutex (the adjust paths do).
+     */
+    private fun adjustGroupDailyLedgerLocked(
+        context: Context,
+        groupId: String,
+        dateKey: String,
+        delta: Long
+    ): Map<String, Long> {
+        val ledger = readGroupDailyLedger(context)
+        val days = ledger.getOrPut(groupId) { linkedMapOf() }
+        val updated = (days[dateKey] ?: 0L) + delta
+        if (updated > 0L) days[dateKey] = updated else days.remove(dateKey)
+        if (days.isEmpty()) ledger.remove(groupId) else ledger[groupId] = days
+        writeGroupDailyLedger(context, ledger)
+        return days.toMap()
+    }
+
+    /** Drops one group's ledger (leave / delete / local removal) so a later rejoin starts clean. */
+    private fun clearGroupDailyLedger(context: Context, groupId: String) {
+        if (groupId.isBlank()) return
+        val ledger = readGroupDailyLedger(context)
+        if (ledger.remove(groupId) != null) writeGroupDailyLedger(context, ledger)
+    }
+
     fun getGroupById(context: Context, groupId: String): GroupItem? {
         if (groupId.isBlank()) return null
         return readAllGroups(context)[groupId]
@@ -758,6 +846,8 @@ object GroupRepository {
         // Fix 188: the group is gone locally — its delta baselines die
         // with it so no stale baseline survives for a later group.
         clearLastSyncedMembersForGroup(context, groupId)
+        // Fix 320: same for the group ledger.
+        clearGroupDailyLedger(context, groupId)
         val all = readAllGroups(context)
         if (all.remove(groupId) != null) {
             writeAllGroups(context, all)
@@ -1338,6 +1428,8 @@ object GroupRepository {
         // Fix 188: same baseline cleanup as removeGroupLocally (this
         // path removes the group without going through it).
         clearLastSyncedMembersForGroup(context, groupId)
+        // Fix 320: the deleted group's ledger dies with it.
+        clearGroupDailyLedger(context, groupId)
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
@@ -1352,14 +1444,19 @@ object GroupRepository {
         context: Context,
         userId: String,
         groupId: String,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        // Fix 320: account deletion is the one path allowed to remove
+        // an owner (deleteAccount must still strip the user from every
+        // group). The Leave Group UI never passes true.
+        allowOwnerLeave: Boolean = false
     ): Result<GroupItem?> {
         return groupWriteMutex.withLock {
             leaveGroupLocked(
                 context = context,
                 userId = userId,
                 groupId = groupId,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                allowOwnerLeave = allowOwnerLeave
             )
         }
     }
@@ -1368,10 +1465,22 @@ object GroupRepository {
         context: Context,
         userId: String,
         groupId: String,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        allowOwnerLeave: Boolean = false
     ): Result<GroupItem?> {
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
+        // Fix 320 (9 Dec 2026, owner order): an owner can never
+        // leave/remove himself — ownership must never silently pass to
+        // another member. Step down first (another owner demotes him via
+        // "Remove owner", or he makes someone else owner then steps down)
+        // or delete the group. The sole-owner case is blocked too: use
+        // Delete Group instead.
+        if (!allowOwnerLeave && group.isOwner(userId)) {
+            return Result.failure(
+                IllegalStateException("Group owner group nahi chhor sakta — pehle kisi aur ko owner banao ya group delete karo.")
+            )
+        }
         val remainingMembers = group.members.filterNot { it.userId == userId }
         if (remainingMembers.isEmpty()) {
             // Last member out — the group ends instead of stranding empty.
@@ -1405,6 +1514,9 @@ object GroupRepository {
         // leave — drop its delta baseline so a later rejoin starts clean
         // instead of pushing a stale delta.
         clearLastSyncedMember(context, groupId, userId)
+        // Fix 320: the leaver's group ledger dies with the leave — a
+        // later rejoin starts clean instead of resurrecting old days.
+        clearGroupDailyLedger(context, groupId)
         writeAllGroups(context, allGroups)
         markPendingLeaveSync(context, groupId, userId, pending = true)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
@@ -1450,7 +1562,9 @@ object GroupRepository {
             return Result.failure(IllegalStateException("Only a group owner can remove members."))
         }
         if (targetUserId == ownerUserId) {
-            return Result.failure(IllegalStateException("Use Leave Group to remove yourself."))
+            // Fix 320: an owner cannot remove himself either — Leave
+            // Group is blocked for owners too.
+            return Result.failure(IllegalStateException("An owner cannot remove themself from the group."))
         }
         if (group.members.none { it.userId == targetUserId }) {
             return Result.failure(IllegalStateException("Member not found in this group."))
@@ -1752,21 +1866,24 @@ object GroupRepository {
         }
     }
 
-    // Fix 313 (6 Dec 2026): group member history — the mirror write.
-    // Every member's app writes its own full daily record (dateKey ->
-    // count) into each MAIN_DUROOD group they belong to, so any other
-    // member can open it from the group. One small doc per member per
-    // group; set(merge) rewrites the whole days map, which backfills
-    // every local day on the first push with no marker bookkeeping.
-    // Best-effort (returns false on any failure) — a failed mirror
-    // never blocks counting or the group stats push; the next sync
-    // retries it. Only the member themself may write their doc (rules).
+    // Fix 320 (9 Dec 2026, owner order — replaces the Fix 313 mirror):
+    // a member's GROUP-ONLY daily record for one group
+    // (groups/{groupId}/member_history/{userId}), so any other member can
+    // open it from the group. [days] is the group's own daily ledger —
+    // only days with counts added INSIDE this group, never the personal
+    // (main) Durood history. One small doc per member per group. The
+    // write is a full set() (NOT merge): stale keys from the old
+    // personal-history mirror must die instead of lingering under a
+    // merge. Best-effort (returns false on any failure) — a failed
+    // mirror never blocks counting or the group stats push; the next
+    // sync retries it. Only the member themself may write their doc
+    // (rules).
     suspend fun pushMemberHistoryToCloud(
         context: Context,
         userId: String,
         displayName: String,
         groupId: String,
-        days: List<DailyCountEntity>,
+        days: Map<String, Long>,
         dailyTarget: Int
     ): Boolean {
         if (!GROUPS_CLOUD_SYNC_ENABLED) return false
@@ -1774,7 +1891,7 @@ object GroupRepository {
         val db = firestoreOrNull(context) ?: return false
         return try {
             val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
-            val daysMap = days.associate { it.dateKey to it.count.coerceAtLeast(0L) }
+            val daysMap = days.mapValues { it.value.coerceAtLeast(0L) }.filterValues { it > 0L }
             val data = mapOf(
                 "userId" to userId,
                 "displayName" to cleanName,
@@ -1785,7 +1902,7 @@ object GroupRepository {
             withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
                 db.collection("groups").document(groupId)
                     .collection("member_history").document(userId)
-                    .set(data, SetOptions.merge()).await()
+                    .set(data).await()
             }
             true
         } catch (_: Exception) {
@@ -1926,6 +2043,9 @@ object GroupRepository {
         )
         allGroups[groupId] = updatedGroup
         writeAllGroups(context, allGroups)
+        // Fix 320: the group's own daily ledger — only counts added or
+        // reduced inside THIS group land here. Personal Durood never does.
+        adjustGroupDailyLedgerLocked(context, groupId, todayDateKey, delta)
         // Fix 137 (Round 9 L1-P1-1): a group contribution is durably
         // dirty the moment it lands locally — the old code only added it
         // to the ViewModel's in-memory set, which died with the process,
