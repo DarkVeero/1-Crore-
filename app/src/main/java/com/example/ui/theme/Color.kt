@@ -9,6 +9,9 @@ val SubtextGrey = Color(0xFF6B6B6B)
 val HairlineGrey = Color(0xFFDADADA)
 val FaintGridGrey = Color(0xFFF0F0F0)
 val CleanerGridHairline = Color(0xFFF5F5F5)
+val TrackGrey = Color(0xFFE6E6E6)
+val ErrorRed = Color(0xFFD32F2F)
+
 // Fix 323 Item F (9 Dec 2026, owner order): strict inverted B&W for
 // the system-dark theme — phone dark → app dark, automatic. No new
 // palette, just the light values inverted. Subtext is 0xFFB0B0B0, NOT

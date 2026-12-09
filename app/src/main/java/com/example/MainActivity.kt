@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
         val isDarkMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         val initialBarStyle = if (isDarkMode) {
-            SystemBarStyle.dark(Color.TRANSPARENT, Color.TRANSPARENT)
+            SystemBarStyle.dark(Color.TRANSPARENT)
         } else {
             SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
         }
@@ -64,7 +64,7 @@ class MainActivity : ComponentActivity() {
             val isDark = isSystemInDarkTheme()
             LaunchedEffect(activeTheme, isDark) {
                 val barStyle = if (isDark) {
-                    SystemBarStyle.dark(Color.TRANSPARENT, Color.TRANSPARENT)
+                    SystemBarStyle.dark(Color.TRANSPARENT)
                 } else {
                     SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                 }
