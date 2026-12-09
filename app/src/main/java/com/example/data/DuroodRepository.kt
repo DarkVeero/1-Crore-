@@ -1778,8 +1778,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // drops this user at once and no stale device can re-sync or
             // recreate the account (the Fix 121 sync guard above refuses
             // tombstoned profiles); (2) tombstone the owner's announcements
-            // (S6-P3-1) so they vanish from every phone; (3) delete Auth;
-            // (4) best-effort wipe as before. The profile tombstone is
+            // (S6-P3-1) so they vanish from every phone; (3) wipe the
+            // day/counter docs while still signed in (Fix 322 Step 2 —
+            // the old post-Auth wipe was denied by the rules);
+            // (4) delete Auth; (5) local wipe as before. The profile tombstone is
             // REQUIRED — if it fails (offline), nothing is deleted and the
             // user stays signed in to retry, like the P1-2 Auth failure.
             // (P1-2, Round 1, still holds: Auth delete needs a recent
@@ -1802,18 +1804,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // the TARGET uid while the remover is still an owner, and
             // the merge keeps a pending-removed member out until the
             // retry lands. Two residuals remain, both outside this file:
-            // (a) the post-Auth-delete cloud wipe above is expected
-            // denied by the rules, so leftover day/counter docs depend
-            // on the daily one-crore-deleted-cleanup cron — the
-            // scheduler reports it has NOT run yet (next run 03:30 PKT
-            // 1 Dec 2026), so no recent run could be confirmed from
-            // here; (b) after Auth delete this uid never signs in
-            // again, so a leave that failed at delete time is never
-            // retried AS this uid — the pending set is keyed
-            // "groupId|uid" (Fix 179), so a later account's refresh
-            // SKIPS it instead of retrying it under the wrong uid.
-            // That staleness is by design (Fix 179); it cannot be
-            // fixed from this file.
+            // (a) the cloud wipe can still fail (network); leftover
+            // day/counter docs then depend on the daily
+            // one-crore-deleted-cleanup cron — the scheduler reports
+            // it has NOT run yet (next run 03:30 PKT 1 Dec 2026), so
+            // no recent run could be confirmed from here; (b) a
+            // failed leave at delete time no longer orphans the user
+            // — Fix 322 Step 2 makes deleteAccount pass
+            // requireCloudLeave, so the delete aborts instead of
+            // proceeding, and the pending set is keyed "groupId|uid"
+            // (Fix 179) so a later account's refresh SKIPS it instead
+            // of retrying it under the wrong uid.
             val firebaseUser = auth.currentUser
                 ?: return Result.failure(
                     IllegalStateException("You're not signed in. Please sign in again and retry delete.")
@@ -1878,37 +1879,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
             }
-            try {
-                firebaseUser.delete().await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return Result.failure(
-                    IllegalStateException("Could not delete your account. Please sign in again and retry delete.", e)
-                )
-            }
-
+            // Fix 322 Step 2 (9 Dec 2026, full A–Z audit): the wipe
+            // runs BEFORE the Auth delete, while the user is still
+            // signed in — the old order wiped after, when every
+            // delete rule requires isSignedIn(), so it was DENIED
+            // and the residue depended on the daily cleanup cron.
+            // A failed wipe still proceeds to Auth delete (the
+            // cleanup job is the backstop); a successful wipe leaves
+            // no residue at all.
             val countsRef = userDocRef.collection("daily_counts")
             val customRef = userDocRef.collection("custom_counters")
 
-            // Fix R5-S-P3-8 (Round 5): the old comment said the next sync
-            // re-pushes the surviving local rows if the cloud deletion
-            // fails partway — but after a successful Auth delete there IS
-            // no next sync for this UID (the user is signed out, and the
-            // local wipe runs regardless per fix R2-S-P3-2). The marks are
-            // best-effort ordering only, not a recovery path.
+            // Fix R5-S-P3-8 (Round 5): the marks are best-effort
+            // ordering only — if the Auth delete below fails, the
+            // surviving local rows re-push on the next sync because
+            // they are marked pending here.
             dailyDao.markAllDaysPendingSync(uid)
             customDao.markAllCountersPendingSync(uid)
 
-            // Fix R2-S-P3-2 (Round 2): if the cloud wipe fails AFTER the
-            // Auth delete already succeeded, the account is already gone
-            // and retry is impossible (signed out) — so the local wipe
-            // must still run and the call must NOT report failure. The
-            // user asked for deletion; stranding their counts under a dead
-            // UID plus a "Delete failed, try again" message is worse than
-            // the residue (orphaned cloud docs under a UID nobody can sign
-            // into). Retry the wipe once for a transient network drop,
-            // then proceed regardless and log the residue.
+            // If the cloud wipe fails, the account is still deleted
+            // below and retry is impossible after sign-out — so the
+            // local wipe must still run and the call must NOT report
+            // failure. Stranding counts under a dead UID plus a
+            // "Delete failed, try again" message is worse than the
+            // residue (orphaned cloud docs under a UID nobody can
+            // sign into). Retry the wipe once for a transient
+            // network drop, then proceed regardless and log it.
             var cloudWipeError: Exception? = null
             for (attempt in 0..1) {
                 try {
@@ -1925,9 +1921,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // profile doc itself — it holds the deletion tombstone,
                     // the resurrection guard. Deleting it would silently
                     // reopen Round 7 S-P2-2 the first time a wipe ever
-                    // succeeds (today it is denied post-Auth-delete, which is
-                    // the only thing masking this). The cleanup job never
-                    // deletes profile docs either.
+                    // succeeds. The cleanup job never deletes profile
+                    // docs either.
 
                     for (chunk in docsToDelete.chunked(500)) {
                         val batch = firestore.batch()
@@ -1953,9 +1948,38 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // leftover day/counter docs server-side.
                 Log.w(
                     "DuroodRepository",
-                    "deleteAllUserData: cloud wipe failed after Auth delete for $uid; tombstone stands, daily cleanup removes the residue"
+                    "deleteAllUserData: cloud wipe failed before Auth delete for $uid; tombstone stands, daily cleanup removes the residue"
                 )
             }
+
+            try {
+                firebaseUser.delete().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Fix 322 Step 2: the tombstone above stands while the
+                // user is still signed in — the next sync would hit the
+                // Fix 121 guard and fail blaming "another device".
+                // Roll it back so the account works again and the user
+                // can retry delete. Only when a tombstone was actually
+                // written (profileExists != false).
+                if (profileExists != false) {
+                    runCatching {
+                        userDocRef.set(
+                            mapOf(
+                                "deleted" to false,
+                                "setupCompleted" to true,
+                                "deletedAtMillis" to FieldValue.delete()
+                            ),
+                            SetOptions.merge()
+                        ).await()
+                    }
+                }
+                return Result.failure(
+                    IllegalStateException("Could not delete your account. Please sign in again and retry delete.", e)
+                )
+            }
+
 
             dailyDao.deleteAllForUser(uid)
             customDao.deleteAllForUser(uid)

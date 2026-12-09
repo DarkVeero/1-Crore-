@@ -1438,7 +1438,15 @@ object GroupRepository {
      * deleteGroupLocked (which checks first) and by leaveGroupLocked when
      * the last member leaves, so a group never strands with no members.
      */
-    private suspend fun deleteGroupNowLocked(context: Context, groupId: String) {
+    private suspend fun deleteGroupNowLocked(
+        context: Context,
+        groupId: String,
+        // Fix 322 Step 2: delete-account only — the cloud delete is
+        // attempted FIRST and local state is untouched on failure, so
+        // an aborted account delete loses nothing. Returns whether the
+        // cloud delete landed (only meaningful when required).
+        requireCloudDelete: Boolean = false
+    ): Boolean {
         val allGroups = readAllGroups(context)
         // Groups sync: drop the invite lookup too (best-effort; a stale
         // invite only fails a join with "Invalid code").
@@ -1450,8 +1458,13 @@ object GroupRepository {
         // leave reaches the cloud through this path, not the removal
         // transaction).
         val memberUserIds = allGroups[groupId]?.members?.map { it.userId } ?: emptyList()
+        var cloudDeleted = false
+        if (requireCloudDelete) {
+            cloudDeleted = deleteGroupInFirestoreBestEffort(context, groupId, memberUserIds)
+            if (!cloudDeleted) return false
+        }
         markGroupDeletedLocally(context, groupId)
-        markPendingDeleteSync(context, groupId, pending = true)
+        markPendingDeleteSync(context, groupId, pending = !cloudDeleted)
         clearGroupDirtyForSync(context, groupId)
         // Fix 188: same baseline cleanup as removeGroupLocally (this
         // path removes the group without going through it).
@@ -1461,8 +1474,11 @@ object GroupRepository {
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
-        deleteGroupInFirestoreBestEffort(context, groupId, memberUserIds)
+        if (!cloudDeleted) {
+            deleteGroupInFirestoreBestEffort(context, groupId, memberUserIds)
+        }
         if (inviteCode.isNotBlank()) deleteGroupInviteBestEffort(context, inviteCode)
+        return true
     }
 
     // C-P3-6: returns the group as it stands after the leave, or null when
@@ -1476,7 +1492,11 @@ object GroupRepository {
         // Fix 320: account deletion is the one path allowed to remove
         // an owner (deleteAccount must still strip the user from every
         // group). The Leave Group UI never passes true.
-        allowOwnerLeave: Boolean = false
+        allowOwnerLeave: Boolean = false,
+        // Fix 322 Step 2: delete-account only — the cloud removal is
+        // attempted FIRST and a failure aborts the leave, so a failed
+        // leave can never orphan the deleted user in the cloud.
+        requireCloudLeave: Boolean = false
     ): Result<GroupItem?> {
         return groupWriteMutex.withLock {
             leaveGroupLocked(
@@ -1484,7 +1504,8 @@ object GroupRepository {
                 userId = userId,
                 groupId = groupId,
                 nowMillis = nowMillis,
-                allowOwnerLeave = allowOwnerLeave
+                allowOwnerLeave = allowOwnerLeave,
+                requireCloudLeave = requireCloudLeave
             )
         }
     }
@@ -1494,7 +1515,8 @@ object GroupRepository {
         userId: String,
         groupId: String,
         nowMillis: Long = System.currentTimeMillis(),
-        allowOwnerLeave: Boolean = false
+        allowOwnerLeave: Boolean = false,
+        requireCloudLeave: Boolean = false
     ): Result<GroupItem?> {
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
@@ -1512,7 +1534,16 @@ object GroupRepository {
         val remainingMembers = group.members.filterNot { it.userId == userId }
         if (remainingMembers.isEmpty()) {
             // Last member out — the group ends instead of stranding empty.
-            deleteGroupNowLocked(context, groupId)
+            // Fix 322 Step 2: the delete-account path passes
+            // requireCloudLeave — the cloud delete is attempted FIRST
+            // inside deleteGroupNowLocked and local state is untouched
+            // on failure, so an aborted account delete loses nothing.
+            val cloudDeleted = deleteGroupNowLocked(context, groupId, requireCloudDelete = requireCloudLeave)
+            if (requireCloudLeave && !cloudDeleted) {
+                return Result.failure(
+                    IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
+                )
+            }
             return Result.success(null)
         }
         val owners = group.effectiveOwnerUserIds()
@@ -1536,6 +1567,19 @@ object GroupRepository {
             serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
             updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
         )
+        // Fix 322 Step 2: the delete-account path passes
+        // requireCloudLeave — the cloud removal is attempted FIRST
+        // (from the cloud base, not local state) and local state is
+        // untouched on failure, so an aborted account delete loses
+        // nothing: the ledger, baselines and membership all stay.
+        if (requireCloudLeave) {
+            val cloudRemoved = removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
+            if (!cloudRemoved) {
+                return Result.failure(
+                    IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
+                )
+            }
+        }
         allGroups[groupId] = updatedGroup
         clearGroupDirtyForSync(context, groupId)
         // Fix 188: the member is gone from the cloud copy after this
@@ -1546,9 +1590,14 @@ object GroupRepository {
         // later rejoin starts clean instead of resurrecting old days.
         clearGroupDailyLedger(context, groupId)
         writeAllGroups(context, allGroups)
-        markPendingLeaveSync(context, groupId, userId, pending = true)
+        // Pending only when the cloud removal has NOT already landed
+        // (requireCloudLeave did it above); the retry would otherwise
+        // rewrite the group doc for a member who is already gone.
+        markPendingLeaveSync(context, groupId, userId, pending = !requireCloudLeave)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
-        removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
+        if (!requireCloudLeave) {
+            removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
+        }
         return Result.success(updatedGroup)
     }
 

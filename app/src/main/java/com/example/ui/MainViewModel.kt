@@ -4396,15 +4396,32 @@ class MainViewModel(
             // signOutUser uses; repeated there on success, idempotent.
             runCatching { com.example.floating.FloatingCounterManager.stopFloatingButton(appContext) }
             runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
+            // Fix 322 Step 2 (9 Dec 2026, full A–Z audit): the leave
+            // loop below only covered the LOCAL registry — a group
+            // joined on another device, or after local data was
+            // cleared, was never left in the cloud. Pull cloud
+            // membership first so the loop covers it too. A refresh
+            // failure does not block deleting the local groups.
+            runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
             val groupsSnapshot = GroupRepository.snapshotLocalGroups(appContext)
             val currentGroups = GroupRepository.getGroupsForUser(appContext, currentUserId)
             for (group in currentGroups) {
                 // Fix 320: account deletion removes the user from every
                 // group even as an owner — this is deleting the whole
                 // account, not "leaving" a group.
-                val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id, allowOwnerLeave = true)
+                // Fix 322 Step 2: requireCloudLeave — a leave whose
+                // cloud removal fails aborts the whole delete, so the
+                // deleted user is never orphaned in the cloud.
+                val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id, allowOwnerLeave = true, requireCloudLeave = true)
                 if (leaveResult.isFailure) {
                     GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
+                    // Fix 322 Step 2: the floating pill + widget user
+                    // were torn down before the delete started — a
+                    // failed delete must put them back, or the user is
+                    // left signed in with no counter and no widget
+                    // until restart/re-login.
+                    runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
+                    runCatching { com.example.floating.FloatingCounterManager.startFloatingButton(appContext) }
                     statusMessageFlow.value = leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                     return@launch
                 }
@@ -4413,6 +4430,8 @@ class MainViewModel(
             val result = repository.deleteAllUserData(currentUserId)
         if (result.isFailure) {
                 GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
+                runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
+                runCatching { com.example.floating.FloatingCounterManager.startFloatingButton(appContext) }
                 statusMessageFlow.value = result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                 return@launch
             }
