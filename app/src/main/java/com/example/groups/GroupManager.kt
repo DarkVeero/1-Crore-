@@ -236,6 +236,10 @@ object GroupRepository {
     // entry (target != remover) sat there forever.
     private const val KEY_PENDING_OWNER_REMOVE_SYNC_IDS = "pending_owner_remove_sync_ids"
     private const val KEY_PENDING_DELETE_SYNC_IDS = "pending_delete_sync_ids"
+    // Fix 322 Step 11: the member list a pending group delete must clean
+    // up — stored per group alongside the pending-delete flag (same shape
+    // as the pending-rename name).
+    private const val KEY_PENDING_DELETE_MEMBERS_PREFIX = "pending_delete_members_"
     private const val KEY_PENDING_RENAME_SYNC_IDS = "pending_rename_sync_ids"
     // Fix 314: owner-set weekly targets whose cloud write hasn't landed
     // yet — same pattern as the pending renames below.
@@ -451,6 +455,36 @@ object GroupRepository {
             writeStringSet(context, KEY_PENDING_DELETE_SYNC_IDS, pendingSet)
         }
     }
+
+    // Fix 322 Step 11: the member list a pending group delete must clean
+    // up — the group is gone locally by retry time, so the retry cannot
+    // re-read its members. Persisted with the flag, cleared when the
+    // retry lands. Groups deleted before 142 persisted no list, so
+    // their retry reads empty and deletes the group doc only.
+    private fun markPendingDeleteMembers(context: Context, groupId: String, memberUserIds: List<String>) {
+        if (groupId.isBlank()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (memberUserIds.isEmpty()) {
+            prefs.edit().remove(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId).apply()
+        } else {
+            prefs.edit().putStringSet(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId, memberUserIds.toSet()).apply()
+        }
+    }
+
+    private fun readPendingDeleteMembers(context: Context, groupId: String): List<String> {
+        if (groupId.isBlank()) return emptyList()
+        return context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId, emptySet())
+            ?.toList().orEmpty()
+    }
+
+    // Fix 322 Step 11: test hooks — the pending-delete flag + member list.
+    internal fun getPendingDeleteSyncIdsForTest(context: Context): Set<String> =
+        readStringSet(context, KEY_PENDING_DELETE_SYNC_IDS)
+
+    internal fun getPendingDeleteMembersForTest(context: Context, groupId: String): List<String> =
+        readPendingDeleteMembers(context, groupId)
 
     private fun markPendingRenameSync(context: Context, groupId: String, newName: String?, pending: Boolean) {
         if (groupId.isBlank()) return
@@ -1526,6 +1560,12 @@ object GroupRepository {
         }
         markGroupDeletedLocally(context, groupId)
         markPendingDeleteSync(context, groupId, pending = !cloudDeleted)
+        // Fix 322 Step 11: persist the member list with the pending flag —
+        // the retry cannot re-read it (the group is gone locally), so
+        // without this it deleted the group doc only and orphaned every
+        // member_history doc. Nothing is persisted when the cloud delete
+        // already landed (pending=false).
+        markPendingDeleteMembers(context, groupId, if (cloudDeleted) emptyList() else memberUserIds)
         clearGroupDirtyForSync(context, groupId)
         // Fix 188: same baseline cleanup as removeGroupLocally (this
         // path removes the group without going through it).
@@ -2614,8 +2654,15 @@ object GroupRepository {
                 // NEW-5: only clear the flag when the cloud delete actually
                 // landed — clearing unconditionally left the group alive
                 // server-side after any failed attempt.
-                if (deleteGroupInFirestoreBestEffort(context, pendingId)) {
+                // Fix 322 Step 11: pass the member list persisted with the
+                // flag — without it the retry deleted the group doc only
+                // and orphaned every member_history doc (the group is gone
+                // locally, so the members cannot be re-read). Groups
+                // deleted before 142 persisted no list, so their retry
+                // still deletes the group doc only.
+                if (deleteGroupInFirestoreBestEffort(context, pendingId, readPendingDeleteMembers(context, pendingId))) {
                     markPendingDeleteSync(context, pendingId, pending = false)
+                    markPendingDeleteMembers(context, pendingId, emptyList())
                 }
             }
         }
@@ -3192,9 +3239,9 @@ object GroupRepository {
         // prove membership/ownership. Best-effort per doc (a failed
         // history delete never blocks the group delete); an orphaned
         // history doc is unreadable once its parent group doc is gone
-        // (reads require the group doc), and the pending-delete retry
-        // re-runs the group-doc delete only. Defaults empty so the
-        // pending-delete retry call site is unaffected.
+        // (reads require the group doc). Defaults empty for groups
+        // deleted before 142, which persisted no member list — their
+        // retry still deletes the group doc only.
         historyUserIds: List<String> = emptyList()
     ): Boolean {
         val db = firestoreOrNull(context) ?: return false

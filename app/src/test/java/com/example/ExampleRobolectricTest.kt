@@ -443,6 +443,31 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix322 pendingDeletePersistsMemberList`() = runBlocking {
+        val userId = "fix322_del_${System.nanoTime()}"
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 322 Delete",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        // The cloud delete cannot land in this test (no signed-in user),
+        // so the delete stays pending — exactly the state the retry
+        // runs from: the group is gone locally, but the flag AND the
+        // member list must both survive for the retry to clean up the
+        // member_history docs too.
+        val result = com.example.groups.GroupRepository.deleteGroupLocked(context, userId, group.id)
+        assertTrue(result.isSuccess)
+        assertNull(com.example.groups.GroupRepository.getGroupById(context, group.id))
+        assertTrue(com.example.groups.GroupRepository.getPendingDeleteSyncIdsForTest(context).contains(group.id))
+        assertEquals(
+            listOf(userId),
+            com.example.groups.GroupRepository.getPendingDeleteMembersForTest(context, group.id)
+        )
+    }
+
+    @Test
     fun `versionJsonParser parses valid release json and rejects non-https urls`() {
         val validJson = """
             {
