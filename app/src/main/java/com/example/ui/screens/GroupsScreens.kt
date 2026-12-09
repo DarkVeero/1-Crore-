@@ -1293,34 +1293,41 @@ fun GroupDetailScreen(
                 }
             }
 
-            BlackPillButton(
-                text = "+ Custom",
-                onClick = {
-                    mainCustomIsReduce = false
-                    mainCustomAmountText = ""
-                    showMainCustomDialog = true
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("group_main_custom_button")
-            )
+            // Fix 323 Item C (owner order 9 Dec 2026): "+ Custom" and
+            // the Floating button sit side by side, equal halves — like
+            // Home's Open Counter / Custom buttons. Not stacked.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BlackPillButton(
+                    text = "+ Custom",
+                    onClick = {
+                        mainCustomIsReduce = false
+                        mainCustomAmountText = ""
+                        showMainCustomDialog = true
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("group_main_custom_button")
+                )
 
-            // Fix 323 (owner order 9 Dec 2026): the "Invite on WhatsApp"
-            // button is removed from the group detail screen. The invite
-            // code pill above still copies the code; the WhatsApp invite
-            // message builder itself is untouched.
-            val groupFloatingEnabled = isFloatingButtonEnabled ?: floatingState.isGroupRunning(group.id)
-            GroupFloatingButtonToggleRow(
-                groupName = group.name,
-                isEnabled = groupFloatingEnabled,
-                onToggle = {
-                    if (onToggleFloatingButton != null) {
-                        onToggleFloatingButton(group)
-                    } else {
-                        FloatingCounterManager.toggleGroupFloatingButton(context, group)
-                    }
-                }
-            )
+                val groupFloatingEnabled = isFloatingButtonEnabled ?: floatingState.isGroupRunning(group.id)
+                GroupFloatingButtonToggleRow(
+                    groupName = group.name,
+                    isEnabled = groupFloatingEnabled,
+                    onToggle = {
+                        if (onToggleFloatingButton != null) {
+                            onToggleFloatingButton(group)
+                        } else {
+                            FloatingCounterManager.toggleGroupFloatingButton(context, group)
+                        }
+                    },
+                    compact = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
 
             // Fix 323 (owner order 9 Dec 2026, Q1): the two weekly ranking
             // cards are removed everywhere — computeCelebrations no longer
@@ -2027,7 +2034,13 @@ private fun GroupFloatingButtonToggleRow(
     groupName: String,
     isEnabled: Boolean,
     onToggle: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // Fix 323 Item C: compact half-width form (used when the row sits
+    // beside "+ Custom"). No icon, no subtitle — title "Floating" +
+    // the ON/OFF pill only. Full "Floating button" does not fit next
+    // to the pill at half width; it would ellipsize. Toggle stays
+    // functional exactly as in the full form.
+    compact: Boolean = false
 ) {
     val palette = AppThemeColors.palette
     Surface(
@@ -2047,40 +2060,52 @@ private fun GroupFloatingButtonToggleRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .minimumInteractiveComponentSize()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .padding(horizontal = if (compact) 12.dp else 18.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent)
+            if (compact) {
+                Text(
+                    text = "Floating",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    SmallOneCroreLogoGlyph(modifier = Modifier.size(20.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent)
+                    ) {
+                        SmallOneCroreLogoGlyph(modifier = Modifier.size(20.dp))
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Floating button",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.onCard,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Count for this group over any app",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.onCardSubtext
+                        )
+                    }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "Floating button",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = palette.onCard,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "Count for this group over any app",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.onCardSubtext
-                    )
-                }
-            }
 
-            Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(12.dp))
+            }
 
             Surface(
                 color = if (isEnabled) palette.accent else palette.cardSurface,

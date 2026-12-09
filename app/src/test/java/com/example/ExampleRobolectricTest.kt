@@ -6958,11 +6958,15 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("group_floating_button_row").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("group_floating_button_toggle").assertTextEquals("OFF")
 
-        // Fix 323: the Invite on WhatsApp button is gone from the detail
-        // screen; the toggle row sits below the action buttons instead.
+        // Fix 323 Item C: "+ Custom" and the Floating toggle sit side by
+        // side, equal halves — same top edge, toggle to the right of Custom.
         val customBounds = composeTestRule.onNodeWithTag("group_main_custom_button").fetchSemanticsNode().boundsInRoot
         val toggleBounds = composeTestRule.onNodeWithTag("group_floating_button_row").fetchSemanticsNode().boundsInRoot
-        assertTrue("Expected toggle card below action buttons", toggleBounds.top >= customBounds.bottom - 1f)
+        assertTrue(
+            "Expected toggle row beside Custom, same top",
+            toggleBounds.top <= customBounds.top + 2f && toggleBounds.top >= customBounds.top - 2f
+        )
+        assertTrue("Expected toggle row right of Custom", toggleBounds.left >= customBounds.right - 1f)
 
         // 3. Turn Group A floating button ON via detail toggle
         composeTestRule.onNodeWithTag("group_floating_button_toggle").performClick()
