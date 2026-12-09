@@ -1554,8 +1554,11 @@ fun GroupDetailScreen(
                     // find out only from the failure after tapping —
                     // owners cannot leave directly. Say so up front,
                     // in the same words as the failure itself.
+                    // (isOwner lives in the detail Box scope above, so
+                    // the check is recomputed here from the dialog's
+                    // own non-null group.)
                     "Leaving frees a group slot (up to ${GroupLogic.MAX_GROUPS_PER_USER} groups). You can rejoin later with the invite code." +
-                        if (isOwner) " You are an owner — owners cannot leave directly. Make someone else an owner first, or delete the group." else "",
+                        if (group.isOwner(currentUserId)) " You are an owner — owners cannot leave directly. Make someone else an owner first, or delete the group." else "",
                     color = palette.onCardSubtext
                 )
             },
