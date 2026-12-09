@@ -445,7 +445,6 @@ class MainViewModel(
     private val dirtyGroupSyncIds = mutableSetOf<String>()
     private var announcementRetryJob: Job? = null
     private var announcementRefreshJob: Job? = null
-    private var announcementHistoryRefreshJob: Job? = null
     private var latestCloudAnnouncementsForHistory: List<AnnouncementItem>? = null
     private var lastHistoryCloudFetchMillis: Long = 0L
     // S-P2-5 (SM-C3): recency throttles for the two entry refreshes — Home
@@ -1156,7 +1155,6 @@ class MainViewModel(
         globalStatsRetryJob?.cancel()
         announcementRetryJob?.cancel()
         announcementRefreshJob?.cancel()
-        announcementHistoryRefreshJob?.cancel()
         openGroupFlushJob?.cancel()
         openGroupRefreshJob?.cancel()
         globalStatsListenerRemover?.invoke()
@@ -2126,54 +2124,22 @@ class MainViewModel(
             applyMergedAnnouncementHistory(cloudAnnouncements = null)
             return
         }
+        // The merged view refreshes from the cached cloud list at once —
+        // the local history entries recorded just now (shown/dismissed/
+        // acted) appear immediately without a fetch.
         applyMergedAnnouncementHistory(cloudAnnouncements = latestCloudAnnouncementsForHistory)
-        if (announcementHistoryRefreshJob?.isActive == true || now - lastHistoryCloudFetchMillis < 2_000L) {
-            return
-        }
-        lastHistoryCloudFetchMillis = now
-        announcementHistoryRefreshJob = viewModelScope.launch {
-            val fetchResult = try {
-                repository.fetchActiveAnnouncementsDetailed(nowMillis = System.currentTimeMillis())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (fetchResult != null && !fetchResult.hadTransientError) {
-                // Fix 71: purge tombstoned announcements from this phone's
-                // local stores (history + schedule/alarm) BEFORE merging, so
-                // an owner delete actually removes them here — not just from
-                // the merged view. Only ids the server explicitly marked
-                // deleted are purged; a merely absent id is never enough.
-                if (fetchResult.deletedIds.isNotEmpty()) {
-                    for (deletedId in fetchResult.deletedIds) {
-                        AnnouncementHistoryStore.removeAnnouncementById(
-                            context = appContext,
-                            userId = currentUserId,
-                            announcementId = deletedId
-                        )
-                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
-                            appContext, deletedId
-                        )
-                    }
-                    if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
-                        isCurrentAnnouncementShownRecorded = false
-                        isDirectAnnouncementFlow.value = false
-                        activeAnnouncementFlow.value = null
-                    }
-                }
-                latestCloudAnnouncementsForHistory = fetchResult.items
-                scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
-                lastHistoryCloudFetchMillis = System.currentTimeMillis()
-                applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
-            } else {
-                latestCloudAnnouncementsForHistory = null
-                // Fix 117 (Round 6 A-P3-9): a transient error leaves the
-                // last Scheduled list in place — the old code blanked the
-                // owner's screen on a network blip.
-                applyMergedAnnouncementHistory(cloudAnnouncements = null)
-            }
-        }
+        // Fix 322 Step 4 (9 Dec 2026, full A–Z audit): ONE shared fetch
+        // per refresh cycle — this used to run its own
+        // fetchActiveAnnouncementsDetailed, so every Home entry cost 2
+        // full polls (4 queries), plus another fetch on every show /
+        // dismiss / action. The popup refresh
+        // (performAnnouncementRefresh) already updates
+        // latestCloudAnnouncementsForHistory, the Scheduled list, the
+        // tombstone purge AND the merged history when it lands, so this
+        // only triggers it when the cache is stale. Its own 2 s
+        // throttle + in-flight guard coalesce the Home-entry triggers.
+        if (now - lastHistoryCloudFetchMillis < 2_000L) return
+        refreshAnnouncements()
     }
 
     // Fix (Round 11 C-NEW-3): the Scheduled screen showed only cloud
