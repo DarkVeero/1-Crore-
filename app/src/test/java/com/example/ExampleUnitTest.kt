@@ -1488,7 +1488,10 @@ class ExampleUnitTest {
         assertEquals(4_500L, ranked[0].effectiveTodayCount(todayKey))
         assertEquals(0L, ranked[2].effectiveTodayCount(todayKey))
 
-        // Weekly Top-3 celebration + 1 Lakh target celebration (private + group-wide)
+        // Weekly Top-3 ranking still exists (Item E's notification ranks
+        // from it), but the Top-3 celebrations are gone — Fix 323 (Q1,
+        // owner order 9 Dec 2026) removed them from computeCelebrations
+        // everywhere, so no member sees a Top-3 notice any more.
         val top3 = mainGroup.weeklyTopThree()
         assertEquals(listOf("u_a", "u_b", "u_c"), top3.map { it.userId })
 
@@ -1500,23 +1503,17 @@ class ExampleUnitTest {
         )
         assertTrue(celebrationsForAmina.any { it.type == com.example.groups.GroupCelebrationType.TARGET_1_LAKH })
         assertFalse(celebrationsForAmina.any { it.type == com.example.groups.GroupCelebrationType.TARGET_1_CRORE })
-        assertTrue(celebrationsForAmina.any {
-            it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_PRIVATE && it.targetUserId == "u_a"
-        })
-        val groupWideNotice = celebrationsForAmina.first {
-            it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_GROUP
-        }
-        assertTrue(groupWideNotice.message.contains("Amina"))
-        assertTrue(groupWideNotice.message.contains("Bilal"))
-        assertTrue(groupWideNotice.message.contains("Tariq"))
+        assertFalse(celebrationsForAmina.any { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_PRIVATE })
+        assertFalse(celebrationsForAmina.any { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_GROUP })
 
-        // Non-top-3 member Zaid sees group-wide Top-3 notice, NOT a private Top-3 notice
+        // Non-top-3 member Zaid sees no Top-3 notice either.
         val celebrationsForZaid = com.example.groups.GroupLogic.computeCelebrations(
             group = mainGroup,
             currentUserId = "u_d",
             today = today
         )
         assertFalse(celebrationsForZaid.any { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_PRIVATE })
+        assertFalse(celebrationsForZaid.any { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_GROUP })
 
         // Code-only WhatsApp invite message includes ONLY group name and invite code (no links)
         val whatsappText = com.example.groups.GroupLogic.buildMergedWhatsAppInviteMessage(
@@ -1527,6 +1524,45 @@ class ExampleUnitTest {
         assertFalse(whatsappText.contains("http://"))
         assertFalse(whatsappText.contains("https://"))
         assertFalse(whatsappText.contains("onecrore.app"))
+    }
+
+    @Test
+    fun fix323_buildCombinedGroupDays_mergesMembersFloorsTodayDropsFuture() {
+        // Fix 323 Item A: combined group days = one entry per date,
+        // count = sum across members; today's row is floored at the
+        // members[] sum (stale/empty docs must not zero it out);
+        // future-dated days (wrong phone clock) are dropped.
+        val today = LocalDate.of(2026, 12, 9)
+        val histories = mapOf(
+            "u_a" to com.example.groups.MemberHistoryDoc(
+                userId = "u_a",
+                days = mapOf("2026-12-09" to 9L, "2026-12-08" to 5L, "2026-12-10" to 99L)
+            ),
+            "u_b" to com.example.groups.MemberHistoryDoc(
+                userId = "u_b",
+                days = mapOf("2026-12-09" to 1L, "2026-12-08" to 3L)
+            )
+        )
+        // members[] says today = 10 (9 + 1) — the docs agree here.
+        val days = com.example.ui.screens.buildCombinedGroupDays(histories, today, todayFloor = 10L)
+        assertEquals(listOf("2026-12-09", "2026-12-08"), days.map { it.dateKey })
+        assertEquals(10L, days[0].count)
+        assertEquals(8L, days[1].count)
+
+        // Empty docs + members[] today 10: today still shows 10.
+        val emptyDays = com.example.ui.screens.buildCombinedGroupDays(emptyMap(), today, todayFloor = 10L)
+        assertEquals(listOf("2026-12-09"), emptyDays.map { it.dateKey })
+        assertEquals(10L, emptyDays[0].count)
+
+        // Docs say today 4 but members[] says 10: the floor wins.
+        val staleDays = com.example.ui.screens.buildCombinedGroupDays(
+            mapOf("u_a" to com.example.groups.MemberHistoryDoc(userId = "u_a", days = mapOf("2026-12-09" to 4L))),
+            today, todayFloor = 10L
+        )
+        assertEquals(10L, staleDays[0].count)
+
+        // No floor and no docs: genuinely empty.
+        assertTrue(com.example.ui.screens.buildCombinedGroupDays(emptyMap(), today, todayFloor = 0L).isEmpty())
     }
 
     @Test
@@ -2083,13 +2119,12 @@ class ExampleUnitTest {
         assertTrue(oneLakhNotice.message.startsWith("الْحَمْدُ لِلَّهِ!"))
         assertFalse(oneLakhNotice.message.contains("Alhamdulillah", ignoreCase = true))
 
-        val weeklyPrivateNotice = notices.first { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_PRIVATE }
-        assertTrue(weeklyPrivateNotice.message.contains("مَا شَاءَ اللَّهُ"))
-        assertFalse(weeklyPrivateNotice.message.contains("MashaAllah", ignoreCase = true))
-
-        val weeklyGroupNotice = notices.first { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_GROUP }
-        assertTrue(weeklyGroupNotice.message.contains("جَزَاكُمُ اللَّهُ خَيْرًا"))
-        assertFalse(weeklyGroupNotice.message.contains("JazakAllah", ignoreCase = true))
+        // Fix 323 (Q1, owner order 9 Dec 2026): the Top-3 celebrations
+        // are removed from computeCelebrations, so the airaab checks for
+        // those two notices are deleted with them (the 1-Crore / 1-Lakh
+        // airaab checks above still stand).
+        assertFalse(notices.any { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_PRIVATE })
+        assertFalse(notices.any { it.type == com.example.groups.GroupCelebrationType.WEEKLY_TOP_3_GROUP })
     }
 
     @Test

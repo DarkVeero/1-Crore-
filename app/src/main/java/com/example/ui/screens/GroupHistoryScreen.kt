@@ -2,10 +2,10 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,9 +14,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,28 +37,71 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupItem
+import com.example.groups.GroupLogic
 import com.example.groups.MemberHistoryDoc
-import com.example.groups.finishedIsoWeeks
-import com.example.groups.finishedMonths
-import com.example.groups.isoWeekRange
 import com.example.groups.mergedDays
-import com.example.groups.sumDaysInRange
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-// Fix 321 (9 Dec 2026, owner order): the GROUP's history — NOT a
-// "Members' history" list (that button was never asked for). FIRST the
-// combined totals — ALL members together (total, this week, last week,
-// yesterday, day-before-yesterday) — then each member separately
-// (total since joining THIS group, this week, last week). Both sections
-// use the main History screen's block style: finished weeks/months keep
-// forming as time passes. All data is group-only (the Step 1
-// creation-date guard already filtered the histories at load time), so
-// a member's personal Durood can never appear here.
+// Fix 323 Item A (9 Dec 2026, owner order): the GROUP's history is
+// TOTALS ONLY, in the main History screen's style — daily rows inside
+// finished weekly blocks (Year → Month → Week-of-month → Day), no
+// summary card, NO members section. Member history stays ONLY behind a
+// member-row tap (openMemberHistory / MemberHistoryScreen, untouched).
+// The all-zeros bug (9 Dec phone verdict: every total 0 even though
+// members[] had Rza 9 + Sana 3) is fixed at the root: the day rows come
+// from mergedDays(histories) and are floored at the members[] totals
+// (see buildCombinedGroupDays), so counts that live only in members[]
+// (stale/empty history docs) still show. While loading with empty
+// histories the screen spins; after load with genuinely no data it
+// says so — never a row of 0s.
+
+// Fix 316 (smoothness): shared month-title formatter, same as
+// MemberHistoryScreen.
+private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+
+/**
+ * Combined group days from all members' histories: one entry per date,
+ * count = the combined total. Future-dated days (wrong phone clock)
+ * are dropped. Today's row is floored at [todayFloor] — the sum of
+ * members' effectiveTodayCount — so a today that exists only in
+ * members[] (stale/empty history docs, seed not yet run) still shows
+ * instead of vanishing from the list.
+ */
+fun buildCombinedGroupDays(
+    histories: Map<String, MemberHistoryDoc>,
+    currentDate: LocalDate,
+    todayFloor: Long
+): List<DailyCountEntity> {
+    val merged = mergedDays(histories)
+    val todayKey = currentDate.toString()
+    val days = merged.toMutableMap()
+    if (todayFloor > 0) {
+        days[todayKey] = maxOf(days[todayKey] ?: 0L, todayFloor)
+    }
+    return days.entries
+        .mapNotNull { (dateKey, count) ->
+            val date = runCatching { LocalDate.parse(dateKey) }.getOrNull() ?: return@mapNotNull null
+            if (date.isAfter(currentDate)) return@mapNotNull null
+            DailyCountEntity(
+                userId = "",
+                dateKey = dateKey,
+                count = count,
+                pendingSync = false,
+                dailyTarget = 0
+            )
+        }
+        .sortedByDescending { it.dateKey }
+}
 
 @Composable
 fun GroupHistoryScreen(
@@ -73,8 +116,56 @@ fun GroupHistoryScreen(
     val palette = AppThemeColors.palette
     BackHandler(onBack = onBack)
 
-    var expandedPeriods by remember { mutableStateOf(setOf<String>()) }
-    var expandedMembers by remember { mutableStateOf(setOf<String>()) }
+    val currentYearMonth = remember(currentDate) { YearMonth.from(currentDate) }
+    val todayKey = remember(currentDate) { currentDate.toString() }
+    val weekKey = remember(currentDate) { GroupLogic.currentIsoWeekKey(currentDate) }
+    // members[] floor (defense in depth): counts that live only in the
+    // synced member list — e.g. a history doc that is empty or stale —
+    // still show. The week floor also lifts the current month/week
+    // header totals below, so the week total can never read less than
+    // the sum of members' effectiveWeeklyCount.
+    val todayFloor = remember(group, todayKey) {
+        group?.members?.sumOf { it.effectiveTodayCount(todayKey) } ?: 0L
+    }
+    val weekFloor = remember(group, weekKey) {
+        group?.members?.sumOf { it.effectiveWeeklyCount(weekKey) } ?: 0L
+    }
+    val sortedDays = remember(histories, currentDate, todayFloor) {
+        buildCombinedGroupDays(histories, currentDate, todayFloor)
+    }
+    val (monthsMap, ungroupedDays) = remember(sortedDays) { groupHistoryDays(sortedDays) }
+
+    var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
+    var expandedYears by remember { mutableStateOf(setOf<Int>()) }
+    var expandedWeeks by remember {
+        mutableStateOf(setOf(HistoryWeekKey(currentYearMonth, weekOfMonth(currentDate))))
+    }
+
+    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, expandedWeeks, currentDate, weekFloor) {
+        val built = buildHistoryListItems(
+            monthsMap = monthsMap,
+            ungroupedDays = ungroupedDays,
+            expandedYears = expandedYears,
+            expandedMonths = expandedMonths,
+            expandedWeeks = expandedWeeks,
+            currentYear = currentDate.year
+        )
+        // members[] floor at render time: the current month and the
+        // current week-of-month headers can never read less than the
+        // sum of members' effectiveWeeklyCount. A parent total must
+        // never read less than its child week.
+        if (weekFloor <= 0L) return@remember built
+        val currentWeek = weekOfMonth(currentDate)
+        built.map { item ->
+            when (item) {
+                is HistoryListItem.MonthHeader ->
+                    if (item.yearMonth == currentYearMonth) item.copy(total = maxOf(item.total, weekFloor)) else item
+                is HistoryListItem.WeekHeader ->
+                    if (item.yearMonth == currentYearMonth && item.week == currentWeek) item.copy(total = maxOf(item.total, weekFloor)) else item
+                else -> item
+            }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
@@ -85,7 +176,6 @@ fun GroupHistoryScreen(
                 .padding(horizontal = 24.dp)
                 .widthIn(max = 600.dp)
                 .padding(top = 20.dp)
-                .verticalScroll(rememberScrollState())
                 .align(Alignment.TopCenter)
         ) {
             Row(
@@ -118,10 +208,8 @@ fun GroupHistoryScreen(
                         color = palette.onCanvasSubtext
                     )
                 }
-                // Fix 322 Step 5: the cached histories render at once
-                // now (closeGroupDetail no longer clears them) — show a
-                // small spinner while the background reload runs, instead
-                // of the old full-screen spinner.
+                // Fix 322 Step 5: cached histories render at once — a
+                // small spinner while the background reload runs.
                 if (isLoading && histories.isNotEmpty()) {
                     CircularProgressIndicator(
                         color = palette.onCanvas,
@@ -142,20 +230,14 @@ fun GroupHistoryScreen(
                 ) {
                     CircularProgressIndicator(color = palette.onCard)
                 }
-                return@Column
-            }
-
-            if (isLoading && histories.isEmpty()) {
+            } else if (isLoading && histories.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
                     CircularProgressIndicator(color = palette.onCard)
                 }
-                return@Column
-            }
-
-            if (errorMessage != null && histories.isEmpty()) {
+            } else if (errorMessage != null && histories.isEmpty()) {
                 Text(
                     text = errorMessage,
                     style = MaterialTheme.typography.labelMedium,
@@ -167,102 +249,7 @@ fun GroupHistoryScreen(
                     onClick = onRetry,
                     modifier = Modifier.testTag("group_history_retry_button")
                 )
-                return@Column
-            }
-
-            // Combined totals — all members together.
-            val merged = remember(histories) { mergedDays(histories) }
-            val (weekStart, weekEnd) = remember(currentDate) { isoWeekRange(currentDate) }
-            val lastWeekStart = remember(weekStart) { weekStart.minusDays(7) }
-            val lastWeekEnd = remember(weekEnd) { weekEnd.minusDays(7) }
-            val totalAll = remember(merged) { merged.values.sum() }
-            val thisWeekTotal = remember(merged, weekStart, weekEnd) {
-                sumDaysInRange(merged, weekStart, weekEnd)
-            }
-            val lastWeekTotal = remember(merged, lastWeekStart, lastWeekEnd) {
-                sumDaysInRange(merged, lastWeekStart, lastWeekEnd)
-            }
-            val yesterdayTotal = remember(merged, currentDate) {
-                merged[currentDate.minusDays(1).toString()] ?: 0L
-            }
-            val dayBeforeTotal = remember(merged, currentDate) {
-                merged[currentDate.minusDays(2).toString()] ?: 0L
-            }
-
-            Text(
-                text = "ALL MEMBERS TOGETHER",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.onCanvasSubtext
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Surface(
-                color = palette.cardSurface,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    GroupHistoryTotalRow(
-                        label = "Total",
-                        total = totalAll,
-                        testTag = "group_history_combined_total"
-                    )
-                    HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                    GroupHistoryTotalRow(
-                        label = "This week",
-                        total = thisWeekTotal,
-                        testTag = "group_history_combined_this_week"
-                    )
-                    HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                    GroupHistoryTotalRow(
-                        label = "Last week",
-                        total = lastWeekTotal,
-                        testTag = "group_history_combined_last_week"
-                    )
-                    HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                    GroupHistoryTotalRow(
-                        label = "Yesterday",
-                        total = yesterdayTotal,
-                        testTag = "group_history_combined_yesterday"
-                    )
-                    HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                    GroupHistoryTotalRow(
-                        label = "Day before yesterday",
-                        total = dayBeforeTotal,
-                        testTag = "group_history_combined_day_before"
-                    )
-                }
-            }
-
-            if (errorMessage != null) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = errorMessage,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.onCardSubtext
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                BlackPillButton(
-                    text = "Retry",
-                    onClick = onRetry,
-                    modifier = Modifier.testTag("group_history_retry_button")
-                )
-            }
-
-            // Finished weeks / months — blocks keep forming over time,
-            // exactly like the main History screen.
-            val finishedWeeks = remember(histories, currentDate) {
-                finishedIsoWeeks(histories, currentDate)
-            }
-            if (finishedWeeks.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(20.dp))
-                Text(
-                    text = "PREVIOUS WEEKS",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.onCanvasSubtext
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+            } else if (sortedDays.isEmpty()) {
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -270,267 +257,142 @@ fun GroupHistoryScreen(
                         .fillMaxWidth()
                         .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        finishedWeeks.forEach { period ->
-                            val key = "W:${period.label}"
-                            val expanded = key in expandedPeriods
-                            HistoryGroupHeader(
-                                title = period.label,
-                                subtitle = period.sublabel,
-                                total = period.total,
-                                expanded = expanded,
-                                onClick = {
-                                    expandedPeriods =
-                                        if (expanded) expandedPeriods - key
-                                        else expandedPeriods + key
-                                }
-                            )
-                            if (expanded) {
-                                period.days.forEach { (date, count) ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = formatDateLabel(date.toString(), currentDate),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = palette.onCard,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        Text(
-                                            text = formatNumber(count),
-                                            style = MaterialTheme.typography.titleLarge,
-                                            color = palette.onCard,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "No counts yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.onCard
+                        )
+                        Text(
+                            text = "No Durood recorded yet.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.onCardSubtext
+                        )
                     }
                 }
-            }
-
-            val finishedMonths = remember(histories, currentDate) {
-                finishedMonths(histories, currentDate)
-            }
-            if (finishedMonths.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(20.dp))
-                Text(
-                    text = "PREVIOUS MONTHS",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.onCanvasSubtext
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+            } else {
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f)
                         .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        finishedMonths.forEach { period ->
-                            val key = "M:${period.label}"
-                            val expanded = key in expandedPeriods
-                            HistoryGroupHeader(
-                                title = period.label,
-                                subtitle = period.sublabel,
-                                total = period.total,
-                                expanded = expanded,
-                                onClick = {
-                                    expandedPeriods =
-                                        if (expanded) expandedPeriods - key
-                                        else expandedPeriods + key
-                                }
-                            )
-                            if (expanded) {
-                                period.days.forEach { (date, count) ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = formatDateLabel(date.toString(), currentDate),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = palette.onCard,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        Text(
-                                            text = formatNumber(count),
-                                            style = MaterialTheme.typography.titleLarge,
-                                            color = palette.onCard,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
+                    LazyColumn(
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(
+                            listItems,
+                            key = { item ->
+                                when (item) {
+                                    is HistoryListItem.YearHeader -> "year_${item.year}"
+                                    is HistoryListItem.MonthHeader -> "month_${item.yearMonth}"
+                                    is HistoryListItem.WeekHeader -> "week_${item.yearMonth}_w${item.week}"
+                                    is HistoryListItem.Day -> item.day.dateKey
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            // Per-member blocks — each member separately, same numbers
-            // as the combined section, since joining THIS group.
-            Spacer(modifier = Modifier.height(20.dp))
-            Text(
-                text = "MEMBERS",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.onCanvasSubtext
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            val memberRows = remember(group, histories, weekStart, weekEnd, lastWeekStart, lastWeekEnd) {
-                group.members.map { member ->
-                    val days = histories[member.userId]?.days ?: emptyMap()
-                    GroupHistoryMemberRow(
-                        userId = member.userId,
-                        displayName = member.displayName,
-                        totalSinceJoining = days.values.sum(),
-                        thisWeek = sumDaysInRange(days, weekStart, weekEnd),
-                        lastWeek = sumDaysInRange(days, lastWeekStart, lastWeekEnd),
-                        days = days
-                    )
-                }.sortedByDescending { it.totalSinceJoining }
-            }
-            memberRows.forEach { row ->
-                val expanded = row.userId in expandedMembers
-                Surface(
-                    color = palette.cardSurface,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                        .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    expandedMembers =
-                                        if (expanded) expandedMembers - row.userId
-                                        else expandedMembers + row.userId
-                                }
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = row.displayName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = palette.onCard,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = formatNumber(row.totalSinceJoining),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = palette.onCard,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.testTag("group_history_member_total_${row.userId}")
-                            )
-                        }
-                        HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                        GroupHistoryTotalRow(label = "This week", total = row.thisWeek)
-                        HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                        GroupHistoryTotalRow(label = "Last week", total = row.lastWeek)
-                        if (expanded) {
-                            // No remember here: this runs inside a
-                            // member loop, and remember calls must not
-                            // appear/disappear with list size or toggles.
-                            // The computation is one member's days only.
-                            val memberWeeks = finishedIsoWeeks(
-                                mapOf(row.userId to MemberHistoryDoc(userId = row.userId, days = row.days)),
-                                currentDate
-                            )
-                            memberWeeks.forEach { period ->
-                                val key = "${row.userId}:W:${period.label}"
-                                val periodExpanded = key in expandedPeriods
-                                HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                                HistoryGroupHeader(
-                                    title = period.label,
-                                    subtitle = period.sublabel,
-                                    total = period.total,
-                                    expanded = periodExpanded,
+                        ) { item ->
+                            when (item) {
+                                is HistoryListItem.YearHeader -> HistoryGroupHeader(
+                                    title = item.year.toString(),
+                                    subtitle = if (item.monthCount == 1) "1 month" else "${item.monthCount} months",
+                                    total = item.total,
+                                    expanded = item.expanded,
                                     onClick = {
-                                        expandedPeriods =
-                                            if (periodExpanded) expandedPeriods - key
-                                            else expandedPeriods + key
+                                        expandedYears =
+                                            if (item.year in expandedYears) expandedYears - item.year
+                                            else expandedYears + item.year
                                     }
                                 )
-                                if (periodExpanded) {
-                                    period.days.forEach { (date, count) ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = formatDateLabel(date.toString(), currentDate),
-                                                style = MaterialTheme.typography.titleMedium,
-                                                color = palette.onCard,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                            Text(
-                                                text = formatNumber(count),
-                                                style = MaterialTheme.typography.titleLarge,
-                                                color = palette.onCard,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
+                                is HistoryListItem.MonthHeader -> HistoryGroupHeader(
+                                    title = item.yearMonth.format(MONTH_YEAR_FORMATTER),
+                                    subtitle = if (item.dayCount == 1) "1 day" else "${item.dayCount} days",
+                                    total = item.total,
+                                    expanded = item.expanded,
+                                    onClick = {
+                                        expandedMonths =
+                                            if (item.yearMonth in expandedMonths) expandedMonths - item.yearMonth
+                                            else expandedMonths + item.yearMonth
                                     }
-                                }
+                                )
+                                is HistoryListItem.WeekHeader -> HistoryGroupHeader(
+                                    title = "Week ${item.week}",
+                                    subtitle = "${weekRangeLabel(item.yearMonth, item.week)} · ${if (item.dayCount == 1) "1 day" else "${item.dayCount} days"}",
+                                    total = item.total,
+                                    expanded = item.expanded,
+                                    onClick = {
+                                        val weekKey = HistoryWeekKey(item.yearMonth, item.week)
+                                        expandedWeeks =
+                                            if (weekKey in expandedWeeks) expandedWeeks - weekKey
+                                            else expandedWeeks + weekKey
+                                    }
+                                )
+                                // Plain day row (date + count, no subtitle):
+                                // HistoryDayRow judges each day against a
+                                // daily target, and a group total has none —
+                                // with dailyTarget 0 every row would falsely
+                                // say "Target complete".
+                                is HistoryListItem.Day -> GroupHistoryDayRow(
+                                    day = item.day,
+                                    today = currentDate
+                                )
                             }
+                            HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                         }
                     }
                 }
+                if (errorMessage != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    BlackPillButton(
+                        text = "Retry",
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("group_history_retry_button")
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
             }
-
-            Spacer(modifier = Modifier.height(24.dp))
         }
     }
 }
 
-private data class GroupHistoryMemberRow(
-    val userId: String,
-    val displayName: String,
-    val totalSinceJoining: Long,
-    val thisWeek: Long,
-    val lastWeek: Long,
-    val days: Map<String, Long>
-)
-
+/**
+ * One group day row: date label + combined count. No target subtitle —
+ * a group total has no daily target to judge it against.
+ */
 @Composable
-private fun GroupHistoryTotalRow(
-    label: String,
-    total: Long,
-    testTag: String? = null
+private fun GroupHistoryDayRow(
+    day: DailyCountEntity,
+    today: LocalDate
 ) {
     val palette = AppThemeColors.palette
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
+            .testTag("history_row_${day.dateKey}"),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = label,
+            text = formatDateLabel(day.dateKey, today),
             style = MaterialTheme.typography.titleMedium,
             color = palette.onCard,
             fontWeight = FontWeight.Medium
         )
         Text(
-            text = formatNumber(total),
+            text = formatNumber(day.count),
             style = MaterialTheme.typography.titleLarge,
             color = palette.onCard,
             fontWeight = FontWeight.Bold

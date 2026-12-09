@@ -3596,9 +3596,12 @@ class MainViewModel(
             openGroupListenerRemover?.invoke()
             openGroupListenerRemover = null
             openGroupListenerGroupId = null
-            // Fix 314: stop the period-histories load.
-            openGroupPeriodHistoriesJob?.cancel()
-            openGroupPeriodHistoriesJob = null
+            // Fix 323 Item A: do NOT cancel the period-histories load
+            // here (Fix 314 did) — the Group History screen opens FROM
+            // the detail screen, so closing the detail can cancel a load
+            // the history route just started, and nothing restarts it.
+            // The load is idempotent and keyed by groupId; the listener
+            // and flush cleanup above is unchanged.
             // Fix 322 Step 5: do NOT clear the histories here — the
             // Group History screen opens from the detail screen and
             // would otherwise re-fetch from scratch behind a
@@ -3777,7 +3780,14 @@ class MainViewModel(
         if (groupId.isBlank()) return
         openGroupPeriodHistoriesJob?.cancel()
         openGroupPeriodHistoriesJob = viewModelScope.launch {
-            val group = GroupRepository.getGroupById(appContext, groupId)
+            // Fix 323 Item A: prefer the LIVE group from userGroupsFlow
+            // (same precedent as openMemberHistory) — the registry copy
+            // can be stale (e.g. todayCount from before the last sync),
+            // and the seed below reads its todayCount. A stale registry
+            // copy made the seed a no-op, which is how the history
+            // screen ended up all-zeros while members[] had real counts.
+            val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
+                ?: GroupRepository.getGroupById(appContext, groupId)
             if (group == null || group.type != GroupType.MAIN_DUROOD) {
                 groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
                 return@launch
