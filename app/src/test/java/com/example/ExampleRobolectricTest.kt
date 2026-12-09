@@ -6965,9 +6965,11 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("group_floating_button_row").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("group_floating_button_toggle").assertTextEquals("OFF")
 
-        val inviteBounds = composeTestRule.onNodeWithTag("group_invite_whatsapp_button").fetchSemanticsNode().boundsInRoot
+        // Fix 323: the Invite on WhatsApp button is gone from the detail
+        // screen; the toggle row sits below the action buttons instead.
+        val customBounds = composeTestRule.onNodeWithTag("group_main_custom_button").fetchSemanticsNode().boundsInRoot
         val toggleBounds = composeTestRule.onNodeWithTag("group_floating_button_row").fetchSemanticsNode().boundsInRoot
-        assertTrue("Expected toggle card below action buttons", toggleBounds.top >= inviteBounds.bottom - 1f)
+        assertTrue("Expected toggle card below action buttons", toggleBounds.top >= customBounds.bottom - 1f)
 
         // 3. Turn Group A floating button ON via detail toggle
         composeTestRule.onNodeWithTag("group_floating_button_toggle").performClick()
@@ -7691,13 +7693,9 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("group_invite_copied_pill").assertIsDisplayed()
         composeTestRule.onNodeWithText("Copied").assertIsDisplayed()
 
-        // Invite on WhatsApp button remains untouched and passes the exact group with code QG25JU
-        composeTestRule.onNodeWithTag("group_invite_whatsapp_button")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .performClick()
-        composeTestRule.waitForIdle()
-        assertEquals("QG25JU", invitedViaWhatsApp?.inviteCode)
+        // Fix 323: the Invite on WhatsApp button is removed from the
+        // detail screen, so there is no invite-button assertion here;
+        // the code-copy behaviour above is the behaviour under test.
     }
 
     @Test

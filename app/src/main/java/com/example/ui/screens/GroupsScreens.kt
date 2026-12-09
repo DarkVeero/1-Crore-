@@ -1306,14 +1306,10 @@ fun GroupDetailScreen(
                     .testTag("group_main_custom_button")
             )
 
-            WhiteBorderPillButton(
-                text = "Invite on WhatsApp",
-                onClick = { onInviteWhatsApp(group) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("group_invite_whatsapp_button")
-            )
-
+            // Fix 323 (owner order 9 Dec 2026): the "Invite on WhatsApp"
+            // button is removed from the group detail screen. The invite
+            // code pill above still copies the code; the WhatsApp invite
+            // message builder itself is untouched.
             val groupFloatingEnabled = isFloatingButtonEnabled ?: floatingState.isGroupRunning(group.id)
             GroupFloatingButtonToggleRow(
                 groupName = group.name,
@@ -1327,7 +1323,16 @@ fun GroupDetailScreen(
                 }
             )
 
-            if (celebrations.isNotEmpty()) {
+            // Fix 323 (owner order 9 Dec 2026): the two weekly ranking
+            // cards — "You Ranked #1 This Week!" and "Weekly Top 3
+            // Readers" — are removed from the detail screen. Only a
+            // target-complete notice may still show here. The app-open
+            // celebration popup is a different surface; untouched.
+            val visibleCelebrations = celebrations.filter { notice ->
+                notice.type != GroupCelebrationType.WEEKLY_TOP_3_PRIVATE &&
+                    notice.type != GroupCelebrationType.WEEKLY_TOP_3_GROUP
+            }
+            if (visibleCelebrations.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1339,7 +1344,7 @@ fun GroupDetailScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCanvasSubtext
                     )
-                    celebrations.forEach { notice ->
+                    visibleCelebrations.forEach { notice ->
                         GroupCelebrationCard(notice = notice)
                     }
                 }
