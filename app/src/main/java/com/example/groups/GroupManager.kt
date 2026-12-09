@@ -757,6 +757,11 @@ object GroupRepository {
         return readGroupDailyLedger(context)[groupId] ?: emptyMap()
     }
 
+    // Fix 322 Step 7: whole-ledger snapshot for backup export (a safe
+    // copy — callers must not mutate the stored ledger through it).
+    fun getGroupDailyLedgerSnapshot(context: Context): Map<String, Map<String, Long>> =
+        readGroupDailyLedger(context).mapValues { it.value.toMap() }
+
     // Fix 321 (9 Dec 2026): one-time seeding — counts added on the old
     // build (before the ledger existed) live only in members[].todayCount
     // (e.g. the owner's 9 group counts added on code 139, which show as
@@ -3888,6 +3893,43 @@ object GroupRepository {
         }
         if (restored > 0) writeAllGroups(context, all)
         return restored
+    }
+
+    // Fix 322 Step 7: the backup's group daily ledger rides with the
+    // groups — without it a restore brought the groups back with an
+    // empty history. Merged per day with max (same spirit as the counts
+    // restore): the backup and the phone can each hold days the other
+    // lacks, and the higher value for a day is the more complete one.
+    // Only for groups still in the registry that the user is a member
+    // of and did not delete locally — a ledger entry for a deleted or
+    // foreign group is never resurrected. Returns how many day-entries
+    // were written.
+    fun restoreGroupDailyLedgerFromBackup(
+        context: Context,
+        userId: String,
+        backupLedger: Map<String, Map<String, Long>>
+    ): Int {
+        if (userId.isBlank() || backupLedger.isEmpty()) return 0
+        val all = readAllGroups(context)
+        val deletedIds = readStringSet(context, KEY_DELETED_GROUP_IDS)
+        val ledger = readGroupDailyLedger(context)
+        var restoredDays = 0
+        for ((groupId, backupDays) in backupLedger) {
+            val local = all[groupId] ?: continue
+            if (groupId in deletedIds) continue
+            if (local.members.none { it.userId == userId }) continue
+            val days = ledger.getOrPut(groupId) { linkedMapOf() }
+            for ((dateKey, backupCount) in backupDays) {
+                if (backupCount <= 0L) continue
+                val merged = maxOf(days[dateKey] ?: 0L, backupCount)
+                if (merged != days[dateKey]) {
+                    days[dateKey] = merged
+                    restoredDays++
+                }
+            }
+        }
+        if (restoredDays > 0) writeGroupDailyLedger(context, ledger)
+        return restoredDays
     }
 
     fun resetForTest(context: Context) {

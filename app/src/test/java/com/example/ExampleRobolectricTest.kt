@@ -185,7 +185,9 @@ class ExampleRobolectricTest {
             )
         )
 
-        val json = BackupCodec.encode(profile, days, counters)
+        // Fix 322 Step 7: the group daily ledger rides along.
+        val ledger = mapOf("group_1" to mapOf("2026-11-14" to 120L, "2026-11-15" to 90L))
+        val json = BackupCodec.encode(profile, days, counters, groupDailyLedger = ledger)
         val decoded = BackupCodec.decode(json)
 
         assertEquals("Ahmad", decoded.displayName)
@@ -201,6 +203,72 @@ class ExampleRobolectricTest {
         assertEquals("Friday Salawat", decoded.customCounters.first().name)
         assertEquals(1000L, decoded.customCounters.first().targetCount)
         assertEquals(450L, decoded.customCounters.first().currentCount)
+        assertEquals(ledger, decoded.groupDailyLedger)
+        // Old backups without the key decode to an empty ledger.
+        assertTrue(BackupCodec.decode(BackupCodec.encode(profile, days, counters)).groupDailyLedger.isEmpty())
+        // And the round-trip gate passes with a ledger aboard.
+        assertTrue(BackupCodec.verifyBackupRoundTrip(json).isSuccess)
+    }
+
+    @Test
+    fun `fix322 backupRestoresGroupDailyLedgerWithMaxMerge`() = runBlocking {
+        val userId = "fix322_ledger_${System.nanoTime()}"
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userId,
+                displayName = "Ahmad",
+                dailyTarget = 2600,
+                setupCompleted = true
+            )
+        )
+        val today = LocalDate.now()
+        val todayKey = today.toString()
+        val yesterdayKey = today.minusDays(1).toString()
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 322 Backup",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        // Local ledger: 5 today (from a real tap).
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 5L, todayDateKey = todayKey, pushToCloud = false
+        )
+        // A group the user is NOT a member of — its ledger must not restore.
+        val foreign = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = "fix322_other_user",
+            creatorDisplayName = "Other",
+            name = "Halqa 322 Foreign",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        val backupLedger = mapOf(
+            // Higher than local today (5) -> raises to 9; a new day rides along.
+            group.id to mapOf(todayKey to 9L, yesterdayKey to 40L),
+            foreign.id to mapOf(todayKey to 77L),
+            "missing_group_id" to mapOf(todayKey to 33L)
+        )
+        val restored = com.example.groups.GroupRepository.restoreGroupDailyLedgerFromBackup(
+            context, userId, backupLedger
+        )
+        assertEquals(2, restored)
+        assertEquals(
+            mapOf(todayKey to 9L, yesterdayKey to 40L),
+            com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id)
+        )
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, foreign.id).isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, "missing_group_id").isEmpty())
+        // A lower backup value never lowers the ledger; nothing written.
+        val restored2 = com.example.groups.GroupRepository.restoreGroupDailyLedgerFromBackup(
+            context, userId, mapOf(group.id to mapOf(todayKey to 3L))
+        )
+        assertEquals(0, restored2)
+        assertEquals(
+            mapOf(todayKey to 9L, yesterdayKey to 40L),
+            com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id)
+        )
     }
 
     @Test

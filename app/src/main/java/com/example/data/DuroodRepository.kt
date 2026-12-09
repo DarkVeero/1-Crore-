@@ -367,12 +367,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Round 1 P1-3: groups as raw JSON (GroupRepository.encodeGroupForBackup).
         // The caller (MainViewModel) supplies them; the repository stays free
         // of the groups store.
-        groupJson: List<JSONObject> = emptyList()
+        groupJson: List<JSONObject> = emptyList(),
+        // Fix 322 Step 7: the group daily ledger (groupId -> dateKey ->
+        // count), supplied by the caller the same way as the groups.
+        groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
     ): String {
         val profile = profileDao.getProfile(userId)
         val days = dailyDao.getAllDays(userId)
         val counters = customDao.getActiveCounters(userId)
-        val encoded = BackupCodec.encode(profile, days, counters, groupJson)
+        val encoded = BackupCodec.encode(profile, days, counters, groupJson, groupDailyLedger)
         // Restore-test gate on export: guarantee exported backup is valid and round-trip restorable
         BackupCodec.verifyBackupRoundTrip(encoded).getOrThrow()
         return encoded
@@ -381,10 +384,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // Round 1 P1-3: groupsJson carries the backup's groups as raw JSON — the
     // caller (MainViewModel) decodes them via GroupRepository and merges them
     // into the groups store, since this repository owns no groups context.
+    // Fix 322 Step 7: groupDailyLedger carries the backup's group daily
+    // ledger the same way (groupId -> dateKey -> count).
     data class RestoreOutcome(
         val restoredItems: Int,
         val skippedEntries: Int,
-        val groupsJson: List<JSONObject> = emptyList()
+        val groupsJson: List<JSONObject> = emptyList(),
+        val groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
     )
 
     suspend fun restoreBackupJson(userId: String, jsonText: String): Result<RestoreOutcome> {
@@ -519,8 +525,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             Result.success(
                 RestoreOutcome(
                     restoredItems = restoredItems,
-                    skippedEntries = payload.droppedDays + payload.droppedCounters + payload.droppedGroups,
-                    groupsJson = payload.groups
+                    skippedEntries = payload.droppedDays + payload.droppedCounters + payload.droppedGroups + payload.droppedLedgerDays,
+                    groupsJson = payload.groups,
+                    groupDailyLedger = payload.groupDailyLedger
                 )
             )
         } catch (e: CancellationException) {

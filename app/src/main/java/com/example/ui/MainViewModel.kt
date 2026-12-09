@@ -1610,7 +1610,11 @@ class MainViewModel(
         return withContext(Dispatchers.IO) {
             val groupJson = GroupRepository.getGroupsForUser(appContext, currentUserId)
                 .map { GroupRepository.encodeGroupForBackup(it) }
-            repository.exportBackupJson(currentUserId, groupJson)
+            // Fix 322 Step 7: the group daily ledger rides with the
+            // backup — without it a restore brought the groups back with
+            // an empty history.
+            val ledger = GroupRepository.getGroupDailyLedgerSnapshot(appContext)
+            repository.exportBackupJson(currentUserId, groupJson, ledger)
         }
     }
 
@@ -1627,6 +1631,7 @@ class MainViewModel(
             // registry (newer updatedAtMillis wins per group; locally deleted
             // groups are never resurrected).
             var restoredGroups = 0
+            var restoredLedgerDays = 0
             if (result.isSuccess) {
                 // Fix 129 (Round 8 P3-5): the group decode + registry
                 // restore are disk IO — off Main.
@@ -1642,6 +1647,19 @@ class MainViewModel(
                         )
                     }
                     if (restoredGroups > 0) reloadUserGroupsAndCelebrations()
+                }
+                // Fix 322 Step 7: restore the group's daily ledger
+                // alongside the groups (per-day max; only for groups
+                // still in the registry). Runs after the groups restore
+                // so the filter sees the restored groups.
+                val backupLedger = result.getOrNull()?.groupDailyLedger.orEmpty()
+                if (backupLedger.isNotEmpty()) {
+                    restoredLedgerDays = withContext(Dispatchers.IO) {
+                        GroupRepository.restoreGroupDailyLedgerFromBackup(
+                            appContext, currentUserId, backupLedger
+                        )
+                    }
+                    if (restoredLedgerDays > 0) reloadUserGroupsAndCelebrations()
                 }
                 val profile = repository.getProfileOnce(currentUserId)
                 if (profile != null && profile.setupCompleted) {
@@ -1661,6 +1679,7 @@ class MainViewModel(
                     val totalRestored = outcome.restoredItems + restoredGroups
                     "Restored $totalRestored records safely (higher local counts preserved)." +
                         if (restoredGroups > 0) " Includes $restoredGroups group${if (restoredGroups == 1) "" else "s"}." else "" +
+                        if (restoredLedgerDays > 0) " Includes $restoredLedgerDays group history day${if (restoredLedgerDays == 1) "" else "s"}." else "" +
                         if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else ""
                 },
                 onFailure = { "Invalid backup file." }

@@ -36,7 +36,13 @@ data class BackupPayload(
     // lives in GroupRepository, so this codec stays free of the groups
     // package). Absent in old backups — decode tolerates that.
     val groups: List<JSONObject> = emptyList(),
-    val droppedGroups: Int = 0
+    val droppedGroups: Int = 0,
+    // Fix 322 Step 7: the group's own daily ledger (groupId -> dateKey ->
+    // count) — without it a backup restore brought the groups back but
+    // their history was empty. Absent in old backups — decode tolerates
+    // that.
+    val groupDailyLedger: Map<String, Map<String, Long>> = emptyMap(),
+    val droppedLedgerDays: Int = 0
 )
 
 object BackupCodec {
@@ -60,7 +66,11 @@ object BackupCodec {
         // Round 1 P1-3: groups previously never reached a backup — clear app
         // data meant groups gone forever. Callers pass the user's groups as
         // raw JSON (GroupRepository.encodeGroupForBackup).
-        groups: List<JSONObject> = emptyList()
+        groups: List<JSONObject> = emptyList(),
+        // Fix 322 Step 7: the group daily ledger (groupId -> dateKey ->
+        // count). Without it a restore brought the groups back with an
+        // empty history.
+        groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
     ): String {
         val root = JSONObject().apply {
             put("app", "1 Crore")
@@ -113,6 +123,22 @@ object BackupCodec {
                 val groupsArr = JSONArray()
                 groups.forEach { groupsArr.put(it) }
                 put("groups", groupsArr)
+            }
+
+            // Fix 322 Step 7: the group daily ledger rides with the
+            // backup — group history is local-only too, and a restore
+            // without it brought the groups back with an empty history.
+            if (groupDailyLedger.isNotEmpty()) {
+                val ledgerObj = JSONObject()
+                for ((groupId, daysMap) in groupDailyLedger) {
+                    if (daysMap.isEmpty()) continue
+                    val daysObj = JSONObject()
+                    for ((dateKey, count) in daysMap) {
+                        if (count > 0L) daysObj.put(dateKey, count)
+                    }
+                    if (daysObj.length() > 0) ledgerObj.put(groupId, daysObj)
+                }
+                if (ledgerObj.length() > 0) put("groupDailyLedger", ledgerObj)
             }
         }
         return root.toString(2)
@@ -172,6 +198,37 @@ object BackupCodec {
                 }
             }
         }
+        // Fix 322 Step 7: the group daily ledger — groupId -> dateKey ->
+        // count. Invalid group ids, dates or counts are dropped (and
+        // counted) rather than failing the whole restore.
+        val ledgerObj = root.optJSONObject("groupDailyLedger")
+        var droppedLedgerDays = 0
+        val groupDailyLedger = buildMap {
+            if (ledgerObj != null) {
+                val groupIds = ledgerObj.keys()
+                while (groupIds.hasNext()) {
+                    val gid = groupIds.next()
+                    val daysObj = ledgerObj.optJSONObject(gid)
+                    if (!idRegex.matches(gid) || daysObj == null) {
+                        droppedLedgerDays++
+                        continue
+                    }
+                    val daysMap = buildMap {
+                        val dateKeys = daysObj.keys()
+                        while (dateKeys.hasNext()) {
+                            val dateKey = dateKeys.next()
+                            val count = daysObj.optLong(dateKey, -1L)
+                            if (isValidDateKey(dateKey) && count > 0L) {
+                                put(dateKey, count)
+                            } else {
+                                droppedLedgerDays++
+                            }
+                        }
+                    }
+                    if (daysMap.isNotEmpty()) put(gid, daysMap)
+                }
+            }
+        }
         return BackupPayload(
             displayName = profileObj?.optString("displayName")?.takeIf { it.isNotBlank() },
             dailyTarget = profileObj?.optInt("dailyTarget", 0)?.takeIf { it in 1..10_000_000 },
@@ -195,7 +252,9 @@ object BackupCodec {
                 com.example.ui.theme.AppThemeMode.fromStorageKey(it).storageKey
             },
             dayUpdatedAtMillis = dayUpdatedAtMillisMap,
-            dayDailyTargets = dayDailyTargetsMap
+            dayDailyTargets = dayDailyTargetsMap,
+            groupDailyLedger = groupDailyLedger,
+            droppedLedgerDays = droppedLedgerDays
         )
     }
 
@@ -247,8 +306,14 @@ object BackupCodec {
                     currentCount = c.currentCount
                 )
             }
-            val reEncoded = encode(syntheticProfile, syntheticDays, syntheticCounters, firstPass.groups)
+            val reEncoded = encode(syntheticProfile, syntheticDays, syntheticCounters, firstPass.groups, firstPass.groupDailyLedger)
             val secondPass = decode(reEncoded)
+
+            // Fix 322 Step 7: the group daily ledger must survive the
+            // round-trip too.
+            if (firstPass.groupDailyLedger != secondPass.groupDailyLedger) {
+                return Result.failure(IllegalStateException("Backup restore-test gate failed: group daily ledger mismatch."))
+            }
 
             // Round 1 P1-3: groups must survive the round-trip too (compared
             // as sorted JSON strings — order is preserved, but the comparison
