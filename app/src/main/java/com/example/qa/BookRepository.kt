@@ -1147,14 +1147,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     // only when every title fails does execution reach the
                     // final empty result below.
                     val titleEntries = runCatching {
-                        bookDao.searchByTokens(
-                            buildTokenQuery(
-                                "local_books",
-                                "keywordsText",
-                                titleTokens,
-                                MAX_RESULTS
-                            )
-                        ).map { it.toBookEntry() }
+                        // Fix 322 Step 10: the title lookup is the same
+                        // fetch as the keyword passes — route it through
+                        // fetchBooks so an AI-suggested exact title gets
+                        // the two-stage treatment (AND first) instead of
+                        // the old OR + LIMIT 10, which returned excerpts
+                        // for the named book the same way.
+                        fetchBooks(titleTokens, MAX_RESULTS, SmartFilters())
                     }.getOrNull() ?: return@async emptyList<BookEntry>()
                     scoreEntries(titleEntries, titleTokens, requestedType(title))
                         .map { (entry, _) -> entry }
