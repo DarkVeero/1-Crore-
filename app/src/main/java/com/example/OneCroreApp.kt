@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import androidx.work.Configuration
 import com.example.announcements.AnnouncementNotificationHelper
+import com.example.notifications.GroupWeeklyTop3Worker
 import com.example.notifications.ReminderScheduler
 import com.example.update.UpdateCheckWorker
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +22,7 @@ class OneCroreApp : Application(), Configuration.Provider {
         super.onCreate()
         ReminderScheduler.ensureNotificationChannel(this)
         AnnouncementNotificationHelper.ensureNotificationChannel(this)
+        GroupWeeklyTop3Worker.ensureNotificationChannel(this)
         // Fix R5-A-P3-7 (Round 5): the owner's saved daily announcement
         // cap used to load inside appScope.launch — an FCM push arriving
         // at a cold start could be decided before it loaded, so the
@@ -57,6 +59,12 @@ class OneCroreApp : Application(), Configuration.Provider {
             runCatching {
                 com.example.sync.SyncWorker.enqueuePeriodicSync(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: periodic sync enqueue failed", it) }
+            // Fix 323 Item E: weekly Top-3 local notification (6-hour
+            // periodic worker, fires once per group for the most recently
+            // finished ISO week).
+            runCatching {
+                GroupWeeklyTop3Worker.enqueuePeriodic(this@OneCroreApp)
+            }.onFailure { Log.w(TAG, "Startup: weekly Top 3 enqueue failed", it) }
             runCatching {
                 ReminderScheduler.rescheduleFromSavedStateIfPossible(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: reminder reschedule failed", it) }

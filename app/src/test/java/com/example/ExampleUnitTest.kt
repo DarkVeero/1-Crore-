@@ -1566,6 +1566,25 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun fix323_topThreeRankingAndMessage() {
+        // Fix 323 Item E: rank by closed-week total (count > 0 only,
+        // most-read first, top 3); exact owner-approved wording.
+        val totals = listOf("Amina" to 15_000L, "Bilal" to 9_500L, "Tariq" to 3_000L, "Zaid" to 0L, "Omar" to 500L)
+        val topThree = com.example.notifications.rankClosedWeekTopThree(totals)
+        assertEquals(listOf("Amina" to 15_000L, "Bilal" to 9_500L, "Tariq" to 3_000L), topThree)
+        assertEquals(
+            "Top 3 readers of the week: 1. Amina (15000) 2. Bilal (9500) 3. Tariq (3000) — مَاشَاءَ اللّٰهُ, they read the most Durood Pak!",
+            com.example.notifications.formatTopThreeMessage(topThree)
+        )
+        // Fewer than 3 readers with counts > 0: only those are listed.
+        val two = com.example.notifications.rankClosedWeekTopThree(listOf("Amina" to 100L, "Bilal" to 50L, "Zaid" to 0L))
+        assertEquals(listOf("Amina" to 100L, "Bilal" to 50L), two)
+        assertTrue(com.example.notifications.formatTopThreeMessage(two).startsWith("Top 3 readers of the week: 1. Amina (100) 2. Bilal (50)"))
+        // Nobody read: empty, no message.
+        assertTrue(com.example.notifications.rankClosedWeekTopThree(listOf("Amina" to 0L)).isEmpty())
+    }
+
+    @Test
     fun fix133_groupFirestoreMapNeverSendsNullZikrName_mainDuroodSendsEmptyString() {
         // Fix 133 (30 Nov 2026): the Firestore rules require `zikrName is
         // string` — a null (every MAIN_DUROOD group) denied every groups

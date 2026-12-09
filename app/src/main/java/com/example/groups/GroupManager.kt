@@ -956,6 +956,11 @@ object GroupRepository {
         return readAllGroups(context)[groupId]
     }
 
+    // Fix 323 Item E: the weekly Top-3 worker needs the user's groups
+    // (readAllGroups is private; this is the read-only list accessor).
+    fun getAllGroups(context: Context): List<GroupItem> =
+        readAllGroups(context).values.toList()
+
     fun upsertGroupLocally(context: Context, group: GroupItem) {
         if (group.id in readStringSet(context, KEY_DELETED_GROUP_IDS)) return
         val all = readAllGroups(context)
