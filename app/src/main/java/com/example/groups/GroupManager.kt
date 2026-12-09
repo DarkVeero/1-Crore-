@@ -2058,17 +2058,24 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis(),
         pushToCloud: Boolean = false
     ): Result<GroupItem> {
-        return groupWriteMutex.withLock {
-            adjustMainGroupCountLocked(
-                context = context,
-                userId = userId,
-                displayName = displayName,
-                groupId = groupId,
-                delta = delta,
-                todayDateKey = todayDateKey,
-                nowMillis = nowMillis,
-                pushToCloud = pushToCloud
-            )
+        // Fix 322 Step 6: group taps used to do the full-registry JSON
+        // parse + serialize, the ledger read/write and the dirty-flag
+        // write on the CALLER's thread — the tap handlers run on Main,
+        // so every tap did disk I/O on the UI thread. Move all of it to
+        // IO; the mutex still serialises taps.
+        return withContext(Dispatchers.IO) {
+            groupWriteMutex.withLock {
+                adjustMainGroupCountLocked(
+                    context = context,
+                    userId = userId,
+                    displayName = displayName,
+                    groupId = groupId,
+                    delta = delta,
+                    todayDateKey = todayDateKey,
+                    nowMillis = nowMillis,
+                    pushToCloud = pushToCloud
+                )
+            }
         }
     }
 
@@ -2160,17 +2167,21 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis(),
         pushToCloud: Boolean = false
     ): Result<GroupItem> {
-        return groupWriteMutex.withLock {
-            incrementCustomZikrGroupLocked(
-                context = context,
-                userId = userId,
-                displayName = displayName,
-                groupId = groupId,
-                delta = delta,
-                todayDateKey = todayDateKey,
-                nowMillis = nowMillis,
-                pushToCloud = pushToCloud
-            )
+        // Fix 322 Step 6: same Main-thread I/O as adjustMainGroupCount
+        // — the custom-zikr tap handler also runs on Main. Move it to IO.
+        return withContext(Dispatchers.IO) {
+            groupWriteMutex.withLock {
+                incrementCustomZikrGroupLocked(
+                    context = context,
+                    userId = userId,
+                    displayName = displayName,
+                    groupId = groupId,
+                    delta = delta,
+                    todayDateKey = todayDateKey,
+                    nowMillis = nowMillis,
+                    pushToCloud = pushToCloud
+                )
+            }
         }
     }
 
@@ -3309,6 +3320,27 @@ object GroupRepository {
                         updatedAtMillis = maxOf(baseMember?.updatedAtMillis ?: 0L, member.updatedAtMillis) + 1L
                     )
                     attemptedMember.set(newMember)
+                    // Fix 322 Step 6: zero-delta — the local member
+                    // already matches the cloud base on every counted
+                    // field (a forced flush with nothing new, e.g. open
+                    // / close / manual refresh). Skip the write: a
+                    // whole-doc rewrite just to bump updatedAtMillis.
+                    // Return the base so the caller still reconciles the
+                    // baseline and clears the dirty flag — the server
+                    // already holds exactly what we would have pushed.
+                    // (Display name is compared too: a rename IS data
+                    // and must still land.)
+                    val noDelta = baseMember != null &&
+                        member.displayName == baseMember.displayName &&
+                        newLifetime == baseMember.lifetimeTotalCount &&
+                        member.todayDateKey == baseMember.todayDateKey &&
+                        newToday == baseMember.todayCount &&
+                        member.weeklyDateKey == baseMember.weeklyDateKey &&
+                        newWeekly == baseMember.weeklyCount
+                    if (noDelta) {
+                        attemptedMember.set(baseMember)
+                        return@runTransaction base
+                    }
                     // Fix 138 (Round 9 L1-P1-2 — PROVEN live 1 Dec 01:0x
                     // PKT with a pure-reorder write as the owner: 403
                     // PERMISSION_DENIED): the old

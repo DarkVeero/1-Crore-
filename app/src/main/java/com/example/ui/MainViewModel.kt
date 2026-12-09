@@ -441,6 +441,12 @@ class MainViewModel(
     private var openGroupListenerRemover: (() -> Unit)? = null
     private var openGroupListenerGroupId: String? = null
     private var openGroupFlushJob: Job? = null
+    // Fix 322 Step 6: groups with a flush already in flight — open /
+    // close / manual-refresh / debounced flushes for the same group used
+    // to run the same whole-doc rewrite up to 3 times. Thread-safe set
+    // (flushes are Main-confined today, but a background caller must
+    // never corrupt it).
+    private val inFlightGroupFlushes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var openGroupRefreshJob: Job? = null
     private val dirtyGroupSyncIds = mutableSetOf<String>()
     private var announcementRetryJob: Job? = null
@@ -3933,6 +3939,29 @@ class MainViewModel(
     }
 
     private suspend fun flushPendingCountsForGroup(
+        groupId: String,
+        reason: String,
+        forceCloudFlush: Boolean
+    ) {
+        // Fix 322 Step 6: coalesce — if a flush for this group is
+        // already in flight (e.g. the open refresh still running on slow
+        // data when the debounced tap flush fires), let it finish and
+        // re-schedule a debounced flush so taps that landed during it
+        // still get pushed shortly after — never dropped. A skipped
+        // flush that had nothing dirty no-ops again on its own
+        // shouldFlush check when the debounced job fires.
+        if (!inFlightGroupFlushes.add(groupId)) {
+            scheduleDebouncedOpenGroupFlush(groupId)
+            return
+        }
+        try {
+            flushPendingCountsForGroupInner(groupId, reason, forceCloudFlush)
+        } finally {
+            inFlightGroupFlushes.remove(groupId)
+        }
+    }
+
+    private suspend fun flushPendingCountsForGroupInner(
         groupId: String,
         reason: String,
         forceCloudFlush: Boolean
