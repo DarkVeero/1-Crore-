@@ -22,7 +22,7 @@ android {
     // library desugaring below API 26 — enabled in compileOptions below.
     minSdk = 23
     targetSdk = 36
-    versionCode = 140
+    versionCode = 141
     versionName = "1.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

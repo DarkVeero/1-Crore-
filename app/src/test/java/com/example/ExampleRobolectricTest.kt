@@ -9246,6 +9246,188 @@ class ExampleRobolectricTest {
         assertTrue(forced.isSuccess)
         assertNull(com.example.groups.GroupRepository.getGroupById(context, group2.id))
     }
+
+    // Fix 321 (9 Dec 2026, owner order): a group created TODAY must
+    // never show a member's days from before the group existed — the
+    // old app's Fix 313 mirror wrote personal history into the
+    // member_history doc, and the owner's phone reads that cloud doc.
+    @Test
+    fun `fix321 guardDropsDaysBeforeGroupCreation`() {
+        val creationMillis = LocalDate.of(2026, 12, 9)
+            .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val polluted = mapOf(
+            "2026-12-07" to 7L, // day before yesterday: personal, pre-group
+            "2026-12-08" to 3L, // yesterday: also pre-group
+            "2026-12-09" to 9L // today: the group exists
+        )
+        val kept = com.example.groups.filterDaysFromGroupCreation(polluted, creationMillis)
+        assertEquals(mapOf("2026-12-09" to 9L), kept)
+        // Legacy groups without a creation date keep all days.
+        assertEquals(polluted, com.example.groups.filterDaysFromGroupCreation(polluted, 0L))
+        // An unparseable key never survives the guard either.
+        assertEquals(
+            mapOf("2026-12-09" to 9L),
+            com.example.groups.filterDaysFromGroupCreation(polluted + ("garbage" to 5L), creationMillis)
+        )
+    }
+
+    @Test
+    fun `fix321 ledgerSeedingFromTodayCount_noDoubleCount`() = runBlocking {
+        val userId = "fix321_seed_${System.nanoTime()}"
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userId,
+                displayName = "Ahmad",
+                dailyTarget = 2600,
+                setupCompleted = true
+            )
+        )
+        val today = LocalDate.now()
+        val todayKey = today.toString()
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 321 Seed",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        // Simulate the pre-ledger state: counts added on the old build
+        // live only in members[].todayCount (9); the ledger is empty.
+        val seeded = group.copy(
+            members = group.members.map { it.copy(todayCount = 9L, todayDateKey = todayKey) }
+        )
+        com.example.groups.GroupRepository.upsertGroupLocally(context, seeded)
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id).isEmpty())
+        // First push seeds today from members[].
+        com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        // Second run: no double-count.
+        com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        // A later group add lands on top of the seed, not instead of it.
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 5L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        // Seeding never overwrites an existing entry.
+        com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
+        assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        // A stale todayDateKey (yesterday) never seeds.
+        val group2 = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 321 Seed 2",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        val stale = group2.copy(
+            members = group2.members.map { it.copy(todayCount = 5L, todayDateKey = today.minusDays(1).toString()) }
+        )
+        com.example.groups.GroupRepository.upsertGroupLocally(context, stale)
+        com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group2.id, stale, userId)
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group2.id).isEmpty())
+    }
+
+    @Test
+    fun `fix321 groupHistoryCombinedTotalsAreGroupOnly`() {
+        val today = LocalDate.of(2026, 12, 9) // a Wednesday
+        val creationMillis = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val rzaId = "fix321_rza"
+        val sanaId = "fix321_sana"
+        // Sana's doc as his OLD app wrote it: personal 7 on 7 Dec,
+        // 50 on 6 Dec (previous week) + 1 group count today.
+        // Rza: 9 today.
+        val polluted = mapOf(
+            rzaId to com.example.groups.MemberHistoryDoc(
+                userId = rzaId, displayName = "Rza Official",
+                days = mapOf("2026-12-09" to 9L)
+            ),
+            sanaId to com.example.groups.MemberHistoryDoc(
+                userId = sanaId, displayName = "Sana",
+                days = mapOf("2026-12-06" to 50L, "2026-12-07" to 7L, "2026-12-09" to 1L)
+            )
+        )
+        val histories = polluted.mapValues { (_, doc) ->
+            doc.copy(days = com.example.groups.filterDaysFromGroupCreation(doc.days, creationMillis))
+        }
+        // The pre-group personal days are gone from every consumer.
+        assertEquals(mapOf("2026-12-09" to 10L), com.example.groups.mergedDays(histories))
+        val (weekStart, weekEnd) = com.example.groups.isoWeekRange(today)
+        val (total, perMember) = com.example.groups.periodTotals(histories, listOf(rzaId, sanaId), weekStart, weekEnd)
+        assertEquals(10L, total)
+        assertEquals(9L, perMember[rzaId])
+        assertEquals(1L, perMember[sanaId])
+        // Yesterday / day-before-yesterday (the combined section rows).
+        assertEquals(0L, com.example.groups.mergedDays(histories)["2026-12-08"] ?: 0L)
+        assertEquals(0L, com.example.groups.mergedDays(histories)["2026-12-07"] ?: 0L)
+        // No finished week/month carries the personal 50 either.
+        assertTrue(com.example.groups.finishedIsoWeeks(histories, today).isEmpty())
+        assertTrue(com.example.groups.finishedMonths(histories, today).isEmpty())
+    }
+
+    @Test
+    fun `fix321 memberHistoryGroupOnly_preCreationDaysDropped`() = runBlocking {
+        val userId = "fix321_mh_${System.nanoTime()}"
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userId,
+                displayName = "Ahmad",
+                dailyTarget = 2600,
+                setupCompleted = true
+            )
+        )
+        val today = LocalDate.now()
+        val yesterday = today.minusDays(1)
+        db.dailyCountDao().incrementDay(userId, today.toString(), 500L, System.currentTimeMillis())
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 321 MH",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        // Group ledger: 120 today + 30 "yesterday" (before the group
+        // was created — as a polluted ledger/doc would carry).
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 120L, todayDateKey = today.toString(), pushToCloud = false
+        )
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 30L, todayDateKey = yesterday.toString(), pushToCloud = false
+        )
+        val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
+        auth.signOut()
+        val repo = DuroodRepository(
+            localDb = db,
+            firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(),
+            auth = auth
+        )
+        val viewModel = com.example.ui.MainViewModel(
+            repository = repo,
+            currentUserId = userId,
+            fallbackDisplayName = "Ahmad",
+            accountCreatedAtMillis = 1_700_000_000_000L,
+            appContext = context
+        )
+        // Wait for the init load of the user's groups (bounded).
+        val deadline = System.currentTimeMillis() + 15_000L
+        while (viewModel.uiState.value.userGroups.none { it.id == group.id } && System.currentTimeMillis() < deadline) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            Thread.sleep(50L)
+        }
+        assertTrue(viewModel.uiState.value.userGroups.any { it.id == group.id })
+        viewModel.openMemberHistory(group.id, userId)
+        val state = viewModel.memberHistoryState.value
+        assertNotNull(state)
+        assertFalse(state!!.isLoading)
+        assertNull(state.errorMessage)
+        // Only today 120: yesterday's 30 (pre-creation) is dropped and
+        // the Room personal 500 never appears.
+        assertEquals(listOf(today.toString()), state.days.map { it.dateKey })
+        assertEquals(listOf(120L), state.days.map { it.count })
+    }
 }
 
 
