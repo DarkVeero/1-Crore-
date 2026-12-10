@@ -829,23 +829,59 @@ object GroupRepository {
     }
 
     // Fix 320 (9 Dec 2026): the per-group daily ledger. Every count
-    // added or reduced INSIDE a group lands here under (groupId,
-    // dateKey); the personal (main) Durood history never does, so a
-    // group can never show a member's main Durood. Same SharedPreferences
-    // file as the groups registry (no third storage system); corrupt
-    // ledger JSON is ignored, never the groups registry.
+    // added or reduced INSIDE a group lands here under (userId,
+    // groupId, dateKey); the personal (main) Durood history never
+    // does, so a group can never show a member's main Durood. Same
+    // SharedPreferences file as the groups registry (no third storage
+    // system); corrupt ledger JSON is ignored, never the groups
+    // registry.
+    // Fix 324 Item 1 (10 Dec 2026): the ledger is scoped PER USER.
+    // Before this fix it keyed by groupId only, so two accounts on
+    // one phone shared ONE ledger — a second account joining a group
+    // mirrored the first account's days as its own (the 9 Dec "21"
+    // leak, R1). Stored shape is now
+    // {userId: {groupId: {dateKey: count}}}. A stored ledger in the
+    // OLD shape ({groupId: {dateKey: count}}) is dropped on first
+    // read — its days cannot be attributed to any user. Older days
+    // survive in the member_history docs and return to the self view
+    // via the Item 2 fallback; the mirror preserves pre-cutover doc
+    // days (see pushMemberHistoryForGroup) so the drop never wipes
+    // the cloud doc before the Item 2 cleanup.
     private const val KEY_GROUP_DAILY_LEDGER_JSON = "group_daily_ledger_json"
+    // Fix 324 Item 1: first date (yyyy-MM-dd) the per-user ledger ran
+    // on this phone. Doc days BEFORE this date are preserved by the
+    // mirror (they predate per-user scoping); doc days on/after it
+    // come from the ledger only.
+    private const val KEY_GROUP_LEDGER_SCOPED_SINCE = "group_ledger_scoped_since"
 
     /** This user's group-only days for one group (dateKey -> count). */
-    fun readGroupDailyLedgerForGroup(context: Context, groupId: String): Map<String, Long> {
-        if (groupId.isBlank()) return emptyMap()
-        return readGroupDailyLedger(context)[groupId] ?: emptyMap()
+    fun readGroupDailyLedgerForGroup(context: Context, groupId: String, userId: String): Map<String, Long> {
+        if (groupId.isBlank() || userId.isBlank()) return emptyMap()
+        return readGroupDailyLedger(context)[userId]?.get(groupId) ?: emptyMap()
     }
 
     // Fix 322 Step 7: whole-ledger snapshot for backup export (a safe
     // copy — callers must not mutate the stored ledger through it).
-    fun getGroupDailyLedgerSnapshot(context: Context): Map<String, Map<String, Long>> =
-        readGroupDailyLedger(context).mapValues { it.value.toMap() }
+    // Fix 324 Item 1: scoped to the exporting user — an old backup
+    // (written unscoped) restores into the restoring user's scope.
+    fun getGroupDailyLedgerSnapshot(context: Context, userId: String): Map<String, Map<String, Long>> {
+        if (userId.isBlank()) return emptyMap()
+        return readGroupDailyLedger(context)[userId]?.mapValues { it.value.toMap() } ?: emptyMap()
+    }
+
+    /**
+     * First date (yyyy-MM-dd) the per-user ledger ran on this phone.
+     * Recorded once, on first read under the scoped code (upgrade day
+     * for existing installs, install day for fresh ones).
+     */
+    fun getLedgerScopedSinceDate(context: Context): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_GROUP_LEDGER_SCOPED_SINCE, null)
+        if (!existing.isNullOrBlank()) return existing
+        val today = LocalDate.now().toString()
+        prefs.edit().putString(KEY_GROUP_LEDGER_SCOPED_SINCE, today).apply()
+        return today
+    }
 
     // Fix 321 (9 Dec 2026): one-time seeding — counts added on the old
     // build (before the ledger existed) live only in members[].todayCount
@@ -856,10 +892,14 @@ object GroupRepository {
     // is absent — a mixed day (old-build counts + new-build taps) used
     // to skip seeding entirely, so the old-build counts never entered
     // the ledger/history and the This-week total visibly dropped after
-    // load. todayCount is group-only on all builds (group taps only —
-    // see adjustMainGroupCountLocked), so taking the max can never
-    // launder personal counts. Idempotent: only raises the entry to
-    // todayCount, never lowers it, so nothing double-counts.
+    // load. todayCount is group-only (group taps only — see
+    // adjustMainGroupCountLocked), so taking the max can never launder
+    // personal counts — BUT only now that the ledger is scoped per
+    // user (Fix 324 Item 1): on the shared ledger the seed's
+    // "group-only" claim was false, because the entry it raised
+    // belonged to whichever account mirrored next. Idempotent: only
+    // raises the entry to todayCount, never lowers it, so nothing
+    // double-counts.
     fun seedGroupDailyLedgerTodayIfMissing(
         context: Context,
         groupId: String,
@@ -873,48 +913,85 @@ object GroupRepository {
         val todayCount = member.todayCount
         if (todayCount <= 0L) return
         val ledger = readGroupDailyLedger(context)
-        val days = ledger.getOrPut(groupId) { linkedMapOf() }
+        val userLedger = ledger.getOrPut(userId) { linkedMapOf() }
+        val days = userLedger.getOrPut(groupId) { linkedMapOf() }
         val existing = days[todayDateKey] ?: 0L
         if (todayCount <= existing) return
         days[todayDateKey] = todayCount
         writeGroupDailyLedger(context, ledger)
     }
 
-    private fun readGroupDailyLedger(context: Context): MutableMap<String, MutableMap<String, Long>> {
+    // Shape: userId -> groupId -> dateKey -> count.
+    private fun readGroupDailyLedger(context: Context): MutableMap<String, MutableMap<String, MutableMap<String, Long>>> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Fix 324 Item 1: record the cutover date on first read under
+        // the scoped code (see getLedgerScopedSinceDate).
+        getLedgerScopedSinceDate(context)
         val raw = prefs.getString(KEY_GROUP_DAILY_LEDGER_JSON, null).orEmpty()
         if (raw.isBlank()) return linkedMapOf()
-        val result = linkedMapOf<String, MutableMap<String, Long>>()
+        val result = linkedMapOf<String, MutableMap<String, MutableMap<String, Long>>>()
+        var legacyDetected = false
         runCatching {
             val root = JSONObject(raw)
-            val groupIds = root.keys()
-            while (groupIds.hasNext()) {
-                val gid = groupIds.next()
-                val daysObj = root.optJSONObject(gid) ?: continue
-                val days = linkedMapOf<String, Long>()
-                val dateKeys = daysObj.keys()
-                while (dateKeys.hasNext()) {
-                    val dateKey = dateKeys.next()
-                    val count = daysObj.optLong(dateKey, 0L)
-                    if (count > 0L) days[dateKey] = count
+            val topKeys = root.keys()
+            while (topKeys.hasNext()) {
+                val topKey = topKeys.next()
+                val topObj = root.optJSONObject(topKey) ?: continue
+                // New shape: {userId: {groupId: {dateKey: count}}} — a
+                // user bucket's values are JSONObjects. Old shape:
+                // {groupId: {dateKey: count}} — values are numbers.
+                val childKeys = topObj.keys()
+                if (!childKeys.hasNext()) continue // empty bucket
+                val firstChild = topObj.opt(childKeys.next())
+                if (firstChild !is JSONObject) {
+                    // Old shape: this whole stored ledger is legacy —
+                    // its days cannot be attributed to any user.
+                    legacyDetected = true
+                    continue
                 }
-                if (days.isNotEmpty()) result[gid] = days
+                val groups = linkedMapOf<String, MutableMap<String, Long>>()
+                val groupIds = topObj.keys()
+                while (groupIds.hasNext()) {
+                    val gid = groupIds.next()
+                    val daysObj = topObj.optJSONObject(gid) ?: continue
+                    val days = linkedMapOf<String, Long>()
+                    val dateKeys = daysObj.keys()
+                    while (dateKeys.hasNext()) {
+                        val dateKey = dateKeys.next()
+                        val count = daysObj.optLong(dateKey, 0L)
+                        if (count > 0L) days[dateKey] = count
+                    }
+                    if (days.isNotEmpty()) groups[gid] = days
+                }
+                if (groups.isNotEmpty()) result[topKey] = groups
             }
         }.onFailure { err ->
             Log.w(LOG_TAG, "Group daily ledger JSON is corrupt; ignoring it (groups registry untouched).", err)
         }
+        if (legacyDetected) {
+            // Fix 324 Item 1: drop the unscoped ledger (see the header
+            // comment). The cutover date recorded above lets the mirror
+            // preserve the pre-cutover cloud-doc days until cleanup.
+            prefs.edit().remove(KEY_GROUP_DAILY_LEDGER_JSON).apply()
+            return linkedMapOf()
+        }
         return result
     }
 
-    private fun writeGroupDailyLedger(context: Context, ledger: Map<String, Map<String, Long>>) {
+    private fun writeGroupDailyLedger(context: Context, ledger: Map<String, Map<String, Map<String, Long>>>) {
         val root = JSONObject()
-        for ((groupId, days) in ledger) {
-            if (days.isEmpty()) continue
-            val daysObj = JSONObject()
-            for ((dateKey, count) in days) {
-                if (count > 0L) daysObj.put(dateKey, count)
+        for ((userId, groups) in ledger) {
+            if (groups.isEmpty()) continue
+            val userObj = JSONObject()
+            for ((groupId, days) in groups) {
+                if (days.isEmpty()) continue
+                val daysObj = JSONObject()
+                for ((dateKey, count) in days) {
+                    if (count > 0L) daysObj.put(dateKey, count)
+                }
+                if (daysObj.length() > 0) userObj.put(groupId, daysObj)
             }
-            if (daysObj.length() > 0) root.put(groupId, daysObj)
+            if (userObj.length() > 0) root.put(userId, userObj)
         }
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -924,31 +1001,67 @@ object GroupRepository {
     }
 
     /**
-     * Applies [delta] to one day of one group's ledger (clamped >= 0; a
-     * day that reaches 0 drops out so the map stays small). Returns the
-     * group's days map after the update. Only call while holding
-     * groupWriteMutex (the adjust paths do).
+     * Applies [delta] to one day of one user's group ledger (clamped
+     * >= 0; a day that reaches 0 drops out so the map stays small).
+     * Returns the group's days map after the update. Only call while
+     * holding groupWriteMutex (the adjust paths do).
      */
     private fun adjustGroupDailyLedgerLocked(
         context: Context,
         groupId: String,
         dateKey: String,
-        delta: Long
+        delta: Long,
+        userId: String
     ): Map<String, Long> {
+        if (userId.isBlank()) return emptyMap()
         val ledger = readGroupDailyLedger(context)
-        val days = ledger.getOrPut(groupId) { linkedMapOf() }
+        val userLedger = ledger.getOrPut(userId) { linkedMapOf() }
+        val days = userLedger.getOrPut(groupId) { linkedMapOf() }
         val updated = (days[dateKey] ?: 0L) + delta
         if (updated > 0L) days[dateKey] = updated else days.remove(dateKey)
-        if (days.isEmpty()) ledger.remove(groupId) else ledger[groupId] = days
+        if (days.isEmpty()) userLedger.remove(groupId)
+        if (userLedger.isEmpty()) ledger.remove(userId)
         writeGroupDailyLedger(context, ledger)
         return days.toMap()
     }
 
-    /** Drops one group's ledger (leave / delete / local removal) so a later rejoin starts clean. */
-    private fun clearGroupDailyLedger(context: Context, groupId: String) {
+    /** Drops one user's ledger for one group (leave / local removal) so a later rejoin starts clean. */
+    private fun clearGroupDailyLedger(context: Context, groupId: String, userId: String) {
+        if (groupId.isBlank() || userId.isBlank()) return
+        val ledger = readGroupDailyLedger(context)
+        val userLedger = ledger[userId] ?: return
+        if (userLedger.remove(groupId) != null) {
+            if (userLedger.isEmpty()) ledger.remove(userId)
+            writeGroupDailyLedger(context, ledger)
+        }
+    }
+
+    /** Drops EVERY user's ledger for one group (group deleted / removed locally). */
+    private fun clearGroupDailyLedgerForAllUsers(context: Context, groupId: String) {
         if (groupId.isBlank()) return
         val ledger = readGroupDailyLedger(context)
-        if (ledger.remove(groupId) != null) writeGroupDailyLedger(context, ledger)
+        var changed = false
+        for (userLedger in ledger.values) {
+            if (userLedger.remove(groupId) != null) changed = true
+        }
+        val emptiedUsers = ledger.filter { it.value.isEmpty() }.keys.toList()
+        for (userId in emptiedUsers) {
+            ledger.remove(userId)
+            changed = true
+        }
+        if (changed) writeGroupDailyLedger(context, ledger)
+    }
+
+    /**
+     * Drops all ledger entries for one user (sign-out defence in
+     * depth — Fix 324 Item 1: the next sign-in starts with a clean
+     * per-user ledger; the self view falls back to the member_history
+     * doc while the ledger is empty, per Item 2).
+     */
+    fun clearAllGroupDailyLedgersForUser(context: Context, userId: String) {
+        if (userId.isBlank()) return
+        val ledger = readGroupDailyLedger(context)
+        if (ledger.remove(userId) != null) writeGroupDailyLedger(context, ledger)
     }
 
     fun getGroupById(context: Context, groupId: String): GroupItem? {
@@ -975,7 +1088,7 @@ object GroupRepository {
         // with it so no stale baseline survives for a later group.
         clearLastSyncedMembersForGroup(context, groupId)
         // Fix 320: same for the group ledger.
-        clearGroupDailyLedger(context, groupId)
+        clearGroupDailyLedgerForAllUsers(context, groupId)
         val all = readAllGroups(context)
         if (all.remove(groupId) != null) {
             writeAllGroups(context, all)
@@ -1612,7 +1725,7 @@ object GroupRepository {
         // path removes the group without going through it).
         clearLastSyncedMembersForGroup(context, groupId)
         // Fix 320: the deleted group's ledger dies with it.
-        clearGroupDailyLedger(context, groupId)
+        clearGroupDailyLedgerForAllUsers(context, groupId)
         allGroups.remove(groupId)
         writeAllGroups(context, allGroups)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
@@ -1730,7 +1843,7 @@ object GroupRepository {
         clearLastSyncedMember(context, groupId, userId)
         // Fix 320: the leaver's group ledger dies with the leave — a
         // later rejoin starts clean instead of resurrecting old days.
-        clearGroupDailyLedger(context, groupId)
+        clearGroupDailyLedger(context, groupId, userId)
         writeAllGroups(context, allGroups)
         // Pending only when the cloud removal has NOT already landed
         // (requireCloudLeave did it above); the retry would otherwise
@@ -2271,7 +2384,7 @@ object GroupRepository {
         writeAllGroups(context, allGroups)
         // Fix 320: the group's own daily ledger — only counts added or
         // reduced inside THIS group land here. Personal Durood never does.
-        adjustGroupDailyLedgerLocked(context, groupId, todayDateKey, delta)
+        adjustGroupDailyLedgerLocked(context, groupId, todayDateKey, delta, userId)
         // Fix 137 (Round 9 L1-P1-1): a group contribution is durably
         // dirty the moment it lands locally — the old code only added it
         // to the ViewModel's in-memory set, which died with the process,
@@ -4067,12 +4180,15 @@ object GroupRepository {
         val all = readAllGroups(context)
         val deletedIds = readStringSet(context, KEY_DELETED_GROUP_IDS)
         val ledger = readGroupDailyLedger(context)
+        // Fix 324 Item 1: restore into the restoring user's scope —
+        // an old backup (written unscoped) lands under this user only.
+        val userLedger = ledger.getOrPut(userId) { linkedMapOf() }
         var restoredDays = 0
         for ((groupId, backupDays) in backupLedger) {
             val local = all[groupId] ?: continue
             if (groupId in deletedIds) continue
             if (local.members.none { it.userId == userId }) continue
-            val days = ledger.getOrPut(groupId) { linkedMapOf() }
+            val days = userLedger.getOrPut(groupId) { linkedMapOf() }
             for ((dateKey, backupCount) in backupDays) {
                 if (backupCount <= 0L) continue
                 val merged = maxOf(days[dateKey] ?: 0L, backupCount)

@@ -256,10 +256,10 @@ class ExampleRobolectricTest {
         assertEquals(2, restored)
         assertEquals(
             mapOf(todayKey to 9L, yesterdayKey to 40L),
-            com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id)
+            com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId)
         )
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, foreign.id).isEmpty())
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, "missing_group_id").isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, foreign.id, userId).isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, "missing_group_id", userId).isEmpty())
         // A lower backup value never lowers the ledger; nothing written.
         val restored2 = com.example.groups.GroupRepository.restoreGroupDailyLedgerFromBackup(
             context, userId, mapOf(group.id to mapOf(todayKey to 3L))
@@ -267,7 +267,7 @@ class ExampleRobolectricTest {
         assertEquals(0, restored2)
         assertEquals(
             mapOf(todayKey to 9L, yesterdayKey to 40L),
-            com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id)
+            com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId)
         )
     }
 
@@ -9387,7 +9387,7 @@ class ExampleRobolectricTest {
 
         // New group: ledger empty, period totals 0, no finished weeks —
         // even though the personal history has 500 + 300.
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id).isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId).isEmpty())
         val (weekStart, weekEnd) = com.example.groups.isoWeekRange(today)
         val emptyHist = mapOf(userId to com.example.groups.MemberHistoryDoc(userId = userId, days = emptyMap()))
         val (total0, _) = com.example.groups.periodTotals(emptyHist, listOf(userId), weekStart, weekEnd)
@@ -9413,7 +9413,7 @@ class ExampleRobolectricTest {
             todayDateKey = yesterday.toString(),
             pushToCloud = false
         )
-        val ledger = com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id)
+        val ledger = com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId)
         // Exactly the group days — the personal 500 / 300 never enter.
         assertEquals(mapOf(today.toString() to 120L, yesterday.toString() to 30L), ledger)
         val hist = mapOf(userId to com.example.groups.MemberHistoryDoc(userId = userId, displayName = "Ahmad", days = ledger))
@@ -9458,19 +9458,19 @@ class ExampleRobolectricTest {
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
             delta = 50L, todayDateKey = todayKey, pushToCloud = false
         )
-        assertEquals(mapOf(todayKey to 50L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        assertEquals(mapOf(todayKey to 50L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
             delta = -20L, todayDateKey = todayKey, pushToCloud = false
         )
-        assertEquals(mapOf(todayKey to 30L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        assertEquals(mapOf(todayKey to 30L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
         // Reducing past zero clamps the member count and drops the day
         // from the ledger instead of storing a negative.
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
             delta = -70L, todayDateKey = todayKey, pushToCloud = false
         )
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id).isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId).isEmpty())
         val member = com.example.groups.GroupRepository.getGroupById(context, group.id)
             ?.members?.firstOrNull { it.userId == userId }
         assertEquals(0L, member?.todayCount)
@@ -9632,23 +9632,23 @@ class ExampleRobolectricTest {
             members = group.members.map { it.copy(todayCount = 9L, todayDateKey = todayKey) }
         )
         com.example.groups.GroupRepository.upsertGroupLocally(context, seeded)
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id).isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId).isEmpty())
         // First push seeds today from members[].
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
-        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
         // Second run: no double-count.
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
-        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
         // A later group add lands on top of the seed, not instead of it.
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
             delta = 5L, todayDateKey = todayKey, pushToCloud = false
         )
-        assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
         // Seeding never lowers an existing entry (Fix 322 Step 5: it
         // raises it to todayCount when todayCount is higher).
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group.id, seeded, userId)
-        assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id))
+        assertEquals(mapOf(todayKey to 14L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
         // A stale todayDateKey (yesterday) never seeds.
         val group2 = com.example.groups.GroupRepository.createGroup(
             context = context,
@@ -9662,7 +9662,7 @@ class ExampleRobolectricTest {
         )
         com.example.groups.GroupRepository.upsertGroupLocally(context, stale)
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group2.id, stale, userId)
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group2.id).isEmpty())
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group2.id, userId).isEmpty())
         // Fix 322 Step 5: mixed day — the ledger already holds today's
         // new-build taps (5) while members[] also carries the old-build
         // counts (todayCount 9). Seeding must raise the ledger to the
@@ -9678,19 +9678,61 @@ class ExampleRobolectricTest {
             context = context, userId = userId, displayName = "Ahmad", groupId = group3.id,
             delta = 5L, todayDateKey = todayKey, pushToCloud = false
         )
-        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id))
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id, userId))
         val mixed = group3.copy(
             members = group3.members.map { it.copy(todayCount = 9L, todayDateKey = todayKey) }
         )
         com.example.groups.GroupRepository.upsertGroupLocally(context, mixed)
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group3.id, mixed, userId)
-        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id))
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id, userId))
         // And a stale todayCount below the ledger never lowers it.
         val staleLower = mixed.copy(
             members = mixed.members.map { it.copy(todayCount = 3L, todayDateKey = todayKey) }
         )
         com.example.groups.GroupRepository.seedGroupDailyLedgerTodayIfMissing(context, group3.id, staleLower, userId)
-        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id))
+        assertEquals(mapOf(todayKey to 9L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group3.id, userId))
+    }
+
+    @Test
+    fun `fix324 groupLedgerIsScopedPerUser_twoAccountsOnePhone`() = runBlocking {
+        val userA = "fix324_user_a_${System.nanoTime()}"
+        val userB = "fix324_user_b_${System.nanoTime()}"
+        val todayKey = LocalDate.now().toString()
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userA,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 324",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        // B joins the same group (same phone, same context).
+        com.example.groups.GroupRepository.joinGroupByCodeLocked(
+            context = context,
+            userId = userB,
+            displayName = "Bilal",
+            rawInviteCode = group.inviteCode
+        ).getOrThrow()
+        // A taps 5 inside the group — B's ledger must stay empty (R1:
+        // the shared ledger let B mirror A's days as its own).
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userA, displayName = "Ahmad", groupId = group.id,
+            delta = 5L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userA))
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userB).isEmpty())
+        // B taps 3 — A's ledger is untouched, and the snapshot is
+        // scoped to the exporting user.
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userB, displayName = "Bilal", groupId = group.id,
+            delta = 3L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userA))
+        assertEquals(mapOf(todayKey to 3L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userB))
+        assertEquals(mapOf(group.id to mapOf(todayKey to 3L)), com.example.groups.GroupRepository.getGroupDailyLedgerSnapshot(context, userB))
+        // Signing B out drops only B's entries (defence in depth).
+        com.example.groups.GroupRepository.clearAllGroupDailyLedgersForUser(context, userB)
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userB).isEmpty())
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userA))
     }
 
     @Test

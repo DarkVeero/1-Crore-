@@ -1616,7 +1616,7 @@ class MainViewModel(
             // Fix 322 Step 7: the group daily ledger rides with the
             // backup — without it a restore brought the groups back with
             // an empty history.
-            val ledger = GroupRepository.getGroupDailyLedgerSnapshot(appContext)
+            val ledger = GroupRepository.getGroupDailyLedgerSnapshot(appContext, currentUserId)
             repository.exportBackupJson(currentUserId, groupJson, ledger)
         }
     }
@@ -3651,7 +3651,7 @@ class MainViewModel(
             // your own history shows the counts added on the old build.
             GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
             val ledgerDays = filterDaysFromGroupCreation(
-                GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
+                GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
                 group.createdAtMillis
             )
             val days = ledgerDays.entries.map { (dateKey, count) ->
@@ -3751,12 +3751,35 @@ class MainViewModel(
         GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
         val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull() ?: return
         val displayName = profile.displayName.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+        // Fix 324 Item 1: the local ledger is per-user and starts empty
+        // after the migration — but the cloud doc may still hold
+        // pre-cutover days (older legit days, and leaked days until the
+        // Item 2 cleanup). A plain full-set() of the ledger would wipe
+        // those days before the cleanup snapshot. So merge: doc days
+        // BEFORE the cutover date are preserved; doc days on/after the
+        // cutover come from the ledger only (so post-migration
+        // reductions are respected). If the merged payload is empty,
+        // skip the push — nothing to mirror, and an empty set() would
+        // create a pointless empty doc. If the doc fetch fails, skip
+        // this round (best-effort; the next sync retries) rather than
+        // risk wiping days the fetch could not see.
+        val ledgerDays = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId)
+        val cutover = GroupRepository.getLedgerScopedSinceDate(appContext)
+        val existingDoc = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull() ?: return
+        val daysToPush = linkedMapOf<String, Long>()
+        for ((dateKey, count) in existingDoc.days) {
+            if (count > 0L && dateKey < cutover) daysToPush[dateKey] = count
+        }
+        for ((dateKey, count) in ledgerDays) {
+            if (count > 0L) daysToPush[dateKey] = count
+        }
+        if (daysToPush.isEmpty()) return
         GroupRepository.pushMemberHistoryToCloud(
             context = appContext,
             userId = currentUserId,
             displayName = displayName,
             groupId = groupId,
-            days = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
+            days = daysToPush,
             dailyTarget = profile.dailyTarget
         )
     }
@@ -3808,7 +3831,7 @@ class MainViewModel(
                 dailyTarget = profile?.dailyTarget ?: 0,
                 // Fix 321: creation-date guard (see openMemberHistory).
                 days = filterDaysFromGroupCreation(
-                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId),
+                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
                     group.createdAtMillis
                 ),
                 updatedAtMillis = System.currentTimeMillis()

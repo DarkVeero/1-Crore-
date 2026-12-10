@@ -603,6 +603,11 @@ fun signOutUser(
                 // (delete-account reaches here via onSuccess). Each step is
                 // guarded so a cleanup failure can never block sign-out.
                 runCatching { com.example.announcements.AnnouncementNotificationHelper.unsubscribeFromAnnouncementsTopic(context) }
+                // Fix 324 Item 1: drop this user's group ledgers on
+                // sign-out, so the next sign-in starts with a clean
+                // per-user ledger (the self view falls back to the
+                // member_history doc while the ledger is empty).
+                runCatching { com.example.groups.GroupRepository.clearAllGroupDailyLedgersForUser(context, signingOutUid.orEmpty()) }
                 Firebase.auth.signOut()
                 onSignOutComplete()
             }

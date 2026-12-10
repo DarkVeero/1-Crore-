@@ -112,7 +112,7 @@ class GroupWeeklyTop3Worker(
         for (member in group.members) {
             val days = if (member.userId == currentUserId) {
                 filterDaysFromGroupCreation(
-                    GroupRepository.readGroupDailyLedgerForGroup(context, group.id),
+                    GroupRepository.readGroupDailyLedgerForGroup(context, group.id, currentUserId),
                     group.createdAtMillis
                 )
             } else {
