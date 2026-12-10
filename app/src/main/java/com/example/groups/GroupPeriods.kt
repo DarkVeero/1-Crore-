@@ -21,10 +21,18 @@ import java.util.Locale
 // members[].weeklyCount). Month = calendar month. Custom = an inclusive
 // start..end range the user picks.
 
-enum class GroupPeriodKind {
-    WEEK,
-    MONTH,
-    CUSTOM
+enum class GroupPeriodKind(val wireValue: String) {
+    WEEK("weekly"),
+    MONTH("monthly"),
+    CUSTOM("custom");
+
+    companion object {
+        // Fix 324 Item 5: unknown / missing wire values default to WEEK
+        // (old groups predate the field entirely).
+        fun fromWire(raw: String?): GroupPeriodKind {
+            return entries.firstOrNull { it.wireValue == raw?.trim()?.lowercase() } ?: WEEK
+        }
+    }
 }
 
 /** One finished period (a week or a month that has closed). */

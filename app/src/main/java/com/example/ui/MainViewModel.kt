@@ -33,6 +33,7 @@ import com.example.groups.GroupCelebrationNotice
 import com.example.groups.GroupCelebrationStore
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
+import com.example.groups.GroupPeriodKind
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
@@ -4209,6 +4210,11 @@ class MainViewModel(
         type: GroupType,
         zikrName: String? = null,
         targetCount: Long = DuroodRepository.ONE_CRORE,
+        // Fix 324 Item 5 (G1): the mandatory weekly target + period.
+        weeklyTargetCount: Long? = null,
+        targetPeriodKind: GroupPeriodKind = GroupPeriodKind.WEEK,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = "",
         onCreated: (GroupItem) -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -4228,7 +4234,11 @@ class MainViewModel(
                 creatorTodayCount = 0L,
                 creatorLifetimeTotal = 0L,
                 creatorWeeklyCount = 0L,
-                todayDateKey = todayKey
+                todayDateKey = todayKey,
+                weeklyTargetCount = weeklyTargetCount,
+                targetPeriodKind = targetPeriodKind,
+                targetPeriodStartDateKey = targetPeriodStartDateKey,
+                targetPeriodEndDateKey = targetPeriodEndDateKey
             )
             result.fold(
                 onSuccess = { created ->

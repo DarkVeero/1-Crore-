@@ -1060,8 +1060,8 @@ internal fun MainTabScaffold(
                             onOpenGroup = { groupId ->
                                 navController.navigate("group_detail/$groupId")
                             },
-                            onCreateGroup = { name, type, zikrName, target ->
-                                viewModel.onCreateGroup(name, type, zikrName, target) { created ->
+                            onCreateGroup = { name, type, zikrName, target, weeklyTarget, periodKind, startKey, endKey ->
+                                viewModel.onCreateGroup(name, type, zikrName, target, weeklyTarget, periodKind, startKey, endKey) { created ->
                                     navController.navigate("group_detail/${created.id}")
                                 }
                             },

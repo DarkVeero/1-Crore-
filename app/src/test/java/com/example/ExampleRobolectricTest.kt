@@ -9788,6 +9788,88 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix324 targetPeriodRoundTripAndDefaultOmission`() = runBlocking {
+        val userId = "fix324_period_${System.nanoTime()}"
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 324 P",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L,
+            targetPeriodKind = com.example.groups.GroupPeriodKind.CUSTOM,
+            targetPeriodStartDateKey = "2026-12-10",
+            targetPeriodEndDateKey = "2026-12-31"
+        ).getOrThrow()
+        assertEquals(115000L, group.weeklyTargetCount)
+        assertEquals(com.example.groups.GroupPeriodKind.CUSTOM, group.targetPeriodKind)
+        assertEquals("2026-12-10", group.targetPeriodStartDateKey)
+        assertEquals("2026-12-31", group.targetPeriodEndDateKey)
+        // The period rides only when explicitly included — the default
+        // map omits it, so taps/joins/leaves on old groups keep passing
+        // the current rules until the deploy.
+        val plainMap = com.example.groups.GroupRepository.groupFirestoreMapForTest(group)
+        assertFalse("targetPeriodKind" in plainMap)
+        assertFalse("targetPeriodStartDateKey" in plainMap)
+        val map = com.example.groups.GroupRepository.groupFirestoreMapForTest(group, includeTargetPeriodKind = true)
+        assertEquals("custom", map["targetPeriodKind"])
+        assertEquals("2026-12-10", map["targetPeriodStartDateKey"])
+        assertEquals("2026-12-31", map["targetPeriodEndDateKey"])
+        val parsed = com.example.groups.GroupRepository.parseFirestoreGroupDocForTest(group.id, map)
+        assertEquals(com.example.groups.GroupPeriodKind.CUSTOM, parsed?.targetPeriodKind)
+        assertEquals("2026-12-10", parsed?.targetPeriodStartDateKey)
+        assertEquals("2026-12-31", parsed?.targetPeriodEndDateKey)
+        assertEquals(115000L, parsed?.weeklyTargetCount)
+        // A doc without the keys (old group) parses as WEEK.
+        val legacy = com.example.groups.GroupRepository.parseFirestoreGroupDocForTest(group.id, plainMap)
+        assertEquals(com.example.groups.GroupPeriodKind.WEEK, legacy?.targetPeriodKind)
+        assertEquals("", legacy?.targetPeriodStartDateKey)
+    }
+
+    @Test
+    fun `fix324 createGroupValidatesCustomRangeAndIgnoresWeeklyForZikr`() = runBlocking {
+        val userId = "fix324_create_${System.nanoTime()}"
+        // start > end is rejected.
+        val bad = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 324 Bad",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 50000L,
+            targetPeriodKind = com.example.groups.GroupPeriodKind.CUSTOM,
+            targetPeriodStartDateKey = "2026-12-20",
+            targetPeriodEndDateKey = "2026-12-10"
+        )
+        assertTrue(bad.isFailure)
+        // Monthly + amount is set atomically on the created group.
+        val monthly = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 324 M",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 50000L,
+            targetPeriodKind = com.example.groups.GroupPeriodKind.MONTH
+        ).getOrThrow()
+        assertEquals(50000L, monthly.weeklyTargetCount)
+        assertEquals(com.example.groups.GroupPeriodKind.MONTH, monthly.targetPeriodKind)
+        // CUSTOM_ZIKR ignores the weekly params (lifetime target only).
+        val zikr = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 324 Z",
+            type = com.example.groups.GroupType.CUSTOM_ZIKR,
+            zikrName = "Test Zikr",
+            weeklyTargetCount = 50000L,
+            targetPeriodKind = com.example.groups.GroupPeriodKind.MONTH
+        ).getOrThrow()
+        assertEquals(null, zikr.weeklyTargetCount)
+        assertEquals(com.example.groups.GroupPeriodKind.WEEK, zikr.targetPeriodKind)
+    }
+
+    @Test
     fun `fix321 groupHistoryCombinedTotalsAreGroupOnly`() {
         val today = LocalDate.of(2026, 12, 9) // a Wednesday
         val creationMillis = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()

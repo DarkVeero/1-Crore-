@@ -245,6 +245,10 @@ object GroupRepository {
     // yet — same pattern as the pending renames below.
     private const val KEY_PENDING_WEEKLY_TARGET_SYNC_IDS = "pending_weekly_target_sync_ids"
     private const val KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX = "pending_weekly_target_value_"
+    // Fix 324 Item 5: pending target-period sync — mirrors the
+    // pending-weekly-target pair. Value is "kind|startKey|endKey".
+    private const val KEY_PENDING_TARGET_PERIOD_SYNC_IDS = "pending_target_period_sync_ids"
+    private const val KEY_PENDING_TARGET_PERIOD_VALUE_PREFIX = "pending_target_period_value_"
     private const val KEY_PENDING_OWNER_SYNC_IDS = "pending_owner_sync_ids"
     private const val KEY_PENDING_RENAME_NAME_PREFIX = "pending_rename_name_"
     private const val KEY_DIRTY_GROUP_SYNC_IDS = "dirty_group_sync_ids"
@@ -535,6 +539,39 @@ object GroupRepository {
             .getString(KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX + groupId, null) ?: return null
         val value = raw.toLongOrNull() ?: return null
         return value.takeIf { it > 0L }
+    }
+
+    // Fix 324 Item 5: pending target-period sync — mirrors the
+    // pending-weekly-target pair above. The create path omits the
+    // period fields from the cloud payload (the current rules do not
+    // whitelist them), so a new group's period lives locally until
+    // the rules deploy; this flag carries it to the cloud then. The
+    // value survives in prefs (not the registry) so a server merge
+    // adopting a newer remote copy cannot lose it — the retry
+    // re-applies it on top of the fresh cloud base.
+    private fun markPendingTargetPeriodSync(context: Context, groupId: String, kind: GroupPeriodKind?, startDateKey: String, endDateKey: String, pending: Boolean) {
+        if (groupId.isBlank()) return
+        val pendingSet = readStringSet(context, KEY_PENDING_TARGET_PERIOD_SYNC_IDS)
+        val changed = if (pending) pendingSet.add(groupId) else pendingSet.remove(groupId)
+        if (changed) {
+            writeStringSet(context, KEY_PENDING_TARGET_PERIOD_SYNC_IDS, pendingSet)
+        }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (pending && kind != null) {
+            prefs.edit().putString(KEY_PENDING_TARGET_PERIOD_VALUE_PREFIX + groupId, "${kind.wireValue}|$startDateKey|$endDateKey").apply()
+        } else {
+            prefs.edit().remove(KEY_PENDING_TARGET_PERIOD_VALUE_PREFIX + groupId).apply()
+        }
+    }
+
+    private fun readPendingTargetPeriod(context: Context, groupId: String): Triple<GroupPeriodKind, String, String>? {
+        if (groupId.isBlank()) return null
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_TARGET_PERIOD_VALUE_PREFIX + groupId, null) ?: return null
+        val parts = raw.split("|")
+        if (parts.size != 3) return null
+        return Triple(GroupPeriodKind.fromWire(parts[0]), parts[1], parts[2])
     }
 
     fun markGroupDirtyForSync(context: Context, groupId: String) {
@@ -1140,7 +1177,12 @@ object GroupRepository {
         creatorLifetimeTotal: Long = 0L,
         creatorWeeklyCount: Long = 0L,
         todayDateKey: String = LocalDate.now().toString(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        // Fix 324 Item 5 (G1): the mandatory weekly target + period.
+        weeklyTargetCount: Long? = null,
+        targetPeriodKind: GroupPeriodKind = GroupPeriodKind.WEEK,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = ""
     ): Result<GroupItem> {
         return groupWriteMutex.withLock {
             createGroupLocked(
@@ -1155,7 +1197,11 @@ object GroupRepository {
                 creatorLifetimeTotal = creatorLifetimeTotal,
                 creatorWeeklyCount = creatorWeeklyCount,
                 todayDateKey = todayDateKey,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                weeklyTargetCount = weeklyTargetCount,
+                targetPeriodKind = targetPeriodKind,
+                targetPeriodStartDateKey = targetPeriodStartDateKey,
+                targetPeriodEndDateKey = targetPeriodEndDateKey
             )
         }
     }
@@ -1172,7 +1218,11 @@ object GroupRepository {
         creatorLifetimeTotal: Long = 0L,
         creatorWeeklyCount: Long = 0L,
         todayDateKey: String = LocalDate.now().toString(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        weeklyTargetCount: Long? = null,
+        targetPeriodKind: GroupPeriodKind = GroupPeriodKind.WEEK,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = ""
     ): Result<GroupItem> {
         val cleanName = name.trim().take(60)
         if (cleanName.isEmpty()) {
@@ -1187,6 +1237,42 @@ object GroupRepository {
             return Result.failure(IllegalArgumentException("Enter the zikr name for this group."))
         }
         val resolvedTarget = targetCount.coerceIn(1L, 100_000_000L)
+        // Fix 324 Item 5 (G1): the weekly target is MANDATORY at
+        // creation for MAIN_DUROOD — enforced by the dialog's
+        // canSubmit (the only creation path). The repository validates
+        // ranges, not presence: a missing target stays null (old
+        // groups + direct callers), so existing callers keep working.
+        // CUSTOM_ZIKR keeps the lifetime target only — the weekly
+        // params are ignored for it. A custom period needs a valid
+        // start..end range (start <= end, both real dates).
+        val resolvedWeeklyTarget: Long?
+        val resolvedPeriodKind: GroupPeriodKind
+        val resolvedStartKey: String
+        val resolvedEndKey: String
+        if (type == GroupType.MAIN_DUROOD) {
+            if (weeklyTargetCount != null && (weeklyTargetCount < 1L || weeklyTargetCount > 100_000_000L)) {
+                return Result.failure(IllegalArgumentException("Enter a weekly target between 1 and 100,000,000."))
+            }
+            resolvedWeeklyTarget = weeklyTargetCount
+            resolvedPeriodKind = targetPeriodKind
+            if (targetPeriodKind == GroupPeriodKind.CUSTOM) {
+                val start = runCatching { LocalDate.parse(targetPeriodStartDateKey) }.getOrNull()
+                val end = runCatching { LocalDate.parse(targetPeriodEndDateKey) }.getOrNull()
+                if (start == null || end == null || start.isAfter(end)) {
+                    return Result.failure(IllegalArgumentException("Pick a valid start and end date for the custom target."))
+                }
+                resolvedStartKey = targetPeriodStartDateKey
+                resolvedEndKey = targetPeriodEndDateKey
+            } else {
+                resolvedStartKey = ""
+                resolvedEndKey = ""
+            }
+        } else {
+            resolvedWeeklyTarget = null
+            resolvedPeriodKind = GroupPeriodKind.WEEK
+            resolvedStartKey = ""
+            resolvedEndKey = ""
+        }
 
         val currentGroups = getGroupsForUser(context, creatorUserId)
         if (currentGroups.size >= GroupLogic.MAX_GROUPS_PER_USER) {
@@ -1245,7 +1331,14 @@ object GroupRepository {
             members = listOf(initialMember),
             serverTotalCount = initialMember.lifetimeTotalCount,
             createdAtMillis = nowMillis,
-            updatedAtMillis = nowMillis
+            updatedAtMillis = nowMillis,
+            // Fix 324 Item 5 (G1): the weekly target + period are set
+            // on the initial GroupItem ATOMICALLY — no second
+            // setWeeklyTarget call.
+            weeklyTargetCount = resolvedWeeklyTarget,
+            targetPeriodKind = resolvedPeriodKind,
+            targetPeriodStartDateKey = resolvedStartKey,
+            targetPeriodEndDateKey = resolvedEndKey
         )
 
         allGroups[group.id] = group
@@ -1256,6 +1349,15 @@ object GroupRepository {
             markPendingCreateSync(context, group.id, pending = false)
             // Groups sync: publish the invite lookup so the code resolves.
             writeGroupInviteBestEffort(context, group)
+        }
+        // Fix 324 Item 5: the create payload omits the period fields
+        // (the current rules do not whitelist them), so the cloud doc
+        // never has the period at creation — the pending-period retry
+        // carries it after the rules deploy. The group itself syncs
+        // normally meanwhile; only the period field lags. Only when a
+        // weekly target was actually set (the dialog always sets one).
+        if (type == GroupType.MAIN_DUROOD && resolvedWeeklyTarget != null) {
+            markPendingTargetPeriodSync(context, group.id, resolvedPeriodKind, resolvedStartKey, resolvedEndKey, pending = true)
         }
         return Result.success(group)
     }
@@ -1661,6 +1763,59 @@ object GroupRepository {
             }
         }.onFailure { err ->
             Log.i(LOG_TAG, "Group $groupId weekly target deferred (${err.message})")
+        }.getOrNull()
+        if (notOwnerInCloud.get()) {
+            val base = cloudBase.get()
+            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
+        }
+        return if (written != null) OwnerWriteOutcome.Written(written) else OwnerWriteOutcome.Failed
+    }
+
+    // Fix 324 Item 5: push a pending target period to the cloud (used
+    // by the refresh retry). Same tri-state as the weekly-target
+    // transaction: a cloud rejection (no longer an owner) is distinct
+    // from a transient failure. Until the rules deploy, the write is
+    // denied (the new keys are not whitelisted) and the outcome is
+    // Failed — the flag stays and the retry lands after the deploy.
+    private suspend fun pushTargetPeriodInFirestoreTransactionBestEffort(
+        context: Context,
+        groupId: String,
+        kind: GroupPeriodKind,
+        startDateKey: String,
+        endDateKey: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): OwnerWriteOutcome {
+        val db = firestoreOrNull(context) ?: return OwnerWriteOutcome.Failed
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return OwnerWriteOutcome.Failed
+        if (authUser.uid.isBlank()) return OwnerWriteOutcome.Failed
+
+        cloudGroupWritesForTest.incrementAndGet()
+        val docRef = db.collection("groups").document(groupId)
+        val notOwnerInCloud = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cloudBase = java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
+        val written = runCatching {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    val snap = tx.get(docRef)
+                    val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
+                    if (base == null) return@runTransaction null
+                    if (authUser.uid !in base.effectiveOwnerUserIds()) {
+                        notOwnerInCloud.set(true)
+                        cloudBase.set(base)
+                        return@runTransaction null
+                    }
+                    val updated = base.copy(
+                        targetPeriodKind = kind,
+                        targetPeriodStartDateKey = startDateKey,
+                        targetPeriodEndDateKey = endDateKey,
+                        updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
+                    )
+                    tx.set(docRef, toFirestoreMap(updated, includeTargetPeriodKind = true))
+                    updated
+                }.await()
+            }
+        }.onFailure { err ->
+            Log.i(LOG_TAG, "Group $groupId target period deferred (${err.message})")
         }.getOrNull()
         if (notOwnerInCloud.get()) {
             val base = cloudBase.get()
@@ -2908,6 +3063,51 @@ object GroupRepository {
         }
     }
 
+    // Fix 324 Item 5: retry pending target periods (a new group's
+    // period, or a period change that could not land yet) — same
+    // shape as the pending weekly targets above. Until the rules
+    // deploy the transaction is denied and the flag stays; it lands
+    // on the first refresh after the deploy. The pending VALUE lives
+    // in prefs, so a server merge adopting a newer remote copy
+    // cannot lose it — the retry re-applies it on top of the fresh
+    // cloud base.
+    run {
+        val pendingPeriods = readStringSet(context, KEY_PENDING_TARGET_PERIOD_SYNC_IDS).toList()
+        if (pendingPeriods.isNotEmpty()) {
+            val allLocal = readAllGroups(context)
+            pendingPeriods.forEach { pendingId ->
+                val pendingGroup = allLocal[pendingId]
+                val pendingPeriod = readPendingTargetPeriod(context, pendingId)
+                if (pendingGroup == null || pendingPeriod == null || !pendingGroup.isOwner(userId)) {
+                    markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false)
+                } else {
+                    val (kind, startKey, endKey) = pendingPeriod
+                    when (val outcome = pushTargetPeriodInFirestoreTransactionBestEffort(
+                        context = context,
+                        groupId = pendingId,
+                        kind = kind,
+                        startDateKey = startKey,
+                        endDateKey = endKey,
+                        nowMillis = System.currentTimeMillis()
+                    )) {
+                        is OwnerWriteOutcome.Written -> {
+                            markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false)
+                        }
+                        is OwnerWriteOutcome.NotOwnerInCloud -> {
+                            // The period change is void — the caller lost
+                            // ownership in the cloud. Clear the flag and
+                            // correct the stale local owners; the next
+                            // refresh merges the cloud's period.
+                            markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false)
+                            correctLocalOwnersFromCloud(context, pendingId, outcome.cloudGroup.effectiveOwnerUserIds())
+                        }
+                        OwnerWriteOutcome.Failed -> { /* keep the flag; retry on the next refresh */ }
+                    }
+                }
+            }
+        }
+    }
+
         // Groups sync: retry owner changes whose cloud write hasn't landed
         // yet. If the group is still pending creation, the create upload
         // carries the new owners — clear the flag instead of retrying.
@@ -3961,7 +4161,8 @@ object GroupRepository {
     // Send "" instead of null; parseFirestoreGroupDoc already treats ""
     // as absent. This one map feeds all six write paths (create, join,
     // leave, rename, owner update, stats), so the fix covers all of them.
-    internal fun groupFirestoreMapForTest(group: GroupItem): Map<String, Any?> = toFirestoreMap(group)
+    internal fun groupFirestoreMapForTest(group: GroupItem, includeTargetPeriodKind: Boolean = false): Map<String, Any?> =
+        toFirestoreMap(group, includeTargetPeriodKind)
 
     // Fix 151 (Round 10 L1-P2-3b): test seam for the
     // toFirestoreMap(parseFirestoreGroupDoc(doc)) round-trip — the stats
@@ -3970,8 +4171,16 @@ object GroupRepository {
     internal fun parseFirestoreGroupDocForTest(docId: String, data: Map<String, Any?>?): GroupItem? =
         parseFirestoreGroupDoc(docId, data)
 
-    private fun toFirestoreMap(group: GroupItem): Map<String, Any?> {
-        return mapOf(
+    // Fix 324 Item 5: the target-period fields ride ONLY when
+    // [includeTargetPeriodKind] is true (create-with-period is handled
+    // by the pending-period retry; the change dialog passes true when
+    // the period changes). Every other group write OMITS them, so the
+    // current firestore.rules (which do not whitelist the new keys)
+    // keep allowing taps / joins / leaves / renames on old groups
+    // until the rules deploy — a full-set that ADDED the keys to an
+    // old cloud doc would be denied outright.
+    private fun toFirestoreMap(group: GroupItem, includeTargetPeriodKind: Boolean = false): Map<String, Any?> {
+        val map = mutableMapOf<String, Any?>(
             "id" to group.id,
             "name" to group.name,
             "inviteCode" to GroupLogic.normalizeInviteCode(group.inviteCode),
@@ -3999,6 +4208,12 @@ object GroupRepository {
                 )
             }
         )
+        if (includeTargetPeriodKind) {
+            map["targetPeriodKind"] = group.targetPeriodKind.wireValue
+            map["targetPeriodStartDateKey"] = group.targetPeriodStartDateKey
+            map["targetPeriodEndDateKey"] = group.targetPeriodEndDateKey
+        }
+        return map
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -4012,6 +4227,10 @@ object GroupRepository {
         val targetCount = (data["targetCount"] as? Number)?.toLong() ?: DuroodRepository.ONE_CRORE
         // Fix 314: 0 / missing = no weekly target.
         val weeklyTargetCount = (data["weeklyTargetCount"] as? Number)?.toLong()?.takeIf { it > 0L }
+        // Fix 324 Item 5: missing = WEEK (old groups predate the field).
+        val targetPeriodKind = GroupPeriodKind.fromWire(data["targetPeriodKind"] as? String)
+        val targetPeriodStartDateKey = (data["targetPeriodStartDateKey"] as? String)?.trim().orEmpty()
+        val targetPeriodEndDateKey = (data["targetPeriodEndDateKey"] as? String)?.trim().orEmpty()
         val creatorUserId = (data["creatorUserId"] as? String).orEmpty()
         val ownerUserIds = (data["ownerUserIds"] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } } ?: emptyList()
         val serverTotalCount = (data["serverTotalCount"] as? Number)?.toLong()
@@ -4045,7 +4264,10 @@ object GroupRepository {
             serverTotalCount = serverTotalCount,
             createdAtMillis = createdAt,
             updatedAtMillis = updatedAt,
-            weeklyTargetCount = weeklyTargetCount
+            weeklyTargetCount = weeklyTargetCount,
+            targetPeriodKind = targetPeriodKind,
+            targetPeriodStartDateKey = targetPeriodStartDateKey,
+            targetPeriodEndDateKey = targetPeriodEndDateKey
         )
     }
 
@@ -4074,6 +4296,11 @@ object GroupRepository {
             put("targetCount", group.targetCount)
             // Fix 314: only written when set — old clients keep working.
             if (group.weeklyTargetCount != null) put("weeklyTargetCount", group.weeklyTargetCount)
+            // Fix 324 Item 5: only written when non-default — old
+            // clients keep working (missing = WEEK, no custom range).
+            if (group.targetPeriodKind != GroupPeriodKind.WEEK) put("targetPeriodKind", group.targetPeriodKind.wireValue)
+            if (group.targetPeriodStartDateKey.isNotBlank()) put("targetPeriodStartDateKey", group.targetPeriodStartDateKey)
+            if (group.targetPeriodEndDateKey.isNotBlank()) put("targetPeriodEndDateKey", group.targetPeriodEndDateKey)
             put("creatorUserId", group.creatorUserId)
             val ownersArr = JSONArray()
             group.effectiveOwnerUserIds().forEach { ownersArr.put(it) }
@@ -4137,7 +4364,11 @@ object GroupRepository {
                 obj.optLong("weeklyTargetCount", 0L).takeIf { it > 0L }
             } else {
                 null
-            }
+            },
+            // Fix 324 Item 5: missing = WEEK (old local copies).
+            targetPeriodKind = GroupPeriodKind.fromWire(obj.optString("targetPeriodKind", "").takeIf { it.isNotBlank() }),
+            targetPeriodStartDateKey = obj.optString("targetPeriodStartDateKey", ""),
+            targetPeriodEndDateKey = obj.optString("targetPeriodEndDateKey", "")
         )
     }
 

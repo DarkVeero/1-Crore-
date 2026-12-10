@@ -106,7 +106,18 @@ data class GroupItem(
     // Fix 314 (6 Dec 2026): the group's WEEKLY target (owner-set, repeats
     // every week automatically). null = no target set. Appended last so
     // existing positional GroupItem(...) calls keep compiling.
-    val weeklyTargetCount: Long? = null
+    val weeklyTargetCount: Long? = null,
+    // Fix 324 Item 5 (G1): the target's period kind + the custom range.
+    // WEEK repeats every ISO week; MONTH repeats every calendar month;
+    // CUSTOM is the inclusive start..end range in the date keys below.
+    // Default WEEK so old groups (no field) keep the weekly meaning.
+    // Appended last so existing positional GroupItem(...) calls keep
+    // compiling.
+    val targetPeriodKind: GroupPeriodKind = GroupPeriodKind.WEEK,
+    /** Inclusive custom-range start ("yyyy-MM-dd"); only for CUSTOM. */
+    val targetPeriodStartDateKey: String = "",
+    /** Inclusive custom-range end ("yyyy-MM-dd"); only for CUSTOM. */
+    val targetPeriodEndDateKey: String = ""
 ) {
     val memberCount: Int
         get() = members.size

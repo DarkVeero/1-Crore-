@@ -224,7 +224,7 @@ fun GroupsHubScreen(
     onClearStatusMessage: () -> Unit,
     onBack: () -> Unit,
     onOpenGroup: (String) -> Unit,
-    onCreateGroup: (name: String, type: GroupType, zikrName: String?, targetCount: Long) -> Unit,
+    onCreateGroup: (name: String, type: GroupType, zikrName: String?, targetCount: Long, weeklyTargetCount: Long?, targetPeriodKind: GroupPeriodKind, targetPeriodStartDateKey: String, targetPeriodEndDateKey: String) -> Unit,
     onJoinByCode: (String) -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -456,9 +456,9 @@ fun GroupsHubScreen(
     if (showCreateDialog) {
         CreateGroupDialog(
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, type, zikrName, target ->
+            onCreate = { name, type, zikrName, target, weeklyTarget, periodKind, startKey, endKey ->
                 showCreateDialog = false
-                onCreateGroup(name, type, zikrName, target)
+                onCreateGroup(name, type, zikrName, target, weeklyTarget, periodKind, startKey, endKey)
             }
         )
     }
@@ -2276,18 +2276,32 @@ private fun GroupCelebrationCard(notice: GroupCelebrationNotice) {
 @Composable
 fun CreateGroupDialog(
     onDismiss: () -> Unit,
-    onCreate: (name: String, type: GroupType, zikrName: String?, targetCount: Long) -> Unit
+    onCreate: (name: String, type: GroupType, zikrName: String?, targetCount: Long, weeklyTargetCount: Long?, targetPeriodKind: GroupPeriodKind, targetPeriodStartDateKey: String, targetPeriodEndDateKey: String) -> Unit
 ) {
     val palette = AppThemeColors.palette
     var name by remember { mutableStateOf("") }
     var selectedType by remember { mutableStateOf(GroupType.MAIN_DUROOD) }
     var zikrName by remember { mutableStateOf("") }
     var targetInput by remember { mutableStateOf(GroupLogic.DEFAULT_UNIFIED_GROUP_TARGET.toString()) }
+    // Fix 324 Item 5 (G1): the weekly target is mandatory at creation
+    // (MAIN_DUROOD only) — type + amount, with a start..end range for
+    // Custom. The amount starts EMPTY so a group cannot be created
+    // without choosing it; the type defaults to Weekly.
+    var selectedPeriodKind by remember { mutableStateOf(GroupPeriodKind.WEEK) }
+    var weeklyTargetInput by remember { mutableStateOf("") }
+    var customStart by remember { mutableStateOf(LocalDate.now()) }
+    var customEnd by remember { mutableStateOf(LocalDate.now().plusDays(6)) }
+    var showStartPicker by remember { mutableStateOf(false) }
+    var showEndPicker by remember { mutableStateOf(false) }
 
     val parsedTarget = targetInput.toLongOrNull() ?: 0L
+    val parsedWeeklyTarget = weeklyTargetInput.toLongOrNull() ?: 0L
+    val weeklyValid = selectedType == GroupType.CUSTOM_ZIKR ||
+        (parsedWeeklyTarget > 0L && (selectedPeriodKind != GroupPeriodKind.CUSTOM || !customStart.isAfter(customEnd)))
     val canSubmit = name.trim().isNotEmpty() &&
         parsedTarget > 0L &&
-        (selectedType == GroupType.MAIN_DUROOD || zikrName.trim().isNotEmpty())
+        (selectedType == GroupType.MAIN_DUROOD || zikrName.trim().isNotEmpty()) &&
+        weeklyValid
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2413,6 +2427,84 @@ fun CreateGroupDialog(
                         .testTag("create_group_target_input")
                 )
 
+                // Fix 324 Item 5 (G1): WEEKLY TARGET — mandatory for
+                // Durood groups (the dialog cannot submit without an
+                // amount). Custom-zikr groups keep the lifetime
+                // target only, so this section is hidden for them.
+                if (selectedType == GroupType.MAIN_DUROOD) {
+                    Text(
+                        text = "WEEKLY TARGET",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.onCardSubtext
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GroupPeriodKind.entries.forEach { kind ->
+                            val kindLabel = when (kind) {
+                                GroupPeriodKind.WEEK -> "Weekly"
+                                GroupPeriodKind.MONTH -> "Monthly"
+                                GroupPeriodKind.CUSTOM -> "Custom"
+                            }
+                            FilterChip(
+                                selected = selectedPeriodKind == kind,
+                                onClick = { selectedPeriodKind = kind },
+                                label = { Text(kindLabel) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = palette.cardSurface,
+                                    labelColor = palette.onCard,
+                                    selectedContainerColor = palette.accent,
+                                    selectedLabelColor = palette.onAccent
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selectedPeriodKind == kind,
+                                    borderColor = palette.hairline,
+                                    selectedBorderColor = palette.accent
+                                ),
+                                modifier = Modifier.testTag("create_group_period_${kind.name.lowercase(Locale.US)}")
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = weeklyTargetInput,
+                        onValueChange = { input ->
+                            if (input.all { it.isDigit() } && input.length <= 9) {
+                                weeklyTargetInput = input
+                            }
+                        },
+                        label = { Text("Weekly target amount") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = appOutlinedTextFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("create_group_weekly_target_input")
+                    )
+                    if (selectedPeriodKind == GroupPeriodKind.CUSTOM) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            WhiteBorderPillButton(
+                                text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                                onClick = { showStartPicker = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("create_group_custom_start_button")
+                            )
+                            WhiteBorderPillButton(
+                                text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                                onClick = { showEndPicker = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("create_group_custom_end_button")
+                            )
+                        }
+                    }
+                }
+
                 if (selectedType == GroupType.CUSTOM_ZIKR) {
                     OutlinedTextField(
                         value = zikrName,
@@ -2433,11 +2525,20 @@ fun CreateGroupDialog(
                 onClick = {
                     val target = (targetInput.toLongOrNull() ?: GroupLogic.DEFAULT_UNIFIED_GROUP_TARGET)
                         .coerceIn(1L, 100_000_000L)
+                    val weeklyTarget = if (selectedType == GroupType.MAIN_DUROOD) {
+                        (weeklyTargetInput.toLongOrNull() ?: 0L).coerceIn(1L, 100_000_000L)
+                    } else {
+                        null
+                    }
                     onCreate(
                         name.trim(),
                         selectedType,
                         if (selectedType == GroupType.CUSTOM_ZIKR) zikrName.trim() else null,
-                        target
+                        target,
+                        weeklyTarget,
+                        selectedPeriodKind,
+                        if (selectedPeriodKind == GroupPeriodKind.CUSTOM) customStart.toString() else "",
+                        if (selectedPeriodKind == GroupPeriodKind.CUSTOM) customEnd.toString() else ""
                     )
                 },
                 modifier = Modifier.testTag("create_group_submit_button")
@@ -2458,6 +2559,25 @@ fun CreateGroupDialog(
             }
         }
     )
+
+    // Fix 324 Item 5 (G1): the custom target range allows FUTURE
+    // dates (a target looks forward), unlike the history picker.
+    if (showStartPicker) {
+        GroupPeriodDatePicker(
+            initialDate = customStart,
+            onDateSelected = { customStart = it; showStartPicker = false },
+            onDismiss = { showStartPicker = false },
+            allowFuture = true
+        )
+    }
+    if (showEndPicker) {
+        GroupPeriodDatePicker(
+            initialDate = customEnd,
+            onDateSelected = { customEnd = it; showEndPicker = false },
+            onDismiss = { showEndPicker = false },
+            allowFuture = true
+        )
+    }
 }
 
 // Fix 314: a past-dates-only date picker for the custom period
@@ -2468,7 +2588,10 @@ fun CreateGroupDialog(
 private fun GroupPeriodDatePicker(
     initialDate: LocalDate,
     onDateSelected: (LocalDate) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    // Fix 324 Item 5: the history picker is past-only; the custom
+    // TARGET range looks forward, so it allows future dates.
+    allowFuture: Boolean = false
 ) {
     val palette = AppThemeColors.palette
     val zoneId = java.time.ZoneId.systemDefault()
@@ -2482,7 +2605,7 @@ private fun GroupPeriodDatePicker(
         initialSelectedDateMillis = initialUtcMillis,
         selectableDates = object : SelectableDates {
             override fun isSelectableDate(utcTimeMillis: Long): Boolean {
-                return utcTimeMillis <= todayUtcMillis
+                return allowFuture || utcTimeMillis <= todayUtcMillis
             }
         }
     )
