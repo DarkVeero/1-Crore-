@@ -3158,12 +3158,31 @@ object GroupRepository {
                             markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false)
                         }
                         is OwnerWriteOutcome.NotOwnerInCloud -> {
-                            // The period change is void — the caller lost
-                            // ownership in the cloud. Clear the flag and
-                            // correct the stale local owners; the next
-                            // refresh merges the cloud's period.
+                            // Fix 326 F3: the period change is void —
+                            // the caller lost ownership in the cloud.
+                            // Clear the flag, correct the stale local
+                            // owners, and roll the local period back to
+                            // the cloud's — exactly like the pending
+                            // weekly-target amount retry does. (The old
+                            // comment claimed "the next refresh merges
+                            // the cloud's period", but the merge only
+                            // adopts a remote period when its
+                            // updatedAtMillis is >= the local one, and
+                            // the optimistic write always bumps the
+                            // local timestamp — so the voided period
+                            // would stay on screen until some later
+                            // cloud-newer event.)
                             markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false)
                             correctLocalOwnersFromCloud(context, pendingId, outcome.cloudGroup.effectiveOwnerUserIds())
+                            val latestAll = readAllGroups(context)
+                            latestAll[pendingId]?.let { local ->
+                                latestAll[pendingId] = local.copy(
+                                    targetPeriodKind = outcome.cloudGroup.targetPeriodKind,
+                                    targetPeriodStartDateKey = outcome.cloudGroup.targetPeriodStartDateKey,
+                                    targetPeriodEndDateKey = outcome.cloudGroup.targetPeriodEndDateKey
+                                )
+                            }
+                            writeAllGroups(context, latestAll)
                         }
                         OwnerWriteOutcome.Failed -> { /* keep the flag; retry on the next refresh */ }
                     }
