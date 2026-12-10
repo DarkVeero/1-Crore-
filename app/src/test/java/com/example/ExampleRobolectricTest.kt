@@ -9919,6 +9919,37 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix326 mergeSelfGroupDaysUnionsLedgerAndDoc`() {
+        // The 144 migration dropped the legacy ledger, so pre-cutover
+        // days live only in the doc (Rza Official: ledger {12-10: 6},
+        // doc {12-09: 9, 12-10: 6}) — the view must show BOTH.
+        val merged = com.example.groups.mergeSelfGroupDays(
+            mapOf("2026-12-10" to 6L),
+            mapOf("2026-12-09" to 9L, "2026-12-10" to 6L)
+        )
+        assertEquals(mapOf("2026-12-09" to 9L, "2026-12-10" to 6L), merged)
+
+        // Ledger wins on a key conflict (it is the live source).
+        assertEquals(
+            mapOf("2026-12-10" to 7L),
+            com.example.groups.mergeSelfGroupDays(
+                mapOf("2026-12-10" to 7L),
+                mapOf("2026-12-10" to 6L)
+            )
+        )
+
+        // Either side empty returns the other side untouched.
+        assertEquals(
+            mapOf("2026-12-09" to 9L),
+            com.example.groups.mergeSelfGroupDays(emptyMap(), mapOf("2026-12-09" to 9L))
+        )
+        assertEquals(
+            mapOf("2026-12-10" to 6L),
+            com.example.groups.mergeSelfGroupDays(mapOf("2026-12-10" to 6L), emptyMap())
+        )
+    }
+
+    @Test
     fun `fix321 groupHistoryCombinedTotalsAreGroupOnly`() {
         val today = LocalDate.of(2026, 12, 9) // a Wednesday
         val creationMillis = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()

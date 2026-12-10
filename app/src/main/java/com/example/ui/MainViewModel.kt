@@ -38,6 +38,7 @@ import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.filterDaysFromGroupCreation
+import com.example.groups.mergeSelfGroupDays
 import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
@@ -3626,19 +3627,23 @@ class MainViewModel(
     // fresh) — never the personal Room history.
     // Fix 324 Item 2: after a (re-)join the per-user ledger is empty
     // (cleared on join) — the member's older group days live only in
-    // their member_history doc. Fall back to the doc's days so the
-    // self view keeps its old rows. One extra read, only when the
-    // ledger is empty; creation-guarded like every other doc read.
-    // A fetch failure returns empty (best-effort; the next load
-    // retries) rather than showing a stale or partial view.
+    // their member_history doc.
+    // Fix 326 F1: MERGE the two sources instead of picking one —
+    // the all-or-nothing fallback hid the viewer's legit pre-cutover
+    // days from Group history the moment the ledger went non-empty
+    // (Yesterday read 12 instead of 21). Ledger wins on key
+    // conflicts. One extra doc read per self load (the price of the
+    // merge); creation-guarded like every other doc read. A fetch
+    // failure returns the ledger days alone (best-effort; the next
+    // load retries) rather than showing a stale or partial view.
     private suspend fun selfGroupDaysWithDocFallback(group: com.example.groups.GroupItem, groupId: String): Map<String, Long> {
         val ledgerDays = filterDaysFromGroupCreation(
             GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
             group.createdAtMillis
         )
-        if (ledgerDays.isNotEmpty()) return ledgerDays
-        val doc = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull() ?: return emptyMap()
-        return filterDaysFromGroupCreation(doc.days, group.createdAtMillis)
+        val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
+            ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
+        return mergeSelfGroupDays(ledgerDays, docDays)
     }
 
     fun openMemberHistory(groupId: String, memberId: String) {
@@ -3691,6 +3696,35 @@ class MainViewModel(
                     isLoading = false,
                     errorMessage = null
                 )
+                // Fix 326 F1: the ledger holds only post-migration
+                // days — the doc may still hold legit pre-cutover
+                // days. Fetch and merge in the background (ledger
+                // wins on conflicts); the state updates only if the
+                // merge adds anything, and only while this history
+                // is still open — the instant ledger render above
+                // stays the first paint.
+                viewModelScope.launch {
+                    val merged = mergeSelfGroupDays(
+                        ledgerDays,
+                        GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
+                            ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
+                    )
+                    if (merged != ledgerDays) {
+                        val current = memberHistoryStateFlow.value
+                        if (current != null && current.groupId == groupId && current.memberId == memberId) {
+                            val mergedDays = merged.entries.map { (dateKey, count) ->
+                                DailyCountEntity(
+                                    userId = memberId,
+                                    dateKey = dateKey,
+                                    count = count,
+                                    pendingSync = false,
+                                    dailyTarget = uiState.value.dailyTarget
+                                )
+                            }.sortedByDescending { it.dateKey }
+                            memberHistoryStateFlow.value = current.copy(days = mergedDays)
+                        }
+                    }
+                }
                 return
             }
             // Fix 324 Item 2: ledger empty (a fresh re-join clears it)

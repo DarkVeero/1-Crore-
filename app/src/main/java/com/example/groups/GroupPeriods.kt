@@ -128,6 +128,23 @@ fun filterDaysFromGroupCreation(
     }
 }
 
+/**
+ * Fix 326 F1: merge the viewer's own per-group days from the two
+ * sources that can hold them. The 144 migration dropped the legacy
+ * (shared) ledger, so pre-cutover days live ONLY in the
+ * member_history doc; the per-user ledger holds the fresh days.
+ * Union of both, ledger wins on key conflicts (the ledger is the
+ * live source of truth post-320; the doc is its mirror). Never pick
+ * one source over the other — the all-or-nothing fallback hid the
+ * viewer's legit pre-cutover days from Group history (Yesterday
+ * read 12 instead of 21) the moment the ledger went non-empty.
+ */
+fun mergeSelfGroupDays(ledgerDays: Map<String, Long>, docDays: Map<String, Long>): Map<String, Long> {
+    if (ledgerDays.isEmpty()) return docDays
+    if (docDays.isEmpty()) return ledgerDays
+    return docDays + ledgerDays
+}
+
 /** Sum of the days map inside [start, endInclusive]; unparseable keys are skipped. */
 fun sumDaysInRange(
     days: Map<String, Long>,
