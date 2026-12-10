@@ -3702,14 +3702,19 @@ class MainViewModel(
                 // wins on conflicts); the state updates only if the
                 // merge adds anything, and only while this history
                 // is still open — the instant ledger render above
-                // stays the first paint.
+                // stays the first paint. The ledger is re-read here
+                // (not the captured copy): the viewer may have tapped
+                // since this screen opened, and the merged state must
+                // never overwrite fresh ledger days with stale ones.
                 viewModelScope.launch {
-                    val merged = mergeSelfGroupDays(
-                        ledgerDays,
-                        GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
-                            ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
+                    val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
+                        ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
+                    val freshLedgerDays = filterDaysFromGroupCreation(
+                        GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
+                        group.createdAtMillis
                     )
-                    if (merged != ledgerDays) {
+                    val merged = mergeSelfGroupDays(freshLedgerDays, docDays)
+                    if (merged != freshLedgerDays) {
                         val current = memberHistoryStateFlow.value
                         if (current != null && current.groupId == groupId && current.memberId == memberId) {
                             val mergedDays = merged.entries.map { (dateKey, count) ->
