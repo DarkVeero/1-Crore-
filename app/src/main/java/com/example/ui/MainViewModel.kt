@@ -4328,6 +4328,13 @@ class MainViewModel(
                     statusMessageFlow.value = if (targetCount == null) "Weekly target removed" else "Weekly target set"
                 },
                 onFailure = { err ->
+                    // Fix 324 Item 4: a NotOwnerInCloud failure rolls the
+                    // local target back AND corrects the stale owner list
+                    // in the registry — reload so the detail screen
+                    // recomposes from the corrected owners at once and
+                    // the owner-only target control disappears instead
+                    // of lingering until the next refresh.
+                    reloadUserGroupsAndCelebrations()
                     statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not set weekly target."
                 }
             )
