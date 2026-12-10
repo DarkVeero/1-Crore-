@@ -4324,13 +4324,24 @@ class MainViewModel(
     }
 
     // Fix 314: an owner sets (or removes) the group's weekly target.
-    fun onSetWeeklyTarget(groupId: String, targetCount: Long?) {
+    // Fix 324 Item 6 (G2): the target's period rides along — null kind
+    // = don't change the period (an amount-only change, or a removal).
+    fun onSetWeeklyTarget(
+        groupId: String,
+        targetCount: Long?,
+        targetPeriodKind: GroupPeriodKind? = null,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = ""
+    ) {
         viewModelScope.launch {
             val result = GroupRepository.setWeeklyTarget(
                 context = appContext,
                 userId = currentUserId,
                 groupId = groupId,
-                targetCount = targetCount
+                targetCount = targetCount,
+                targetPeriodKind = targetPeriodKind,
+                targetPeriodStartDateKey = targetPeriodStartDateKey,
+                targetPeriodEndDateKey = targetPeriodEndDateKey
             )
             result.fold(
                 onSuccess = {

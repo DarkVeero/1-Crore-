@@ -9870,6 +9870,55 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix324 targetPeriodRangeResolvesGroupPeriod`() {
+        // 2026-12-10 is a Thursday; ISO week W50 = Mon 7 Dec .. Sun 13 Dec.
+        val today = LocalDate.of(2026, 12, 10)
+        val base = com.example.groups.GroupItem(
+            id = "fix324_range",
+            name = "Halqa 324 R",
+            inviteCode = "TEST324",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            creatorUserId = "owner",
+            members = emptyList(),
+            targetCount = 1_000_000L,
+            weeklyTargetCount = 115000L,
+            createdAtMillis = 0L,
+            updatedAtMillis = 0L
+        )
+        val (weekStart, weekEnd, weekLabel) = com.example.groups.targetPeriodRange(base, today)
+        assertEquals(LocalDate.of(2026, 12, 7), weekStart)
+        assertEquals(LocalDate.of(2026, 12, 13), weekEnd)
+        assertEquals("This week", weekLabel)
+
+        val (monthStart, monthEnd, monthLabel) = com.example.groups.targetPeriodRange(
+            base.copy(targetPeriodKind = com.example.groups.GroupPeriodKind.MONTH), today
+        )
+        assertEquals(LocalDate.of(2026, 12, 1), monthStart)
+        assertEquals(LocalDate.of(2026, 12, 31), monthEnd)
+        assertEquals("This month", monthLabel)
+
+        val (customStart, customEnd, customLabel) = com.example.groups.targetPeriodRange(
+            base.copy(
+                targetPeriodKind = com.example.groups.GroupPeriodKind.CUSTOM,
+                targetPeriodStartDateKey = "2026-12-10",
+                targetPeriodEndDateKey = "2026-12-31"
+            ),
+            today
+        )
+        assertEquals(LocalDate.of(2026, 12, 10), customStart)
+        assertEquals(LocalDate.of(2026, 12, 31), customEnd)
+        assertEquals("Custom", customLabel)
+
+        // Invalid / missing custom range falls back to the last 7 days.
+        val (fallbackStart, fallbackEnd, _) = com.example.groups.targetPeriodRange(
+            base.copy(targetPeriodKind = com.example.groups.GroupPeriodKind.CUSTOM),
+            today
+        )
+        assertEquals(LocalDate.of(2026, 12, 4), fallbackStart)
+        assertEquals(LocalDate.of(2026, 12, 10), fallbackEnd)
+    }
+
+    @Test
     fun `fix321 groupHistoryCombinedTotalsAreGroupOnly`() {
         val today = LocalDate.of(2026, 12, 9) // a Wednesday
         val creationMillis = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()

@@ -53,6 +53,37 @@ fun isoWeekRange(today: LocalDate = LocalDate.now()): Pair<LocalDate, LocalDate>
 }
 
 /**
+ * Fix 324 Item 6 (G2): the date range + short label for a group's
+ * TARGET period. WEEK = the ISO week containing [today]; MONTH = the
+ * calendar month containing [today]; CUSTOM = the group's stored
+ * start..end range (an invalid or missing range falls back to the
+ * last 7 days incl. today, the same default as the history Custom
+ * tab). One helper so the detail section, the ranking rows and the
+ * history tabs all resolve the same range.
+ */
+fun targetPeriodRange(group: GroupItem, today: LocalDate = LocalDate.now()): Triple<LocalDate, LocalDate, String> {
+    return when (group.targetPeriodKind) {
+        GroupPeriodKind.WEEK -> {
+            val (start, end) = isoWeekRange(today)
+            Triple(start, end, "This week")
+        }
+        GroupPeriodKind.MONTH -> {
+            val yearMonth = YearMonth.from(today)
+            Triple(yearMonth.atDay(1), yearMonth.atEndOfMonth(), "This month")
+        }
+        GroupPeriodKind.CUSTOM -> {
+            val start = runCatching { LocalDate.parse(group.targetPeriodStartDateKey) }.getOrNull()
+            val end = runCatching { LocalDate.parse(group.targetPeriodEndDateKey) }.getOrNull()
+            if (start != null && end != null && !start.isAfter(end)) {
+                Triple(start, end, "Custom")
+            } else {
+                Triple(today.minusDays(6), today, "Custom")
+            }
+        }
+    }
+}
+
+/**
  * Monday..Sunday of an ISO week key ("2026-W49"). Jan 4 is always in
  * ISO week 1, so it is the safe anchor for setting the week-based year.
  * Returns null for a malformed key.

@@ -1641,7 +1641,12 @@ object GroupRepository {
         userId: String,
         groupId: String,
         targetCount: Long?,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        // Fix 324 Item 6 (G2): the target's period. null = don't change
+        // the period (an amount-only change, or a removal).
+        targetPeriodKind: GroupPeriodKind? = null,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = ""
     ): Result<GroupItem> {
         return groupWriteMutex.withLock {
             setWeeklyTargetLocked(
@@ -1649,7 +1654,10 @@ object GroupRepository {
                 userId = userId,
                 groupId = groupId,
                 targetCount = targetCount,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                targetPeriodKind = targetPeriodKind,
+                targetPeriodStartDateKey = targetPeriodStartDateKey,
+                targetPeriodEndDateKey = targetPeriodEndDateKey
             )
         }
     }
@@ -1659,10 +1667,20 @@ object GroupRepository {
         userId: String,
         groupId: String,
         targetCount: Long?,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        targetPeriodKind: GroupPeriodKind? = null,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = ""
     ): Result<GroupItem> {
         if (targetCount != null && (targetCount < 1L || targetCount > 100_000_000L)) {
             return Result.failure(IllegalArgumentException("Enter a target between 1 and 100,000,000."))
+        }
+        if (targetPeriodKind == GroupPeriodKind.CUSTOM) {
+            val start = runCatching { LocalDate.parse(targetPeriodStartDateKey) }.getOrNull()
+            val end = runCatching { LocalDate.parse(targetPeriodEndDateKey) }.getOrNull()
+            if (start == null || end == null || start.isAfter(end)) {
+                return Result.failure(IllegalArgumentException("Pick a valid start and end date for the custom target."))
+            }
         }
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId]
@@ -1670,11 +1688,25 @@ object GroupRepository {
         if (!group.isOwner(userId)) {
             return Result.failure(IllegalStateException("Only a group owner can set the weekly target."))
         }
-        if (group.weeklyTargetCount == targetCount) return Result.success(group)
+        // Fix 324 Item 6 (G2): custom-zikr groups have no weekly target
+        // (G1 ignores the weekly params at creation) — setting one is
+        // rejected. Removing one (null) is always allowed, so a stale
+        // target on such a group can still be cleared.
+        if (group.type != GroupType.MAIN_DUROOD && targetCount != null) {
+            return Result.failure(IllegalStateException("Only Durood groups have a weekly target."))
+        }
+        val periodUnchanged = targetPeriodKind == null ||
+            (group.targetPeriodKind == targetPeriodKind &&
+                group.targetPeriodStartDateKey == targetPeriodStartDateKey &&
+                group.targetPeriodEndDateKey == targetPeriodEndDateKey)
+        if (group.weeklyTargetCount == targetCount && periodUnchanged) return Result.success(group)
 
         val nextUpdatedAt = maxOf(nowMillis, group.updatedAtMillis + 1L)
         val updatedLocal = group.copy(
             weeklyTargetCount = targetCount,
+            targetPeriodKind = targetPeriodKind ?: group.targetPeriodKind,
+            targetPeriodStartDateKey = if (targetPeriodKind != null) targetPeriodStartDateKey else group.targetPeriodStartDateKey,
+            targetPeriodEndDateKey = if (targetPeriodKind != null) targetPeriodEndDateKey else group.targetPeriodEndDateKey,
             updatedAtMillis = nextUpdatedAt
         )
         allGroups[groupId] = updatedLocal
@@ -1689,7 +1721,10 @@ object GroupRepository {
             groupId = groupId,
             targetCount = targetCount,
             fallbackGroup = updatedLocal,
-            nowMillis = nextUpdatedAt
+            nowMillis = nextUpdatedAt,
+            targetPeriodKind = targetPeriodKind,
+            targetPeriodStartDateKey = targetPeriodStartDateKey,
+            targetPeriodEndDateKey = targetPeriodEndDateKey
         )) {
             is OwnerWriteOutcome.Written -> {
                 val latestAll = readAllGroups(context)
@@ -1698,20 +1733,32 @@ object GroupRepository {
                 Result.success(outcome.group)
             }
             is OwnerWriteOutcome.NotOwnerInCloud -> {
-                // Roll back: restore the cloud copy's target and correct
-                // the stale local owner list. Never mark pending — no
-                // retry of this write can ever land.
+                // Roll back: restore the cloud copy's target AND period,
+                // and correct the stale local owner list. Never mark
+                // pending — no retry of this write can ever land.
                 val latestAll = readAllGroups(context)
                 latestAll[groupId]?.let { local ->
-                    latestAll[groupId] = local.copy(weeklyTargetCount = outcome.cloudGroup.weeklyTargetCount)
+                    latestAll[groupId] = local.copy(
+                        weeklyTargetCount = outcome.cloudGroup.weeklyTargetCount,
+                        targetPeriodKind = outcome.cloudGroup.targetPeriodKind,
+                        targetPeriodStartDateKey = outcome.cloudGroup.targetPeriodStartDateKey,
+                        targetPeriodEndDateKey = outcome.cloudGroup.targetPeriodEndDateKey
+                    )
                 }
                 writeAllGroups(context, latestAll)
                 markPendingWeeklyTargetSync(context, groupId, null, pending = false)
+                markPendingTargetPeriodSync(context, groupId, null, "", "", pending = false)
                 correctLocalOwnersFromCloud(context, groupId, outcome.cloudGroup.effectiveOwnerUserIds())
                 Result.failure(IllegalStateException("Only a group owner can set the weekly target."))
             }
             OwnerWriteOutcome.Failed -> {
                 markPendingWeeklyTargetSync(context, groupId, targetCount, pending = true)
+                // Fix 324 Item 6: a period change that could not land
+                // rides its own pending flag (Item 5 retry) — the local
+                // value survives and syncs once the rules deploy.
+                if (targetPeriodKind != null) {
+                    markPendingTargetPeriodSync(context, groupId, targetPeriodKind, targetPeriodStartDateKey, targetPeriodEndDateKey, pending = true)
+                }
                 Result.success(updatedLocal)
             }
         }
@@ -1727,7 +1774,12 @@ object GroupRepository {
         groupId: String,
         targetCount: Long?,
         fallbackGroup: GroupItem,
-        nowMillis: Long
+        nowMillis: Long,
+        // Fix 324 Item 6 (G2): the period change, if any. null = the
+        // period is not part of this write (amount-only / removal).
+        targetPeriodKind: GroupPeriodKind? = null,
+        targetPeriodStartDateKey: String = "",
+        targetPeriodEndDateKey: String = ""
     ): OwnerWriteOutcome {
         val db = firestoreOrNull(context) ?: return OwnerWriteOutcome.Failed
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return OwnerWriteOutcome.Failed
@@ -1753,11 +1805,23 @@ object GroupRepository {
                         cloudBase.set(base)
                         return@runTransaction null
                     }
+                    // Fix 324 Item 6: the period rides only when it
+                    // actually changes from the cloud base — an
+                    // amount-only change on an old group (whose doc has
+                    // no period field) must not ADD the keys, or the
+                    // current rules would deny the whole write.
+                    val periodChanged = targetPeriodKind != null &&
+                        (base.targetPeriodKind != targetPeriodKind ||
+                            base.targetPeriodStartDateKey != targetPeriodStartDateKey ||
+                            base.targetPeriodEndDateKey != targetPeriodEndDateKey)
                     val updated = base.copy(
                         weeklyTargetCount = targetCount,
+                        targetPeriodKind = targetPeriodKind ?: base.targetPeriodKind,
+                        targetPeriodStartDateKey = if (targetPeriodKind != null) targetPeriodStartDateKey else base.targetPeriodStartDateKey,
+                        targetPeriodEndDateKey = if (targetPeriodKind != null) targetPeriodEndDateKey else base.targetPeriodEndDateKey,
                         updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
                     )
-                    tx.set(docRef, toFirestoreMap(updated))
+                    tx.set(docRef, toFirestoreMap(updated, includeTargetPeriodKind = periodChanged))
                     updated
                 }.await()
             }

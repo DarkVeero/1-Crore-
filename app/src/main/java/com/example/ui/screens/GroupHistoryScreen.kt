@@ -19,7 +19,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,8 +42,10 @@ import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.MemberHistoryDoc
+import com.example.groups.isoWeekRange
 import com.example.groups.mergedDays
 import com.example.ui.components.BlackPillButton
+import com.example.ui.components.WhiteBorderPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
@@ -103,6 +106,11 @@ fun buildCombinedGroupDays(
         .sortedByDescending { it.dateKey }
 }
 
+// Fix 324 Item 6 (G2): history tabs — This week / This month /
+// Custom filter the already-loaded days (no new reads). Tab state is
+// local remember and resets to This week on re-entry.
+private enum class GroupHistoryTab { WEEK, MONTH, CUSTOM }
+
 @Composable
 fun GroupHistoryScreen(
     group: GroupItem?,
@@ -133,7 +141,32 @@ fun GroupHistoryScreen(
     val sortedDays = remember(histories, currentDate, todayFloor) {
         buildCombinedGroupDays(histories, currentDate, todayFloor)
     }
-    val (monthsMap, ungroupedDays) = remember(sortedDays) { groupHistoryDays(sortedDays) }
+    // Fix 324 Item 6 (G2): the tab filters the already-loaded days.
+    // This week = the ISO week containing today (the default view,
+    // unchanged from before); This month = the current calendar month;
+    // Custom = the picked range (default last 7 days incl. today).
+    var selectedTab by remember { mutableStateOf(GroupHistoryTab.WEEK) }
+    var customStart by remember(currentDate) { mutableStateOf(currentDate.minusDays(6)) }
+    var customEnd by remember(currentDate) { mutableStateOf(currentDate) }
+    var showCustomStartPicker by remember { mutableStateOf(false) }
+    var showCustomEndPicker by remember { mutableStateOf(false) }
+    val (tabStart, tabEnd) = remember(selectedTab, customStart, customEnd, currentDate) {
+        when (selectedTab) {
+            GroupHistoryTab.WEEK -> isoWeekRange(currentDate)
+            GroupHistoryTab.MONTH -> {
+                val yearMonth = YearMonth.from(currentDate)
+                yearMonth.atDay(1) to yearMonth.atEndOfMonth()
+            }
+            GroupHistoryTab.CUSTOM -> customStart to customEnd
+        }
+    }
+    val visibleDays = remember(sortedDays, tabStart, tabEnd) {
+        sortedDays.filter { day ->
+            val date = runCatching { LocalDate.parse(day.dateKey) }.getOrNull() ?: return@filter false
+            !date.isBefore(tabStart) && !date.isAfter(tabEnd)
+        }
+    }
+    val (monthsMap, ungroupedDays) = remember(visibleDays) { groupHistoryDays(visibleDays) }
 
     var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
     var expandedYears by remember { mutableStateOf(setOf<Int>()) }
@@ -141,7 +174,7 @@ fun GroupHistoryScreen(
         mutableStateOf(setOf(HistoryWeekKey(currentYearMonth, weekOfMonth(currentDate))))
     }
 
-    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, expandedWeeks, currentDate, weekFloor) {
+    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, expandedWeeks, currentDate, weekFloor, selectedTab) {
         val built = buildHistoryListItems(
             monthsMap = monthsMap,
             ungroupedDays = ungroupedDays,
@@ -153,8 +186,9 @@ fun GroupHistoryScreen(
         // members[] floor at render time: the current month and the
         // current week-of-month headers can never read less than the
         // sum of members' effectiveWeeklyCount. A parent total must
-        // never read less than its child week.
-        if (weekFloor <= 0L) return@remember built
+        // never read less than its child week. Skipped for Custom —
+        // a partial range must not be lifted to the full week's total.
+        if (weekFloor <= 0L || selectedTab == GroupHistoryTab.CUSTOM) return@remember built
         val currentWeek = weekOfMonth(currentDate)
         built.map { item ->
             when (item) {
@@ -223,6 +257,63 @@ fun GroupHistoryScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            // Fix 324 Item 6 (G2): This week / This month / Custom —
+            // the tabs filter the already-loaded days above.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                GroupHistoryTab.entries.forEach { tab ->
+                    val tabLabel = when (tab) {
+                        GroupHistoryTab.WEEK -> "This week"
+                        GroupHistoryTab.MONTH -> "This month"
+                        GroupHistoryTab.CUSTOM -> "Custom"
+                    }
+                    FilterChip(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        label = { Text(tabLabel) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = palette.cardSurface,
+                            labelColor = palette.onCard,
+                            selectedContainerColor = palette.accent,
+                            selectedLabelColor = palette.onAccent
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selectedTab == tab,
+                            borderColor = palette.hairline,
+                            selectedBorderColor = palette.accent
+                        ),
+                        modifier = Modifier.testTag("group_history_tab_${tab.name.lowercase(Locale.US)}")
+                    )
+                }
+            }
+            if (selectedTab == GroupHistoryTab.CUSTOM) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    WhiteBorderPillButton(
+                        text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                        onClick = { showCustomStartPicker = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("group_history_custom_start_button")
+                    )
+                    WhiteBorderPillButton(
+                        text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                        onClick = { showCustomEndPicker = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("group_history_custom_end_button")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
             if (group == null) {
                 Box(
                     modifier = Modifier.fillMaxWidth(),
@@ -249,7 +340,7 @@ fun GroupHistoryScreen(
                     onClick = onRetry,
                     modifier = Modifier.testTag("group_history_retry_button")
                 )
-            } else if (sortedDays.isEmpty()) {
+            } else if (visibleDays.isEmpty()) {
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -362,6 +453,31 @@ fun GroupHistoryScreen(
                 }
                 Spacer(modifier = Modifier.height(16.dp))
             }
+        }
+
+        // Fix 324 Item 6 (G2): the custom history range is past-only
+        // (history, not a target).
+        if (showCustomStartPicker) {
+            GroupPeriodDatePicker(
+                initialDate = customStart,
+                onDateSelected = { picked ->
+                    customStart = picked
+                    if (customEnd.isBefore(picked)) customEnd = picked
+                    showCustomStartPicker = false
+                },
+                onDismiss = { showCustomStartPicker = false }
+            )
+        }
+        if (showCustomEndPicker) {
+            GroupPeriodDatePicker(
+                initialDate = customEnd,
+                onDateSelected = { picked ->
+                    customEnd = picked
+                    if (customStart.isAfter(picked)) customStart = picked
+                    showCustomEndPicker = false
+                },
+                onDismiss = { showCustomEndPicker = false }
+            )
         }
     }
 }

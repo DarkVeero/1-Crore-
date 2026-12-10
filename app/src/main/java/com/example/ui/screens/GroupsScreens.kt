@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -103,10 +104,8 @@ import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MAX_GROUP_OWNERS
 import com.example.groups.MemberHistoryDoc
-import com.example.groups.finishedIsoWeeks
-import com.example.groups.finishedMonths
-import com.example.groups.isoWeekRange
 import com.example.groups.periodTotals
+import com.example.groups.targetPeriodRange
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.WhiteBorderPillButton
@@ -115,7 +114,6 @@ import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.appOutlinedTextFieldColors
 import java.time.Instant
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -623,11 +621,13 @@ fun GroupDetailScreen(
     onOpenGroupHistory: (groupId: String) -> Unit = {},
     // Fix 314: period histories for the Week / Month / Custom totals +
     // the weekly-target setter (owner only, enforced in the ViewModel).
+    // Fix 324 Item 6 (G2): the setter also carries the target's period
+    // (null kind = don't change the period).
     periodHistories: Map<String, MemberHistoryDoc> = emptyMap(),
     periodHistoriesLoading: Boolean = false,
     periodHistoriesError: String? = null,
     onRetryPeriodHistories: () -> Unit = {},
-    onSetWeeklyTarget: (groupId: String, target: Long?) -> Unit = { _, _ -> }
+    onSetWeeklyTarget: (groupId: String, target: Long?, targetPeriodKind: GroupPeriodKind?, targetPeriodStartDateKey: String, targetPeriodEndDateKey: String) -> Unit = { _, _, _, _, _ -> }
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
@@ -655,16 +655,19 @@ fun GroupDetailScreen(
     var pendingRemoveMember by remember { mutableStateOf<PendingMemberRemoval?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf("") }
-    // Fix 314: weekly-target & period state (MAIN_DUROOD only). The
-    // custom range defaults to the last 7 days including today.
-    var selectedPeriod by remember { mutableStateOf(GroupPeriodKind.WEEK) }
-    var customStart by remember(currentDate) { mutableStateOf(currentDate.minusDays(6)) }
-    var customEnd by remember(currentDate) { mutableStateOf(currentDate) }
+    // Fix 314: weekly-target state (MAIN_DUROOD only). The dialog's
+    // custom range defaults to today..today+6 (a target looks forward).
+    // Fix 324 Item 6 (G2): the period is the GROUP's target period,
+    // not a view selection — the chips are gone. The dialog keeps its
+    // own period state below (targetPeriodKind / targetCustomStart /
+    // targetCustomEnd), initialised from the group when it opens.
     var showTargetDialog by remember { mutableStateOf(false) }
     var targetInput by remember { mutableStateOf("") }
-    var showStartPicker by remember { mutableStateOf(false) }
-    var showEndPicker by remember { mutableStateOf(false) }
-    var expandedFinishedPeriods by remember { mutableStateOf(setOf<String>()) }
+    var targetPeriodKind by remember { mutableStateOf(GroupPeriodKind.WEEK) }
+    var targetCustomStart by remember { mutableStateOf(LocalDate.now()) }
+    var targetCustomEnd by remember { mutableStateOf(LocalDate.now().plusDays(6)) }
+    var showTargetStartPicker by remember { mutableStateOf(false) }
+    var showTargetEndPicker by remember { mutableStateOf(false) }
     var showMainCustomDialog by remember { mutableStateOf(false) }
     var mainCustomAmountText by remember { mutableStateOf("") }
     var mainCustomIsReduce by remember { mutableStateOf(false) }
@@ -726,29 +729,12 @@ fun GroupDetailScreen(
             GroupLogic.computeCelebrations(group, currentUserId, currentDate)
         }
 
-        // Fix 314: period totals summed from every member's daily record
-        // (self from the local group ledger, others from member_history).
-        // One source of truth — Week / Month / Custom are just different
-        // lenses.
-        val (periodStart, periodEnd, periodLabel) = remember(selectedPeriod, customStart, customEnd, currentDate) {
-            when (selectedPeriod) {
-                GroupPeriodKind.WEEK -> {
-                    val (start, end) = isoWeekRange(currentDate)
-                    Triple(start, end, "This week")
-                }
-                GroupPeriodKind.MONTH -> {
-                    val yearMonth = YearMonth.from(currentDate)
-                    Triple(yearMonth.atDay(1), yearMonth.atEndOfMonth(), "This month")
-                }
-                GroupPeriodKind.CUSTOM -> {
-                    val shortFmt = DateTimeFormatter.ofPattern("d MMM", Locale.US)
-                    Triple(
-                        customStart,
-                        customEnd,
-                        "Custom: ${customStart.format(shortFmt)} – ${customEnd.format(shortFmt)}"
-                    )
-                }
-            }
+        // Fix 324 Item 6 (G2): the period is the group's TARGET period
+        // (Week → ISO week; Month → calendar month; Custom → the
+        // stored range) — one source of truth for the section, the
+        // ranking rows and the status line.
+        val (periodStart, periodEnd, periodLabel) = remember(group, currentDate) {
+            targetPeriodRange(group, currentDate)
         }
         val (periodGroupTotal, periodPerMember) = remember(group, periodHistories, periodStart, periodEnd) {
             periodTotals(periodHistories, group.members.map { it.userId }, periodStart, periodEnd)
@@ -771,7 +757,7 @@ fun GroupDetailScreen(
         // has the instant members[] value, so it is never null.
         val displayPeriodTotal: Long? = when {
             !periodHistoriesLoading -> periodGroupTotal
-            selectedPeriod == GroupPeriodKind.WEEK -> instantWeekTotal
+            group.targetPeriodKind == GroupPeriodKind.WEEK -> instantWeekTotal
             periodHistories.isNotEmpty() -> periodGroupTotal
             else -> null
         }
@@ -781,15 +767,8 @@ fun GroupDetailScreen(
         // members[] value.
         fun memberPeriodCount(userId: String): Long? = when {
             !periodHistoriesLoading -> periodPerMember[userId]
-            selectedPeriod == GroupPeriodKind.WEEK -> instantWeekPerMember[userId]
+            group.targetPeriodKind == GroupPeriodKind.WEEK -> instantWeekPerMember[userId]
             else -> null
-        }
-        val finishedPeriods = remember(group, periodHistories, currentDate, selectedPeriod) {
-            when (selectedPeriod) {
-                GroupPeriodKind.WEEK -> finishedIsoWeeks(periodHistories, currentDate)
-                GroupPeriodKind.MONTH -> finishedMonths(periodHistories, currentDate)
-                GroupPeriodKind.CUSTOM -> emptyList()
-            }
         }
         val weeklyTarget = group.weeklyTargetCount
 
@@ -948,6 +927,17 @@ fun GroupDetailScreen(
                         modifier = Modifier.testTag("group_total_value")
                     )
 
+                    // Fix 324 Item 6 (G2): the bar and the % share one
+                    // basis — the all-time total against the CURRENT
+                    // target amount (the weekly target when set, else
+                    // the lifetime target as before). The owner example:
+                    // 11 / 115,000 = 0.01%.
+                    val targetFraction = if (weeklyTarget != null && weeklyTarget > 0L) {
+                        (group.effectiveGroupTotal.toDouble() / weeklyTarget.toDouble()).toFloat().coerceIn(0f, 1f)
+                    } else {
+                        group.progressFraction
+                    }
+                    val targetPercent = String.format(Locale.US, "%.2f%%", targetFraction * 100f)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -957,7 +947,7 @@ fun GroupDetailScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(
-                                    group.progressFraction.coerceAtLeast(
+                                    targetFraction.coerceAtLeast(
                                         if (group.effectiveGroupTotal > 0L) 0.02f else 0f
                                     )
                                 )
@@ -971,15 +961,72 @@ fun GroupDetailScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Fix 324 Item 6 (G2): the target line — "{Type}
+                        // target {amount} ({%})". Tapping it (OWNER ONLY)
+                        // opens the target dialog at that spot; non-owners
+                        // see plain text and the tap does nothing.
+                        val targetKindLabel = when (group.targetPeriodKind) {
+                            GroupPeriodKind.WEEK -> "Weekly"
+                            GroupPeriodKind.MONTH -> "Monthly"
+                            GroupPeriodKind.CUSTOM -> "Custom"
+                        }
+                        val targetRangeSuffix = if (group.targetPeriodKind == GroupPeriodKind.CUSTOM && weeklyTarget != null) {
+                            val shortFmt = DateTimeFormatter.ofPattern("d MMM", Locale.US)
+                            " · ${periodStart.format(shortFmt)} – ${periodEnd.format(shortFmt)}"
+                        } else {
+                            ""
+                        }
+                        val targetLineText = if (group.type != GroupType.MAIN_DUROOD) {
+                            // Custom-zikr groups have no weekly target —
+                            // the lifetime target line, as before.
+                            "Target: ${formatNumber(group.targetCount)} (${group.progressPercentFormatted})"
+                        } else if (weeklyTarget != null && weeklyTarget > 0L) {
+                            "$targetKindLabel target ${formatNumber(weeklyTarget)}$targetRangeSuffix ($targetPercent)"
+                        } else if (isOwner) {
+                            "Set weekly target"
+                        } else {
+                            "No weekly target set yet."
+                        }
                         Text(
-                            text = "Target: ${formatNumber(group.targetCount)} (${group.progressPercentFormatted})",
+                            text = targetLineText,
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.onCardSubtext,
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(end = 8.dp)
+                                .then(
+                                    if (isOwner && group.type == GroupType.MAIN_DUROOD) {
+                                        Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable(
+                                                role = Role.Button,
+                                                onClickLabel = "Change target"
+                                            ) {
+                                                targetInput = weeklyTarget?.toString() ?: ""
+                                                targetPeriodKind = group.targetPeriodKind
+                                                targetCustomStart = runCatching { LocalDate.parse(group.targetPeriodStartDateKey) }.getOrNull()
+                                                    ?: LocalDate.now()
+                                                targetCustomEnd = runCatching { LocalDate.parse(group.targetPeriodEndDateKey) }.getOrNull()
+                                                    ?: LocalDate.now().plusDays(6)
+                                                showTargetDialog = true
+                                            }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                                 .testTag("group_target_text")
                         )
+                        if (isOwner && group.type == GroupType.MAIN_DUROOD) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = null,
+                                tint = palette.onCardSubtext,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .padding(end = 8.dp)
+                                    .testTag("group_target_edit_icon")
+                            )
+                        }
                         Surface(
                             color = palette.subtleSurface,
                             shape = RoundedCornerShape(8.dp),
@@ -1021,6 +1068,23 @@ fun GroupDetailScreen(
                         }
                     }
 
+                    // Fix 324 Item 6 (G2): the target-period status —
+                    // the current target-period total against the target
+                    // amount. Hidden while the period total is still
+                    // loading (Month/Custom show "—" until loaded).
+                    if (weeklyTarget != null && weeklyTarget > 0L && displayPeriodTotal != null) {
+                        Text(
+                            text = if (displayPeriodTotal >= weeklyTarget) {
+                                "Target complete"
+                            } else {
+                                "${formatNumber(weeklyTarget - displayPeriodTotal)} to go"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.onCardSubtext,
+                            modifier = Modifier.testTag("group_target_status_text")
+                        )
+                    }
+
                     Text(
                         text = "Counts added or reduced here update only this group and your contribution inside it — separate from your personal Durood, global totals, and badges.",
                         style = MaterialTheme.typography.labelMedium,
@@ -1029,267 +1093,34 @@ fun GroupDetailScreen(
                 }
             }
 
-            // Fix 314: weekly target + Week / Month / Custom periods.
-            // MAIN_DUROOD only — custom-zikr groups have no daily
-            // history to sum. Same card style, spacing and header
-            // components as the History screen, so it reads as one
-            // family, not a bolt-on: 16.dp cards, 20.dp inner padding,
-            // 12.dp inner rhythm, HistoryGroupHeader for every block.
+            // Fix 324 Item 6 (G2): the Group history button lives
+            // directly below the GROUP TOTAL section, bigger — the
+            // WEEKLY TARGET & PERIODS card (chips, THIS WEEK block,
+            // second bar/line, PREVIOUS WEEKS, custom pickers, Change
+            // button) is removed; the target now lives on the section
+            // above. MAIN_DUROOD only — custom-zikr groups have no
+            // daily history to sum.
             if (group.type == GroupType.MAIN_DUROOD) {
-                Column(
+                WhiteBorderPillButton(
+                    text = "Group history",
+                    onClick = { group?.let { onOpenGroupHistory(it.id) } },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("group_period_section"),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                        .heightIn(min = 56.dp)
+                        .testTag("group_history_button")
+                )
+
+                if (periodHistoriesError != null) {
                     Text(
-                        text = "WEEKLY TARGET & PERIODS",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.onCanvasSubtext
+                        text = periodHistoriesError,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
                     )
-                    Surface(
-                        color = palette.cardSurface,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                GroupPeriodKind.entries.forEach { kind ->
-                                    val kindLabel = when (kind) {
-                                        GroupPeriodKind.WEEK -> "Week"
-                                        GroupPeriodKind.MONTH -> "Month"
-                                        GroupPeriodKind.CUSTOM -> "Custom"
-                                    }
-                                    FilterChip(
-                                        selected = selectedPeriod == kind,
-                                        onClick = { selectedPeriod = kind },
-                                        label = { Text(kindLabel) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = palette.accent,
-                                            selectedLabelColor = palette.onAccent,
-                                            containerColor = palette.subtleSurface,
-                                            labelColor = palette.onCard
-                                        ),
-                                        border = FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = selectedPeriod == kind,
-                                            borderColor = palette.hairline,
-                                            selectedBorderColor = palette.accent
-                                        ),
-                                        modifier = Modifier.testTag("group_period_chip_${kind.name.lowercase(Locale.US)}")
-                                    )
-                                }
-                            }
-
-                            // Fix 320: the totals render immediately
-                            // (members[] for this week, last-loaded totals
-                            // otherwise) — loading is a small inline
-                            // spinner, never a full-card replacement.
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = periodLabel.uppercase(Locale.US),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.onCardSubtext
-                                )
-                                if (periodHistoriesLoading) {
-                                    CircularProgressIndicator(
-                                        color = palette.onCard,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .testTag("group_period_loading")
-                                    )
-                                }
-                            }
-                            Text(
-                                text = displayPeriodTotal?.let { formatNumber(it) } ?: "—",
-                                style = MaterialTheme.typography.displayMedium,
-                                color = palette.onCard,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.testTag("group_period_total_value")
-                            )
-
-                            if (selectedPeriod == GroupPeriodKind.WEEK) {
-                                if (weeklyTarget != null && weeklyTarget > 0L) {
-                                    val fraction = ((displayPeriodTotal ?: 0L).toDouble() / weeklyTarget.toDouble())
-                                        .toFloat().coerceIn(0f, 1f)
-                                    val percent = String.format(Locale.US, "%.2f%%", fraction * 100f)
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .background(palette.track, RoundedCornerShape(999.dp))
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(
-                                                    fraction.coerceAtLeast(if ((displayPeriodTotal ?: 0L) > 0L) 0.02f else 0f)
-                                                )
-                                                .fillMaxHeight()
-                                                .background(palette.accent, RoundedCornerShape(999.dp))
-                                        )
-                                    }
-                                    Text(
-                                        text = if ((displayPeriodTotal ?: 0L) >= weeklyTarget) {
-                                            "Target: ${formatNumber(weeklyTarget)} ($percent) — Target complete"
-                                        } else {
-                                            "Target: ${formatNumber(weeklyTarget)} ($percent) — ${formatNumber(weeklyTarget - (displayPeriodTotal ?: 0L))} to go"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.onCardSubtext,
-                                        modifier = Modifier.testTag("group_period_target_text")
-                                    )
-                                } else {
-                                    Text(
-                                        text = "No weekly target set yet.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.onCardSubtext
-                                    )
-                                }
-                            }
-
-                            if (selectedPeriod == GroupPeriodKind.CUSTOM) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    WhiteBorderPillButton(
-                                        text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
-                                        onClick = { showStartPicker = true },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("group_period_custom_start_button")
-                                    )
-                                    WhiteBorderPillButton(
-                                        text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
-                                        onClick = { showEndPicker = true },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("group_period_custom_end_button")
-                                    )
-                                }
-                            }
-
-                            if (isOwner) {
-                                TextButton(
-                                    onClick = {
-                                        targetInput = weeklyTarget?.toString() ?: ""
-                                        showTargetDialog = true
-                                    },
-                                    modifier = Modifier.testTag("group_set_weekly_target_button")
-                                ) {
-                                    Text(
-                                        text = if (weeklyTarget == null) "Set weekly target" else "Change weekly target",
-                                        color = palette.accent,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-
-                            // Fix 321 (owner order 9 Dec 2026): GROUP
-                            // history — combined totals + per-member
-                            // blocks. The per-member history is the
-                            // ranking rows below; there is no separate
-                            // "Members' history" list.
-                            WhiteBorderPillButton(
-                                text = "Group history",
-                                onClick = { group?.let { onOpenGroupHistory(it.id) } },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("group_history_button")
-                            )
-
-                            if (periodHistoriesError != null) {
-                                Text(
-                                    text = periodHistoriesError,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.onCardSubtext
-                                )
-                                BlackPillButton(
-                                    text = "Retry",
-                                    onClick = onRetryPeriodHistories,
-                                    modifier = Modifier.testTag("group_period_retry_button")
-                                )
-                            }
-                        }
-                    }
-
-                    if (finishedPeriods.isNotEmpty()) {
-                        Text(
-                            text = if (selectedPeriod == GroupPeriodKind.WEEK) "PREVIOUS WEEKS" else "PREVIOUS MONTHS",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.onCanvasSubtext
-                        )
-                        Surface(
-                            color = palette.cardSurface,
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                finishedPeriods.forEach { period ->
-                                    val expanded = period.label in expandedFinishedPeriods
-                                    val status = if (selectedPeriod == GroupPeriodKind.WEEK && weeklyTarget != null && weeklyTarget > 0L) {
-                                        if (period.total >= weeklyTarget) "Target complete"
-                                        else "${formatNumber(weeklyTarget - period.total)} short of target"
-                                    } else {
-                                        ""
-                                    }
-                                    HistoryGroupHeader(
-                                        title = period.label,
-                                        subtitle = period.sublabel + if (status.isNotEmpty()) " · $status" else "",
-                                        total = period.total,
-                                        expanded = expanded,
-                                        onClick = {
-                                            expandedFinishedPeriods =
-                                                if (expanded) expandedFinishedPeriods - period.label
-                                                else expandedFinishedPeriods + period.label
-                                        }
-                                    )
-                                    if (expanded) {
-                                        period.days.forEach { (date, count) ->
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = formatDateLabel(date.toString(), currentDate),
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    color = palette.onCard,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                                Text(
-                                                    text = formatNumber(count),
-                                                    style = MaterialTheme.typography.titleLarge,
-                                                    color = palette.onCard,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                    HorizontalDivider(color = palette.hairline, thickness = 1.dp)
-                                }
-                            }
-                        }
-                    }
+                    BlackPillButton(
+                        text = "Retry",
+                        onClick = onRetryPeriodHistories,
+                        modifier = Modifier.testTag("group_period_retry_button")
+                    )
                 }
             }
 
@@ -1403,14 +1234,10 @@ fun GroupDetailScreen(
                                     { onOpenMemberHistory(group.id, member.userId) }
                                 } else null,
                                 // Fix 320: this period's count for the
-                                // member (Week / Month / Custom) — see
-                                // memberPeriodCount above.
+                                // member — the group's TARGET period now
+                                // (see memberPeriodCount above).
                                 periodCount = memberPeriodCount(member.userId),
-                                periodLabel = when (selectedPeriod) {
-                                    GroupPeriodKind.WEEK -> "This week"
-                                    GroupPeriodKind.MONTH -> "This month"
-                                    GroupPeriodKind.CUSTOM -> "Custom"
-                                }
+                                periodLabel = periodLabel
                             )
                             // Multi-owner: owners manage owners from the
                             // member list. Kept outside the merged-semantics
@@ -1875,11 +1702,15 @@ fun GroupDetailScreen(
         )
     }
 
-    // Fix 314: set / remove the weekly target (owner only). The target
-    // repeats every week; the week always runs Monday–Sunday.
+    // Fix 314: set / remove the weekly target (owner only).
+    // Fix 324 Item 6 (G2): the dialog now sets the target's TYPE +
+    // amount together (same form as group creation, G1) — the type
+    // chips + amount + custom range. The target line on the section
+    // above opens it; only owners ever see that line as tappable.
     if (showTargetDialog && group != null) {
         val parsedTarget = targetInput.filter { it.isDigit() }.toLongOrNull() ?: 0L
-        val canSave = parsedTarget in 1L..100_000_000L
+        val canSave = parsedTarget in 1L..100_000_000L &&
+            (targetPeriodKind != GroupPeriodKind.CUSTOM || !targetCustomStart.isAfter(targetCustomEnd))
         AlertDialog(
             onDismissRequest = { showTargetDialog = false },
             containerColor = palette.cardSurface,
@@ -1889,7 +1720,7 @@ fun GroupDetailScreen(
                 .testTag("group_weekly_target_dialog"),
             title = {
                 Text(
-                    text = "Set Weekly Target",
+                    text = "Set Target",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold,
@@ -1899,20 +1730,28 @@ fun GroupDetailScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "The target repeats every week. The week runs Monday to Sunday.",
+                        text = when (targetPeriodKind) {
+                            GroupPeriodKind.WEEK -> "The target repeats every week. The week runs Monday to Sunday."
+                            GroupPeriodKind.MONTH -> "The target repeats every calendar month."
+                            GroupPeriodKind.CUSTOM -> "The target covers the dates you pick."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCardSubtext
                     )
-                    OutlinedTextField(
-                        value = targetInput,
-                        onValueChange = { targetInput = it.filter { ch -> ch.isDigit() }.take(9) },
-                        label = { Text("Weekly target (e.g. 100,000)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        colors = appOutlinedTextFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("group_weekly_target_input")
+                    TargetPeriodForm(
+                        selectedKind = targetPeriodKind,
+                        onKindChange = { targetPeriodKind = it },
+                        amountInput = targetInput,
+                        onAmountChange = { targetInput = it },
+                        amountLabel = "Target amount (e.g. 100,000)",
+                        amountTestTag = "group_weekly_target_input",
+                        periodTestTagPrefix = "group_weekly_target_period",
+                        customStart = targetCustomStart,
+                        customEnd = targetCustomEnd,
+                        onStartClick = { showTargetStartPicker = true },
+                        onEndClick = { showTargetEndPicker = true },
+                        startTestTag = "group_weekly_target_custom_start_button",
+                        endTestTag = "group_weekly_target_custom_end_button"
                     )
                 }
             },
@@ -1920,7 +1759,13 @@ fun GroupDetailScreen(
                 TextButton(
                     onClick = {
                         showTargetDialog = false
-                        onSetWeeklyTarget(group.id, parsedTarget)
+                        onSetWeeklyTarget(
+                            group.id,
+                            parsedTarget,
+                            targetPeriodKind,
+                            if (targetPeriodKind == GroupPeriodKind.CUSTOM) targetCustomStart.toString() else "",
+                            if (targetPeriodKind == GroupPeriodKind.CUSTOM) targetCustomEnd.toString() else ""
+                        )
                     },
                     enabled = canSave,
                     modifier = Modifier.testTag("group_weekly_target_save_button")
@@ -1941,7 +1786,7 @@ fun GroupDetailScreen(
                         TextButton(
                             onClick = {
                                 showTargetDialog = false
-                                onSetWeeklyTarget(group.id, null)
+                                onSetWeeklyTarget(group.id, null, null, "", "")
                             },
                             modifier = Modifier.testTag("group_weekly_target_remove_button")
                         ) {
@@ -1959,27 +1804,22 @@ fun GroupDetailScreen(
         )
     }
 
-    // Fix 314: custom period start / end pickers (past dates only).
-    if (showStartPicker) {
+    // Fix 324 Item 6 (G2): the custom TARGET range allows FUTURE dates
+    // (a target looks forward), unlike the history picker.
+    if (showTargetStartPicker) {
         GroupPeriodDatePicker(
-            initialDate = customStart,
-            onDateSelected = { picked ->
-                customStart = picked
-                if (customEnd.isBefore(picked)) customEnd = picked
-                showStartPicker = false
-            },
-            onDismiss = { showStartPicker = false }
+            initialDate = targetCustomStart,
+            onDateSelected = { targetCustomStart = it; showTargetStartPicker = false },
+            onDismiss = { showTargetStartPicker = false },
+            allowFuture = true
         )
     }
-    if (showEndPicker) {
+    if (showTargetEndPicker) {
         GroupPeriodDatePicker(
-            initialDate = customEnd,
-            onDateSelected = { picked ->
-                customEnd = picked
-                if (customStart.isAfter(picked)) customStart = picked
-                showEndPicker = false
-            },
-            onDismiss = { showEndPicker = false }
+            initialDate = targetCustomEnd,
+            onDateSelected = { targetCustomEnd = it; showTargetEndPicker = false },
+            onDismiss = { showTargetEndPicker = false },
+            allowFuture = true
         )
     }
 
@@ -2273,6 +2113,97 @@ private fun GroupCelebrationCard(notice: GroupCelebrationNotice) {
     }
 }
 
+// Fix 324 Item 6 (G2): the target type + amount + custom-range inputs,
+// shared by the create dialog (G1) and the change-target dialog — one
+// form, so the two can never drift apart. Each caller renders its own
+// section header above it.
+@Composable
+private fun TargetPeriodForm(
+    selectedKind: GroupPeriodKind,
+    onKindChange: (GroupPeriodKind) -> Unit,
+    amountInput: String,
+    onAmountChange: (String) -> Unit,
+    amountLabel: String,
+    amountTestTag: String,
+    periodTestTagPrefix: String,
+    customStart: LocalDate,
+    customEnd: LocalDate,
+    onStartClick: () -> Unit,
+    onEndClick: () -> Unit,
+    startTestTag: String,
+    endTestTag: String
+) {
+    val palette = AppThemeColors.palette
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            GroupPeriodKind.entries.forEach { kind ->
+                val kindLabel = when (kind) {
+                    GroupPeriodKind.WEEK -> "Weekly"
+                    GroupPeriodKind.MONTH -> "Monthly"
+                    GroupPeriodKind.CUSTOM -> "Custom"
+                }
+                FilterChip(
+                    selected = selectedKind == kind,
+                    onClick = { onKindChange(kind) },
+                    label = { Text(kindLabel) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = palette.cardSurface,
+                        labelColor = palette.onCard,
+                        selectedContainerColor = palette.accent,
+                        selectedLabelColor = palette.onAccent
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selectedKind == kind,
+                        borderColor = palette.hairline,
+                        selectedBorderColor = palette.accent
+                    ),
+                    modifier = Modifier.testTag("${periodTestTagPrefix}_${kind.name.lowercase(Locale.US)}")
+                )
+            }
+        }
+        OutlinedTextField(
+            value = amountInput,
+            onValueChange = { input ->
+                if (input.all { it.isDigit() } && input.length <= 9) {
+                    onAmountChange(input)
+                }
+            },
+            label = { Text(amountLabel) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = appOutlinedTextFieldColors(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(amountTestTag)
+        )
+        if (selectedKind == GroupPeriodKind.CUSTOM) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                WhiteBorderPillButton(
+                    text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                    onClick = onStartClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(startTestTag)
+                )
+                WhiteBorderPillButton(
+                    text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                    onClick = onEndClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(endTestTag)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun CreateGroupDialog(
     onDismiss: () -> Unit,
@@ -2437,72 +2368,21 @@ fun CreateGroupDialog(
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCardSubtext
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        GroupPeriodKind.entries.forEach { kind ->
-                            val kindLabel = when (kind) {
-                                GroupPeriodKind.WEEK -> "Weekly"
-                                GroupPeriodKind.MONTH -> "Monthly"
-                                GroupPeriodKind.CUSTOM -> "Custom"
-                            }
-                            FilterChip(
-                                selected = selectedPeriodKind == kind,
-                                onClick = { selectedPeriodKind = kind },
-                                label = { Text(kindLabel) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = palette.cardSurface,
-                                    labelColor = palette.onCard,
-                                    selectedContainerColor = palette.accent,
-                                    selectedLabelColor = palette.onAccent
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selectedPeriodKind == kind,
-                                    borderColor = palette.hairline,
-                                    selectedBorderColor = palette.accent
-                                ),
-                                modifier = Modifier.testTag("create_group_period_${kind.name.lowercase(Locale.US)}")
-                            )
-                        }
-                    }
-                    OutlinedTextField(
-                        value = weeklyTargetInput,
-                        onValueChange = { input ->
-                            if (input.all { it.isDigit() } && input.length <= 9) {
-                                weeklyTargetInput = input
-                            }
-                        },
-                        label = { Text("Weekly target amount") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        colors = appOutlinedTextFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("create_group_weekly_target_input")
+                    TargetPeriodForm(
+                        selectedKind = selectedPeriodKind,
+                        onKindChange = { selectedPeriodKind = it },
+                        amountInput = weeklyTargetInput,
+                        onAmountChange = { weeklyTargetInput = it },
+                        amountLabel = "Weekly target amount",
+                        amountTestTag = "create_group_weekly_target_input",
+                        periodTestTagPrefix = "create_group_period",
+                        customStart = customStart,
+                        customEnd = customEnd,
+                        onStartClick = { showStartPicker = true },
+                        onEndClick = { showEndPicker = true },
+                        startTestTag = "create_group_custom_start_button",
+                        endTestTag = "create_group_custom_end_button"
                     )
-                    if (selectedPeriodKind == GroupPeriodKind.CUSTOM) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            WhiteBorderPillButton(
-                                text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
-                                onClick = { showStartPicker = true },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("create_group_custom_start_button")
-                            )
-                            WhiteBorderPillButton(
-                                text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
-                                onClick = { showEndPicker = true },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("create_group_custom_end_button")
-                            )
-                        }
-                    }
                 }
 
                 if (selectedType == GroupType.CUSTOM_ZIKR) {
@@ -2583,9 +2463,13 @@ fun CreateGroupDialog(
 // Fix 314: a past-dates-only date picker for the custom period
 // (same pattern as the announcement scheduler's picker: UTC-midnight
 // millis, converted back in the device timezone).
+// Fix 324 Item 6 (G2): shared by the create dialog, the target
+// dialog and the history screen — package-visible, not private.
+// allowFuture stays false by default (history); target ranges pass
+// true (a target looks forward).
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun GroupPeriodDatePicker(
+fun GroupPeriodDatePicker(
     initialDate: LocalDate,
     onDateSelected: (LocalDate) -> Unit,
     onDismiss: () -> Unit,
