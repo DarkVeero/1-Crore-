@@ -30,6 +30,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -119,6 +120,14 @@ fun GroupHistoryScreen(
     histories: Map<String, MemberHistoryDoc>,
     isLoading: Boolean,
     errorMessage: String?,
+    // Fix 325 (10 Dec 2026, owner order): the history tabs are
+    // owner-only — a non-owner must not see the option at all.
+    // Same isOwner source as the detail screen
+    // (group.isOwner(currentUserId)); the call site passes it from
+    // the live userGroups flow, so a rollback that corrects the
+    // owner list recomposes this screen and the tabs vanish at once
+    // (Fix 324 Item 4 behaviour).
+    isOwner: Boolean = false,
     onBack: () -> Unit,
     onRetry: () -> Unit
 ) {
@@ -147,6 +156,13 @@ fun GroupHistoryScreen(
     // unchanged from before); This month = the current calendar month;
     // Custom = the picked range (default last 7 days incl. today).
     var selectedTab by remember { mutableStateOf(GroupHistoryTab.WEEK) }
+    // Fix 325: if ownership is lost while this screen is open (a
+    // demotion + rollback corrects the group in userGroupsFlow),
+    // force the view back to This week at once — the tabs are gone,
+    // so a stale Custom range must not linger with no way back.
+    LaunchedEffect(isOwner) {
+        if (!isOwner) selectedTab = GroupHistoryTab.WEEK
+    }
     var customStart by remember(currentDate) { mutableStateOf(currentDate.minusDays(6)) }
     var customEnd by remember(currentDate) { mutableStateOf(currentDate) }
     var showCustomStartPicker by remember { mutableStateOf(false) }
@@ -258,62 +274,68 @@ fun GroupHistoryScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Fix 324 Item 6 (G2): This week / This month / Custom —
-            // the tabs filter the already-loaded days above.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                GroupHistoryTab.entries.forEach { tab ->
-                    val tabLabel = when (tab) {
-                        GroupHistoryTab.WEEK -> "This week"
-                        GroupHistoryTab.MONTH -> "This month"
-                        GroupHistoryTab.CUSTOM -> "Custom"
-                    }
-                    FilterChip(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        label = { Text(tabLabel) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = palette.cardSurface,
-                            labelColor = palette.onCard,
-                            selectedContainerColor = palette.accent,
-                            selectedLabelColor = palette.onAccent
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selectedTab == tab,
-                            borderColor = palette.hairline,
-                            selectedBorderColor = palette.accent
-                        ),
-                        modifier = Modifier.testTag("group_history_tab_${tab.name.lowercase(Locale.US)}")
-                    )
-                }
-            }
-            if (selectedTab == GroupHistoryTab.CUSTOM) {
-                Spacer(modifier = Modifier.height(12.dp))
+            // Fix 325 (10 Dec 2026, owner order): the This week /
+            // This month / Custom tabs are OWNER-ONLY — a non-owner
+            // must not see the option at all. Non-owners get the
+            // default This week view: selectedTab starts WEEK and can
+            // never change without the tabs. The tabs filter the
+            // already-loaded days above (Fix 324 Item 6, G2).
+            if (isOwner) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    WhiteBorderPillButton(
-                        text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
-                        onClick = { showCustomStartPicker = true },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("group_history_custom_start_button")
-                    )
-                    WhiteBorderPillButton(
-                        text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
-                        onClick = { showCustomEndPicker = true },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("group_history_custom_end_button")
-                    )
+                    GroupHistoryTab.entries.forEach { tab ->
+                        val tabLabel = when (tab) {
+                            GroupHistoryTab.WEEK -> "This week"
+                            GroupHistoryTab.MONTH -> "This month"
+                            GroupHistoryTab.CUSTOM -> "Custom"
+                        }
+                        FilterChip(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            label = { Text(tabLabel) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = palette.cardSurface,
+                                labelColor = palette.onCard,
+                                selectedContainerColor = palette.accent,
+                                selectedLabelColor = palette.onAccent
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selectedTab == tab,
+                                borderColor = palette.hairline,
+                                selectedBorderColor = palette.accent
+                            ),
+                            modifier = Modifier.testTag("group_history_tab_${tab.name.lowercase(Locale.US)}")
+                        )
+                    }
                 }
-            }
+                if (selectedTab == GroupHistoryTab.CUSTOM) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        WhiteBorderPillButton(
+                            text = "Start: ${customStart.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                            onClick = { showCustomStartPicker = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("group_history_custom_start_button")
+                        )
+                        WhiteBorderPillButton(
+                            text = "End: ${customEnd.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US))}",
+                            onClick = { showCustomEndPicker = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("group_history_custom_end_button")
+                        )
+                    }
+                }
 
-            Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             if (group == null) {
                 Box(

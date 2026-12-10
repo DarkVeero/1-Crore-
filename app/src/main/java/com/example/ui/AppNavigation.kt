@@ -1189,6 +1189,11 @@ internal fun MainTabScaffold(
                     ) { entry ->
                         val groupId = entry.arguments?.getString("groupId").orEmpty()
                         val selectedGroup = uiState.userGroups.firstOrNull { it.id == groupId }
+                        // Fix 325: same current-user source as the
+                        // detail route for the owner-only history tabs.
+                        val uid = uiState.profile?.userId
+                            ?: com.google.firebase.Firebase.auth.currentUser?.uid
+                            ?: ""
                         val periodHistoriesState by viewModel.groupPeriodHistoriesState.collectAsStateWithLifecycle()
                         androidx.compose.runtime.LaunchedEffect(groupId) {
                             viewModel.loadGroupPeriodHistories(groupId)
@@ -1199,6 +1204,13 @@ internal fun MainTabScaffold(
                             histories = periodHistoriesState.histories,
                             isLoading = periodHistoriesState.isLoading,
                             errorMessage = periodHistoriesState.errorMessage,
+                            // Fix 325: history tabs are owner-only.
+                            // selectedGroup comes from the live
+                            // userGroups flow, so a rollback that
+                            // corrects the owner list recomposes this
+                            // screen and the tabs vanish at once
+                            // (Fix 324 Item 4 behaviour).
+                            isOwner = selectedGroup?.isOwner(uid) ?: false,
                             onBack = {
                                 if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_HISTORY) {
                                     navController.popBackStack()
