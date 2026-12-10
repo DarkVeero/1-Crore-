@@ -3906,6 +3906,12 @@ class MainViewModel(
                     onFailure = { failures++ }
                 )
             }
+            // Fix 324 Item 3: invariant — docs sum must not exceed
+            // members[] lifetimes on clean data. Log only; the
+            // display still uses the docs.
+            if (com.example.groups.historyLifetimeInvariantViolated(histories, group.members)) {
+                Log.w("MainViewModel", "Group $groupId: member_history docs sum exceeds members[] lifetime total — possible leak (Fix 324 Item 3).")
+            }
             groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(
                 groupId = groupId,
                 histories = histories,

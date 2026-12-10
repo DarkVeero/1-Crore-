@@ -9764,6 +9764,30 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix324 historyLifetimeInvariantFlagsLeakedDocs`() {
+        val member = com.example.groups.GroupMemberProgress(
+            userId = "fix324_inv_a", displayName = "Ahmad",
+            todayCount = 0L, todayDateKey = "2026-12-10",
+            lifetimeTotalCount = 20L, weeklyCount = 0L
+        )
+        val clean = mapOf(
+            "fix324_inv_a" to com.example.groups.MemberHistoryDoc(
+                userId = "fix324_inv_a", days = mapOf("2026-12-09" to 9L, "2026-12-10" to 1L)
+            )
+        )
+        assertFalse(com.example.groups.historyLifetimeInvariantViolated(clean, listOf(member)))
+        // A doc holding another account's days (the R1 leak: 9 extra
+        // on 9 Dec + 10 extra on 10 Dec) pushes the doc sum past the
+        // lifetime — the leak signal.
+        val leaked = mapOf(
+            "fix324_inv_a" to com.example.groups.MemberHistoryDoc(
+                userId = "fix324_inv_a", days = mapOf("2026-12-09" to 19L, "2026-12-10" to 11L)
+            )
+        )
+        assertTrue(com.example.groups.historyLifetimeInvariantViolated(leaked, listOf(member)))
+    }
+
+    @Test
     fun `fix321 groupHistoryCombinedTotalsAreGroupOnly`() {
         val today = LocalDate.of(2026, 12, 9) // a Wednesday
         val creationMillis = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()

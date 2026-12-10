@@ -142,6 +142,22 @@ fun mergedDays(histories: Map<String, MemberHistoryDoc>): Map<String, Long> {
     return merged
 }
 
+/**
+ * Fix 324 Item 3: on clean data the history docs can never hold more
+ * than the members' lifetime totals — the docs mirror the same group
+ * taps members[] accumulates. A violation is a leak signal (a doc
+ * holding another account's, pre-group, or pre-join days), never a
+ * crash: callers log it and keep displaying the docs.
+ */
+fun historyLifetimeInvariantViolated(
+    histories: Map<String, MemberHistoryDoc>,
+    members: List<GroupMemberProgress>
+): Boolean {
+    val docSum = histories.values.sumOf { doc -> doc.days.values.sumOf { it.coerceAtLeast(0L) } }
+    val lifetimeSum = members.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
+    return docSum > lifetimeSum
+}
+
 private val shortMonthFormatter = DateTimeFormatter.ofPattern("MMM", Locale.US)
 private val longMonthFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
 
