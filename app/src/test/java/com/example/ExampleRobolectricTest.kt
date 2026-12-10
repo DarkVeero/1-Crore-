@@ -9736,6 +9736,34 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `fix324 rejoinClearsGroupLedger`() = runBlocking {
+        val userId = "fix324_rejoin_${System.nanoTime()}"
+        val todayKey = LocalDate.now().toString()
+        val group = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa 324 R",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        ).getOrThrow()
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 5L, todayDateKey = todayKey, pushToCloud = false
+        )
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
+        // Re-joining the same group (the path a user takes after
+        // clear-data / leave) must drop the stale ledger — otherwise
+        // a re-join resurrects old days into the fresh membership.
+        com.example.groups.GroupRepository.joinGroupByCodeLocked(
+            context = context,
+            userId = userId,
+            displayName = "Ahmad",
+            rawInviteCode = group.inviteCode
+        ).getOrThrow()
+        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId).isEmpty())
+    }
+
+    @Test
     fun `fix321 groupHistoryCombinedTotalsAreGroupOnly`() {
         val today = LocalDate.of(2026, 12, 9) // a Wednesday
         val creationMillis = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()

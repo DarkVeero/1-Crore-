@@ -1339,6 +1339,12 @@ object GroupRepository {
             // R12-A-P3-1 (Round 13): already a member in the cloud —
             // any stale pending removal for this user is superseded.
             clearPendingRemovalSync(context, targetGroup.id, userId)
+            // Fix 324 Item 2: re-join starts with an empty ledger —
+            // a stale ledger could still hold the other account's days
+            // (pre-Item-1 shape) or days from before a leave. The
+            // member's older days survive in their member_history doc
+            // and return via the self-doc fallback.
+            clearGroupDailyLedger(context, targetGroup.id, userId)
             return Result.success(targetGroup)
         }
         val userGroups = allGroups.values.filter { g -> g.members.any { it.userId == userId } }
@@ -1376,6 +1382,9 @@ object GroupRepository {
                 // R12-A-P3-1 (Round 13): the cloud join landed — a
                 // stale pending removal for this user is superseded.
                 clearPendingRemovalSync(context, cloudResult.group.id, userId)
+                // Fix 324 Item 2: join starts with an empty ledger
+                // (see the Fix 134 branch above).
+                clearGroupDailyLedger(context, cloudResult.group.id, userId)
                 return Result.success(cloudResult.group)
                 }
                 CloudJoinOutcome.GroupNotFound -> {
@@ -1410,6 +1419,9 @@ object GroupRepository {
                                 // cloud join landed — stale pending
                                 // removal for this user is superseded.
                                 clearPendingRemovalSync(context, retry.group.id, userId)
+                                // Fix 324 Item 2: join starts with an
+                                // empty ledger (see the Fix 134 branch).
+                                clearGroupDailyLedger(context, retry.group.id, userId)
                                 return Result.success(retry.group)
                             }
                         }
@@ -1446,6 +1458,11 @@ object GroupRepository {
         // it now stops the next refresh removing the user again
         // before the join retry runs.
         clearPendingRemovalSync(context, updatedGroup.id, userId)
+        // Fix 324 Item 2: join starts with an empty ledger (see the
+        // Fix 134 branch above). The pending-join retry does NOT
+        // re-enter this function, so taps made between the local join
+        // and the cloud retry are safe.
+        clearGroupDailyLedger(context, updatedGroup.id, userId)
         return Result.success(updatedGroup)
     }
 

@@ -3623,6 +3623,23 @@ class MainViewModel(
     // member's history even by forging the route. Tapping yourself
     // reads this group's own daily ledger (local, no network, always
     // fresh) — never the personal Room history.
+    // Fix 324 Item 2: after a (re-)join the per-user ledger is empty
+    // (cleared on join) — the member's older group days live only in
+    // their member_history doc. Fall back to the doc's days so the
+    // self view keeps its old rows. One extra read, only when the
+    // ledger is empty; creation-guarded like every other doc read.
+    // A fetch failure returns empty (best-effort; the next load
+    // retries) rather than showing a stale or partial view.
+    private suspend fun selfGroupDaysWithDocFallback(group: com.example.groups.GroupItem, groupId: String): Map<String, Long> {
+        val ledgerDays = filterDaysFromGroupCreation(
+            GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
+            group.createdAtMillis
+        )
+        if (ledgerDays.isNotEmpty()) return ledgerDays
+        val doc = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull() ?: return emptyMap()
+        return filterDaysFromGroupCreation(doc.days, group.createdAtMillis)
+    }
+
     fun openMemberHistory(groupId: String, memberId: String) {
         if (groupId.isBlank() || memberId.isBlank()) return
         val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
@@ -3654,24 +3671,61 @@ class MainViewModel(
                 GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
                 group.createdAtMillis
             )
-            val days = ledgerDays.entries.map { (dateKey, count) ->
-                DailyCountEntity(
-                    userId = memberId,
-                    dateKey = dateKey,
-                    count = count,
-                    pendingSync = false,
-                    dailyTarget = uiState.value.dailyTarget
+            if (ledgerDays.isNotEmpty()) {
+                val days = ledgerDays.entries.map { (dateKey, count) ->
+                    DailyCountEntity(
+                        userId = memberId,
+                        dateKey = dateKey,
+                        count = count,
+                        pendingSync = false,
+                        dailyTarget = uiState.value.dailyTarget
+                    )
+                }.sortedByDescending { it.dateKey }
+                memberHistoryStateFlow.value = MemberHistoryUiState(
+                    groupId = groupId,
+                    memberId = memberId,
+                    displayName = displayName,
+                    days = days,
+                    dailyTarget = uiState.value.dailyTarget,
+                    isLoading = false,
+                    errorMessage = null
                 )
-            }.sortedByDescending { it.dateKey }
+                return
+            }
+            // Fix 324 Item 2: ledger empty (a fresh re-join clears it)
+            // — fall back to the self member_history doc so the old day
+            // rows don't vanish from the self view. The fetch runs in
+            // a coroutine; the screen shows loading until it lands.
             memberHistoryStateFlow.value = MemberHistoryUiState(
                 groupId = groupId,
                 memberId = memberId,
                 displayName = displayName,
-                days = days,
+                days = emptyList(),
                 dailyTarget = uiState.value.dailyTarget,
-                isLoading = false,
+                isLoading = true,
                 errorMessage = null
             )
+            viewModelScope.launch {
+                val fallbackDays = selfGroupDaysWithDocFallback(group, groupId)
+                val days = fallbackDays.entries.map { (dateKey, count) ->
+                    DailyCountEntity(
+                        userId = memberId,
+                        dateKey = dateKey,
+                        count = count,
+                        pendingSync = false,
+                        dailyTarget = uiState.value.dailyTarget
+                    )
+                }.sortedByDescending { it.dateKey }
+                memberHistoryStateFlow.value = MemberHistoryUiState(
+                    groupId = groupId,
+                    memberId = memberId,
+                    displayName = displayName,
+                    days = days,
+                    dailyTarget = uiState.value.dailyTarget,
+                    isLoading = false,
+                    errorMessage = null
+                )
+            }
             return
         }
         memberHistoryStateFlow.value = MemberHistoryUiState(
@@ -3830,10 +3884,10 @@ class MainViewModel(
                 displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
                 dailyTarget = profile?.dailyTarget ?: 0,
                 // Fix 321: creation-date guard (see openMemberHistory).
-                days = filterDaysFromGroupCreation(
-                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-                    group.createdAtMillis
-                ),
+                // Fix 324 Item 2: self-doc fallback — if the ledger is
+                // empty (fresh re-join), the doc's days fill the self
+                // view instead of showing nothing.
+                days = selfGroupDaysWithDocFallback(group, groupId),
                 updatedAtMillis = System.currentTimeMillis()
             )
             val fetched = group.members
