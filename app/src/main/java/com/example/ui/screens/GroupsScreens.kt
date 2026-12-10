@@ -731,35 +731,24 @@ fun GroupDetailScreen(
 
         // Fix 324 Item 6 (G2): the period is the group's TARGET period
         // (Week → ISO week; Month → calendar month; Custom → the
-        // stored range) — one source of truth for the section, the
-        // ranking rows and the status line.
+        // stored range) — one source of truth for the section and the
+        // ranking rows.
         val (periodStart, periodEnd, periodLabel) = remember(group, currentDate) {
             targetPeriodRange(group, currentDate)
         }
-        val (periodGroupTotal, periodPerMember) = remember(group, periodHistories, periodStart, periodEnd) {
+        // Fix 326 Item 4: the group period total is no longer shown
+        // anywhere (the section's bar, % and status line all use the
+        // all-time total) — only the per-member period counts are kept.
+        val (_, periodPerMember) = remember(group, periodHistories, periodStart, periodEnd) {
             periodTotals(periodHistories, group.members.map { it.userId }, periodStart, periodEnd)
         }
-        // Fix 320: instant this-week total from the synced members[]
-        // weekly counts — the card renders immediately from it and
-        // refines when histories arrive, instead of waiting behind a
-        // full-card spinner. Month / Custom have no members[] total,
-        // so they keep the last-loaded histories total while loading.
+        // Fix 320: instant this-week counts from the synced members[]
+        // weekly counts — the ranking rows render immediately from
+        // them and refine when histories arrive, instead of waiting
+        // behind a full-card spinner.
         val currentWeekKey = remember(currentDate) { GroupLogic.currentIsoWeekKey(currentDate) }
-        val instantWeekTotal = remember(group, currentWeekKey) {
-            group.members.sumOf { it.effectiveWeeklyCount(currentWeekKey) }
-        }
         val instantWeekPerMember = remember(group, currentWeekKey) {
             group.members.associate { it.userId to it.effectiveWeeklyCount(currentWeekKey) }
-        }
-        // Fix 322 Step 5: Month / Custom show "—" while the first load
-        // is still in flight with no previous histories — the old code
-        // showed a false 0 (periodGroupTotal starts at 0). Week always
-        // has the instant members[] value, so it is never null.
-        val displayPeriodTotal: Long? = when {
-            !periodHistoriesLoading -> periodGroupTotal
-            group.targetPeriodKind == GroupPeriodKind.WEEK -> instantWeekTotal
-            periodHistories.isNotEmpty() -> periodGroupTotal
-            else -> null
         }
         // Fix 320: one member's count for this period; null while the
         // histories are still loading (Month / Custom) so a 0 is never
@@ -1068,16 +1057,18 @@ fun GroupDetailScreen(
                         }
                     }
 
-                    // Fix 324 Item 6 (G2): the target-period status —
-                    // the current target-period total against the target
-                    // amount. Hidden while the period total is still
-                    // loading (Month/Custom show "—" until loaded).
-                    if (weeklyTarget != null && weeklyTarget > 0L && displayPeriodTotal != null) {
+                    // Fix 326 Item 4: the status line shares the bar
+                    // + % basis — the ALL-TIME total against the
+                    // target amount (owner's example: 11 / 115,000 =
+                    // 0.01%). The old line used the current-period
+                    // total, so the card showed 0.03% next to
+                    // "114,950 to go" — two bases in one card.
+                    if (weeklyTarget != null && weeklyTarget > 0L) {
                         Text(
-                            text = if (displayPeriodTotal >= weeklyTarget) {
+                            text = if (group.effectiveGroupTotal >= weeklyTarget) {
                                 "Target complete"
                             } else {
-                                "${formatNumber(weeklyTarget - displayPeriodTotal)} to go"
+                                "${formatNumber(weeklyTarget - group.effectiveGroupTotal)} to go"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.onCardSubtext,
