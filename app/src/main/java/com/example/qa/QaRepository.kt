@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.buildTokenQuery
+import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
 
@@ -408,7 +409,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val stage1 = qaDao.searchByTokens(
                 buildTokenQuery("local_qa", "keywordsNormText", tokens, MAX_RESULTS, matchAll = true)
             ).map { it.toQaEntry() }
-            if (tokens.size <= 1 || stage1.size >= MAX_RESULTS) {
+            val mainFetch = if (tokens.size <= 1 || stage1.size >= MAX_RESULTS) {
                 stage1
             } else {
                 val stage2 = runCatching {
@@ -418,6 +419,42 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 }.getOrDefault(emptyList())
                 (stage1 + stage2).distinctBy { it.id }
             }
+            // Durood in Ask (owner order 12 Dec 2026 — Roman mein
+            // likhe to bhi aaye): the durood rows sit after the
+            // starter Q&As in row order, so a common token skeleton
+            // ("zm" = azeemiya/azam inside starter phrase keywords)
+            // fills the LIMIT before any durood is fetched. Merge a
+            // category-scoped AND fetch after the main fetch so the
+            // durood always reaches the scorer; the scorer and its
+            // ranking are untouched, and a failure here never loses
+            // the main fetch.
+            val duroodFetch = runCatching {
+                val andFetch = qaDao.searchByTokens(
+                    buildTokenQueryForCategory(
+                        "local_qa", "keywordsNormText",
+                        LocalDataSync.DUROOD_CATEGORY, tokens, MAX_RESULTS
+                    )
+                ).map { it.toQaEntry() }
+                if (tokens.size <= 1 || andFetch.size >= MAX_RESULTS) {
+                    andFetch
+                } else {
+                    // OR fill, same shape as the main fetch's stage 2:
+                    // a filler word ("wala" in "shifa wala durood")
+                    // must not keep the durood out entirely. The
+                    // scorer's floor still decides what is shown.
+                    val orFetch = runCatching {
+                        qaDao.searchByTokens(
+                            buildTokenQueryForCategory(
+                                "local_qa", "keywordsNormText",
+                                LocalDataSync.DUROOD_CATEGORY, tokens,
+                                MAX_RESULTS - andFetch.size, matchAll = false
+                            )
+                        ).map { it.toQaEntry() }
+                    }.getOrDefault(emptyList())
+                    (andFetch + orFetch).distinctBy { it.id }
+                }
+            }.getOrDefault(emptyList())
+            (mainFetch + duroodFetch).distinctBy { it.id }
         }.getOrNull()
         // Fix 282 (R12-B-P2-3): a null list means the stored read
         // THREW — remember it, so the outcome below can tell "read

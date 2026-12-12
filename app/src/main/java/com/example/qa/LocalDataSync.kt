@@ -556,6 +556,12 @@ object LocalDataSync {
             val id = obj.optString("id", "")
             val nameUr = obj.optString("nameUr", "")
             if (id.isBlank() || nameUr.isBlank()) continue
+            // Roman-Urdu name (owner order 12 Dec 2026 — Roman mein
+            // likhe to bhi aaye): rides as questionEn/titleEn so a
+            // Roman query hits the scorer's question-word signal
+            // exactly like an Urdu query hits nameUr, and the card
+            // title follows in English mode. Blank on an older file.
+            val nameRoman = obj.optString("nameRoman", "")
             // arabicText is null on fazilat-only posters (58 of 136) —
             // optString would turn JSON null into the text "null",
             // so read it only when it really is a string. The text
@@ -587,7 +593,9 @@ object LocalDataSync {
                     question = nameUr,
                     answer = answerParts.joinToString("\n\n"),
                     questionUr = nameUr,
+                    questionEn = nameRoman,
                     title = nameUr,
+                    titleEn = nameRoman,
                     reference = hawalaUr,
                     category = DUROOD_CATEGORY,
                     duroodTextAr = arabicText,

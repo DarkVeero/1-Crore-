@@ -71,6 +71,35 @@ fun buildTokenQueryForType(
     )
 }
 
+// Durood in Ask (owner order 12 Dec 2026): the category-scoped twin
+// of buildTokenQuery — the 136 durood rows sit AFTER the 2,220
+// starter Q&As in row order, so a common token skeleton ("zm" from
+// azeemiya/azam, inside starter phrase keywords) fills the LIMIT 30
+// before any durood row is fetched and the durood never reaches the
+// scorer. QaRepository merges this AND fetch (category = "Durood")
+// after the normal two-stage fetch; ranking is unchanged.
+fun buildTokenQueryForCategory(
+    table: String,
+    column: String,
+    category: String,
+    tokens: List<String>,
+    limit: Int,
+    // AND by default; the OR form fills when the AND pass is short
+    // (a filler word like "wala" in "shifa wala durood" must not
+    // keep Durood-e-Shifa out of the fetch).
+    matchAll: Boolean = true
+): SupportSQLiteQuery {
+    if (tokens.isEmpty()) {
+        return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
+    }
+    val where = tokens.joinToString(if (matchAll) " AND " else " OR ") { "$column LIKE ?" }
+    val args = tokens.map { "% $it %" }.toTypedArray()
+    return SimpleSQLiteQuery(
+        "SELECT * FROM $table WHERE category = ? AND ($where) LIMIT ?",
+        arrayOf(category, *args, limit)
+    )
+}
+
 @Dao
 interface LocalBookDao {
     // Fix 299 (darja equality fetch): the darja's newest docs first,
