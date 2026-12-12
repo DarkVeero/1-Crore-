@@ -2049,11 +2049,19 @@ private fun QaAnswerCard(
                         .testTag("ask_answer_read_page_link")
                 )
             }
-            Text(
-                text = "Source: $referenceText",
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.onCardSubtext
-            )
+            // Durood in Ask (owner order 12 Dec 2026): 37 of the 136
+            // posters carry no hawala — those entries keep a blank
+            // reference (never an invented one) and the Source line
+            // hides instead of showing an empty "Source:". Every
+            // book Q&A carries a reference, so existing cards are
+            // unchanged.
+            if (referenceText.isNotBlank()) {
+                Text(
+                    text = "Source: $referenceText",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCardSubtext
+                )
+            }
             // Fix 292: three pills in one row — Copy, Share, Download
             // Book. The row scrolls horizontally on narrow phones, so
             // no button is ever shrunk to fit.

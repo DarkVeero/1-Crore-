@@ -136,6 +136,18 @@ interface LocalQaDao {
     @Query("SELECT * FROM local_qa WHERE bookName = :bookName LIMIT :limit")
     suspend fun getByBookName(bookName: String, limit: Int): List<LocalQaEntity>
 
+    // Durood in Ask (owner order 12 Dec 2026): the durood entries
+    // live in this same table under category "Durood", imported from
+    // the second data file (durood-vN.json.gz). The starter import
+    // reads them back before its replaceAll so a starter update
+    // never wipes them; the durood import deletes + re-inserts only
+    // its own category, so it never touches the Q&As.
+    @Query("SELECT * FROM local_qa WHERE category = :category")
+    suspend fun getByCategory(category: String): List<LocalQaEntity>
+
+    @Query("DELETE FROM local_qa WHERE category = :category")
+    suspend fun deleteByCategory(category: String)
+
     @RawQuery
     suspend fun searchByTokens(query: SupportSQLiteQuery): List<LocalQaEntity>
 

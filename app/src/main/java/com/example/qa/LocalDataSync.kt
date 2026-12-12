@@ -62,6 +62,12 @@ import java.util.zip.GZIPInputStream
 //   Later updates arrive as a new manifest version; the phone
 //   downloads the new starter (the whole file, ~2 MB gzipped).
 //
+// SECOND file (owner order 12 Dec 2026): durood — the 136 Durood
+// Pak entries, shown inside the existing Ask section (no new
+// section). It downloads after the starter, imports into the same
+// local_qa table under category "Durood", and Ask works on the
+// starter alone until it lands. Each file stays under 5 MB.
+//
 // Safety: a file is parsed + verified (SHA-256, byte count, entry
 // count) BEFORE it touches Room, and the swap is one Room transaction
 // — a failed or killed download leaves the old data exactly as it
@@ -99,6 +105,16 @@ object LocalDataSync {
 
     const val KEY_STARTER = "starter"
     const val KEY_BOOKS = "books"
+    // Durood in Ask (owner order 12 Dec 2026): the SECOND data file.
+    // The starter file keeps books/Q&A/notes exactly as before; the
+    // durood file (durood-vN.json.gz, far under the owner's 5 MB cap)
+    // carries the 136 Durood Pak entries and imports into the same
+    // local_qa table under category "Durood", so the existing Ask
+    // search + answer card show them — no new section, no new table,
+    // no Room migration. Ask never waits on this file: until it
+    // lands, search works on the starter content alone.
+    const val KEY_DUROOD = "durood"
+    const val DUROOD_CATEGORY = "Durood"
 
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
     // assets at packaging, so the export script writes the raw
@@ -132,13 +148,15 @@ object LocalDataSync {
         val version: Int,
         val qaCount: Int = 0,
         val notesCount: Int = 0,
-        val booksCount: Int = 0
+        val booksCount: Int = 0,
+        val duroodCount: Int = 0
     )
 
     private data class Manifest(
         val version: Int,
         val starter: ManifestFile?,
-        val books: ManifestFile?
+        val books: ManifestFile?,
+        val durood: ManifestFile? = null
     )
 
     suspend fun isStarterReady(db: AppDatabase): Boolean =
@@ -146,6 +164,9 @@ object LocalDataSync {
 
     suspend fun isBooksReady(db: AppDatabase): Boolean =
         runCatching { db.localDataMetaDao().getMeta(KEY_BOOKS) != null }.getOrDefault(false)
+
+    suspend fun isDuroodReady(db: AppDatabase): Boolean =
+        runCatching { db.localDataMetaDao().getMeta(KEY_DUROOD) != null }.getOrDefault(false)
 
     // Idempotent: safe to call from app start on every launch. The
     // first call starts the background sync; later calls are no-ops
@@ -218,7 +239,8 @@ object LocalDataSync {
                 appContext,
                 listOfNotNull(
                     manifest.starter?.let { partFileFor(appContext, KEY_STARTER, it) },
-                    manifest.books?.let { partFileFor(appContext, KEY_BOOKS, it) }
+                    manifest.books?.let { partFileFor(appContext, KEY_BOOKS, it) },
+                    manifest.durood?.let { partFileFor(appContext, KEY_DUROOD, it) }
                 )
             )
             // Staged, in order: starter first (search works at once),
@@ -228,9 +250,18 @@ object LocalDataSync {
             // when the manifest has no books entry.
             manifest.starter?.let { file -> syncFile(appContext, db, KEY_STARTER, file) }
             manifest.books?.let { file -> syncFile(appContext, db, KEY_BOOKS, file) }
+            // Durood second file last (owner order 12 Dec 2026): Ask
+            // already works on the starter alone, so this download
+            // never blocks a search — the durood entries simply join
+            // the results once the file lands, and the resumable
+            // download + retry chain keep trying until it does.
+            manifest.durood?.let { file -> syncFile(appContext, db, KEY_DUROOD, file) }
             val booksRequired = manifest.books != null
             finishStatus(db, booksRequired)
-            scheduleRetryIfIncomplete(appContext, db, booksRequired)
+            scheduleRetryIfIncomplete(
+                appContext, db, booksRequired,
+                duroodRequired = manifest.durood != null
+            )
         } finally {
             syncInFlight.set(false)
         }
@@ -248,9 +279,16 @@ object LocalDataSync {
     private suspend fun scheduleRetryIfIncomplete(
         context: Context,
         db: AppDatabase,
-        booksRequired: Boolean = true
+        booksRequired: Boolean = true,
+        // Durood file: retry until it lands, but only when the
+        // manifest actually lists it — otherwise a manifest without
+        // a durood entry would queue the retry job forever.
+        duroodRequired: Boolean = false
     ) {
-        if (isStarterReady(db) && (!booksRequired || isBooksReady(db))) return
+        if (isStarterReady(db) &&
+            (!booksRequired || isBooksReady(db)) &&
+            (!duroodRequired || isDuroodReady(db))
+        ) return
         runCatching {
             LocalDataSyncWorker.scheduleRetry(context)
         }.onFailure { Log.w(TAG, "Retry schedule failed", it) }
@@ -369,6 +407,7 @@ object LocalDataSync {
             val imported = when (key) {
                 KEY_STARTER -> importStarterData(db, jsonText, file)
                 KEY_BOOKS -> importBooksData(db, jsonText, file)
+                KEY_DUROOD -> importDuroodData(db, jsonText, file)
                 else -> false
             }
             if (imported) {
@@ -424,7 +463,13 @@ object LocalDataSync {
         // data exactly as it was (the meta version stays old, so the
         // next trigger re-downloads and retries the import).
         db.withTransaction {
-            db.localQaDao().replaceAll(qa)
+            // Durood in Ask (owner order 12 Dec 2026): the durood
+            // rows live in this same table (category "Durood") but
+            // come from the second file — a starter update must
+            // NEVER wipe them, so they are read back and re-inserted
+            // with the fresh Q&As, exactly like the notes/books merge.
+            val duroodRows = db.localQaDao().getByCategory(DUROOD_CATEGORY)
+            db.localQaDao().replaceAll(qa + duroodRows)
             mergeNotes(db, notes)
             if (books.isNotEmpty()) mergeBooks(db, books)
             db.localDataMetaDao().upsert(
@@ -471,6 +516,96 @@ object LocalDataSync {
         return true
     }
 
+    // Durood in Ask (owner order 12 Dec 2026): the second file holds
+    // the 136 Durood Pak entries (name, Arabic text with airaab,
+    // fazilat, riwayat, hawala — triple-verified from the posters).
+    // They import into the SAME local_qa table under category
+    // "Durood", shaped as ordinary Ask entries — title/question =
+    // the durood's name, answer = Arabic text + fazilat + riwayat,
+    // reference = the hawala — so the existing Ask search and answer
+    // card show them with no new section and no UI change. Only the
+    // durood category is swapped; the starter Q&As are never touched.
+    // One transaction, same as the starter — all or nothing.
+    private suspend fun importDuroodData(
+        db: AppDatabase,
+        jsonText: String,
+        file: ManifestFile
+    ): Boolean {
+        val root = JSONObject(jsonText)
+        val durood = parseDuroodArray(root.optJSONArray("durood"))
+        if (file.duroodCount > 0 && durood.size != file.duroodCount) {
+            Log.w(TAG, "Durood count mismatch: ${durood.size} != ${file.duroodCount}")
+            return false
+        }
+        if (durood.isEmpty()) return false
+        db.withTransaction {
+            db.localQaDao().deleteByCategory(DUROOD_CATEGORY)
+            db.localQaDao().insertAll(durood)
+            db.localDataMetaDao().upsert(
+                LocalDataMetaEntity(KEY_DUROOD, file.version, System.currentTimeMillis(), durood.size)
+            )
+        }
+        return true
+    }
+
+    private fun parseDuroodArray(array: JSONArray?): List<LocalQaEntity> {
+        if (array == null) return emptyList()
+        val out = ArrayList<LocalQaEntity>(array.length())
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "")
+            val nameUr = obj.optString("nameUr", "")
+            if (id.isBlank() || nameUr.isBlank()) continue
+            // arabicText is null on fazilat-only posters (58 of 136) —
+            // optString would turn JSON null into the text "null",
+            // so read it only when it really is a string. The text
+            // itself is stored exactly as extracted, airaab and all.
+            val arabicText = if (obj.opt("arabicText") is String) {
+                obj.optString("arabicText", "")
+            } else {
+                ""
+            }
+            val fazilatUr = obj.optString("fazilatUr", "")
+            val riwayatUr = obj.optString("riwayatUr", "")
+            // The card already prefixes "Source: " — drop the
+            // poster's own "حوالہ:" label so it never reads twice.
+            // The hawala itself is shown exactly as on the poster;
+            // entries without one keep a blank reference and the
+            // card hides the Source line (no invented hawala).
+            val hawalaUr = obj.optString("hawalaUr", "").trim()
+                .removePrefix("حوالہ:")
+                .removePrefix("حوالہ :")
+                .trim()
+            val answerParts = mutableListOf<String>()
+            if (arabicText.isNotBlank()) answerParts.add(arabicText)
+            if (fazilatUr.isNotBlank()) answerParts.add("**فضیلت:**\n$fazilatUr")
+            if (riwayatUr.isNotBlank()) answerParts.add("**روایت:**\n$riwayatUr")
+            if (answerParts.isEmpty()) continue
+            out.add(
+                LocalQaEntity(
+                    id = id,
+                    question = nameUr,
+                    answer = answerParts.joinToString("\n\n"),
+                    questionUr = nameUr,
+                    title = nameUr,
+                    reference = hawalaUr,
+                    category = DUROOD_CATEGORY,
+                    duroodTextAr = arabicText,
+                    keywordsNormJson = stringListJson(obj.optJSONArray("keywordsNorm")),
+                    keywordsNormText = com.example.data.local.keywordsToText(
+                        stringList(obj.optJSONArray("keywordsNorm"))
+                    ),
+                    keywordsJson = stringListJson(obj.optJSONArray("keywords")),
+                    keywordsText = com.example.data.local.keywordsToText(
+                        stringList(obj.optJSONArray("keywords"))
+                    ),
+                    active = true
+                )
+            )
+        }
+        return out
+    }
+
     private suspend fun mergeBooks(db: AppDatabase, newBooks: List<LocalBookEntity>) {
         val dao = db.localBookDao()
         val notes = dao.getByType("notes")
@@ -497,8 +632,9 @@ object LocalDataSync {
             val obj = files.optJSONObject(key) ?: return null
             val url = obj.optString("url", "")
             // The bundled manifest has no URL (the file is an asset);
-            // the remote manifest must have one.
-            if (key == KEY_BOOKS && !url.startsWith("https://")) return null
+            // the remote manifest must have one. The durood file is
+            // download-only (never bundled), so it needs one too.
+            if ((key == KEY_BOOKS || key == KEY_DUROOD) && !url.startsWith("https://")) return null
             val entries = obj.optJSONObject("entries")
             return ManifestFile(
                 url = url,
@@ -509,10 +645,16 @@ object LocalDataSync {
                 version = obj.optInt("version", version),
                 qaCount = entries?.optInt("qa", 0) ?: 0,
                 notesCount = entries?.optInt("notes", 0) ?: 0,
-                booksCount = entries?.optInt("books", 0) ?: 0
+                booksCount = entries?.optInt("books", 0) ?: 0,
+                duroodCount = entries?.optInt("durood", 0) ?: 0
             )
         }
-        return Manifest(version, parseFile(KEY_STARTER), parseFile(KEY_BOOKS))
+        return Manifest(
+            version,
+            parseFile(KEY_STARTER),
+            parseFile(KEY_BOOKS),
+            parseFile(KEY_DUROOD)
+        )
     }
 
     private fun httpGetText(url: String): String? {
