@@ -77,13 +77,22 @@ object InviteLink {
                     .removePrefix("/").split('/')
             else -> return null
         }
-        if (segments.size == 2 && segments[0] == "join") {
+        // Round 10 Area B P3-13: the join segment is
+        // case-insensitive in the app and on the landing
+        // page alike (/JOIN/CODE, /Join/CODE) — the scheme
+        // form already accepted it, the https form did not.
+        if (segments.size == 2 &&
+            segments[0].equals("join", ignoreCase = true)
+        ) {
             return validCode(segments[1])
         }
         // /join?code= and /join/?code= (the landing page accepts
         // both); a trailing slash after a CODE stays rejected.
-        if (((segments.size == 1 && segments[0] == "join") ||
-                (segments.size == 2 && segments[0] == "join" && segments[1].isEmpty())) &&
+        if (((segments.size == 1 &&
+                segments[0].equals("join", ignoreCase = true)) ||
+                (segments.size == 2 &&
+                    segments[0].equals("join", ignoreCase = true) &&
+                    segments[1].isEmpty())) &&
             query.isNotEmpty()
         ) {
             val codeValues = query.split('&').mapNotNull { pair ->

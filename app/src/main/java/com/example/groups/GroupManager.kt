@@ -231,13 +231,36 @@ object GroupCelebrationStore {
         // never the evaluation time.
         freshStampMillis: Long = 0L
     ): GroupCelebrationNotice? {
-        val target = group.weeklyTargetCount ?: return null
-        if (target <= 0L || group.type != GroupType.MAIN_DUROOD) return null
-        // P2-11: only a WEEK target is judged by closed weeks.
-        if (group.targetPeriodKind != GroupPeriodKind.WEEK) return null
         val currentWeekKey = GroupLogic.currentIsoWeekKey(today)
         val currentTotal = group.members.sumOf { it.effectiveWeeklyCount(currentWeekKey) }
         val snapshot = readWeekSnapshot(context, userId, group.id)
+        val target = group.weeklyTargetCount
+        // P2-11: only a WEEK target is judged by closed weeks.
+        // Round 10 Area B P3-16: while no WEEK target is in
+        // force, advance the snapshot to the current week —
+        // the old early return left a closed week's snapshot
+        // standing, so removing the target and re-adding it
+        // weeks later judged that old week against the new
+        // target. Advancing here expires every week that
+        // closes with no target; a same-week re-add still
+        // judges that week normally.
+        if (target == null || target <= 0L ||
+            group.type != GroupType.MAIN_DUROOD ||
+            group.targetPeriodKind != GroupPeriodKind.WEEK
+        ) {
+            if (snapshot != null) {
+                val sameWeekStamp = if (snapshot.first == currentWeekKey) {
+                    snapshot.third.coerceIn(0L, nowMillis)
+                } else {
+                    0L
+                }
+                writeWeekSnapshot(
+                    context, userId, group.id, currentWeekKey, currentTotal,
+                    maxOf(freshStampMillis, sameWeekStamp)
+                )
+            }
+            return null
+        }
         if (snapshot == null) {
             // P3-15: an unconfirmed first look records the total
             // with NO freshness stamp (0 = stale, never a MISSED).
@@ -772,6 +795,80 @@ object GroupRepository {
         }
     }
 
+    /**
+     * Round 10 Area B P1-1: counted-field equality for the
+     * stats push verdict. The transaction stamps the pushed
+     * row max+1, so full-row equality against the pre-push
+     * local row could never hold — PUSHED_STALE forever, the
+     * dirty flag never cleared, every flush re-ran the
+     * transaction and Top 3 kept excluding the group.
+     * Timestamps / join date / synthesized flag are not
+     * counted data and must not decide SYNCED.
+     */
+    internal fun memberStatsEqual(
+        a: GroupMemberProgress,
+        b: GroupMemberProgress
+    ): Boolean =
+        a.userId == b.userId &&
+            a.displayName == b.displayName &&
+            a.todayCount == b.todayCount &&
+            a.todayDateKey == b.todayDateKey &&
+            a.lifetimeTotalCount == b.lifetimeTotalCount &&
+            a.weeklyCount == b.weeklyCount &&
+            a.weeklyDateKey == b.weeklyDateKey
+
+    /**
+     * Round 10 Area B P1-1: the local row after a stats push
+     * lands. [snapshot] is the row the push read, [pushed]
+     * the row the transaction wrote (cloud base + the
+     * snapshot's delta, stamped max+1). The merge-back used
+     * to preserve the dirty local row over [pushed], so the
+     * registry kept the pre-push row and the SYNCED check
+     * failed on updatedAtMillis alone. Now: an unmoved local
+     * row adopts [pushed] exactly (dirty clears); a row that
+     * moved mid-push keeps only its movement on top of
+     * [pushed] (date-aware, like the transaction delta), so
+     * the next push sends exactly that remainder against the
+     * advanced baseline — never the whole tap again.
+     */
+    internal fun reconcilePushedMemberRow(
+        local: GroupMemberProgress,
+        snapshot: GroupMemberProgress,
+        pushed: GroupMemberProgress
+    ): GroupMemberProgress {
+        if (memberStatsEqual(local, snapshot)) return pushed
+        fun moved(localValue: Long, snapshotValue: Long, samePeriod: Boolean): Long =
+            if (samePeriod) localValue - snapshotValue else localValue
+        val dLifetime = local.lifetimeTotalCount - snapshot.lifetimeTotalCount
+        val dToday = moved(
+            local.todayCount, snapshot.todayCount,
+            local.todayDateKey == snapshot.todayDateKey
+        )
+        val dWeekly = moved(
+            local.weeklyCount, snapshot.weeklyCount,
+            local.weeklyDateKey == snapshot.weeklyDateKey
+        )
+        return pushed.copy(
+            displayName = local.displayName,
+            lifetimeTotalCount = (pushed.lifetimeTotalCount + dLifetime)
+                .coerceIn(0L, 1_000_000_000_000L),
+            todayCount = if (local.todayDateKey == pushed.todayDateKey) {
+                (pushed.todayCount + dToday).coerceIn(0L, MAX_GROUP_DAY_COUNT)
+            } else {
+                local.todayCount.coerceIn(0L, MAX_GROUP_DAY_COUNT)
+            },
+            todayDateKey = local.todayDateKey,
+            weeklyCount = if (local.weeklyDateKey == pushed.weeklyDateKey) {
+                (pushed.weeklyCount + dWeekly).coerceIn(0L, MAX_GROUP_DAY_COUNT)
+            } else {
+                local.weeklyCount.coerceIn(0L, MAX_GROUP_DAY_COUNT)
+            },
+            weeklyDateKey = local.weeklyDateKey,
+            updatedAtMillis = maxOf(local.updatedAtMillis, pushed.updatedAtMillis),
+            statsRowSynthesized = false
+        )
+    }
+
     /** P2-5: mark/clear a still-owed member_history mirror. */
     private fun markPendingMirrorSync(
         context: Context,
@@ -781,6 +878,12 @@ object GroupRepository {
     ) {
         markPendingEntry(context, KEY_PENDING_MIRROR_SYNC_IDS, groupId, userId, pending)
     }
+
+    internal fun readLastSyncedMemberForTest(
+        context: Context,
+        groupId: String,
+        userId: String
+    ): GroupMemberProgress? = readLastSyncedMember(context, groupId, userId)
 
     internal fun getPendingMirrorSyncIdsForTest(context: Context): Set<String> =
         readStringSet(context, KEY_PENDING_MIRROR_SYNC_IDS)
@@ -1622,6 +1725,14 @@ object GroupRepository {
     // never take this lock, so counting is never blocked by a push.
     private val statsPushMutex = Mutex()
 
+    // Round 10 Area B P2-5: serialises member_history
+    // mirrors. Two concurrent mirrors (foreground flush +
+    // SyncWorker/refresh retry) each fetched the doc, merged
+    // their own ledger snapshot and full-set() it — the
+    // slower one overwrote newer days with its stale merge
+    // and cleared the owed flag the newer push still needed.
+    private val mirrorMutex = Mutex()
+
     private fun lastSyncedMemberKey(groupId: String, userId: String): String =
         KEY_LAST_SYNCED_MEMBER_PREFIX + groupId + "|" + userId
 
@@ -1714,16 +1825,25 @@ object GroupRepository {
         groupId: String,
         local: GroupItem?,
         remote: GroupItem,
-        merged: GroupItem,
-        onlyUserId: String? = null
+        merged: GroupItem
     ) {
-        if (local == null) return
-        val localByUid = local.members.associateBy { it.userId }
+        // Round 10 Area B P2-4: EVERY adoption path advances,
+        // for every member — the bulk refresh used to pass
+        // onlyUserId (other accounts' adopted rows kept a
+        // stale baseline and double-counted on their next
+        // push), a first adoption (local == null) advanced
+        // nothing, and local == remote never repaired a stale
+        // baseline because the row had not "changed". The
+        // test is counted-field equality with the remote row:
+        // the cloud already holds those values, so the
+        // baseline must say so. A dirty/newer local row
+        // differs in counted fields and never advances; the
+        // timestamp guard keeps a late stale snapshot from
+        // dragging a newer baseline back.
         merged.members.forEach { mergedMember ->
-            if (onlyUserId != null && mergedMember.userId != onlyUserId) return@forEach
             val remoteMember = remote.members.firstOrNull { it.userId == mergedMember.userId } ?: return@forEach
-            if (mergedMember == remoteMember && mergedMember != localByUid[mergedMember.userId]) {
-                writeLastSyncedMemberIfNewer(context, groupId, mergedMember)
+            if (memberStatsEqual(mergedMember, remoteMember)) {
+                writeLastSyncedMemberIfNewer(context, groupId, remoteMember)
             }
         }
     }
@@ -2124,6 +2244,13 @@ object GroupRepository {
                         val dateKey = dateKeys.next()
                         dayCount++
                         if (!isValidGroupDateKey(dateKey)) continue
+                        // Round 10 Area B P3-15: future days
+                        // (clock skew / restored ledger) drop
+                        // at read, exactly as group history
+                        // and the history push already treat
+                        // them — they used to survive here and
+                        // appear in the self view.
+                        if (dateKey > LocalDate.now().toString()) continue
                         val rawCount = daysObj.opt(dateKey)
                         val count = (rawCount as? Number)?.toLong() ?: continue
                         if (count in 1L..100_000_000L) days[dateKey] = count
@@ -2177,6 +2304,12 @@ object GroupRepository {
         userId: String
     ): Map<String, Long> {
         if (userId.isBlank()) return emptyMap()
+        // P3-15: never write a future day the read drops.
+        if (!isValidGroupDateKey(dateKey) ||
+            dateKey > LocalDate.now().toString()
+        ) {
+            return readGroupDailyLedgerForGroup(context, groupId, userId)
+        }
         val ledger = readGroupDailyLedger(context)
         val userLedger = ledger.getOrPut(userId) { linkedMapOf() }
         val days = userLedger.getOrPut(groupId) { linkedMapOf() }
@@ -2329,7 +2462,14 @@ object GroupRepository {
         }
     }
 
-    fun upsertRemoteGroupLocally(context: Context, remote: GroupItem, preserveLocalMemberUserId: String? = null): GroupItem {
+    fun upsertRemoteGroupLocally(
+        context: Context,
+        remote: GroupItem,
+        preserveLocalMemberUserId: String? = null,
+        // Round 10 Area B P1-1: stats-push merge-back only
+        // (see mergeRemoteAndLocalGroup).
+        pushedSnapshotMember: GroupMemberProgress? = null
+    ): GroupItem {
         // Registry-lock fix: listener / single-refresh merges must not
         // clobber a tap's registry write (or be clobbered by it).
         return synchronized(registryLock) {
@@ -2369,7 +2509,8 @@ object GroupRepository {
             pendingRemovedUserIds = pendingRemovedUserIds,
             preserveLocalWeeklyTarget = hasPendingForGroup(readStringSet(context, KEY_PENDING_WEEKLY_TARGET_SYNC_IDS), remote.id),
             preserveLocalTargetPeriod = hasPendingForGroup(readStringSet(context, KEY_PENDING_TARGET_PERIOD_SYNC_IDS), remote.id),
-            preserveLocalName = hasPendingForGroup(readStringSet(context, KEY_PENDING_RENAME_SYNC_IDS), remote.id)
+            preserveLocalName = hasPendingForGroup(readStringSet(context, KEY_PENDING_RENAME_SYNC_IDS), remote.id),
+            pushedSnapshotMember = pushedSnapshotMember
         )
         if (merged != localBefore) {
             all[remote.id] = merged
@@ -4236,6 +4377,11 @@ object GroupRepository {
             )
         )
         putGroupInRegistry(context, merged)
+        // Round 10 Area B P2-4: an outcome merge adopts the
+        // cloud-base rows it did not preserve — their
+        // baselines advance too, or the next stats push
+        // re-sends the adopted values as a fresh delta.
+        advanceBaselinesForAdoptedMembers(context, outcome.id, local, outcome, merged)
         merged
     }
 
@@ -4700,7 +4846,13 @@ object GroupRepository {
                     // wrote (delta-applied), not the pre-push snapshot.
                     val current = getGroupById(context, groupId)?.members?.firstOrNull { it.userId == userId }
                         ?: return@withLock GroupStatsPushOutcome.SYNCED
-                    if (current == result.member) GroupStatsPushOutcome.SYNCED else GroupStatsPushOutcome.PUSHED_STALE
+                    // Round 10 Area B P1-1: counted fields decide,
+                    // never the transaction's max+1 stamp.
+                    if (memberStatsEqual(current, result.member)) {
+                        GroupStatsPushOutcome.SYNCED
+                    } else {
+                        GroupStatsPushOutcome.PUSHED_STALE
+                    }
                 }
                 MemberStatsTxResult.GroupMissing -> GroupStatsPushOutcome.SYNCED
                 MemberStatsTxResult.MemberGone -> GroupStatsPushOutcome.MEMBER_GONE
@@ -4924,6 +5076,22 @@ object GroupRepository {
         groupId: String,
         fallbackDisplayName: String = ""
     ) {
+        // P2-5: one mirror at a time; the ledger and doc are
+        // re-read inside the lock, so a queued mirror always
+        // merges the newest days, never its call-time copy.
+        mirrorMutex.withLock {
+            mirrorMemberHistoryForGroupLocked(
+                context, userId, groupId, fallbackDisplayName
+            )
+        }
+    }
+
+    private suspend fun mirrorMemberHistoryForGroupLocked(
+        context: Context,
+        userId: String,
+        groupId: String,
+        fallbackDisplayName: String = ""
+    ) {
         if (deletionBlocked(context, userId)) return
         var group = getGroupById(context, groupId) ?: run {
             markPendingMirrorSync(context, groupId, userId, pending = false)
@@ -5030,8 +5198,16 @@ object GroupRepository {
                 ?: existingDoc.dailyTarget.takeIf { it > 0 }
                 ?: 1
         )
-        // P2-5: owed until the push lands.
-        markPendingMirrorSync(context, groupId, userId, pending = !pushed)
+        // P2-5: owed until the push lands — and still owed
+        // when the ledger moved during the push (a tap added
+        // days this doc does not carry yet). Clearing then
+        // stranded those days until some later tap/flush.
+        val ledgerMovedDuringPush =
+            readGroupDailyLedgerForGroup(context, groupId, userId) != ledgerDays
+        markPendingMirrorSync(
+            context, groupId, userId,
+            pending = !pushed || ledgerMovedDuringPush
+        )
     }
 
     /**
@@ -5076,19 +5252,45 @@ object GroupRepository {
     // from the ledger while members[] kept a capped row and
     // the three stores disagreed. A positive delta is clamped
     // to the smallest headroom across today / week / ledger
-    // day (same clamp the personal counter applies); reduces
-    // pass through (floored at 0 per field as before).
+    // day (same clamp the personal counter applies).
+    // Round 10 Area B P2-6: a REDUCE is clamped the same
+    // way — to the smallest current value across today /
+    // week / ledger day / lifetime. The old per-field floor
+    // let reduce > today zero today+ledger while lifetime
+    // fell by the full amount, so history sum and lifetime
+    // disagreed forever. One consistent amount moves every
+    // store, or none of them.
     internal const val MAX_GROUP_DAY_COUNT = 100_000_000L
 
     internal fun cappedGroupCountDelta(
         delta: Long,
-        currentValues: List<Long>
+        currentValues: List<Long>,
+        // Lifetime bounds a reduce only — it may legitimately
+        // pass the 100M day cap, so it never bounds an add.
+        lifetimeTotalCount: Long = Long.MAX_VALUE
     ): Long {
-        if (delta <= 0L) return delta
+        if (delta < 0L) {
+            val floor = (currentValues + lifetimeTotalCount)
+                .minOfOrNull { it.coerceAtLeast(0L) }
+                ?: return delta
+            return maxOf(delta, -floor)
+        }
+        if (delta == 0L) return delta
         val headroom = currentValues.minOfOrNull {
             (MAX_GROUP_DAY_COUNT - it.coerceAtLeast(0L)).coerceAtLeast(0L)
         } ?: MAX_GROUP_DAY_COUNT
         return minOf(delta, headroom)
+    }
+
+    // Round 10 Area B P3-14: the week an adjust belongs to
+    // is the week of the CALLER's date, never repo-now —
+    // mixing them stamped a caller-dated todayCount into a
+    // different week's weeklyCount around midnight/week
+    // rollover (and in every dated test/backfill).
+    internal fun weekKeyForDateKey(dateKey: String): String {
+        val date = runCatching { LocalDate.parse(dateKey) }.getOrNull()
+            ?: LocalDate.now()
+        return currentWeekKey(date)
     }
 
     /**
@@ -5169,11 +5371,16 @@ object GroupRepository {
             group.members.map { member ->
                 if (member.userId == userId) {
                     val existingToday = if (member.todayDateKey == todayDateKey) member.todayCount else 0L
-                    val currentWeekKey = currentWeekKey()
+                    val currentWeekKey = weekKeyForDateKey(todayDateKey)
                     val baseWeekly = if (member.weeklyDateKey == currentWeekKey) member.weeklyCount else 0L
                     val ledgerToday = readGroupDailyLedgerForGroup(context, groupId, userId)[todayDateKey] ?: 0L
+                    // P2-6: lifetime joins the clamp set, so a
+                    // reduce moves today/week/ledger/lifetime
+                    // by one consistent amount.
                     appliedDelta = cappedGroupCountDelta(
-                        delta, listOf(existingToday, baseWeekly, ledgerToday)
+                        delta,
+                        listOf(existingToday, baseWeekly, ledgerToday),
+                        member.lifetimeTotalCount
                     )
                     val newToday = (existingToday + appliedDelta)
                         .coerceIn(0L, MAX_GROUP_DAY_COUNT)
@@ -5199,6 +5406,13 @@ object GroupRepository {
             }
         } else {
             return Result.failure(IllegalStateException("You are not a member of this group."))
+        }
+        // P2-6: a reduce with nothing reducible today is a
+        // clear failure, not a silent dirty-flag write.
+        if (delta < 0L && appliedDelta == 0L) {
+            return Result.failure(
+                IllegalStateException("Nothing to reduce today.")
+            )
         }
 
         val newSum = newMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
@@ -5299,15 +5513,19 @@ object GroupRepository {
         if (group.members.none { it.userId == userId }) {
             return Result.failure(IllegalStateException("You are not a member of this group."))
         }
+        var appliedDelta = delta
         val newMembers = group.members.map { member ->
             if (member.userId == userId) {
                 val existingToday = if (member.todayDateKey == todayDateKey) member.todayCount else 0L
-                val currentWeekKey = currentWeekKey()
+                val currentWeekKey = weekKeyForDateKey(todayDateKey)
                 val baseWeekly = if (member.weeklyDateKey == currentWeekKey) member.weeklyCount else 0L
                 // Round 9 Area B P3: same add-time cap as the
                 // Main Durood path (see cappedGroupCountDelta).
-                val appliedDelta = cappedGroupCountDelta(
-                    delta, listOf(existingToday, baseWeekly)
+                // P2-6: lifetime joins the clamp set here too.
+                appliedDelta = cappedGroupCountDelta(
+                    delta,
+                    listOf(existingToday, baseWeekly),
+                    member.lifetimeTotalCount
                 )
                 member.copy(
                     displayName = cleanName,
@@ -5327,6 +5545,11 @@ object GroupRepository {
             }
         }
 
+        if (delta < 0L && appliedDelta == 0L) {
+            return Result.failure(
+                IllegalStateException("Nothing to reduce today.")
+            )
+        }
         val newSum = newMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
         val nextGroup = group.copy(
             members = newMembers,
@@ -5544,11 +5767,16 @@ object GroupRepository {
     // Retries a pending group join; true means the pending flag can be cleared
     // (Success, or GroupNotFound after removing the local group); false keeps the
     // flag so a transient failure is retried on the next refresh.
+    // Returns (clearPendingFlag, landedInCloud). Round 10
+    // Area B P2-3: the refresh max-5 recount must know a
+    // join actually LANDED — a cleared flag alone also
+    // covers group-gone and permanent denial, which take
+    // no slot.
     private suspend fun retryPendingJoin(
         context: Context,
         groupId: String,
         member: GroupMemberProgress
-    ): Boolean {
+    ): Pair<Boolean, Boolean> {
         val outcome = joinMemberInFirestoreTransaction(
             context = context,
             groupId = groupId,
@@ -5577,7 +5805,7 @@ object GroupRepository {
                 // against the old membership. Dirty taps stay: they
                 // are this membership's counts awaiting push.
                 clearLastSyncedMember(context, groupId, member.userId)
-                true
+                true to true
             }
             CloudJoinOutcome.GroupNotFound -> {
                 // Round 4 Area B P2 + Round 5 P2: never delete a
@@ -5595,18 +5823,18 @@ object GroupRepository {
                     // account's create does not land this join,
                     // so the flag stays for the retry after the
                     // group reaches the cloud.
-                    hasPendingCreateForUser(context, groupId, member.userId)
+                    hasPendingCreateForUser(context, groupId, member.userId) to false
                 } else {
                     removeGroupLocally(context, groupId, member.userId)
-                    true
+                    true to false
                 }
             }
             // P2-12: a definitively denied join never lands — clear
             // the flag instead of retrying it on every refresh. The
             // local copy stays; the stale-drop in refresh removes it
             // once the cloud copy proves the user is not a member.
-            is CloudJoinOutcome.Error -> outcome.permanent
-            else -> false
+            is CloudJoinOutcome.Error -> outcome.permanent to false
+            else -> false to false
         }
     }
 
@@ -5680,17 +5908,24 @@ object GroupRepository {
 
         // P2-14: cloud membership for the pending create/join
         // max-5 recheck, fetched once when either is pending.
+        // Round 10 Area B P2-3: the set is MUTABLE and every
+        // landing joins it at once — the fetched-once set plus
+        // pending flags clearing as each create/join landed
+        // meant a batch of pending groups each saw the same
+        // free slot and the sixth group landed. A failed
+        // fetch (null) falls back to local counting, which
+        // still counts landed groups by local membership.
         val hasPendingCreateOrJoin =
             entriesForUser(KEY_PENDING_CREATE_SYNC_IDS).isNotEmpty() ||
                 entriesForUser(KEY_PENDING_JOIN_SYNC_IDS).isNotEmpty()
-        val cloudGroupIdsForLimit = if (hasPendingCreateOrJoin) {
-            fetchCloudGroupIdsForUser(context, userId)
+        val cloudGroupIdsForLimit: MutableSet<String>? = if (hasPendingCreateOrJoin) {
+            fetchCloudGroupIdsForUser(context, userId)?.toMutableSet()
         } else {
             null
         }
         fun overGroupLimitForRetry(groupId: String): Boolean {
-            val cloudIds = cloudGroupIdsForLimit ?: return false
-            if (groupId in cloudIds) return false
+            val cloudIds = cloudGroupIdsForLimit
+            if (cloudIds != null && groupId in cloudIds) return false
             return groupIdsCountingTowardLimit(context, userId, groupId, cloudIds).size >=
                 GroupLogic.MAX_GROUPS_PER_USER
         }
@@ -5713,6 +5948,10 @@ object GroupRepository {
             }
             when (val outcome = pushGroupToFirestoreOutcome(context, pendingGroup)) {
                 PushGroupOutcome.Pushed -> {
+                    // P2-3: landed — counts toward max-5 for
+                    // every later pending create/join in
+                    // this batch.
+                    cloudGroupIdsForLimit?.add(pendingId)
                     markPendingCreateSync(context, pendingId, pending = false, userId = userId)
                     clearPendingOpBackoff(context, "create|$pendingId|$userId")
                     writeGroupInviteBestEffort(context, pendingGroup)
@@ -5724,6 +5963,7 @@ object GroupRepository {
                     markPendingCreateSync(context, pendingId, pending = false, userId = userId)
                     clearPendingOpBackoff(context, "create|$pendingId|$userId")
                     if (outcome.cloudGroup.members.any { it.userId == userId }) {
+                        cloudGroupIdsForLimit?.add(pendingId)
                         // Round 6 P1: local members the cloud
                         // doc does not list yet are owed joins
                         // (creator-only create shape) — mark
@@ -5769,7 +6009,10 @@ object GroupRepository {
                 Log.i(LOG_TAG, "Pending join $pendingId held: group limit reached")
                 continue
             }
-            if (retryPendingJoin(context, pendingId, pendingMember)) {
+            val (clearJoinFlag, joinLanded) =
+                retryPendingJoin(context, pendingId, pendingMember)
+            if (joinLanded) cloudGroupIdsForLimit?.add(pendingId)
+            if (clearJoinFlag) {
                 markPendingJoinSync(context, pendingId, pending = false, userId = userId)
             }
         }
@@ -6412,7 +6655,10 @@ object GroupRepository {
                     preserveLocalTargetPeriod = remote.id in pendingPeriodIds,
                     preserveLocalName = remote.id in pendingRenameIds
                 )
-                advanceBaselinesForAdoptedMembers(context, remote.id, local, remote, merged, onlyUserId = userId)
+                // P2-4: all members, not only the refreshing
+                // user — another account's adopted row on this
+                // phone must not double-count on its next push.
+                advanceBaselinesForAdoptedMembers(context, remote.id, local, remote, merged)
                 if (merged != local) {
                     all[remote.id] = merged
                     changed = true
@@ -6562,7 +6808,15 @@ object GroupRepository {
         }
         if (!claimed) return ShareInviteOutcome.AlreadySharing
         val appContext = context.applicationContext
-        val publish = sharePublishScope.async {
+        // Round 10 Area B P3-8: publish AND share sheet run
+        // in sharePublishScope, and the caller awaits
+        // NonCancellable — leaving the detail screen used to
+        // cancel the composition scope awaiting the publish,
+        // so the sheet (and the warning toast) never appeared
+        // even though the publish landed. The sheet launches
+        // from the application context, so navigation cannot
+        // strand it; the busy guard now covers the sheet too.
+        val share = sharePublishScope.async {
             try {
                 // Owed from the first instant: a process death
                 // mid-publish still retries on refresh. A landed
@@ -6571,59 +6825,67 @@ object GroupRepository {
                     appContext, group.id, pending = true,
                     userId = group.creatorUserId
                 )
-                runCatching { writeGroupInviteOutcome(appContext, group) }
-                    .getOrElse { err ->
-                        Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
-                        ShareInviteOutcome.Unpublished
+                val outcome = runCatching {
+                    writeGroupInviteOutcome(appContext, group)
+                }.getOrElse { err ->
+                    Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
+                    ShareInviteOutcome.Unpublished
+                }
+                if (outcome == ShareInviteOutcome.BlockedCollision) {
+                    return@async outcome
+                }
+                // P3-14: a collision regeneration may have minted a
+                // fresh code — share the CURRENT local copy's code.
+                val currentGroup = getGroupById(appContext, group.id) ?: group
+                val message = GroupLogic.buildMergedWhatsAppInviteMessage(
+                    group = currentGroup
+                )
+                lastSharedInviteMessageForTest = message
+                withContext(Dispatchers.Main) {
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, message)
+                        putExtra(
+                            Intent.EXTRA_SUBJECT,
+                            "Join ${currentGroup.name} on 1 Crore"
+                        )
                     }
+                    // P3-8: WhatsApp Business counts too —
+                    // regular WhatsApp first when both exist.
+                    val whatsappPackage = listOf(
+                        "com.whatsapp", "com.whatsapp.w4b"
+                    ).firstOrNull { pkg ->
+                        runCatching {
+                            appContext.packageManager.getPackageInfo(pkg, 0)
+                            true
+                        }.getOrDefault(false)
+                    }
+                    if (whatsappPackage != null) {
+                        val waIntent = Intent(sendIntent).apply {
+                            `package` = whatsappPackage
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        val launchedWa = runCatching {
+                            appContext.startActivity(waIntent)
+                            true
+                        }.getOrDefault(false)
+                        if (launchedWa) return@withContext
+                    }
+                    runCatching {
+                        val chooser = Intent.createChooser(
+                            sendIntent, "Invite via WhatsApp"
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appContext.startActivity(chooser)
+                    }
+                }
+                outcome
             } finally {
                 _shareInviteBusyGroupIds.update { it - group.id }
             }
         }
-        val outcome = publish.await()
-        if (outcome == ShareInviteOutcome.BlockedCollision) {
-            return outcome
-        }
-        // P3-14: a collision regeneration may have minted a
-        // fresh code — share the CURRENT local copy's code.
-        val currentGroup = getGroupById(context, group.id) ?: group
-        val message = GroupLogic.buildMergedWhatsAppInviteMessage(group = currentGroup)
-        lastSharedInviteMessageForTest = message
-        withContext(Dispatchers.Main) {
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, message)
-                putExtra(Intent.EXTRA_SUBJECT, "Join ${currentGroup.name} on 1 Crore")
-            }
-            val whatsappInstalled = runCatching {
-                context.packageManager.getPackageInfo("com.whatsapp", 0)
-                true
-            }.getOrDefault(false)
-
-            if (whatsappInstalled) {
-                val waIntent = Intent(sendIntent).apply {
-                    `package` = "com.whatsapp"
-                    if (context !is android.app.Activity) {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
-                val launchedWa = runCatching {
-                    context.startActivity(waIntent)
-                    true
-                }.getOrDefault(false)
-                if (launchedWa) return@withContext
-            }
-
-            runCatching {
-                val chooser = Intent.createChooser(sendIntent, "Invite via WhatsApp").apply {
-                    if (context !is android.app.Activity) {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
-                context.startActivity(chooser)
-            }
-        }
-        return outcome
+        return withContext(NonCancellable) { share.await() }
     }
 
     private sealed interface InviteLookupOutcome {
@@ -8104,7 +8366,14 @@ object GroupRepository {
                 // push re-sends the same delta and double-counts.
                 withContext(NonCancellable) {
                     writeLastSyncedMemberIfNewer(context, groupId, mergedMember)
-                    upsertRemoteGroupLocally(context, mergedGroup)
+                    // Round 10 Area B P1-1: this merge-back is
+                    // NOT a listener merge — the pushed row must
+                    // win over the still-set dirty flag, or the
+                    // registry keeps the pre-push row forever.
+                    upsertRemoteGroupLocally(
+                        context, mergedGroup,
+                        pushedSnapshotMember = member
+                    )
                 }
                 lastMemberStatsError = null
                 return MemberStatsTxResult.Pushed(mergedGroup, mergedMember)
@@ -8341,7 +8610,14 @@ object GroupRepository {
         // Round 6 Area B P2: dirty rows of ANY account on
         // this phone survive the merge (see
         // dirtyUserIdsForGroup).
-        dirtyUserIds: Set<String> = emptySet()
+        dirtyUserIds: Set<String> = emptySet(),
+        // Round 10 Area B P1-1: the pre-push snapshot row when
+        // this merge is the stats transaction's merge-back.
+        // That member's remote row is the PUSHED result and
+        // wins over dirty preservation (see
+        // reconcilePushedMemberRow); every other member
+        // merges as before.
+        pushedSnapshotMember: GroupMemberProgress? = null
     ): GroupItem {
         if (local == null) {
             // P1-4: heal departed owners/creator on adoption too.
@@ -8353,7 +8629,13 @@ object GroupRepository {
         val localByUid = local.members.associateBy { it.userId }
         val mergedFromRemote = remote.members.filterNot { it.userId in pendingRemovedUserIds }.map { remoteMember ->
             val localMember = localByUid[remoteMember.userId]
-            if (localMember != null &&
+            if (localMember != null && pushedSnapshotMember != null &&
+                remoteMember.userId == pushedSnapshotMember.userId
+            ) {
+                // P1-1: pushed result wins; only mid-push
+                // movement rides on top of it.
+                reconcilePushedMemberRow(localMember, pushedSnapshotMember, remoteMember)
+            } else if (localMember != null &&
                 (remoteMember.userId == preserveLocalMemberUserId ||
                     remoteMember.userId in dirtyUserIds)
             ) {

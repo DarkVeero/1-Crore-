@@ -1725,7 +1725,7 @@ fun GroupDetailScreen(
                     )
                     Text(
                         text = if (mainCustomIsReduce) {
-                            "Lowers only your count in this group (never below 0). Personal Durood is untouched."
+                            "Lowers only today's count in this group (never below 0). Personal Durood is untouched."
                         } else {
                             "Adds straight to this group's total and your group contribution only."
                         },
@@ -2354,10 +2354,14 @@ fun CreateGroupDialog(
 
     val parsedTarget = targetInput.toLongOrNull() ?: 0L
     val parsedWeeklyTarget = weeklyTargetInput.toLongOrNull() ?: 0L
+    // Round 10 Area B P3-7: targets above 100,000,000 BLOCK
+    // here exactly as in the change-target dialog — the old
+    // create path silently coerced them down to 100,000,000.
     val weeklyValid = selectedType == GroupType.CUSTOM_ZIKR ||
-        (parsedWeeklyTarget > 0L && (selectedPeriodKind != GroupPeriodKind.CUSTOM || !customStart.isAfter(customEnd)))
+        (parsedWeeklyTarget in 1L..100_000_000L &&
+            (selectedPeriodKind != GroupPeriodKind.CUSTOM || !customStart.isAfter(customEnd)))
     val canSubmit = name.trim().isNotEmpty() &&
-        parsedTarget > 0L &&
+        parsedTarget in 1L..100_000_000L &&
         (selectedType == GroupType.MAIN_DUROOD || zikrName.trim().isNotEmpty()) &&
         weeklyValid
 
@@ -2512,6 +2516,18 @@ fun CreateGroupDialog(
                     )
                 }
 
+                if (parsedTarget > 100_000_000L ||
+                    (selectedType == GroupType.MAIN_DUROOD &&
+                        parsedWeeklyTarget > 100_000_000L)
+                ) {
+                    Text(
+                        text = "Target cannot be more than 100,000,000.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.onCardSubtext,
+                        modifier = Modifier.testTag("create_group_target_too_big")
+                    )
+                }
+
                 if (selectedType == GroupType.CUSTOM_ZIKR) {
                     OutlinedTextField(
                         value = zikrName,
@@ -2530,10 +2546,12 @@ fun CreateGroupDialog(
             TextButton(
                 enabled = canSubmit,
                 onClick = {
-                    val target = (targetInput.toLongOrNull() ?: GroupLogic.DEFAULT_UNIFIED_GROUP_TARGET)
-                        .coerceIn(1L, 100_000_000L)
+                    // P3-7: canSubmit already bounds both
+                    // targets to 1..100,000,000 — no silent
+                    // coercion of what the user typed.
+                    val target = parsedTarget
                     val weeklyTarget = if (selectedType == GroupType.MAIN_DUROOD) {
-                        (weeklyTargetInput.toLongOrNull() ?: 0L).coerceIn(1L, 100_000_000L)
+                        parsedWeeklyTarget
                     } else {
                         null
                     }

@@ -145,6 +145,23 @@ fun filterDaysFromGroupAndJoin(
     filterDaysFromGroupCreation(days, maxOf(groupCreatedAtMillis, memberJoinedAtMillis))
 
 /**
+ * Round 10 Area B P3-15: future (and unparseable) days
+ * never display or sum — one bound for the ledger read,
+ * sanitize, the self view and group history, matching
+ * the history push (boundedHistoryDays).
+ */
+fun dropFutureGroupDays(
+    days: Map<String, Long>,
+    today: LocalDate = LocalDate.now()
+): Map<String, Long> {
+    val todayKey = today.toString()
+    return days.filter { (dateKey, count) ->
+        count > 0L && dateKey <= todayKey &&
+            runCatching { LocalDate.parse(dateKey) }.isSuccess
+    }
+}
+
+/**
  * Owner bug 15 Dec 2026 (group JNDDR6): a member on an OLD build
  * mirrors PERSONAL days into member_history (pre-Fix-320 mirror).
  * filterDaysFromGroupCreation cannot catch same-day personal counts
@@ -172,10 +189,9 @@ fun sanitizeGroupMemberDays(
     // Absence of a row is not proof of zero reading; the
     // history doc is the only source until a real row lands.
     if (member.statsRowSynthesized) {
-        return days.filterValues { it > 0L }
+        return dropFutureGroupDays(days, today)
     }
-    val result = days
-        .filterValues { it > 0L }
+    val result = dropFutureGroupDays(days, today)
         .toMutableMap()
     fun trimOldestFirst(excess: Long, keys: Collection<String>) {
         var remaining = excess

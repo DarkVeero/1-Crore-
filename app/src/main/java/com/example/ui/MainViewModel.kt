@@ -38,6 +38,7 @@ import com.example.groups.GroupPeriodKind
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
+import com.example.groups.dropFutureGroupDays
 import com.example.groups.filterDaysFromGroupAndJoin
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
@@ -4574,7 +4575,13 @@ class MainViewModel(
             ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, selfJoinedAt) } ?: emptyMap()
         val merged = mergeSelfGroupDays(ledgerDays, docDays)
         val selfMember = group.members.firstOrNull { it.userId == currentUserId }
-        val days = if (selfMember != null) sanitizeGroupMemberDays(merged, selfMember) else merged
+        // P3-15: future days drop even with no member row
+        // to sanitize against.
+        val days = if (selfMember != null) {
+            sanitizeGroupMemberDays(merged, selfMember)
+        } else {
+            dropFutureGroupDays(merged)
+        }
         return days to docResult.isSuccess
     }
 
@@ -4948,7 +4955,11 @@ class MainViewModel(
                         val memberProgress = group.members.firstOrNull { it.userId == userId }
                         val cleanDays = filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, memberProgress?.joinedAtMillis ?: 0L)
                         histories[userId] = doc.copy(
-                            days = if (memberProgress != null) sanitizeGroupMemberDays(cleanDays, memberProgress) else cleanDays
+                            days = if (memberProgress != null) {
+                                sanitizeGroupMemberDays(cleanDays, memberProgress)
+                            } else {
+                                dropFutureGroupDays(cleanDays)
+                            }
                         )
                     },
                     onFailure = { failures++ }
@@ -5310,7 +5321,22 @@ class MainViewModel(
             serverConfirmedAtByGroup =
                 GroupRepository.serverConfirmedAtByGroup(currentUserId)
         )
-        pendingGroupCelebrationFlow.value = nextCelebration
+        // Round 10 Area B P3-10: never replace an undismissed
+        // celebration with null/another notice on reload —
+        // a MONTH/CUSTOM notice set from the period histories
+        // was overwritten by the next reload's weekly check
+        // before the user ever saw it. Only a seen (dismissed)
+        // current notice lets the next one in.
+        val currentCelebration = pendingGroupCelebrationFlow.value
+        pendingGroupCelebrationFlow.value =
+            if (currentCelebration != null &&
+                currentCelebration.id !in
+                GroupCelebrationStore.getSeenIds(appContext, currentUserId)
+            ) {
+                currentCelebration
+            } else {
+                nextCelebration
+            }
     }
 
     fun onCreateGroup(

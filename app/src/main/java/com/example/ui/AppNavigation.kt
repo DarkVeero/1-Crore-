@@ -732,7 +732,10 @@ internal fun MainTabScaffold(
         currentRoute.startsWith("custom_counter_detail")
     val isGroupsRoute = currentRoute == ROUTE_GROUPS ||
         currentRoute.startsWith("group_detail") ||
-        currentRoute.startsWith("group_member_history")
+        currentRoute.startsWith("group_member_history") ||
+        // Round 10 Area B P3-11: group history is a groups
+        // route too (banner/status + tab state).
+        currentRoute.startsWith("group_history")
     val isMessagesHistoryRoute = currentRoute == ROUTE_MESSAGES_HISTORY
 
     fun navigateToTab(route: String) {
@@ -803,6 +806,14 @@ internal fun MainTabScaffold(
     // Group invite LINK (owner order 15 Dec 2026): code arrived by deep
     // link (persisted across sign-in/setup) -> join directly with the
     // exact manual-join logic, then open the joined group.
+    // Round 10 Area B P3-9: the clipboard prompt waits for
+    // the pending-invite join to settle, then runs — the old
+    // LaunchedEffect(Unit) returned once when a pending code
+    // existed and suppressed the prompt for the whole cold
+    // start. A code that joined (or proved invalid) never
+    // prompts again from the clipboard.
+    var pendingInviteJoinInFlight by remember { mutableStateOf(false) }
+    var settledInviteCode by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(pendingInviteCode) {
         val code = pendingInviteCode ?: return@LaunchedEffect
         // Clear only the in-memory state here. The persisted code
@@ -819,14 +830,19 @@ internal fun MainTabScaffold(
         if (PendingInviteStore.peek(context, userId = joinUid) != code) {
             return@LaunchedEffect
         }
+        pendingInviteJoinInFlight = true
         viewModel.onJoinGroupByCode(
             code,
             onJoined = { joined ->
+                pendingInviteJoinInFlight = false
+                settledInviteCode = code
                 PendingInviteStore.clear(context, code, userId = joinUid)
                 navController.navigate("group_detail/${joined.id}")
             },
             onJoinFailed = { err ->
+                pendingInviteJoinInFlight = false
                 if (shouldClearPendingInvite(err)) {
+                    settledInviteCode = code
                     PendingInviteStore.clear(context, code, userId = joinUid)
                 }
             }
@@ -839,8 +855,12 @@ internal fun MainTabScaffold(
     // has not dismissed that code), ASK before joining — never silent.
     var clipboardInviteCode by remember { mutableStateOf<String?>(null) }
     var clipboardChecked by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (clipboardChecked || pendingInviteCode != null) return@LaunchedEffect
+    LaunchedEffect(pendingInviteCode, pendingInviteJoinInFlight) {
+        if (clipboardChecked || pendingInviteCode != null ||
+            pendingInviteJoinInFlight
+        ) {
+            return@LaunchedEffect
+        }
         clipboardChecked = true
         val clipText = runCatching {
             val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
@@ -852,7 +872,7 @@ internal fun MainTabScaffold(
         // Round 6 P3: dismissal is per account with expiry.
         val clipboardUid = runCatching { Firebase.auth.currentUser?.uid }
             .getOrNull().orEmpty()
-        if (code != null &&
+        if (code != null && code != settledInviteCode &&
             !PendingInviteStore.isClipboardDismissed(context, code, userId = clipboardUid)
         ) {
             clipboardInviteCode = code
@@ -1344,7 +1364,13 @@ internal fun MainTabScaffold(
                         androidx.compose.runtime.LaunchedEffect(groupId, memberId) {
                             viewModel.openMemberHistory(groupId, memberId)
                         }
-                        val state = memberHistoryState
+                        // Round 10 Area B P3-12: identity guard —
+                        // a previous member/group state must
+                        // never render under this route; loading
+                        // shows until the matching state lands.
+                        val state = memberHistoryState?.takeIf {
+                            it.groupId == groupId && it.memberId == memberId
+                        }
                         // The name is known immediately from the local
                         // group (the tap came from there); the fetched
                         // doc's name is the fallback.
