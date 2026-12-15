@@ -5296,8 +5296,15 @@ object GroupRepository {
             return Result.failure(IllegalStateException("Only a group owner can rename this group."))
         }
 
-        val nextUpdatedAt = maxOf(nowMillis, group.updatedAtMillis + 1L)
-        val renamedLocal = group.copy(
+        // Round 33 Area B F1: bounded owner-write stamp
+        // (see healedFutureGroupStamps) — a future local
+        // stamp stamps now, never future + 1.
+        val nextUpdatedAt = tapResolvedNowMillis(
+            group.updatedAtMillis, nowMillis
+        )
+        val renamedLocal = healedFutureGroupStamps(
+            group, nowMillis
+        ).copy(
             name = cleanName,
             updatedAtMillis = nextUpdatedAt
         ).withFieldStamps(nextUpdatedAt, GroupFieldStamps.NAME)
@@ -5460,8 +5467,14 @@ object GroupRepository {
                 group.targetPeriodEndDateKey == resolvedEndKey)
         if (group.weeklyTargetCount == targetCount && periodUnchanged) return Result.success(group)
 
-        val nextUpdatedAt = maxOf(nowMillis, group.updatedAtMillis + 1L)
-        val updatedLocal = group.copy(
+        // Round 33 Area B F1: bounded owner-write stamp
+        // (see renameGroupLocked).
+        val nextUpdatedAt = tapResolvedNowMillis(
+            group.updatedAtMillis, nowMillis
+        )
+        val updatedLocal = healedFutureGroupStamps(
+            group, nowMillis
+        ).copy(
             weeklyTargetCount = targetCount,
             targetPeriodKind = targetPeriodKind ?: group.targetPeriodKind,
             targetPeriodStartDateKey = if (targetPeriodKind != null) resolvedStartKey else group.targetPeriodStartDateKey,
@@ -6768,8 +6781,25 @@ object GroupRepository {
         preserveName: Boolean = false,
         preserveWeeklyTarget: Boolean = false,
         preserveTargetPeriod: Boolean = false,
-        preserveOwners: Boolean = false
+        preserveOwners: Boolean = false,
+        // Round 33 Area B F1: merge-time clock for the
+        // future-stamp heal below.
+        nowMillis: Long = System.currentTimeMillis()
     ): GroupItem {
+        // Round 33 Area B F1: a beyond-window local
+        // group/field stamp clamps to the outcome's
+        // (cloud) stamp before the max below — keeping
+        // it perpetuated the future stamp through every
+        // merge and blocked celebration freshness
+        // against the server confirmation forever.
+        // Preserved intent still wins by its flag; only
+        // the bogus stamp moves.
+        val local = local?.let {
+            healedFutureGroupStamps(
+                it, nowMillis,
+                ceilingMillis = outcome.updatedAtMillis
+            )
+        }
         val localByUid = local?.members.orEmpty().associateBy { it.userId }
         val outcomeMembers = outcome.members
             .filterNot { it.userId in pendingRemovedUserIds }
@@ -6962,11 +6992,18 @@ object GroupRepository {
             if (group.members.none { it.userId == memberUserId }) {
                 return@withLock Result.failure(IllegalStateException("Only a group member can become an owner."))
             }
-            val updatedGroup = group.copy(
+            // Round 33 Area B F1: bounded owner-write
+            // stamp (see renameGroupLocked).
+            val nextUpdatedAt = tapResolvedNowMillis(
+                group.updatedAtMillis, nowMillis
+            )
+            val updatedGroup = healedFutureGroupStamps(
+                group, nowMillis
+            ).copy(
                 ownerUserIds = owners + memberUserId,
-                updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
+                updatedAtMillis = nextUpdatedAt
             ).withFieldStamps(
-                maxOf(nowMillis, group.updatedAtMillis + 1L),
+                nextUpdatedAt,
                 GroupFieldStamps.OWNERS
             )
             putGroupInRegistry(context, updatedGroup)
@@ -7119,11 +7156,18 @@ object GroupRepository {
             if (owners.size <= 1) {
                 return@withLock Result.failure(IllegalStateException("At least one owner must remain."))
             }
-            val updatedGroup = group.copy(
+            // Round 33 Area B F1: bounded owner-write
+            // stamp (see renameGroupLocked).
+            val nextUpdatedAt = tapResolvedNowMillis(
+                group.updatedAtMillis, nowMillis
+            )
+            val updatedGroup = healedFutureGroupStamps(
+                group, nowMillis
+            ).copy(
                 ownerUserIds = owners.filterNot { it == memberUserId },
-                updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
+                updatedAtMillis = nextUpdatedAt
             ).withFieldStamps(
-                maxOf(nowMillis, group.updatedAtMillis + 1L),
+                nextUpdatedAt,
                 GroupFieldStamps.OWNERS
             )
             putGroupInRegistry(context, updatedGroup)
@@ -7891,6 +7935,53 @@ object GroupRepository {
             member.joinedAtMillis, nowMillis
         )
     )
+
+    /**
+     * Round 33 Area B F1: heal a group's beyond-window
+     * GROUP / FIELD stamps (an owner write made while
+     * the clock ran ahead, corrected since). The
+     * optimistic local stamp never healed without a
+     * tap/flush: the pending write landed in the cloud
+     * at a real stamp, but every merge kept the future
+     * local stamp (max), the next owner write stamped
+     * future + 1 again, and celebration freshness
+     * (group.updatedAtMillis <= the server
+     * confirmation's group version) failed week after
+     * week on an untapped group, suppressing the
+     * weekly MISSED notice. A beyond-window stamp is
+     * proven bogus — the rules would deny it — so it
+     * clamps to [ceilingMillis] (the cloud stamp on a
+     * merge, so the healed copy is exactly the
+     * confirmed version; [nowMillis] for a purely
+     * local owner write), never above [nowMillis].
+     * Stamps inside the window stand untouched, so
+     * within-window monotonicity (a small skew's +1,
+     * an unconfirmed local version blocking freshness)
+     * is preserved. Member rows heal on their own
+     * paths (tap / stats / join).
+     */
+    internal fun healedFutureGroupStamps(
+        group: GroupItem,
+        nowMillis: Long,
+        ceilingMillis: Long = nowMillis
+    ): GroupItem {
+        val limit = nowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS
+        val healedStamp = minOf(ceilingMillis, nowMillis)
+        fun heal(stamp: Long): Long =
+            if (stamp > limit) healedStamp else stamp
+        val updatedAt = heal(group.updatedAtMillis)
+        val fieldStamps = group.fieldUpdatedAtMillis
+            .mapValues { (_, stamp) -> heal(stamp) }
+        if (updatedAt == group.updatedAtMillis &&
+            fieldStamps == group.fieldUpdatedAtMillis
+        ) {
+            return group
+        }
+        return group.copy(
+            updatedAtMillis = updatedAt,
+            fieldUpdatedAtMillis = fieldStamps
+        )
+    }
 
     /**
      * Round 32 Area B F1: the stamp a tap / stats push
@@ -8696,6 +8787,47 @@ object GroupRepository {
         }
     }
 
+    /**
+     * Round 33 Area B F2: [member]'s registry row with
+     * beyond-window stamps healed to [nowMillis],
+     * persisted back to the registry (see
+     * retryPendingJoin). Heals the CURRENT row —
+     * counts may have moved since [member] was read —
+     * and returns the row the join transaction (and
+     * its denial classification) must judge.
+     */
+    internal fun healPendingJoinMemberRow(
+        context: Context,
+        groupId: String,
+        member: GroupMemberProgress,
+        nowMillis: Long
+    ): GroupMemberProgress = synchronized(registryLock) {
+        val all = readAllGroups(context)
+        val local = all[groupId]
+        val currentRow = local?.members
+            ?.firstOrNull { it.userId == member.userId }
+        if (local == null || currentRow == null) {
+            restampedFutureMember(member, nowMillis)
+        } else {
+            val healedRow = restampedFutureMember(
+                currentRow, nowMillis
+            )
+            if (healedRow != currentRow) {
+                all[groupId] = local.copy(
+                    members = local.members.map {
+                        if (it.userId == member.userId) {
+                            healedRow
+                        } else {
+                            it
+                        }
+                    }
+                )
+                writeAllGroups(context, all)
+            }
+            healedRow
+        }
+    }
+
     // Retries a pending group join; true means the pending flag can be cleared
     // (Success, or GroupNotFound after removing the local group); false keeps the
     // flag so a transient failure is retried on the next refresh.
@@ -8709,11 +8841,31 @@ object GroupRepository {
         groupId: String,
         member: GroupMemberProgress
     ): Pair<Boolean, Boolean> {
+        // Round 33 Area B F2: heal the local row's
+        // beyond-window stamps BEFORE the transaction
+        // and persist the healed row. The transaction
+        // already re-stamps its payload (Round 32), so
+        // a post-correction denial cannot be
+        // stamp-caused — but joinDenialIsPermanent
+        // judged the never-healed local row, so a
+        // PERMANENT denial (memberIds cap, poisoned
+        // base) classified transient forever behind a
+        // future local row: retry on every refresh,
+        // worker wake, Top 3 exclusion, no expiry.
+        // Healing first makes the classification judge
+        // the row actually written; a denial of the
+        // healed row is permanent and the pending flag
+        // clears. Manual join is untouched (its payload
+        // is already stamped at the join now).
+        val nowMillis = System.currentTimeMillis()
+        val healedMember = healPendingJoinMemberRow(
+            context, groupId, member, nowMillis
+        )
         val outcome = joinMemberInFirestoreTransaction(
             context = context,
             groupId = groupId,
-            member = member,
-            nowMillis = System.currentTimeMillis()
+            member = healedMember,
+            nowMillis = nowMillis
         )
         return when (outcome) {
             is CloudJoinOutcome.Success -> {
@@ -14693,7 +14845,10 @@ object GroupRepository {
         // wins over dirty preservation (see
         // reconcilePushedMemberRow); every other member
         // merges as before.
-        pushedSnapshotMember: GroupMemberProgress? = null
+        pushedSnapshotMember: GroupMemberProgress? = null,
+        // Round 33 Area B F1: merge-time clock for the
+        // future-stamp heal below.
+        nowMillis: Long = System.currentTimeMillis()
     ): GroupItem {
         if (local == null) {
             // Round 13 Area B P2: pending-removed members
@@ -14720,6 +14875,17 @@ object GroupRepository {
                 creatorUserId = healedCreatorUserId(filtered)
             )
         }
+        // Round 33 Area B F1: heal beyond-window local
+        // group/field stamps to the cloud stamp before
+        // resolvedUpdatedAt / localFieldWins judge them
+        // (see mergeOutcomeGroup) — a future field stamp
+        // otherwise wins its field over every legit
+        // cloud edit, and the future group stamp blocks
+        // celebration freshness week after week.
+        val local = healedFutureGroupStamps(
+            local, nowMillis,
+            ceilingMillis = remote.updatedAtMillis
+        )
         val localByUid = local.members.associateBy { it.userId }
         val mergedFromRemote = remote.members.filterNot { it.userId in pendingRemovedUserIds }.map { remoteMember ->
             val localMember = localByUid[remoteMember.userId]
