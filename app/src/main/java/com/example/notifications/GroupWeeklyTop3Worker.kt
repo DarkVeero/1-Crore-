@@ -31,6 +31,12 @@ import com.example.groups.sumDaysInRange
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import java.time.LocalDate
+import java.util.Locale
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.TimeUnit
 
 // Fix 323 Item E (9 Dec 2026, owner order): at the end of each week, a
@@ -96,7 +102,7 @@ fun rankClosedWeekTopThreeByMember(
         .filter { it.third > 0 }
         .sortedWith(
             compareByDescending<Triple<String, String, Long>> { it.third }
-                .thenBy { it.second.lowercase() }
+                .thenBy { it.second.lowercase(Locale.US) }
                 .thenBy { it.second }
                 .thenBy { it.first }
         )
@@ -123,7 +129,10 @@ internal fun pruneTop3FiredKeys(context: Context, prefsName: String, keepFromWee
     var changed = false
     for (key in prefs.all.keys) {
         val weekKey = key.substringAfterLast('_')
-        if (key.startsWith("group_top3_notified_") && weekKey < keepFromWeekKey) {
+        if ((key.startsWith("group_top3_notified_") ||
+                key.startsWith("group_top3_notification_id_")) &&
+            weekKey < keepFromWeekKey
+        ) {
             editor.remove(key)
             changed = true
         }
@@ -147,6 +156,17 @@ class GroupWeeklyTop3Worker(
             return Result.success()
         }
         val currentUser = Firebase.auth.currentUser ?: return Result.success()
+        val actorUserId = currentUser.uid
+        // Round 14 Area B P2-3: the captured account must
+        // still be signed in (and not deleting) at every
+        // judging step. The refresh + history fetches are
+        // slow; an account switch mid-run used to post the
+        // PREVIOUS account's Top 3 (and mark it fired)
+        // under the new account's session.
+        fun actorStillCurrent(): Boolean =
+            Firebase.auth.currentUser?.uid == actorUserId &&
+                !GroupRepository.deletionBlocked(context, actorUserId)
+        if (!actorStillCurrent()) return Result.success()
         val today = LocalDate.now()
         // Round 3 Area C: check the last TWO closed weeks, older
         // first. Only the most recent was checked, so a phone off
@@ -189,6 +209,7 @@ class GroupWeeklyTop3Worker(
                 return Result.retry()
             }
         }
+        if (!actorStillCurrent()) return Result.success()
         // Round 5 Area B P2: exclude groups with a pending
         // create/join/delete/leave/removal for this user —
         // ranking them read history docs the rules deny (join
@@ -223,6 +244,7 @@ class GroupWeeklyTop3Worker(
                 }
         }
         for (group in groups) {
+            if (!actorStillCurrent()) return Result.success()
             // Round 7 Area B P2 (quota): both closed weeks
             // rank from ONE history fetch per member — the
             // old per-week loop re-read every member_history
@@ -284,52 +306,68 @@ class GroupWeeklyTop3Worker(
         currentUserId: String
     ) {
         // (userId, displayName, sanitized days) per member.
-        val memberDays = ArrayList<Triple<String, String, Map<String, Long>>>(
-            group.members.size
-        )
-        // Round 3 Area C: dedupe members by userId — a duplicated
-        // member entry counted (and could rank) the same reader
-        // twice.
-        for (member in group.members.distinctBy { it.userId }) {
-            val days = if (member.userId == currentUserId) {
-                // P3 doc fallback: after sign-out / on a second device
-                // the local ledger is empty and the member's own days
-                // live only in their member_history doc — merge both
-                // (ledger wins) like the group screens do.
-                // P2-16: a failed self-doc fetch RETRIES the whole
-                // run (getOrThrow, like other members) — ranking on
-                // the ledger alone posts a partial Top 3 and marks
-                // the week fired.
-                val ledgerDays = GroupRepository
-                    .readGroupDailyLedgerForGroup(context, group.id, currentUserId)
-                // Round 5 Area B P2: server-confirmed only — a
-                // cache hit ranked stale days and marked the
-                // week fired.
-                val docDays = GroupRepository
-                    .fetchMemberHistory(
-                        context, group.id, currentUserId,
-                        requireServerConfirmed = true
-                    )
-                    .getOrThrow().days
-                filterDaysFromGroupAndJoin(
-                    mergeSelfGroupDays(ledgerDays, docDays),
-                    group.createdAtMillis, member.joinedAtMillis
-                )
-            } else {
-                // A missing doc is SUCCESS with empty days (the
-                // empty-success contract), so that member is 0. A real
-                // failure throws (getOrThrow) and the caller retries.
-                val doc = GroupRepository.fetchMemberHistory(
-                    context, group.id, member.userId,
-                    requireServerConfirmed = true
-                ).getOrThrow()
-                filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, member.joinedAtMillis)
-            }
-            memberDays += Triple(
-                member.userId,
-                member.displayName,
-                sanitizeGroupMemberDays(days, member)
-            )
+        // Round 14 Area B P3-5: dedupe + bound parallelism
+        // (was one sequential read per member; unbounded
+        // parallel would burst quota on a large group).
+        // Failure semantics unchanged: any fetch failure
+        // throws and the caller retries / waits periodic.
+        val fetchGate = Semaphore(8)
+        val memberDays = coroutineScope {
+            group.members.distinctBy { it.userId }.map { member ->
+                async {
+                    fetchGate.withPermit {
+                        val days = if (member.userId == currentUserId) {
+                            // P3 doc fallback: after sign-out / on a
+                            // second device the local ledger is empty
+                            // and the member's own days live only in
+                            // their member_history doc — merge both
+                            // (ledger wins) like the group screens do.
+                            // P2-16: a failed self-doc fetch RETRIES
+                            // the whole run (getOrThrow, like other
+                            // members) — ranking on the ledger alone
+                            // posts a partial Top 3 and marks the
+                            // week fired.
+                            val ledgerDays = GroupRepository
+                                .readGroupDailyLedgerForGroup(
+                                    context, group.id, currentUserId
+                                )
+                            // Round 5 Area B P2: server-confirmed
+                            // only — a cache hit ranked stale days
+                            // and marked the week fired.
+                            val docDays = GroupRepository
+                                .fetchMemberHistory(
+                                    context, group.id, currentUserId,
+                                    requireServerConfirmed = true
+                                )
+                                .getOrThrow().days
+                            filterDaysFromGroupAndJoin(
+                                mergeSelfGroupDays(ledgerDays, docDays),
+                                group.createdAtMillis,
+                                member.joinedAtMillis
+                            )
+                        } else {
+                            // A missing doc is SUCCESS with empty
+                            // days (the empty-success contract), so
+                            // that member is 0. A real failure
+                            // throws (getOrThrow) and the caller
+                            // retries.
+                            val doc = GroupRepository.fetchMemberHistory(
+                                context, group.id, member.userId,
+                                requireServerConfirmed = true
+                            ).getOrThrow()
+                            filterDaysFromGroupAndJoin(
+                                doc.days, group.createdAtMillis,
+                                member.joinedAtMillis
+                            )
+                        }
+                        Triple(
+                            member.userId,
+                            member.displayName,
+                            sanitizeGroupMemberDays(days, member)
+                        )
+                    }
+                }
+            }.awaitAll()
         }
         for ((closedWeekKey, weekRange) in unfiredWeeks) {
             val (weekStart, weekEnd) = weekRange
@@ -355,7 +393,34 @@ class GroupWeeklyTop3Worker(
             // unmarks, so a later run can still post it; only an
             // actual crash between mark and post can lose the week,
             // which is the accepted trade against duplicates.
-            markFired(context, firedKey)
+            // Round 14 P2-3: recheck uid + deletion + fresh
+            // membership right before mark/post — the fetches
+            // above are slow and the account/group may have
+            // changed underneath them. Unmarked on any doubt.
+            if (Firebase.auth.currentUser?.uid != currentUserId ||
+                GroupRepository.deletionBlocked(context, currentUserId)
+            ) {
+                return
+            }
+            val freshGroup = GroupRepository.getGroupById(context, group.id)
+            if (freshGroup == null ||
+                freshGroup.members.none { it.userId == currentUserId } ||
+                GroupRepository.isGroupDeletedForUser(
+                    context, group.id, currentUserId
+                ) ||
+                group.id in GroupRepository
+                    .top3ExcludedPendingGroupIds(context, currentUserId)
+            ) {
+                return
+            }
+            // Round 14 P3-9: a failed mark commit must not
+            // post — the next run would post the same Top 3
+            // again. Throwing retries the run transiently.
+            if (!markFired(context, firedKey)) {
+                throw IllegalStateException(
+                    "Top 3 fired-mark commit failed for ${group.id}"
+                )
+            }
             val posted = postNotification(
                 context, group, closedWeekKey, currentUserId,
                 formatTopThreeMessage(
@@ -380,6 +445,12 @@ class GroupWeeklyTop3Worker(
         // still posted — and marked the week fired. Returning false
         // leaves it unfired for a later run.
         if (!canPostTop3(appContext)) return false
+        // Round 14 P2-3: last-moment uid/deletion recheck.
+        if (Firebase.auth.currentUser?.uid != currentUserId ||
+            GroupRepository.deletionBlocked(appContext, currentUserId)
+        ) {
+            return false
+        }
         val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -400,7 +471,7 @@ class GroupWeeklyTop3Worker(
             .build()
         return try {
             NotificationManagerCompat.from(appContext).notify(
-                top3NotificationId(group.id, closedWeekKey, currentUserId), notification
+                top3NotificationIdFor(context, group.id, closedWeekKey, currentUserId), notification
             )
             true
         } catch (_: SecurityException) {
@@ -413,14 +484,17 @@ class GroupWeeklyTop3Worker(
     private fun isFired(context: Context, key: String): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(key, false)
 
-    private fun markFired(context: Context, key: String) {
+    private fun markFired(context: Context, key: String): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(key, true).commit()
-    }
 
     private fun unmarkFired(context: Context, key: String) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val committed = context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().remove(key).commit()
+        if (!committed) {
+            Log.w(TAG, "Top 3 unmark commit failed for $key")
+        }
     }
 
 
@@ -440,7 +514,59 @@ class GroupWeeklyTop3Worker(
             groupId: String,
             closedWeekKey: String,
             userId: String
-        ): Int = "group_top3_${userId}_${groupId}_$closedWeekKey".hashCode()
+        ): Int {
+            // Round 14 P3-9: widened derivation (SHA-256
+            // first word) instead of the 32-bit String
+            // hashCode, whose collisions replaced another
+            // group/week/account's tray notification.
+            val digest = java.security.MessageDigest
+                .getInstance("SHA-256")
+                .digest(
+                    "group_top3_${userId}_${groupId}_$closedWeekKey"
+                        .toByteArray(Charsets.UTF_8)
+                )
+            return ((digest[0].toInt() and 0xFF) shl 24) or
+                ((digest[1].toInt() and 0xFF) shl 16) or
+                ((digest[2].toInt() and 0xFF) shl 8) or
+                (digest[3].toInt() and 0xFF)
+        }
+
+        private val notificationIdLock = Any()
+
+        /**
+         * Round 14 P3-9: STABLE persisted id mapping per
+         * user+group+week — allocated once from a counter
+         * (never reused for a different notification while
+         * its mapping lives; pruned with the fired keys),
+         * so no hash collision can replace another Top 3
+         * in the tray. Falls back to the widened hash when
+         * the mapping commit fails.
+         */
+        internal fun top3NotificationIdFor(
+            context: Context,
+            groupId: String,
+            closedWeekKey: String,
+            userId: String
+        ): Int = synchronized(notificationIdLock) {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val key =
+                "group_top3_notification_id_${userId}_${groupId}_$closedWeekKey"
+            val existing = prefs.getInt(key, 0)
+            if (existing != 0) return@synchronized existing
+            val counterKey = "group_top3_notification_counter"
+            val next = prefs.getInt(counterKey, 0) + 1
+            val allocated = 0x60000000 + next
+            val committed = prefs.edit()
+                .putInt(key, allocated)
+                .putInt(counterKey, next)
+                .commit()
+            if (committed) {
+                allocated
+            } else {
+                top3NotificationId(groupId, closedWeekKey, userId)
+            }
+        }
 
         // Round 2 Area C: the post-time channel check (see
         // postNotification) — own channel, rechecked right before

@@ -299,6 +299,72 @@ object PendingInviteStore {
     private const val KEY_KEPT_NOTICE_CODE = "kept_notice_code"
     private const val KEY_KEPT_NOTICE_USER_ID = "kept_notice_user_id"
     private const val KEY_KEPT_NOTICE_AT_MILLIS = "kept_notice_at_millis"
+    // Round 14 Area B P3-4: kept notices are PER-ACCOUNT
+    // entries "code|userId|atMillis" (blank userId = tapped
+    // signed out). The old single global slot let account
+    // B's kept tap overwrite account A's notice, and a
+    // successful save by anyone cleared everyone's. The
+    // legacy slot migrates into the set on first touch.
+    private const val KEY_KEPT_NOTICE_ENTRIES = "kept_notice_entries"
+
+    private data class KeptNotice(
+        val code: String,
+        val owner: String,
+        val atMillis: Long
+    ) {
+        fun encode(): String = code + "|" + owner + "|" + atMillis
+    }
+
+    private fun readKeptNotices(
+        prefs: android.content.SharedPreferences
+    ): MutableList<KeptNotice> {
+        val notices = mutableListOf<KeptNotice>()
+        prefs.getStringSet(KEY_KEPT_NOTICE_ENTRIES, emptySet())
+            .orEmpty()
+            .forEach { entry ->
+                val parts = entry.split("|")
+                if (parts.size != 3) return@forEach
+                val at = parts[2].toLongOrNull() ?: return@forEach
+                if (!InviteLink.isValidInviteCode(parts[0])) {
+                    return@forEach
+                }
+                notices += KeptNotice(parts[0], parts[1].trim(), at)
+            }
+        // Legacy single slot migrates in.
+        val legacyCode = prefs.getString(KEY_KEPT_NOTICE_CODE, null)
+        if (legacyCode != null &&
+            InviteLink.isValidInviteCode(legacyCode)
+        ) {
+            val legacyOwner = prefs
+                .getString(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
+            if (notices.none { it.owner == legacyOwner }) {
+                notices += KeptNotice(
+                    legacyCode,
+                    legacyOwner,
+                    prefs.getLong(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
+                )
+            }
+        }
+        return notices
+    }
+
+    private fun writeKeptNotices(
+        editor: android.content.SharedPreferences.Editor,
+        notices: List<KeptNotice>
+    ): android.content.SharedPreferences.Editor {
+        editor.remove(KEY_KEPT_NOTICE_CODE)
+            .remove(KEY_KEPT_NOTICE_USER_ID)
+            .remove(KEY_KEPT_NOTICE_AT_MILLIS)
+        if (notices.isEmpty()) {
+            editor.remove(KEY_KEPT_NOTICE_ENTRIES)
+        } else {
+            editor.putStringSet(
+                KEY_KEPT_NOTICE_ENTRIES,
+                notices.map { it.encode() }.toSet()
+            )
+        }
+        return editor
+    }
     private const val KEY_DISMISSED_CLIPBOARD_CODE = "dismissed_clipboard_code"
     // Round 6 P3: per-user, expiring dismissals (see
     // isClipboardDismissalActive). The legacy single-code key
@@ -342,21 +408,29 @@ object PendingInviteStore {
             // one-shot notice for the tapping account so the
             // user learns why nothing joined and can still
             // enter the code manually. Never silent.
-            prefs.edit()
-                .putString(KEY_KEPT_NOTICE_CODE, normalized)
-                .putString(KEY_KEPT_NOTICE_USER_ID, userId.trim())
-                .putLong(KEY_KEPT_NOTICE_AT_MILLIS, nowMillis)
-                .apply()
+            // Per-account: replace only this account's own
+            // notice; other accounts' notices survive.
+            val notices = readKeptNotices(prefs)
+            notices.removeAll { it.owner == userId.trim() }
+            notices += KeptNotice(normalized, userId.trim(), nowMillis)
+            writeKeptNotices(prefs.edit(), notices).apply()
             return PendingInviteSaveResult.KEPT_OTHER_ACCOUNT
         }
-        prefs.edit()
-            .putString(KEY_CODE, normalized)
-            .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
-            .putString(KEY_BOUND_USER_ID, userId.trim())
-            .remove(KEY_KEPT_NOTICE_CODE)
-            .remove(KEY_KEPT_NOTICE_USER_ID)
-            .remove(KEY_KEPT_NOTICE_AT_MILLIS)
-            .apply()
+        // Round 14 P3-4: a successful save clears only the
+        // saver's own (or an unbound) notice for THIS code —
+        // never another account's notice.
+        val notices = readKeptNotices(prefs)
+        notices.removeAll {
+            it.code == normalized &&
+                (it.owner == userId.trim() || it.owner.isEmpty())
+        }
+        writeKeptNotices(
+            prefs.edit()
+                .putString(KEY_CODE, normalized)
+                .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
+                .putString(KEY_BOUND_USER_ID, userId.trim()),
+            notices
+        ).apply()
         return PendingInviteSaveResult.SAVED
     }
 
@@ -376,27 +450,55 @@ object PendingInviteStore {
     ): String? {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val code = prefs.getString(KEY_KEPT_NOTICE_CODE, null)
-            ?.takeIf { InviteLink.isValidInviteCode(it) } ?: return null
-        val owner = prefs.getString(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
-        val atMillis = prefs.getLong(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
-        if (atMillis <= 0L || atMillis > nowMillis ||
-            nowMillis - atMillis > PENDING_INVITE_TTL_MILLIS
+        val notices = readKeptNotices(prefs)
+        if (notices.isEmpty()) return null
+        // Expired notices (same TTL as the invite itself)
+        // drop silently — per entry, so one account's
+        // expired notice never hides another's live one.
+        val live = notices.filter {
+            it.atMillis > 0L && it.atMillis <= nowMillis &&
+                nowMillis - it.atMillis <= PENDING_INVITE_TTL_MILLIS
+        }.toMutableList()
+        val me = userId.trim()
+        val mine = live.firstOrNull { it.owner == me && me.isNotEmpty() }
+            ?: live.firstOrNull { it.owner.isEmpty() }
+        if (mine != null) live.remove(mine)
+        if (live.size != notices.size || mine != null ||
+            prefs.contains(KEY_KEPT_NOTICE_CODE)
         ) {
-            prefs.edit()
-                .remove(KEY_KEPT_NOTICE_CODE)
-                .remove(KEY_KEPT_NOTICE_USER_ID)
-                .remove(KEY_KEPT_NOTICE_AT_MILLIS)
-                .apply()
-            return null
+            writeKeptNotices(prefs.edit(), live).apply()
         }
-        if (owner.isNotEmpty() && owner != userId.trim()) return null
-        prefs.edit()
-            .remove(KEY_KEPT_NOTICE_CODE)
-            .remove(KEY_KEPT_NOTICE_USER_ID)
-            .remove(KEY_KEPT_NOTICE_AT_MILLIS)
-            .apply()
-        return code
+        return mine?.code
+    }
+
+    /**
+     * Round 14 Area B P3-4: a MANUAL join (success or a
+     * definitive invalid code) resolves this account's kept
+     * notice for the code — the old global slot surfaced
+     * later as a stale "enter this code manually" prompt
+     * for a group already joined. Clears the actor's entry
+     * and any unbound entry for the code; other accounts'
+     * notices stay.
+     */
+    fun clearKeptInviteNotice(
+        context: Context,
+        code: String,
+        userId: String = ""
+    ) {
+        val normalized = code.trim().uppercase(java.util.Locale.US)
+        if (!InviteLink.isValidInviteCode(normalized)) return
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val notices = readKeptNotices(prefs)
+        val kept = notices.filterNot {
+            it.code == normalized &&
+                (it.owner == userId.trim() || it.owner.isEmpty())
+        }
+        if (kept.size != notices.size ||
+            prefs.contains(KEY_KEPT_NOTICE_CODE)
+        ) {
+            writeKeptNotices(prefs.edit(), kept).apply()
+        }
     }
 
     /**

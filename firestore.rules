@@ -742,8 +742,14 @@ service cloud.firestore {
                          (request.auth.uid == memberId ||
                           isEffectiveGroupOwnerOf(groupId) ||
                           isSoleGroupMember(groupId))) ||
-                        (!exists(/databases/$(database)/documents/groups/$(groupId)) &&
-                         request.auth.uid == memberId));
+                        // Round 14 Area B P2-4 (DEPLOY PENDING):
+                        // an already-removed member's OWN history
+                        // doc stays deletable by its owner even
+                        // while the group lives — they are no
+                        // longer a member, so the arm above denied
+                        // the orphan cleanup forever. Own doc
+                        // only; nobody else's history is exposed.
+                        request.auth.uid == memberId);
     }
 
     // Invite-code lookup: code -> group id. The code IS the capability —

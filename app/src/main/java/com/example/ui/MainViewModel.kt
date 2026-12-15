@@ -38,6 +38,9 @@ import com.example.groups.GroupPeriodKind
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
+import com.example.groups.GroupJoinException
+import com.example.groups.GroupJoinFailureKind
+import com.example.groups.PendingInviteStore
 import com.example.groups.dropFutureGroupDays
 import com.example.groups.filterDaysFromGroupAndJoin
 import com.example.groups.targetPeriodRange
@@ -82,6 +85,8 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -5559,11 +5564,19 @@ class MainViewModel(
                     days = selfDays,
                     updatedAtMillis = System.currentTimeMillis()
                 )
+                // Round 14 Area B P3-5: dedupe members and
+                // bound fetch parallelism — a large group
+                // fired one unbounded history read per member
+                // (duplicates included) on every detail open.
+                val fetchGate = Semaphore(8)
                 val fetched = group.members
                     .filter { it.userId != currentUserId }
+                    .distinctBy { it.userId }
                     .map { member ->
                         async {
-                            member.userId to GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+                            fetchGate.withPermit {
+                                member.userId to GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+                            }
                         }
                     }.awaitAll()
                 for ((userId, result) in fetched) {
@@ -5838,6 +5851,20 @@ class MainViewModel(
         }
     }
 
+    /**
+     * Round 14 Area B P2-2: actor fence for group actions.
+     * [currentUserId] is fixed at VM creation, but Firebase
+     * auth can switch underneath a live VM (sign-out/in on
+     * another path) — a tap captured for account A must not
+     * execute, report status, or fire navigation callbacks
+     * under account B. Each action binds actorUserId at tap
+     * and rechecks at coroutine entry and after awaits.
+     * Signed-out is NOT a switch (offline/local paths and
+     * tests without Firebase auth keep working).
+     */
+    private fun groupActorStillCurrent(actorUserId: String): Boolean =
+        !GroupRepository.authUidMismatch(actorUserId)
+
     private suspend fun flushPendingCountsForGroup(
         groupId: String,
         reason: String,
@@ -5867,6 +5894,8 @@ class MainViewModel(
         reason: String,
         forceCloudFlush: Boolean
     ) {
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         val group = GroupRepository.getGroupById(appContext, groupId)
         // Fix 139 (Round 9 L1-P1-3): flush-on-open must be unconditional
         // for persistently-dirty groups — the old check read only the
@@ -5904,10 +5933,17 @@ class MainViewModel(
             // Fix 187 (Lane C audit): PUSHED_STALE means the push landed
             // but a newer tap is already waiting — keep both flags and
             // let the next flush carry it. No error: nothing failed.
-            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)) {
+            val outcome = GroupRepository.pushGroupMemberSnapshotToCloud(
+                appContext, actorUserId, groupId
+            )
+            // Switched mid-push: flag clearing/status/mirror
+            // belong to the captured account's session only —
+            // the dirty flag stays owed for their return.
+            if (!groupActorStillCurrent(actorUserId)) return
+            when (outcome) {
                 GroupRepository.GroupStatsPushOutcome.SYNCED -> {
                     dirtyGroupSyncIds.remove(groupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, groupId, currentUserId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, groupId, actorUserId)
                     // Fix 313: the member's counts just landed in the
                     // group — mirror the daily history alongside them.
                     runCatching { pushMemberHistoryForGroup(groupId) }
@@ -5917,14 +5953,14 @@ class MainViewModel(
                     // dirty flag and mirror NOTHING (mirroring would
                     // re-create the deleted member_history doc).
                     dirtyGroupSyncIds.remove(groupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, groupId, currentUserId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, groupId, actorUserId)
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, groupId, currentUserId)
+                    GroupRepository.markGroupDirtyForSync(appContext, groupId, actorUserId)
                     SyncWorker.enqueueWhenOnline(appContext)
                 }
                 GroupRepository.GroupStatsPushOutcome.FAILED -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, groupId, currentUserId)
+                    GroupRepository.markGroupDirtyForSync(appContext, groupId, actorUserId)
                     statusMessageFlow.value = GroupRepository.lastMemberStatsError
                         ?: "Group sync failed — will retry"
                 }
@@ -5937,9 +5973,15 @@ class MainViewModel(
     // instead of hiding it behind the personal sync's "Synced" message.
     // True when nothing was dirty or every push landed.
     private suspend fun pushDirtyGroupStatsDuringBatchSync(): Boolean {
-        val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId)).distinct()
+        val actorUserId = actorUserId
+        if (!groupActorStillCurrent(actorUserId)) return false
+        val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext, actorUserId)).distinct()
         var allPushed = true
         groupIds.forEach { dirtyGroupId ->
+            if (!groupActorStillCurrent(actorUserId)) {
+                allPushed = false
+                return@forEach
+            }
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
             // The old code cleared before pushing and discarded the result, so
             // a failed stats push was never retried via the dirty set.
@@ -5947,10 +5989,10 @@ class MainViewModel(
             // but a newer tap is already waiting — keep the flag, but the
             // batch itself did not fail, so it must not report
             // "Group sync failed".
-            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, dirtyGroupId)) {
+            when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, actorUserId, dirtyGroupId)) {
                 GroupRepository.GroupStatsPushOutcome.SYNCED -> {
                     dirtyGroupSyncIds.remove(dirtyGroupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId, actorUserId)
                     // Fix 313: mirror the daily history alongside the
                     // group stats (best-effort).
                     runCatching { pushMemberHistoryForGroup(dirtyGroupId) }
@@ -5960,14 +6002,14 @@ class MainViewModel(
                     // dirty flag and mirror NOTHING (mirroring would
                     // re-create the deleted member_history doc).
                     dirtyGroupSyncIds.remove(dirtyGroupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId, actorUserId)
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
+                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId, actorUserId)
                     SyncWorker.enqueueWhenOnline(appContext)
                 }
                 GroupRepository.GroupStatsPushOutcome.FAILED -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
+                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId, actorUserId)
                     allPushed = false
                 }
             }
@@ -5981,6 +6023,9 @@ class MainViewModel(
         // repopulated group state mid-wipe. The delete-failure
         // restore reloads after the guard releases.
         if (deleteInFlight) return
+        // Round 14 P2-2: never repopulate this VM's UI with
+        // the captured account's groups under a switched auth.
+        if (!groupActorStillCurrent(currentUserId)) return
         val groups = GroupRepository.getGroupsForUser(appContext, currentUserId)
         userGroupsFlow.value = groups
         userGroupSlotCountFlow.value =
@@ -6031,6 +6076,8 @@ class MainViewModel(
         onCreated: (GroupItem) -> Unit = {}
     ) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         // P3-19: one create at a time — a double-tap used to create
         // two groups (two codes, two slots). Duplicate taps while a
         // create is running are ignored; the first tap's callback
@@ -6038,14 +6085,15 @@ class MainViewModel(
         if (!createGroupInFlight.compareAndSet(false, true)) return
         launchSafe(onRejected = { createGroupInFlight.set(false) }) {
             try {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val today = refreshCurrentDate()
             val todayKey = today.toString()
-            val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+            val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
             val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
 
             val result = GroupRepository.createGroup(
                 context = appContext,
-                creatorUserId = currentUserId,
+                creatorUserId = actorUserId,
                 creatorDisplayName = displayName,
                 name = name,
                 type = type,
@@ -6060,6 +6108,7 @@ class MainViewModel(
                 targetPeriodStartDateKey = targetPeriodStartDateKey,
                 targetPeriodEndDateKey = targetPeriodEndDateKey
             )
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.fold(
                 onSuccess = { created ->
                     reloadUserGroupsAndCelebrations()
@@ -6116,9 +6165,20 @@ class MainViewModel(
             }
             return
         }
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) {
+            runCatching {
+                onJoinFailed(
+                    IllegalStateException(
+                        "Account changed — please try joining again."
+                    )
+                )
+            }
+            return
+        }
         val normalizedCode = GroupLogic.normalizeInviteCode(code)
         val duplicate = pendingJoinRequests.firstOrNull {
-            it.userId == currentUserId && it.code == normalizedCode
+            it.userId == actorUserId && it.code == normalizedCode
         }
         if (duplicate != null) {
             duplicate.onJoinedCallbacks += onJoined
@@ -6127,7 +6187,7 @@ class MainViewModel(
         }
         pendingJoinRequests.addLast(
             PendingJoinRequest(
-                normalizedCode, currentUserId,
+                normalizedCode, actorUserId,
                 mutableListOf(onJoined), mutableListOf(onJoinFailed)
             )
         )
@@ -6158,7 +6218,9 @@ class MainViewModel(
                     // as the new account or fire the old
                     // account's navigation. Transient failure —
                     // the persisted invite survives.
-                    if (request.userId != currentUserId) {
+                    if (request.userId != currentUserId ||
+                        !groupActorStillCurrent(request.userId)
+                    ) {
                         request.onJoinFailedCallbacks.forEach { callback ->
                             runCatching {
                                 callback(
@@ -6173,11 +6235,23 @@ class MainViewModel(
                     try {
                         val today = refreshCurrentDate()
                         val todayKey = today.toString()
-                        val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+                        val profile = runCatching { repository.getProfileOnce(request.userId) }.getOrNull()
                         val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+                        if (!groupActorStillCurrent(request.userId)) {
+                            request.onJoinFailedCallbacks.forEach { callback ->
+                                runCatching {
+                                    callback(
+                                        IllegalStateException(
+                                            "Account changed — please try joining again."
+                                        )
+                                    )
+                                }
+                            }
+                            continue
+                        }
                         val result = GroupRepository.joinGroupByCode(
                             context = appContext,
-                            userId = currentUserId,
+                            userId = request.userId,
                             displayName = displayName,
                             rawInviteCode = request.code,
                             userTodayCount = 0L,
@@ -6185,8 +6259,38 @@ class MainViewModel(
                             userWeeklyCount = 0L,
                             todayDateKey = todayKey
                         )
+                        if (!groupActorStillCurrent(request.userId)) {
+                            // Joined (or not) for the captured
+                            // account; no status/navigation under
+                            // the switched account. Transient
+                            // failure keeps a persisted invite;
+                            // rejoining takes the already-member
+                            // path. Round 14 P3-4: a manual join
+                            // that DID land still clears the
+                            // kept notice for its account.
+                            if (result.isSuccess) {
+                                PendingInviteStore.clearKeptInviteNotice(
+                                    appContext, request.code, request.userId
+                                )
+                            }
+                            request.onJoinFailedCallbacks.forEach { callback ->
+                                runCatching {
+                                    callback(
+                                        IllegalStateException(
+                                            "Account changed — please try joining again."
+                                        )
+                                    )
+                                }
+                            }
+                            continue
+                        }
                         result.fold(
                             onSuccess = { joined ->
+                                // Round 14 P3-4: manual join
+                                // resolves the kept notice.
+                                PendingInviteStore.clearKeptInviteNotice(
+                                    appContext, request.code, request.userId
+                                )
                                 reloadUserGroupsAndCelebrations()
                                 statusMessageFlow.value = "Joined ${joined.name}"
                                 // Fix 313: seed this member's history doc in the
@@ -6202,6 +6306,19 @@ class MainViewModel(
                                 }
                             },
                             onFailure = { err ->
+                                // Round 14 P3-4: a DEFINITIVE
+                                // invalid code resolves the kept
+                                // notice too (transient keeps it).
+                                if (err is GroupJoinException &&
+                                    err.kind ==
+                                    GroupJoinFailureKind.INVALID_CODE
+                                ) {
+                                    PendingInviteStore
+                                        .clearKeptInviteNotice(
+                                            appContext, request.code,
+                                            request.userId
+                                        )
+                                }
                                 statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Invalid code"
                                 request.onJoinFailedCallbacks.forEach { callback ->
                                     runCatching { callback(err) }
@@ -6245,13 +6362,17 @@ class MainViewModel(
 
     fun onRenameGroup(groupId: String, newName: String) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val result = GroupRepository.renameGroup(
                 context = appContext,
-                userId = currentUserId,
+                userId = actorUserId,
                 groupId = groupId,
                 newName = newName
             )
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.fold(
                 onSuccess = {
                     reloadUserGroupsAndCelebrations()
@@ -6275,16 +6396,20 @@ class MainViewModel(
         targetPeriodEndDateKey: String = ""
     ) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val result = GroupRepository.setWeeklyTarget(
                 context = appContext,
-                userId = currentUserId,
+                userId = actorUserId,
                 groupId = groupId,
                 targetCount = targetCount,
                 targetPeriodKind = targetPeriodKind,
                 targetPeriodStartDateKey = targetPeriodStartDateKey,
                 targetPeriodEndDateKey = targetPeriodEndDateKey
             )
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.fold(
                 onSuccess = {
                     reloadUserGroupsAndCelebrations()
@@ -6306,9 +6431,13 @@ class MainViewModel(
 
     fun onLeaveGroup(groupId: String, onLeft: () -> Unit = {}) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val before = GroupRepository.getGroupById(appContext, groupId)
-            val result = GroupRepository.leaveGroup(appContext, currentUserId, groupId)
+            val result = GroupRepository.leaveGroup(appContext, actorUserId, groupId)
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.fold(
                 onSuccess = { leftGroup ->
                     closeGroupDetail(groupId)
@@ -6333,11 +6462,15 @@ class MainViewModel(
 
     fun onDeleteGroup(groupId: String, onDeleted: () -> Unit = {}) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             // Round 6 P3: close the detail only when the delete
             // lands. Closing first stranded the user at the hub
             // when the delete failed (e.g. demoted in cloud).
-            val result = GroupRepository.deleteGroup(appContext, currentUserId, groupId)
+            val result = GroupRepository.deleteGroup(appContext, actorUserId, groupId)
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.fold(
                 onSuccess = {
                     closeGroupDetail(groupId)
@@ -6356,13 +6489,17 @@ class MainViewModel(
 
     fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             // Fix 142 (Round 9 L2-P1-2): the row's tap target is disabled
             // while the cloud write runs — a tap with no visible effect
             // ("nothing happens") is replaced by a busy row.
             groupOwnerActionUserIdFlow.value = memberUserId
             try {
-                val result = GroupRepository.addGroupOwner(appContext, currentUserId, groupId, memberUserId)
+                val result = GroupRepository.addGroupOwner(appContext, actorUserId, groupId, memberUserId)
+                if (!groupActorStillCurrent(actorUserId)) return@launchSafe
                 result.fold(
                     onSuccess = {
                         reloadUserGroupsAndCelebrations()
@@ -6381,11 +6518,15 @@ class MainViewModel(
 
     fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             // Fix 142 (Round 9 L2-P1-2): same busy-row rule as add.
             groupOwnerActionUserIdFlow.value = memberUserId
             try {
-                val result = GroupRepository.removeGroupOwner(appContext, currentUserId, groupId, memberUserId)
+                val result = GroupRepository.removeGroupOwner(appContext, actorUserId, groupId, memberUserId)
+                if (!groupActorStillCurrent(actorUserId)) return@launchSafe
                 result.fold(
                     onSuccess = {
                         reloadUserGroupsAndCelebrations()
@@ -6404,14 +6545,18 @@ class MainViewModel(
 
     fun onRemoveGroupMember(groupId: String, memberUserId: String, memberDisplayName: String) {
         if (blockedByDelete()) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             // Fix 244: same busy-row rule as the owner actions (Fix 142) —
             // the row goes busy while the cloud removal runs instead of
             // looking dead. The owner stays in the group, so unlike Leave
             // the detail screen stays open and reloads the member list.
             groupOwnerActionUserIdFlow.value = memberUserId
             try {
-                val result = GroupRepository.removeGroupMember(appContext, currentUserId, groupId, memberUserId)
+                val result = GroupRepository.removeGroupMember(appContext, actorUserId, groupId, memberUserId)
+                if (!groupActorStillCurrent(actorUserId)) return@launchSafe
                 result.fold(
                     onSuccess = {
                         reloadUserGroupsAndCelebrations()
@@ -6431,14 +6576,18 @@ class MainViewModel(
     fun onAdjustMainGroupCount(groupId: String, delta: Long) {
         if (blockedByDelete()) return
         if (delta == 0L) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val today = refreshCurrentDate()
             val todayKey = today.toString()
-            val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+            val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
             GroupRepository.adjustMainGroupCount(
                 context = appContext,
-                userId = currentUserId,
+                userId = actorUserId,
                 displayName = displayName,
                 groupId = groupId,
                 delta = delta,
@@ -6468,14 +6617,18 @@ class MainViewModel(
     fun onIncrementCustomZikrGroup(groupId: String, delta: Long) {
         if (blockedByDelete()) return
         if (delta == 0L) return
+        val actorUserId = currentUserId
+        if (!groupActorStillCurrent(actorUserId)) return
         launchSafe {
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val today = refreshCurrentDate()
             val todayKey = today.toString()
-            val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+            val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
             GroupRepository.incrementCustomZikrGroup(
                 context = appContext,
-                userId = currentUserId,
+                userId = actorUserId,
                 displayName = displayName,
                 groupId = groupId,
                 delta = delta,

@@ -51,24 +51,77 @@
   // cookies/storage, some WebViews) — every bound below
   // (auto intent attempts, tried/opened stamps) silently
   // reset, so the intent/download loop was unbounded.
-  // In-memory fallback keeps the bounds for this page's
-  // lifetime when storage fails.
+  // Round 14 Area B P3-1: the in-memory fallback dies on
+  // reload, so with storage unavailable the bounds reset
+  // on EVERY reload and the auto intent/download loop
+  // repeated forever. Now: probe storage once (write /
+  // read / remove / readback); memory is AUTHORITATIVE
+  // after any failure or mismatch (the old get preferred
+  // a stale session value over a newer memory write, and
+  // a failed remove resurrected the old value); and when
+  // storage is broken at load the page is MANUAL-ONLY —
+  // no auto intent, no auto download — while the Open /
+  // Download / Copy buttons keep working. (URL/hash state
+  // was rejected: it would change the link the app parser
+  // and deferred join depend on.)
   var memoryStorage = {};
+  var storageBroken = false;
+  (function probeStorage() {
+    var probeKey = "__invite_storage_probe__";
+    var probeValue = String(Date.now()) + ":" + Math.random();
+    try {
+      sessionStorage.setItem(probeKey, probeValue);
+      if (sessionStorage.getItem(probeKey) !== probeValue) {
+        storageBroken = true;
+        return;
+      }
+      sessionStorage.removeItem(probeKey);
+      if (sessionStorage.getItem(probeKey) !== null) {
+        storageBroken = true;
+      }
+    } catch (e) {
+      storageBroken = true;
+    }
+  })();
   function storageGet(key) {
+    if (Object.prototype.hasOwnProperty.call(memoryStorage, key)) {
+      return memoryStorage[key]; // may be a null tombstone
+    }
+    if (storageBroken) return null;
     try {
       var value = sessionStorage.getItem(key);
-      if (value !== null) return value;
-    } catch (e) {}
-    return Object.prototype.hasOwnProperty.call(memoryStorage, key)
-      ? memoryStorage[key] : null;
+      memoryStorage[key] = value;
+      return value;
+    } catch (e) {
+      storageBroken = true;
+      return null;
+    }
   }
   function storageSet(key, value) {
     memoryStorage[key] = String(value);
-    try { sessionStorage.setItem(key, String(value)); } catch (e) {}
+    if (storageBroken) return;
+    try {
+      sessionStorage.setItem(key, String(value));
+      if (sessionStorage.getItem(key) !== String(value)) {
+        storageBroken = true;
+      }
+    } catch (e) {
+      storageBroken = true;
+    }
   }
   function storageRemove(key) {
-    delete memoryStorage[key];
-    try { sessionStorage.removeItem(key); } catch (e) {}
+    // Tombstone first: a failed session remove must never
+    // resurrect the old value through storageGet.
+    memoryStorage[key] = null;
+    if (storageBroken) return;
+    try {
+      sessionStorage.removeItem(key);
+      if (sessionStorage.getItem(key) !== null) {
+        storageBroken = true;
+      }
+    } catch (e) {
+      storageBroken = true;
+    }
   }
   var code = "";
   // Round 10 P3-13: join segment case-insensitive, as in
@@ -388,7 +441,14 @@
     autoPhase = "download";
     autoTimers.push(setTimeout(autoDownload, 800));
   }
-  if (/Android/i.test(navigator.userAgent) && code) {
+  if (/Android/i.test(navigator.userAgent) && code && storageBroken) {
+    // Round 14 P3-1: bounds cannot survive a reload
+    // without storage — manual-only, never an auto loop.
+    appOpened = true;
+    statusEl.textContent =
+      "Tap \u201cOpen in app & join\u201d if the app is installed, " +
+      "or download it below.";
+  } else if (/Android/i.test(navigator.userAgent) && code) {
     var triedKey = "inviteTried:" + code;
     var alreadyTried = false;
     var triedAt = 0;

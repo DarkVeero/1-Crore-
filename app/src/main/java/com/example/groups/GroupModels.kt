@@ -9,6 +9,16 @@ import java.util.Locale
 /** A group can have at most this many owners. The creator is owner #1. */
 const val MAX_GROUP_OWNERS = 5
 
+/** Round 14 Area B P3-6: field-stamp keys (see GroupItem). */
+object GroupFieldStamps {
+    const val NAME = "name"
+    const val WEEKLY_TARGET = "weeklyTarget"
+    const val TARGET_PERIOD = "targetPeriod"
+    const val OWNERS = "owners"
+    const val INVITE_CODE = "inviteCode"
+    val ALL = listOf(NAME, WEEKLY_TARGET, TARGET_PERIOD, OWNERS, INVITE_CODE)
+}
+
 enum class GroupType(val wireValue: String, val displayLabel: String) {
     MAIN_DUROOD("main_durood", "For Durood"),
     CUSTOM_ZIKR("custom_zikr", "Other Zikr");
@@ -155,8 +165,34 @@ data class GroupItem(
     /** Inclusive custom-range start ("yyyy-MM-dd"); only for CUSTOM. */
     val targetPeriodStartDateKey: String = "",
     /** Inclusive custom-range end ("yyyy-MM-dd"); only for CUSTOM. */
-    val targetPeriodEndDateKey: String = ""
+    val targetPeriodEndDateKey: String = "",
+    // Round 14 Area B P3-6: LOCAL-ONLY per-field stamps
+    // (field key -> millis the field last changed on this
+    // phone / was adopted from the cloud). The single
+    // group updatedAtMillis bumps on every tap, so it
+    // cannot tell a stale local name/target/owners from a
+    // fresh one in a merge. Never written to Firestore
+    // (the rules whitelist would deny it); rides the
+    // local registry JSON and the backup encoding only.
+    val fieldUpdatedAtMillis: Map<String, Long> = emptyMap()
 ) {
+    /** Stamp for [field], 0 when never stamped locally. */
+    fun fieldStamp(field: String): Long =
+        fieldUpdatedAtMillis[field] ?: 0L
+
+    /** Copy with [fields] stamped at [atMillis] (max wins). */
+    fun withFieldStamps(atMillis: Long, vararg fields: String): GroupItem {
+        if (fields.isEmpty() || atMillis <= 0L) return this
+        val next = fieldUpdatedAtMillis.toMutableMap()
+        var changed = false
+        for (field in fields) {
+            if (atMillis > (next[field] ?: 0L)) {
+                next[field] = atMillis
+                changed = true
+            }
+        }
+        return if (changed) copy(fieldUpdatedAtMillis = next) else this
+    }
     val memberCount: Int
         get() = members.size
 

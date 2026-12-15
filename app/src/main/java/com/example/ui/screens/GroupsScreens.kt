@@ -694,7 +694,7 @@ fun GroupDetailScreen(
     val floatingState by FloatingCounterManager.state.collectAsStateWithLifecycle()
 
     val activeGroupId = group?.id
-    androidx.compose.runtime.DisposableEffect(activeGroupId) {
+    androidx.compose.runtime.DisposableEffect(activeGroupId, currentUserId) {
         if (!activeGroupId.isNullOrBlank()) {
             onScreenOpen()
         }
@@ -705,33 +705,39 @@ fun GroupDetailScreen(
         }
     }
 
-    var showLeaveConfirm by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
+    // Round 14 Area B P3-7: every dialog/input/confirm
+    // state below is keyed by (group, account) — unkeyed
+    // remember carried an open leave/delete/owner/remove
+    // confirmation, rename/target input, or custom amount
+    // into a DIFFERENT group (or account) when the detail
+    // recomposed in place, and confirming acted there.
+    var showLeaveConfirm by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var showDeleteConfirm by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
     // Fix 155 (Round 10 L2-P3-1): the member whose Make/Remove owner tap
     // is awaiting confirmation (null when no dialog is open).
-    var pendingOwnerAction by remember { mutableStateOf<PendingOwnerAction?>(null) }
+    var pendingOwnerAction by remember(activeGroupId, currentUserId) { mutableStateOf<PendingOwnerAction?>(null) }
     // Fix 244: the member whose removal an owner is confirming.
-    var pendingRemoveMember by remember { mutableStateOf<PendingMemberRemoval?>(null) }
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var renameInput by remember { mutableStateOf("") }
+    var pendingRemoveMember by remember(activeGroupId, currentUserId) { mutableStateOf<PendingMemberRemoval?>(null) }
+    var showRenameDialog by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var renameInput by remember(activeGroupId, currentUserId) { mutableStateOf("") }
     // Fix 314: weekly-target state (MAIN_DUROOD only). The dialog's
     // custom range defaults to today..today+6 (a target looks forward).
     // Fix 324 Item 6 (G2): the period is the GROUP's target period,
     // not a view selection — the chips are gone. The dialog keeps its
     // own period state below (targetPeriodKind / targetCustomStart /
     // targetCustomEnd), initialised from the group when it opens.
-    var showTargetDialog by remember { mutableStateOf(false) }
-    var targetInput by remember { mutableStateOf("") }
-    var targetPeriodKind by remember { mutableStateOf(GroupPeriodKind.WEEK) }
-    var targetCustomStart by remember { mutableStateOf(LocalDate.now()) }
-    var targetCustomEnd by remember { mutableStateOf(LocalDate.now().plusDays(6)) }
-    var showTargetStartPicker by remember { mutableStateOf(false) }
-    var showTargetEndPicker by remember { mutableStateOf(false) }
-    var showMainCustomDialog by remember { mutableStateOf(false) }
-    var mainCustomAmountText by remember { mutableStateOf("") }
-    var mainCustomIsReduce by remember { mutableStateOf(false) }
-    var copiedFeedbackTick by remember { mutableIntStateOf(0) }
-    var showCopiedBanner by remember { mutableStateOf(false) }
+    var showTargetDialog by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var targetInput by remember(activeGroupId, currentUserId) { mutableStateOf("") }
+    var targetPeriodKind by remember(activeGroupId, currentUserId) { mutableStateOf(GroupPeriodKind.WEEK) }
+    var targetCustomStart by remember(activeGroupId, currentUserId) { mutableStateOf(LocalDate.now()) }
+    var targetCustomEnd by remember(activeGroupId, currentUserId) { mutableStateOf(LocalDate.now().plusDays(6)) }
+    var showTargetStartPicker by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var showTargetEndPicker by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var showMainCustomDialog by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var mainCustomAmountText by remember(activeGroupId, currentUserId) { mutableStateOf("") }
+    var mainCustomIsReduce by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    var copiedFeedbackTick by remember(activeGroupId, currentUserId) { mutableIntStateOf(0) }
+    var showCopiedBanner by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
 
     LaunchedEffect(copiedFeedbackTick) {
         if (copiedFeedbackTick > 0) {
@@ -745,8 +751,8 @@ fun GroupDetailScreen(
         FaintGridBackground()
 
         if (group == null) {
-            var didAutoReturn by remember { mutableStateOf(false) }
-            androidx.compose.runtime.LaunchedEffect(Unit) {
+            var didAutoReturn by remember(currentUserId) { mutableStateOf(false) }
+            androidx.compose.runtime.LaunchedEffect(currentUserId) {
                 // R3-P2-34: grace delay — a transient null (hub/server
                 // refresh rewrite) must not kick the user out of the detail
                 // screen. Only auto-back if the group stays absent; a
@@ -1199,7 +1205,7 @@ fun GroupDetailScreen(
                         // known code collision BLOCKS the share
                         // (the code belongs to another group).
                         when (GroupRepository
-                            .launchMergedWhatsAppInvite(context, group)) {
+                            .launchMergedWhatsAppInvite(context, group, currentUserId)) {
                             ShareInviteOutcome.Unpublished ->
                                 Toast.makeText(
                                     context,
@@ -1216,6 +1222,12 @@ fun GroupDetailScreen(
                                 Toast.makeText(
                                     context,
                                     "This group's invite code is not valid yet. Please try again after reconnecting.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            ShareInviteOutcome.BlockedNotMember ->
+                                Toast.makeText(
+                                    context,
+                                    "You are no longer a member of this group.",
                                     Toast.LENGTH_LONG
                                 ).show()
                             ShareInviteOutcome.Published,

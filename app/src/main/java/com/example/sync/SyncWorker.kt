@@ -155,22 +155,36 @@ class SyncWorker(
             }
         }
 
-        val groupFlushResult: kotlin.Result<Unit> = runCatchingCancellable {
-            // Fix 115 (Round 6 S6-P3-3): same — the flush owns its own
-            // errors (best-effort, returns Boolean); no outer timeout.
-            // P2-7: refreshGroupsFromServer retries every pending
-            // group op and flushes dirty stats first; run it when ops
-            // are pending, plain flush otherwise (quota).
-            if (hasPendingGroupOps) {
-                com.example.groups.GroupRepository.refreshGroupsFromServer(
-                    applicationContext, currentUser.uid
-                )
-            } else {
-                com.example.groups.GroupRepository.flushDirtyGroupsToCloud(
-                    applicationContext, currentUser.uid
-                )
+        // Round 14 Area B P3-8: capture the group half's
+        // Boolean outcome. refreshGroupsFromServer returns
+        // false for a cache-only/failed/malformed read with
+        // NO exception — discarding it ended the worker as
+        // success and the pending ops waited for the next
+        // periodic run (or a hub open). Flush-only path:
+        // dirty groups still owed after the flush retry too.
+        val groupFlushResult: kotlin.Result<Boolean> =
+            runCatchingCancellable {
+                // Fix 115 (Round 6 S6-P3-3): same — the flush owns its own
+                // errors (best-effort, returns Boolean); no outer timeout.
+                // P2-7: refreshGroupsFromServer retries every pending
+                // group op and flushes dirty stats first; run it when ops
+                // are pending, plain flush otherwise (quota).
+                if (hasPendingGroupOps) {
+                    com.example.groups.GroupRepository
+                        .refreshGroupsFromServer(
+                            applicationContext, currentUser.uid
+                        )
+                } else {
+                    com.example.groups.GroupRepository
+                        .flushDirtyGroupsToCloud(
+                            applicationContext, currentUser.uid
+                        )
+                    com.example.groups.GroupRepository
+                        .getDirtyGroupSyncIds(
+                            applicationContext, currentUser.uid
+                        ).isEmpty()
+                }
             }
-        }
 
         val syncError = syncResult.exceptionOrNull()
         val groupError = groupFlushResult.exceptionOrNull()
@@ -186,7 +200,20 @@ class SyncWorker(
         // success and lose the group retry entirely. Any
         // transient part retries; Result.retry() keeps the
         // periodic series alive.
-        return if (shouldRetrySyncWork(
+        // Account switched during the group half: its false
+        // outcome belongs to the previous account — do not
+        // retry under the new one (periodic re-evaluates).
+        // Deletion in progress still retries (see above).
+        val groupHalfRetry = shouldRetryGroupHalf(
+            groupSucceeded = groupFlushResult.getOrNull()
+        ) && (
+            Firebase.auth.currentUser?.uid == currentUser.uid ||
+                com.example.widget.WidgetAndFloatingBridge
+                    .isDeletionInProgress(
+                        applicationContext, currentUser.uid
+                    )
+            )
+        return if (groupHalfRetry || shouldRetrySyncWork(
                 syncError = syncError,
                 groupError = groupError,
                 pendingError = pendingWorkError,
@@ -245,6 +272,18 @@ class SyncWorker(
         } catch (e: Exception) {
             kotlin.Result.failure(e)
         }
+
+        /**
+         * Round 14 Area B P3-8: the group half reported
+         * not-landed (refresh false / dirty still owed) with
+         * no exception — retry. Null = it threw; the error
+         * classification decides. Deliberately NOT "pending
+         * ops still exist": denied-op backoff (1h) and
+         * future-only mirrors would retry-loop quota.
+         */
+        internal fun shouldRetryGroupHalf(
+            groupSucceeded: Boolean?
+        ): Boolean = groupSucceeded == false
 
         /** P3-8: group half runs only for the same signed-in
          *  account, not signed out, not deleting. */
