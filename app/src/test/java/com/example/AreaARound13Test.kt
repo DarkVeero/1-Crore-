@@ -374,8 +374,15 @@ class AreaARound13Test {
             }
         )
         assertFalse(OneCroreWidgetProvider.shouldEmbedWidgetToken(""))
-        assertTrue(
+        // Round 39 Area A F2 supersedes: only a
+        // canonical UUID token may embed.
+        assertFalse(
             OneCroreWidgetProvider.shouldEmbedWidgetToken("token")
+        )
+        assertTrue(
+            OneCroreWidgetProvider.shouldEmbedWidgetToken(
+                java.util.UUID.randomUUID().toString()
+            )
         )
         assertTrue(
             OneCroreWidgetProvider.widgetActionToken(context)

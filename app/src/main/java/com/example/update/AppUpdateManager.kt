@@ -263,10 +263,58 @@ class DriveVersionJsonUpdateSource(
         internal fun isUsableDownloadUrl(
             url: String
         ): Boolean {
+            // Round 39 Area A F3: judge the RAW
+            // length before trimming — a saved
+            // mega-string was trimmed whole (a
+            // multi-MB scan/copy) before the cap
+            // ever saw it. Values this app saves
+            // are already trimmed, so raw length
+            // past the cap is corrupt/legacy and
+            // reads unusable, never trimmed into
+            // a usable link.
+            if (url.length > MAX_DOWNLOAD_URL_CHARS) {
+                return false
+            }
             val trimmed = url.trim()
-            return trimmed.length <=
-                MAX_DOWNLOAD_URL_CHARS &&
-                trimmed.startsWith("https://")
+            return trimmed.startsWith("https://")
+        }
+
+        /**
+         * Round 39 Area A F3: trimmed download
+         * URL from persistence/memory, or null.
+         * Raw length is judged before any trim
+         * (see [isUsableDownloadUrl]). Pure.
+         */
+        internal fun boundedTrimmedDownloadUrl(
+            raw: String?
+        ): String? {
+            if (raw == null ||
+                raw.length > MAX_DOWNLOAD_URL_CHARS
+            ) {
+                return null
+            }
+            return raw.trim().takeIf {
+                isUsableDownloadUrl(it)
+            }
+        }
+
+        /**
+         * Round 39 Area A F3: trimmed version
+         * name from persistence/memory, or
+         * null. Raw length judged before trim;
+         * saved names are capped at
+         * [MAX_VERSION_NAME_CHARS] at parse.
+         * Pure for tests.
+         */
+        internal fun boundedTrimmedVersionName(
+            raw: String?
+        ): String? {
+            if (raw == null ||
+                raw.length > MAX_VERSION_NAME_CHARS
+            ) {
+                return null
+            }
+            return raw.trim().takeIf { it.isNotEmpty() }
         }
 
         /** Truncate to [maxChars] with an ellipsis,
@@ -328,6 +376,21 @@ class DriveVersionJsonUpdateSource(
         }
 
         fun parseVersionJson(jsonText: String): AppUpdateInfo? {
+            // Round 39 Area A F3: bound the INPUT
+            // before parsing. The fetch path caps
+            // the body at MAX_VERSION_JSON_BYTES,
+            // but the DataStore cache fed this
+            // directly — a corrupt/legacy multi-MB
+            // cached string was JSONObject-parsed
+            // whole before any field cap applied.
+            // Over-cap reads as unparseable (the
+            // existing invalid-cache path: cleared
+            // / fetch-failed, never no-update).
+            if (jsonText.length >
+                MAX_VERSION_JSON_BYTES
+            ) {
+                return null
+            }
             return try {
                 val obj = JSONObject(jsonText)
                 val versionCode = (obj.opt("versionCode") as? Number)?.toInt() ?: obj.optString("versionCode").toIntOrNull() ?: -1
@@ -630,17 +693,18 @@ object AppUpdateManager {
         // a legacy over-cap URL falls through to
         // the next candidate instead of being
         // shared whole.
-        val candidate = rawUrl?.trim()?.takeIf {
-            DriveVersionJsonUpdateSource
-                .isUsableDownloadUrl(it)
-        } ?: shareTargetOverrideForTest?.downloadUrl
-            ?.trim()?.takeIf {
-                DriveVersionJsonUpdateSource
-                    .isUsableDownloadUrl(it)
-            } ?: latestApkUrlMemory?.trim()?.takeIf {
-                DriveVersionJsonUpdateSource
-                    .isUsableDownloadUrl(it)
-            }
+        // Round 39 Area A F3: raw length judged
+        // before trim at every candidate.
+        val candidate = DriveVersionJsonUpdateSource
+            .boundedTrimmedDownloadUrl(rawUrl)
+            ?: DriveVersionJsonUpdateSource
+                .boundedTrimmedDownloadUrl(
+                    shareTargetOverrideForTest?.downloadUrl
+                )
+            ?: DriveVersionJsonUpdateSource
+                .boundedTrimmedDownloadUrl(
+                    latestApkUrlMemory
+                )
         return candidate ?: ""
     }
 
@@ -742,11 +806,14 @@ object AppUpdateManager {
         // 2.5s on a live version.json fetch when we already know the URL.
         // Home-open checks refresh this cache, so it is at most one
         // session stale; the live fetch below still runs when it is empty.
-        val warmUrl = latestApkUrlMemory?.trim().orEmpty()
-        val warmVersion = latestApkVersionNameMemory?.trim()?.takeIf { it.isNotEmpty() }
-        if (DriveVersionJsonUpdateSource
-                .isUsableDownloadUrl(warmUrl)
-        ) {
+        val warmUrl = DriveVersionJsonUpdateSource
+            .boundedTrimmedDownloadUrl(latestApkUrlMemory)
+            .orEmpty()
+        val warmVersion = DriveVersionJsonUpdateSource
+            .boundedTrimmedVersionName(
+                latestApkVersionNameMemory
+            )
+        if (warmUrl.isNotEmpty()) {
             return@withContext ShareDownloadTarget(
                 downloadUrl = warmUrl,
                 versionName = warmVersion ?: BuildConfig.VERSION_NAME
@@ -764,11 +831,14 @@ object AppUpdateManager {
             )
         }
 
-        val memUrl = latestApkUrlMemory?.trim().orEmpty()
-        val memVersion = latestApkVersionNameMemory?.trim()?.takeIf { it.isNotEmpty() }
-        if (DriveVersionJsonUpdateSource
-                .isUsableDownloadUrl(memUrl)
-        ) {
+        val memUrl = DriveVersionJsonUpdateSource
+            .boundedTrimmedDownloadUrl(latestApkUrlMemory)
+            .orEmpty()
+        val memVersion = DriveVersionJsonUpdateSource
+            .boundedTrimmedVersionName(
+                latestApkVersionNameMemory
+            )
+        if (memUrl.isNotEmpty()) {
             return@withContext ShareDownloadTarget(
                 downloadUrl = memUrl,
                 versionName = memVersion ?: BuildConfig.VERSION_NAME
@@ -782,11 +852,17 @@ object AppUpdateManager {
                 downloadUrl = null,
                 versionName = BuildConfig.VERSION_NAME
             )
-            val savedUrl = prefs[KEY_LATEST_APK_URL]?.trim().orEmpty()
-            val savedVersion = prefs[KEY_LATEST_APK_VERSION_NAME]?.trim()?.takeIf { it.isNotEmpty() }
-            if (DriveVersionJsonUpdateSource
-                    .isUsableDownloadUrl(savedUrl)
-            ) {
+            // Round 39 Area A F3: judge raw saved
+            // length before trimming either field.
+            val savedUrl = DriveVersionJsonUpdateSource
+                .boundedTrimmedDownloadUrl(
+                    prefs[KEY_LATEST_APK_URL]
+                ).orEmpty()
+            val savedVersion = DriveVersionJsonUpdateSource
+                .boundedTrimmedVersionName(
+                    prefs[KEY_LATEST_APK_VERSION_NAME]
+                )
+            if (savedUrl.isNotEmpty()) {
                 latestApkUrlMemory = savedUrl
                 latestApkVersionNameMemory = savedVersion
                 return@withContext ShareDownloadTarget(

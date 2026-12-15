@@ -1155,7 +1155,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // local data and some backup values were NOT applied
         // (stale profile fields / reductions) — the user is told
         // instead of silently keeping either side.
-        val warning: String? = null
+        // Round 39 Area A F5: a LIST, not one joined
+        // string — joining here forced the banner
+        // composition to truncate the second warning
+        // mid-word. The composer joins whole-or-
+        // summarized within its budget.
+        val warnings: List<String> = emptyList()
     )
 
     suspend fun restoreBackupJson(
@@ -1777,8 +1782,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     skippedEntries = payload.droppedDays + payload.droppedCounters + payload.droppedProfileFields + payload.droppedGroups + payload.droppedLedgerDays + restoreSkippedCounters,
                     groupsJson = payload.groups,
                     groupDailyLedger = payload.groupDailyLedger,
-                    warning = restoreWarnings.joinToString(" ")
-                        .takeIf { it.isNotBlank() }
+                    warnings = restoreWarnings
                 )
             )
         } catch (e: CancellationException) {

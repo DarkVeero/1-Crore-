@@ -368,27 +368,27 @@ class AreaARound20Test {
         )
         // Restore grammar + profile-only zero.
         assertTrue(
-            restoreSuccessMessage(0, 0, 0, 0, null, false)
+            restoreSuccessMessage(0, 0, 0, 0, emptyList(), false)
                 .startsWith("Restored your profile safely")
         )
         assertTrue(
-            restoreSuccessMessage(1, 0, 0, 1, null, false)
+            restoreSuccessMessage(1, 0, 0, 1, emptyList(), false)
                 .contains("Restored 1 record safely")
         )
         assertTrue(
-            restoreSuccessMessage(1, 0, 0, 1, null, false)
+            restoreSuccessMessage(1, 0, 0, 1, emptyList(), false)
                 .contains("1 entry skipped.")
         )
         assertTrue(
-            restoreSuccessMessage(2, 1, 1, 2, null, false)
+            restoreSuccessMessage(2, 1, 1, 2, emptyList(), false)
                 .contains("Restored 2 records safely")
         )
         assertTrue(
-            restoreSuccessMessage(2, 1, 1, 2, null, false)
+            restoreSuccessMessage(2, 1, 1, 2, emptyList(), false)
                 .contains("Includes 1 group.")
         )
         assertTrue(
-            restoreSuccessMessage(2, 1, 1, 2, null, false)
+            restoreSuccessMessage(2, 1, 1, 2, emptyList(), false)
                 .contains("2 entries skipped.")
         )
     }

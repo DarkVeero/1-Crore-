@@ -1,6 +1,6 @@
 package com.example.ui
 
-import com.example.capErrorDetailText
+import com.example.capErrorDetailTextOrNull
 
 import android.app.Application
 import android.widget.Toast
@@ -159,6 +159,23 @@ internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_GROUP_HISTORY,
     ROUTE_GROUPS
 )
+
+/**
+ * Round 39 Area A F4: verification-link failure
+ * wording at this Area A choke point. OrNull +
+ * generic fallback — a raw mapper message that
+ * is whitespace up to the cap used to cap to a
+ * bare ellipsis, assertively spoken with no
+ * instruction. The mapper itself (sign-in code)
+ * is untouched. Pure for tests.
+ */
+internal fun verificationFailureMessage(
+    error: Exception
+): String =
+    capErrorDetailTextOrNull(mapFirebaseAuthError(error))
+        ?: "Could not verify your email. " +
+            "Please try requesting a new " +
+            "verification email."
 
 /**
  * Round 24 Area A F2: how a status message is presented.
@@ -496,7 +513,7 @@ fun AppNavigation(
                 // auth-screen error. The mapper itself
                 // (sign-in code) is untouched.
                 verificationErrorMessage =
-                    capErrorDetailText(mapFirebaseAuthError(e))
+                    verificationFailureMessage(e)
             } finally {
                 if (verified) {
                     verificationErrorMessage = null

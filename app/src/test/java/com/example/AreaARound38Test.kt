@@ -219,7 +219,7 @@ class AreaARound38Test {
             assertTrue(
                 composed.startsWith("Backup export failed: xxx")
             )
-            assertTrue(composed.contains("\u2026"))
+            assertTrue(composed.contains("+1 more warning(s)"))
         }
     }
 
@@ -317,14 +317,19 @@ class AreaARound38Test {
     // that fits is verbatim.
     @Test
     fun restoreSuccessMessagePreservesSuffix() {
-        val warning =
+        // Round 39 Area A F5 supersedes the joined
+        // string: warnings arrive as a list and
+        // join whole-or-summarized.
+        val warnings = listOf(
             "123 counter(s) were not restored — the " +
                 "limit is 50 custom counters. Delete a " +
                 "counter and restore again to bring " +
-                "them back. This backup was older than " +
+                "them back.",
+            "This backup was older than " +
                 "your current data — newer name/plan/" +
                 "reminders and 12345 corrected count(s) " +
                 "were kept."
+        )
         val tail = " Part of the group backup was not " +
             "restored because the account changed — " +
             "sign in to the original account and try " +
@@ -334,7 +339,7 @@ class AreaARound38Test {
             restoredGroups = 5,
             restoredLedgerDays = 12_345,
             skippedEntries = 12_345,
-            warning = warning,
+            warnings = warnings,
             groupRestoreFailed = false,
             groupRestoreAccountChanged = true
         )
@@ -343,7 +348,7 @@ class AreaARound38Test {
         assertTrue(
             composed.startsWith("Restored 123456 records safely")
         )
-        assertTrue(composed.contains("\u2026"))
+        assertTrue(composed.contains("+1 more warning(s)"))
         // Fits: byte-identical to the old composition.
         assertEquals(
             "Restored 2 records safely (higher local " +
@@ -355,7 +360,7 @@ class AreaARound38Test {
                 restoredGroups = 1,
                 restoredLedgerDays = 0,
                 skippedEntries = 0,
-                warning = "Old backup warning.",
+                warnings = listOf("Old backup warning."),
                 groupRestoreFailed = true
             )
         )
@@ -368,7 +373,7 @@ class AreaARound38Test {
                 restoredGroups = 0,
                 restoredLedgerDays = 0,
                 skippedEntries = 0,
-                warning = null,
+                warnings = emptyList(),
                 groupRestoreFailed = false
             )
         )

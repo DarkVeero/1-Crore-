@@ -77,7 +77,6 @@ import androidx.core.content.ContextCompat
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import com.example.R
-import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
 import com.example.announcements.AnnouncementFrequencyStore
@@ -1768,7 +1767,15 @@ internal fun changePasswordErrorMessage(
             "password may already have changed — try " +
             "signing in with the new password."
     } else {
-        capErrorDetailText(mapFirebaseAuthError(error))
+        // Round 39 Area A F4: OrNull + generic
+        // fallback (delete-path shape) — a raw
+        // message that is whitespace up to the
+        // cap used to render as a bare ellipsis
+        // with no instruction.
+        capErrorDetailTextOrNull(
+            mapFirebaseAuthError(error)
+        ) ?: "Could not change your password. " +
+            "Please try again."
     }
 
 /**

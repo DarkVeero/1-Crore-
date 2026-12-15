@@ -208,7 +208,7 @@ class GroupRound29AreaBTest {
             restoredGroups = 0,
             restoredLedgerDays = 0,
             skippedEntries = 0,
-            warning = null,
+            warnings = emptyList(),
             groupRestoreFailed = false,
             groupRestoreAccountChanged = true
         )
@@ -224,7 +224,7 @@ class GroupRound29AreaBTest {
             restoredGroups = 2,
             restoredLedgerDays = 0,
             skippedEntries = 0,
-            warning = null,
+            warnings = emptyList(),
             groupRestoreFailed = false,
             groupRestoreAccountChanged = true
         )
@@ -236,7 +236,7 @@ class GroupRound29AreaBTest {
             restoredGroups = 2,
             restoredLedgerDays = 3,
             skippedEntries = 0,
-            warning = null,
+            warnings = emptyList(),
             groupRestoreFailed = false
         )
         assertFalse(full.contains("account changed"))

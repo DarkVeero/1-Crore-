@@ -52,7 +52,17 @@ internal fun capErrorDetailTextOrNull(
 ): String? {
     if (text == null) return null
     if (text.take(maxChars).isBlank()) return null
-    return capErrorDetailText(text, maxChars)
+    val capped = capErrorDetailText(text, maxChars)
+    // Round 39 Area A F4: whitespace for the first
+    // maxChars-1 chars with real text just past the
+    // cut capped to a bare ellipsis — an assertive
+    // error with no instruction in it. That reads
+    // as no message, so callers show their generic
+    // fallback instead.
+    if (capped.removeSuffix("\u2026").isBlank()) {
+        return null
+    }
+    return capped
 }
 
 /**

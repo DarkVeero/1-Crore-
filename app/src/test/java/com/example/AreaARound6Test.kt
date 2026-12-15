@@ -17,7 +17,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -225,7 +224,7 @@ class AreaARound6Test {
         assertEquals("New Name", profile.displayName)
         assertEquals(3100, profile.dailyTarget)
         assertEquals(300L, db.dailyCountDao().getDay(userId, today)!!.count)
-        assertNotNull("stale restore must warn", outcome.warning)
+        assertTrue("stale restore must warn", outcome.warnings.isNotEmpty())
     }
 
     // P3: deleting a counter clears its conflict block + queue.

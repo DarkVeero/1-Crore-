@@ -21,7 +21,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -249,7 +248,7 @@ class AreaARound7Test {
             "fresh restored counter must be metadata-pending",
             fresh.metadataPendingSync
         )
-        assertNotNull("kept-back day target must warn", outcome.warning)
+        assertTrue("kept-back day target must warn", outcome.warnings.isNotEmpty())
     }
 
     // P3: codec duplicates collapse whole-entry; profile

@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.capErrorDetailText
 import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupLogic
 import com.example.ui.MainUiState
@@ -820,6 +821,25 @@ fun formatDateLabel(dateKey: String, today: LocalDate = LocalDate.now()): String
             else -> formatted
         }
     } catch (_: Exception) {
-        dateKey
+        // Round 39 Area A F1: a corrupt (legacy /
+        // salvaged) dateKey rendered WHOLE here —
+        // the day row, its TalkBack edit label, the
+        // edit-dialog title and the Stats best-day
+        // line all spoke a mega-string. The label
+        // is display only (edit identity keeps the
+        // raw key), so cap the fallback like the
+        // sync warning's malformed day keys (40).
+        capErrorDetailText(dateKey, 40)
     }
 }
+
+/**
+ * Round 39 Area A F1: testTag suffix for a day
+ * row. A corrupt mega dateKey rode whole into
+ * "history_row_<key>" / "edit_day_<key>" tags;
+ * bound it the same 40 chars as the label.
+ * Real ISO keys (10 chars) are unchanged.
+ * Pure for tests.
+ */
+internal fun boundedDateKeyTag(dateKey: String): String =
+    capErrorDetailText(dateKey, 40)

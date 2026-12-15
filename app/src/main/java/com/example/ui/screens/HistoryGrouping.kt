@@ -257,7 +257,7 @@ fun HistoryDayRow(
             )
             .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .testTag("history_row_${day.dateKey}"),
+            .testTag("history_row_${boundedDateKeyTag(day.dateKey)}"),
         horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -297,7 +297,7 @@ fun HistoryDayRow(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .size(40.dp)
-                        .testTag("edit_day_${day.dateKey}")
+                        .testTag("edit_day_${boundedDateKeyTag(day.dateKey)}")
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,

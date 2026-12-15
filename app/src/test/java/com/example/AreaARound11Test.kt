@@ -303,9 +303,9 @@ class AreaARound11Test {
             db.customCounterDao().getActiveCounters(userId).size
         )
         assertTrue(outcome.skippedEntries >= 2)
-        assertTrue(outcome.warning!!.contains("2 counter(s) were not restored"))
+        assertTrue(outcome.warnings.joinToString(" ").contains("2 counter(s) were not restored"))
         assertTrue(
-            outcome.warning!!.contains(
+            outcome.warnings.joinToString(" ").contains(
                 DuroodRepository.MAX_CUSTOM_COUNTERS.toString()
             )
         )

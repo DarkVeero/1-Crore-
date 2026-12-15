@@ -246,21 +246,21 @@ class AreaARound21Test {
     @Test
     fun restoreAccountingWording() {
         val ledgerOnly = restoreSuccessMessage(
-            0, 0, 3, 0, null, false
+            0, 0, 3, 0, emptyList(), false
         )
         assertTrue(ledgerOnly.startsWith("Restored your backup safely"))
         assertTrue(ledgerOnly.contains("Includes 3 group history days."))
         val groupsOnly = restoreSuccessMessage(
-            0, 2, 0, 0, null, false
+            0, 2, 0, 0, emptyList(), false
         )
         assertTrue(groupsOnly.startsWith("Restored your backup safely"))
         assertTrue(groupsOnly.contains("Includes 2 groups."))
         assertFalse(groupsOnly.contains("Restored 2 records"))
-        val mixed = restoreSuccessMessage(2, 1, 1, 0, null, false)
+        val mixed = restoreSuccessMessage(2, 1, 1, 0, emptyList(), false)
         assertTrue(mixed.contains("Restored 2 records safely"))
         assertTrue(mixed.contains("Includes 1 group."))
         assertTrue(
-            restoreSuccessMessage(0, 0, 0, 0, null, false)
+            restoreSuccessMessage(0, 0, 0, 0, emptyList(), false)
                 .startsWith("Restored your profile safely")
         )
     }

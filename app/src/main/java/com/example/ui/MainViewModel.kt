@@ -4,6 +4,8 @@ import com.example.safeGetString
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
+import com.example.MAX_ERROR_DETAIL_CHARS
+import com.example.joinWarningsCapped
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -347,7 +349,7 @@ internal fun restoreSuccessMessage(
     restoredGroups: Int,
     restoredLedgerDays: Int,
     skippedEntries: Int,
-    warning: String?,
+    warnings: List<String> = emptyList(),
     groupRestoreFailed: Boolean,
     // Round 29 Area B F1: the group half (or its
     // ledger part) was refused because the account
@@ -402,21 +404,42 @@ internal fun restoreSuccessMessage(
         else -> ""
     }
     // Round 38 Area A F2: suffix-aware composition —
-    // base + includes + skipped + warning + the
+    // base + includes + skipped + warnings + the
     // group-failure suffix can pass the banner's
     // 500-char whole-string cap, which cut exactly
-    // that suffix (the partial-restore warning). The
-    // warning segment absorbs the cut instead; with
-    // no warning the composed head+tail is far under
-    // the cap and returned verbatim.
-    return if (warning == null) {
-        head + tail
+    // that suffix (the partial-restore warning).
+    // Round 39 Area A F5: the warnings arrive as a
+    // list and join WHOLE-or-summarized
+    // (joinWarningsCapped) inside the budget the
+    // head and tail leave — the old joined string
+    // was capped as one segment, cutting the
+    // second (stale-backup) sentence mid-word.
+    // The tail always survives whole; with no
+    // warnings head+tail is far under the cap and
+    // returned verbatim.
+    val budget = MAX_ERROR_DETAIL_CHARS -
+        head.length - 1 - tail.length
+    val joined = if (budget > 0) {
+        joinWarningsCapped(warnings, budget)
     } else {
-        composeCappedWithSuffix(
-            prefix = "$head ",
-            detail = warning,
-            suffix = tail
-        )
+        null
+    }
+    return if (joined == null) {
+        // No warnings, or (unreachable with the
+        // composed head/tail) no budget for any:
+        // summarize rather than truncate.
+        if (warnings.any { it.isNotBlank() }) {
+            composeCappedWithSuffix(
+                prefix = "$head ",
+                detail = "+${warnings.count { it.isNotBlank() }} " +
+                    "more warning(s) — please contact support.",
+                suffix = tail
+            )
+        } else {
+            head + tail
+        }
+    } else {
+        "$head $joined$tail"
     }
 }
 
@@ -3497,7 +3520,7 @@ class MainViewModel(
                         restoredLedgerDays = restoredLedgerDays,
                         skippedEntries = outcome.skippedEntries,
                         // Round 6 Area A P2: stale-backup warning.
-                        warning = outcome.warning,
+                        warnings = outcome.warnings,
                         groupRestoreFailed = groupRestoreFailed,
                         groupRestoreAccountChanged =
                             groupRestoreAccountChanged

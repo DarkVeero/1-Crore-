@@ -961,7 +961,7 @@ private fun GroupHistoryDayRow(
             .fillMaxWidth()
             .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .testTag("history_row_${day.dateKey}"),
+            .testTag("history_row_${boundedDateKeyTag(day.dateKey)}"),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {

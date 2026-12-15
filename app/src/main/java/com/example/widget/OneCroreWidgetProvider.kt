@@ -132,9 +132,42 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             return false
         }
 
-        /** Only a persisted (non-blank) token may be embedded. */
+        /**
+         * Round 39 Area A F2: a stored token is
+         * trusted only in the exact shape this
+         * app mints — a canonical 36-char UUID
+         * (8-4-4-4-12 hex, as UUID.toString
+         * writes). A corrupt/legacy mega-string
+         * in prefs was embedded whole in every
+         * widget PendingIntent extra (parcel
+         * TransactionTooLarge / dead buttons)
+         * and never regenerated. Pure for tests.
+         */
+        internal fun isValidWidgetToken(
+            token: String?
+        ): Boolean {
+            if (token == null || token.length != 36) {
+                return false
+            }
+            for (i in token.indices) {
+                val c = token[i]
+                val ok = if (i == 8 || i == 13 ||
+                    i == 18 || i == 23
+                ) {
+                    c == '-'
+                } else {
+                    c in '0'..'9' || c in 'a'..'f' ||
+                        c in 'A'..'F'
+                }
+                if (!ok) return false
+            }
+            return true
+        }
+
+        /** Only a persisted, well-formed token
+         *  may be embedded. */
         internal fun shouldEmbedWidgetToken(token: String): Boolean =
-            token.isNotBlank()
+            isValidWidgetToken(token)
 
         internal fun widgetActionToken(context: Context): String =
             synchronized(tokenLock) { widgetActionTokenLocked(context) }
@@ -142,8 +175,17 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         private fun widgetActionTokenLocked(context: Context): String {
             val prefs = context.applicationContext
                 .getSharedPreferences(TOKEN_PREFS_NAME, Context.MODE_PRIVATE)
+            // Round 39 Area A F2: a malformed
+            // stored token (any length/shape)
+            // reads as missing — regenerate and
+            // persist over it below, exactly
+            // like the no-token path, instead of
+            // embedding it forever. (An
+            // unverified token is always a fresh
+            // UUID, so it passes the shape check
+            // and still retries its commit.)
             val existing = prefs.safeGetString(KEY_WIDGET_TOKEN, null)
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { isValidWidgetToken(it) }
             if (existing != null && existing != unverifiedWidgetToken) {
                 return existing
             }
