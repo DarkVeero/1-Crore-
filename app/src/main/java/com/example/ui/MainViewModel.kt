@@ -37,8 +37,8 @@ import com.example.groups.GroupPeriodKind
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
-import com.example.groups.filterDaysFromGroupCreation
-import com.example.groups.mergeMemberHistoryDaysForPush
+import com.example.groups.filterDaysFromGroupAndJoin
+import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.notifications.ReminderScheduler
@@ -56,6 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -424,6 +425,7 @@ class MainViewModel(
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
     private val isJoiningGroupFlow = MutableStateFlow(false)
+    private val createGroupInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     // Fix 313: the open member-history screen's state (null when closed).
     private val memberHistoryStateFlow = MutableStateFlow<MemberHistoryUiState?>(null)
     // P3 stale-async guard: bumped on every open/close so a slow
@@ -1274,7 +1276,7 @@ class MainViewModel(
     }
 
     fun onAppPaused() {
-        val hasDirtyGroups = GroupRepository.getDirtyGroupSyncIds(appContext).isNotEmpty()
+        val hasDirtyGroups = GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId).isNotEmpty()
         SyncWorker.enqueueWhenOnline(appContext)
         if ((uiState.value.hasPendingSync || hasDirtyGroups) && NetworkMonitor.isCurrentlyOnline(appContext)) {
             // R3-P2-33: triggerSync resets the batch counter on success; do
@@ -3715,12 +3717,15 @@ class MainViewModel(
     // failure returns the ledger days alone (best-effort; the next
     // load retries) rather than showing a stale or partial view.
     private suspend fun selfGroupDaysWithDocFallback(group: com.example.groups.GroupItem, groupId: String): Map<String, Long> {
-        val ledgerDays = filterDaysFromGroupCreation(
+        // P2-10: days before this member JOINED never show either —
+        // group history starts at joining, not at group creation.
+        val selfJoinedAt = group.members.firstOrNull { it.userId == currentUserId }?.joinedAtMillis ?: 0L
+        val ledgerDays = filterDaysFromGroupAndJoin(
             GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-            group.createdAtMillis
+            group.createdAtMillis, selfJoinedAt
         )
         val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
-            ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
+            ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, selfJoinedAt) } ?: emptyMap()
         val merged = mergeSelfGroupDays(ledgerDays, docDays)
         val selfMember = group.members.firstOrNull { it.userId == currentUserId }
         return if (selfMember != null) sanitizeGroupMemberDays(merged, selfMember) else merged
@@ -3755,9 +3760,9 @@ class MainViewModel(
             // your own history shows the counts added on the old build.
             GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
             val ledgerDays = sanitizeGroupMemberDays(
-                filterDaysFromGroupCreation(
+                filterDaysFromGroupAndJoin(
                     GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-                    group.createdAtMillis
+                    group.createdAtMillis, member.joinedAtMillis
                 ),
                 member
             )
@@ -3792,10 +3797,10 @@ class MainViewModel(
                 // never overwrite fresh ledger days with stale ones.
                 viewModelScope.launch {
                     val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
-                        ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
-                    val freshLedgerDays = filterDaysFromGroupCreation(
+                        ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, member.joinedAtMillis) } ?: emptyMap()
+                    val freshLedgerDays = filterDaysFromGroupAndJoin(
                         GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-                        group.createdAtMillis
+                        group.createdAtMillis, member.joinedAtMillis
                     )
                     val merged = sanitizeGroupMemberDays(mergeSelfGroupDays(freshLedgerDays, docDays), member)
                     if (merged != freshLedgerDays) {
@@ -3870,7 +3875,7 @@ class MainViewModel(
                     // Fix 321: same creation-date guard — a doc written
                     // by the member's OLD app carries personal days from
                     // before the group existed; they never show here.
-                    val days = sanitizeGroupMemberDays(filterDaysFromGroupCreation(doc.days, group.createdAtMillis), member).entries.map { (dateKey, count) ->
+                    val days = sanitizeGroupMemberDays(filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, member.joinedAtMillis), member).entries.map { (dateKey, count) ->
                         DailyCountEntity(
                             userId = memberId,
                             dateKey = dateKey,
@@ -3917,52 +3922,16 @@ class MainViewModel(
     // (custom-zikr groups have no daily history). The personal (main)
     // Durood history is never mirrored.
     private suspend fun pushMemberHistoryForGroup(groupId: String) {
-        val group = GroupRepository.getGroupById(appContext, groupId) ?: return
-        if (group.type != GroupType.MAIN_DUROOD) return
-        // Fix 315 (6 Dec 2026): mirror ONLY while still a member of
-        // this group — after a removal the local copy can briefly
-        // still list the group, and mirroring then would re-create
-        // the member_history doc the removal just deleted.
-        if (group.members.none { it.userId == currentUserId }) return
-        // Fix 321: one-time seeding — counts added on the old build
-        // (before the ledger existed) live only in members[].todayCount.
-        // Seed today's ledger entry BEFORE the mirror reads it, so the
-        // first push of the new build carries them. Idempotent — an
-        // existing entry is never touched.
-        GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
-        val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull() ?: return
-        val displayName = profile.displayName.takeIf { it.isNotBlank() } ?: fallbackDisplayName
-        // Round 1 Area B P1-1 + P2-9: merge the existing cloud doc
-        // days with this phone's ledger (ledger wins per-day) —
-        // ALWAYS, not only pre-cutover. The old cutover rule wiped
-        // real group days after sign-out (ledger cleared) or on a
-        // second device (empty ledger): doc days on/after this
-        // phone's cutover date were dropped and the full-set()
-        // overwrote them. The merge filters both sources to the
-        // group-creation / join date and caps to members[]
-        // aggregates, so a polluted doc still cleans itself. If the
-        // doc fetch fails, skip this round (best-effort; the next
-        // sync retries) rather than risk wiping unseen days. An
-        // empty result with an empty existing doc skips the push;
-        // an empty result over a polluted doc still pushes, to
-        // overwrite the leak with empty days.
-        val ledgerDays = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId)
-        val existingDoc = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull() ?: return
-        val selfMember = group.members.firstOrNull { it.userId == currentUserId }
-        val cleanDaysToPush = mergeMemberHistoryDaysForPush(
-            existingDocDays = existingDoc.days,
-            ledgerDays = ledgerDays,
-            groupCreatedAtMillis = group.createdAtMillis,
-            member = selfMember
-        )
-        if (cleanDaysToPush.isEmpty() && existingDoc.days.isEmpty()) return
-        GroupRepository.pushMemberHistoryToCloud(
+        // Round 2 Area B P1-1/P2-11: ONE mirror implementation in
+        // the repository (refresh-aggregates-first + max(local,
+        // doc-implied) cap), shared with the background flush — the
+        // ViewModel copy diverged and could trim legit doc days
+        // against stale local aggregates.
+        GroupRepository.mirrorMemberHistoryForGroup(
             context = appContext,
             userId = currentUserId,
-            displayName = displayName,
             groupId = groupId,
-            days = cleanDaysToPush,
-            dailyTarget = profile.dailyTarget
+            fallbackDisplayName = fallbackDisplayName
         )
     }
 
@@ -3985,6 +3954,14 @@ class MainViewModel(
         if (groupId.isBlank()) return
         openGroupPeriodHistoriesJob?.cancel()
         openGroupPeriodHistoriesJob = viewModelScope.launch {
+            // P2-9: a superseded load (another group opened, or a
+            // retry) must never write its histories over the current
+            // group's state. CancellationException from the fetches
+            // propagates (repository rethrows it) instead of landing
+            // here as a fake partial load.
+            val thisJob = coroutineContext[Job]
+            fun stillCurrent(): Boolean =
+                thisJob?.isActive == true && openGroupPeriodHistoriesJob == thisJob
             // Fix 323 Item A: prefer the LIVE group from userGroupsFlow
             // (same precedent as openMemberHistory) — the registry copy
             // can be stale (e.g. todayCount from before the last sync),
@@ -3994,7 +3971,9 @@ class MainViewModel(
             val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
                 ?: GroupRepository.getGroupById(appContext, groupId)
             if (group == null || group.type != GroupType.MAIN_DUROOD) {
-                groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
+                if (stillCurrent()) {
+                    groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
+                }
                 return@launch
             }
             val previous = groupPeriodHistoriesFlow.value
@@ -4032,7 +4011,7 @@ class MainViewModel(
                     // existed; they never reach the totals.
                     onSuccess = { doc ->
                         val memberProgress = group.members.firstOrNull { it.userId == userId }
-                        val cleanDays = filterDaysFromGroupCreation(doc.days, group.createdAtMillis)
+                        val cleanDays = filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, memberProgress?.joinedAtMillis ?: 0L)
                         histories[userId] = doc.copy(
                             days = if (memberProgress != null) sanitizeGroupMemberDays(cleanDays, memberProgress) else cleanDays
                         )
@@ -4046,12 +4025,38 @@ class MainViewModel(
             if (com.example.groups.historyLifetimeInvariantViolated(histories, group.members)) {
                 Log.w("MainViewModel", "Group $groupId: member_history docs sum exceeds members[] lifetime total — possible leak (Fix 324 Item 3).")
             }
+            if (!stillCurrent()) return@launch
             groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(
                 groupId = groupId,
                 histories = histories,
                 isLoading = false,
                 errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null
             )
+            // P2-15: MONTH/CUSTOM target completion is judged HERE,
+            // from the authoritative period histories on detail
+            // open — never guessed from weekly totals at app open.
+            // Clean load only; deterministic id + seen store show
+            // it once.
+            if (failures == 0 && group.targetPeriodKind != GroupPeriodKind.WEEK) {
+                val (periodStart, periodEnd, _) = targetPeriodRange(group)
+                val periodTotal = histories.values.sumOf { doc ->
+                    doc.days.entries.sumOf { (dateKey, count) ->
+                        val date = runCatching { java.time.LocalDate.parse(dateKey) }.getOrNull()
+                        if (date != null && !date.isBefore(periodStart) && !date.isAfter(periodEnd)) {
+                            count.coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                    }
+                }
+                val notice = GroupLogic.periodTargetCompleteNotice(group, periodTotal)
+                if (notice != null &&
+                    notice.id !in GroupCelebrationStore.getSeenIds(appContext, currentUserId) &&
+                    pendingGroupCelebrationFlow.value == null
+                ) {
+                    pendingGroupCelebrationFlow.value = notice
+                }
+            }
         }
     }
 
@@ -4099,7 +4104,7 @@ class MainViewModel(
                 // a hooked merge must not adopt the remote member over
                 // unpushed local taps.
                 val preserveLocalMember = if (groupId in dirtyGroupSyncIds ||
-                    groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+                    groupId in GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId)
                 ) currentUserId else null
                 GroupRepository.upsertRemoteGroupLocally(
                     appContext,
@@ -4148,7 +4153,7 @@ class MainViewModel(
                     // (GroupManager.kt:1741-1742) — a hooked merge must
                     // not adopt the remote member over unpushed local taps.
                     val preserveLocalMember = if (groupId in dirtyGroupSyncIds ||
-                        groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+                        groupId in GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId)
                     ) currentUserId else null
                     GroupRepository.upsertRemoteGroupLocally(
                         appContext,
@@ -4222,7 +4227,7 @@ class MainViewModel(
         // skipped the flush entirely and only a manual Refresh could
         // push. The persistent set (Fix 137) survives restarts.
         val hasDirtyGroup = groupId in dirtyGroupSyncIds ||
-            groupId in GroupRepository.getDirtyGroupSyncIds(appContext)
+            groupId in GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId)
         val shouldFlush = forceCloudFlush || hasDirtyGroup
         if (!shouldFlush) return
 
@@ -4255,7 +4260,7 @@ class MainViewModel(
             when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, groupId)) {
                 GroupRepository.GroupStatsPushOutcome.SYNCED -> {
                     dirtyGroupSyncIds.remove(groupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, groupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, groupId, currentUserId)
                     // Fix 313: the member's counts just landed in the
                     // group — mirror the daily history alongside them.
                     runCatching { pushMemberHistoryForGroup(groupId) }
@@ -4265,14 +4270,14 @@ class MainViewModel(
                     // dirty flag and mirror NOTHING (mirroring would
                     // re-create the deleted member_history doc).
                     dirtyGroupSyncIds.remove(groupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, groupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, groupId, currentUserId)
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, groupId)
+                    GroupRepository.markGroupDirtyForSync(appContext, groupId, currentUserId)
                     SyncWorker.enqueueWhenOnline(appContext)
                 }
                 GroupRepository.GroupStatsPushOutcome.FAILED -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, groupId)
+                    GroupRepository.markGroupDirtyForSync(appContext, groupId, currentUserId)
                     statusMessageFlow.value = GroupRepository.lastMemberStatsError
                         ?: "Group sync failed — will retry"
                 }
@@ -4285,7 +4290,7 @@ class MainViewModel(
     // instead of hiding it behind the personal sync's "Synced" message.
     // True when nothing was dirty or every push landed.
     private suspend fun pushDirtyGroupStatsDuringBatchSync(): Boolean {
-        val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext)).distinct()
+        val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId)).distinct()
         var allPushed = true
         groupIds.forEach { dirtyGroupId ->
             // Round 1 P2-1: push FIRST, clear the dirty flag only on success.
@@ -4298,7 +4303,7 @@ class MainViewModel(
             when (GroupRepository.pushGroupMemberSnapshotToCloud(appContext, currentUserId, dirtyGroupId)) {
                 GroupRepository.GroupStatsPushOutcome.SYNCED -> {
                     dirtyGroupSyncIds.remove(dirtyGroupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
                     // Fix 313: mirror the daily history alongside the
                     // group stats (best-effort).
                     runCatching { pushMemberHistoryForGroup(dirtyGroupId) }
@@ -4308,14 +4313,14 @@ class MainViewModel(
                     // dirty flag and mirror NOTHING (mirroring would
                     // re-create the deleted member_history doc).
                     dirtyGroupSyncIds.remove(dirtyGroupId)
-                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId)
+                    GroupRepository.clearGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
                 }
                 GroupRepository.GroupStatsPushOutcome.PUSHED_STALE -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
+                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
                     SyncWorker.enqueueWhenOnline(appContext)
                 }
                 GroupRepository.GroupStatsPushOutcome.FAILED -> {
-                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId)
+                    GroupRepository.markGroupDirtyForSync(appContext, dirtyGroupId, currentUserId)
                     allPushed = false
                 }
             }
@@ -4350,7 +4355,13 @@ class MainViewModel(
         targetPeriodEndDateKey: String = "",
         onCreated: (GroupItem) -> Unit = {}
     ) {
+        // P3-19: one create at a time — a double-tap used to create
+        // two groups (two codes, two slots). Duplicate taps while a
+        // create is running are ignored; the first tap's callback
+        // and status are the only ones that fire.
+        if (!createGroupInFlight.compareAndSet(false, true)) return
         viewModelScope.launch {
+            try {
             val today = refreshCurrentDate()
             val todayKey = today.toString()
             val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
@@ -4388,6 +4399,9 @@ class MainViewModel(
                     statusMessageFlow.value = err.localizedMessage ?: "Could not create group."
                 }
             )
+            } finally {
+                createGroupInFlight.set(false)
+            }
         }
     }
 
@@ -4719,7 +4733,10 @@ class MainViewModel(
             // membership first so the loop covers it too. A refresh
             // failure does not block deleting the local groups.
             runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
-            val groupsSnapshot = GroupRepository.snapshotLocalGroups(appContext)
+            // P3-22: snapshot the WHOLE group store (registry + ledger +
+            // baselines + pending/dirty + deleted markers), not just
+            // the registry — a failed delete must restore all of it.
+            val groupsSnapshot = GroupRepository.snapshotGroupStore(appContext)
             val currentGroups = GroupRepository.getGroupsForUser(appContext, currentUserId)
             for (group in currentGroups) {
                 // Fix 320: account deletion removes the user from every
@@ -4730,7 +4747,7 @@ class MainViewModel(
                 // deleted user is never orphaned in the cloud.
                 val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id, allowOwnerLeave = true, requireCloudLeave = true)
                 if (leaveResult.isFailure) {
-                    GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
+                    GroupRepository.restoreGroupStoreSnapshot(appContext, groupsSnapshot)
                     // Fix 322 Step 2: the floating pill + widget user
                     // were torn down before the delete started — a
                     // failed delete must put them back, or the user is
@@ -4745,7 +4762,7 @@ class MainViewModel(
             ReminderScheduler.cancelAll(appContext)
             val result = repository.deleteAllUserData(currentUserId)
         if (result.isFailure) {
-                GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
+                GroupRepository.restoreGroupStoreSnapshot(appContext, groupsSnapshot)
                 runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
                 runCatching { com.example.floating.FloatingCounterManager.startFloatingButton(appContext) }
                 // Round 2 Area A P3-13: reminders were cancelled

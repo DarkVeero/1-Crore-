@@ -137,10 +137,22 @@ data class GroupItem(
     // Multi-owner groups (max MAX_GROUP_OWNERS): the stored list wins; old
     // groups without it fall back to the single creator (or the earliest
     // member when even that is blank).
+    // Round 2 Area B P1-4: departed owners heal EVERYWHERE — the
+    // effective list is always a subset of the current members. A
+    // stored owner who left / was removed (legacy doc, or a removal
+    // whose owner list never updated) used to stay "owner" forever:
+    // isOwner() said yes, owner-only UI showed, and every tx write
+    // carrying the stale list was denied by the rules (owners must
+    // be members). If every stored owner departed, the creator (when
+    // still a member) or the earliest member becomes sole owner.
     fun effectiveOwnerUserIds(): List<String> {
-        val stored = ownerUserIds.filter { it.isNotBlank() }.distinct()
+        val memberIds = members.mapTo(mutableSetOf()) { it.userId }
+        val stored = ownerUserIds
+            .filter { it.isNotBlank() && it in memberIds }
+            .distinct()
         if (stored.isNotEmpty()) return stored.take(MAX_GROUP_OWNERS)
-        val fallback = effectiveCreatorUserId()
+        val creator = creatorUserId.takeIf { it.isNotBlank() && it in memberIds }
+        val fallback = creator ?: members.firstOrNull()?.userId ?: ""
         return if (fallback.isNotBlank()) listOf(fallback) else emptyList()
     }
 
@@ -311,6 +323,79 @@ object GroupLogic {
     }
 
     fun formatCount(value: Long): String = NumberFormat.getNumberInstance(Locale.US).format(value)
+
+    /**
+     * Round 2 Area B P2-14: which groups count toward the max-5
+     * limit. The old union (every local membership + every cloud
+     * membership) counted groups already on their way out — a
+     * pending delete still in the cloud list, a pending leave still
+     * in the local registry — and stale local copies (removed
+     * elsewhere, absent from the cloud, no pending create/join to
+     * explain the absence), so a user with a free slot was blocked.
+     * With a cloud list: cloud memberships count, plus local groups
+     * whose create/join has not landed yet (they will count once it
+     * does); stale local copies do not. Without a cloud list
+     * (offline): local memberships count, minus pending
+     * deletes/leaves. [excludeGroupId] (the group being
+     * created/joined/retried) never counts against itself.
+     */
+    fun groupIdsCountingTowardLimit(
+        localMemberGroupIds: Set<String>,
+        cloudGroupIds: Set<String>?,
+        pendingCreateOrJoinGroupIds: Set<String>,
+        pendingDeleteGroupIds: Set<String>,
+        pendingLeaveGroupIds: Set<String>,
+        excludeGroupId: String = ""
+    ): Set<String> {
+        val base = if (cloudGroupIds != null) {
+            cloudGroupIds + (localMemberGroupIds intersect pendingCreateOrJoinGroupIds)
+        } else {
+            localMemberGroupIds
+        }
+        return base - pendingDeleteGroupIds - pendingLeaveGroupIds - excludeGroupId
+    }
+
+    /**
+     * Round 2 Area B P2-15: MONTH / CUSTOM target completion, judged
+     * from the period histories on detail open (the app-open path
+     * only has members[] weekly totals and must never guess a
+     * month/custom total from the week — Round 1 P2-11). The caller
+     * passes the authoritative period total summed from every
+     * member's history doc; only a complete load may judge (a
+     * partial load could understate, never overstate, so a complete
+     * judgement from partial data would still be safe — but the
+     * caller gates on a clean load anyway). Complete only: a MISSED
+     * judgement would need every member's doc synced past the period
+     * end, which a lagging member can falsify. The id is
+     * deterministic per (group, period), so the seen-ids store
+     * shows it once.
+     */
+    fun periodTargetCompleteNotice(
+        group: GroupItem,
+        periodTotal: Long,
+        today: LocalDate = LocalDate.now(),
+        nowMillis: Long = System.currentTimeMillis()
+    ): GroupCelebrationNotice? {
+        val target = group.weeklyTargetCount ?: return null
+        if (target <= 0L || group.type != GroupType.MAIN_DUROOD) return null
+        if (periodTotal < target) return null
+        val (periodKey, periodLabel) = when (group.targetPeriodKind) {
+            GroupPeriodKind.MONTH ->
+                "%04d-%02d".format(Locale.US, today.year, today.monthValue) to "monthly"
+            GroupPeriodKind.CUSTOM ->
+                "${group.targetPeriodStartDateKey}_${group.targetPeriodEndDateKey}" to "custom"
+            GroupPeriodKind.WEEK -> return null
+        }
+        return GroupCelebrationNotice(
+            id = "${group.id}_period_target_${group.targetPeriodKind.wireValue}_${periodKey}_complete",
+            groupId = group.id,
+            groupName = group.name,
+            type = GroupCelebrationType.WEEKLY_TARGET_COMPLETE,
+            title = "مَاشَاءَ اللّٰهُ",
+            message = "Congratulations! Your group ${group.name} completed its $periodLabel target of ${formatCount(target)} Durood Shareef!",
+            createdAtMillis = nowMillis
+        )
+    }
 
     fun currentIsoWeekKey(today: LocalDate = LocalDate.now()): String {
         val weekFields = WeekFields.ISO

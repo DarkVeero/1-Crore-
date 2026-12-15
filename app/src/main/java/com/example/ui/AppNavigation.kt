@@ -781,12 +781,12 @@ internal fun MainTabScaffold(
         viewModel.onJoinGroupByCode(
             code,
             onJoined = { joined ->
-                PendingInviteStore.clear(context)
+                PendingInviteStore.clear(context, code)
                 navController.navigate("group_detail/${joined.id}")
             },
             onJoinFailed = { err ->
                 if (shouldClearPendingInvite(err)) {
-                    PendingInviteStore.clear(context)
+                    PendingInviteStore.clear(context, code)
                 }
             }
         )
@@ -1227,9 +1227,12 @@ internal fun MainTabScaffold(
                                 navController.navigate("group_history/$gid")
                             },
                             // Fix 314: period histories + weekly target.
-                            periodHistories = periodHistoriesState.histories,
-                            periodHistoriesLoading = periodHistoriesState.isLoading,
-                            periodHistoriesError = periodHistoriesState.errorMessage,
+                            // P2-9: histories are keyed by groupId — a
+                            // previous group's load must never render
+                            // under this group.
+                            periodHistories = if (periodHistoriesState.groupId == groupId) periodHistoriesState.histories else emptyMap(),
+                            periodHistoriesLoading = periodHistoriesState.groupId != groupId || periodHistoriesState.isLoading,
+                            periodHistoriesError = if (periodHistoriesState.groupId == groupId) periodHistoriesState.errorMessage else null,
                             onRetryPeriodHistories = { viewModel.retryGroupPeriodHistories(groupId) },
                             onSetWeeklyTarget = viewModel::onSetWeeklyTarget
                         )
@@ -1298,9 +1301,10 @@ internal fun MainTabScaffold(
                         GroupHistoryScreen(
                             group = selectedGroup,
                             currentDate = uiState.currentDate,
-                            histories = periodHistoriesState.histories,
-                            isLoading = periodHistoriesState.isLoading,
-                            errorMessage = periodHistoriesState.errorMessage,
+                            // P2-9: same groupId guard as the detail route.
+                            histories = if (periodHistoriesState.groupId == groupId) periodHistoriesState.histories else emptyMap(),
+                            isLoading = periodHistoriesState.groupId != groupId || periodHistoriesState.isLoading,
+                            errorMessage = if (periodHistoriesState.groupId == groupId) periodHistoriesState.errorMessage else null,
                             // Fix 325: history tabs are owner-only.
                             // selectedGroup comes from the live
                             // userGroups flow, so a rollback that

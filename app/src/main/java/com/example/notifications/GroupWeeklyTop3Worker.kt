@@ -23,7 +23,7 @@ import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
-import com.example.groups.filterDaysFromGroupCreation
+import com.example.groups.filterDaysFromGroupAndJoin
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.groups.isoWeekRangeForKey
@@ -113,6 +113,9 @@ class GroupWeeklyTop3Worker(
                 notifyTopThreeForGroup(context, group, weekStart, weekEnd, currentUser.uid)
             }
             outcome.onFailure { err ->
+                // P2-9: worker cancellation is not a retryable
+                // partial failure — let it cancel the run.
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 Log.w(TAG, "Group ${group.id} Top 3 deferred (${err.message})")
                 anyRetry = true
             }
@@ -142,24 +145,26 @@ class GroupWeeklyTop3Worker(
                 // P3 doc fallback: after sign-out / on a second device
                 // the local ledger is empty and the member's own days
                 // live only in their member_history doc — merge both
-                // (ledger wins) like the group screens do. A failed
-                // self-doc fetch falls back to the ledger alone
-                // instead of retrying the whole notification.
+                // (ledger wins) like the group screens do.
+                // P2-16: a failed self-doc fetch RETRIES the whole
+                // run (getOrThrow, like other members) — ranking on
+                // the ledger alone posts a partial Top 3 and marks
+                // the week fired.
                 val ledgerDays = GroupRepository
                     .readGroupDailyLedgerForGroup(context, group.id, currentUserId)
                 val docDays = GroupRepository
                     .fetchMemberHistory(context, group.id, currentUserId)
-                    .getOrNull()?.days ?: emptyMap()
-                filterDaysFromGroupCreation(
+                    .getOrThrow().days
+                filterDaysFromGroupAndJoin(
                     mergeSelfGroupDays(ledgerDays, docDays),
-                    group.createdAtMillis
+                    group.createdAtMillis, member.joinedAtMillis
                 )
             } else {
                 // A missing doc is SUCCESS with empty days (the
                 // empty-success contract), so that member is 0. A real
                 // failure throws (getOrThrow) and the caller retries.
                 val doc = GroupRepository.fetchMemberHistory(context, group.id, member.userId).getOrThrow()
-                filterDaysFromGroupCreation(doc.days, group.createdAtMillis)
+                filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, member.joinedAtMillis)
             }
             totals += member.displayName to sumDaysInRange(sanitizeGroupMemberDays(days, member), weekStart, weekEnd)
         }

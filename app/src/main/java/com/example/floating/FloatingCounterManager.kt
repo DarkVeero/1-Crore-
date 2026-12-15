@@ -596,7 +596,7 @@ object FloatingCounterManager {
 
             val updatedGroup = adjustResult.getOrNull() ?: existingGroup
             if (adjustResult.isSuccess) {
-                GroupRepository.markGroupDirtyForSync(appContext, groupId)
+                GroupRepository.markGroupDirtyForSync(appContext, groupId, userId)
                 SyncWorker.enqueueWhenOnline(appContext)
                 if (GroupRepository.recordFloatingTapForGroupBatchSync(appContext) &&
                     NetworkMonitor.isCurrentlyOnline(appContext)

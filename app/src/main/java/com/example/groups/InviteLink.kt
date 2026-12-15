@@ -121,9 +121,18 @@ object PendingInviteStore {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_CODE, null)?.takeIf { it.isNotBlank() }
 
-    fun clear(context: Context) {
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().remove(KEY_CODE).apply()
+    /**
+     * Round 2 Area B P2-8: clear ONLY the code that was actually
+     * joined / proven invalid. A newer invite link tapped while an
+     * older join was still in flight overwrites the persisted code;
+     * the older join's callback clearing unconditionally destroyed
+     * the newer code before it ever ran.
+     */
+    fun clear(context: Context, expectedCode: String) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_CODE, null) == GroupLogic.normalizeInviteCode(expectedCode)) {
+            prefs.edit().remove(KEY_CODE).apply()
+        }
     }
 
     fun markClipboardDismissed(context: Context, code: String) {

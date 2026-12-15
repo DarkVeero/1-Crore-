@@ -129,6 +129,22 @@ fun filterDaysFromGroupCreation(
 }
 
 /**
+ * Round 2 Area B P2-10: displays filter on the member's JOIN date
+ * too, not only the group creation date. A member who joined later
+ * can carry doc/ledger days from before they joined (leaked
+ * personal days, or a previous membership's days) — those are
+ * never this membership's group history and must not reach period
+ * totals, member history, or the Top-3 ranking. Unknown join date
+ * (0, legacy rows) falls back to the creation filter alone.
+ */
+fun filterDaysFromGroupAndJoin(
+    days: Map<String, Long>,
+    groupCreatedAtMillis: Long,
+    memberJoinedAtMillis: Long
+): Map<String, Long> =
+    filterDaysFromGroupCreation(days, maxOf(groupCreatedAtMillis, memberJoinedAtMillis))
+
+/**
  * Owner bug 15 Dec 2026 (group JNDDR6): a member on an OLD build
  * mirrors PERSONAL days into member_history (pre-Fix-320 mirror).
  * filterDaysFromGroupCreation cannot catch same-day personal counts
@@ -221,11 +237,39 @@ fun mergeMemberHistoryDaysForPush(
     today: LocalDate = LocalDate.now()
 ): Map<String, Long> {
     val startMillis = maxOf(groupCreatedAtMillis, member?.joinedAtMillis ?: 0L)
+    val cleanDocDays = filterDaysFromGroupCreation(existingDocDays, startMillis)
+        .filterValues { it > 0L }
     val merged = mergeSelfGroupDays(
         filterDaysFromGroupCreation(ledgerDays, startMillis),
-        filterDaysFromGroupCreation(existingDocDays, startMillis)
+        cleanDocDays
     ).filterValues { it > 0L }
-    return if (member != null) sanitizeGroupMemberDays(merged, member, today) else merged
+    if (member == null) return merged
+    // Round 2 Area B P1-1: the sanitize cap is max(local aggregates,
+    // doc-implied aggregates). The local members[] row can be STALE
+    // (taps landed from another device / before a sign-out; this
+    // phone has not refreshed since) while the doc holds the legit
+    // days those taps produced — capping to the stale local row
+    // trimmed real group days out of the cloud doc on the next
+    // mirror push. The caller also refreshes aggregates first when
+    // the doc exceeds them; this cap is the belt to that brace.
+    // Display sanitizing is unchanged (still capped to members[]),
+    // so leaked personal days stay hidden on screen even while the
+    // push refuses to destroy days it cannot prove are leaks.
+    val (weekStart, weekEnd) = isoWeekRange(today)
+    val docImpliedToday = cleanDocDays[today.toString()] ?: 0L
+    val docImpliedWeekly = sumDaysInRange(cleanDocDays, weekStart, weekEnd)
+    val docImpliedLifetime = cleanDocDays.values.sum()
+    val capMember = member.copy(
+        todayCount = maxOf(member.effectiveTodayCount(today.toString()), docImpliedToday),
+        todayDateKey = today.toString(),
+        weeklyCount = maxOf(
+            member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today)),
+            docImpliedWeekly
+        ),
+        weeklyDateKey = GroupLogic.currentIsoWeekKey(today),
+        lifetimeTotalCount = maxOf(member.lifetimeTotalCount, docImpliedLifetime)
+    )
+    return sanitizeGroupMemberDays(merged, capMember, today)
 }
 
 /**
