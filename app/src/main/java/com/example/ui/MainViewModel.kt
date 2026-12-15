@@ -367,6 +367,19 @@ class MainViewModel(
     // clear the NEW sync's flags mid-run. Only the latest generation's
     // finally clears the flags.
     private var syncGeneration = 0
+    // Round 4 Area A P1/P2: delete / restore / export are mutually
+    // exclusive account operations. A double-tap on Delete launched
+    // two deletes (double group-leave, double tombstone); an export
+    // or restore racing a delete read/wrote half-deleted state or
+    // handed back a resurrectable backup of the deleted account.
+    // The flag is claimed synchronously on the calling thread,
+    // before any coroutine launches, so the second tap sees it.
+    private val accountOperationInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    // True only while a delete owns the flag — triggerSync is
+    // blocked (and the in-flight sync cancelled) for its duration.
+    @Volatile
+    private var deleteInFlight = false
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     // R1 sync-error surfacing: the last sync failure, if any — shown
     // persistently in Settings DATA & BACKUP until the next successful sync.
@@ -1526,6 +1539,9 @@ class MainViewModel(
     }
 
     fun triggerSync(silent: Boolean = false) {
+        // Round 4 Area A P1: no sync may start during account
+        // deletion — it could re-push counts after the tombstone.
+        if (deleteInFlight) return
         val now = System.currentTimeMillis()
         val currentJob = syncJob
         val isReallyActive = currentJob?.isActive == true
@@ -1671,10 +1687,13 @@ class MainViewModel(
                 // was cancelled before the message was set.
                 val newConflicts = repository.peekNewManualEditConflicts()
                 if (newConflicts.isNotEmpty()) {
-                    val days = newConflicts.take(2).joinToString(", ") { it.dateKey }
+                    // Round 4 Area A P2: counter conflicts carry
+                    // the counter name as label.
+                    val days = newConflicts.take(2)
+                        .joinToString(", ") { it.label.ifBlank { it.dateKey } }
                     val more = if (newConflicts.size > 2) " and ${newConflicts.size - 2} more" else ""
                     statusMessageFlow.value =
-                        "Change to $days$more not uploaded — the count changed on another device. Edit that day again to apply your change."
+                        "Change to $days$more not uploaded — the count changed on another device. Edit it again to apply your change."
                     repository.markManualEditConflictsSurfaced(newConflicts)
                 }
                 refreshGlobalStats()
@@ -1699,6 +1718,17 @@ class MainViewModel(
     }
 
     suspend fun exportBackupJson(): String {
+        // Round 4 Area A P1/P2: export vs delete/restore — see
+        // accountOperationInFlight. The repository export also runs
+        // under syncMutex with a transactional snapshot; this guard
+        // covers the group/ledger reads below, which happen outside
+        // that mutex.
+        if (!accountOperationInFlight.compareAndSet(false, true)) {
+            throw IllegalStateException(
+                "Another account operation is in progress — please wait and retry export."
+            )
+        }
+        try {
         // Round 1 P1-3: groups are local-only, so the backup is their only
         // durability — include the user's groups as registry JSON.
         // Fix 129 (Round 8 P3-5): the registry read + JSON encode ran on
@@ -1712,24 +1742,43 @@ class MainViewModel(
             val ledger = GroupRepository.getGroupDailyLedgerSnapshot(appContext, currentUserId)
             repository.exportBackupJson(currentUserId, groupJson, ledger)
         }
+        } finally {
+            accountOperationInFlight.set(false)
+        }
     }
 
     fun restoreBackupJson(jsonText: String) {
+        // Round 4 Area A P1: restore vs delete/export — claimed
+        // synchronously so a Delete tap during the restore (or a
+        // second Restore tap) cannot interleave with it.
+        if (!accountOperationInFlight.compareAndSet(false, true)) {
+            statusMessageFlow.value =
+                "Another account operation is in progress — please wait and retry restore."
+            return
+        }
         viewModelScope.launch {
             // Fix 316 (BUG-10): a Room throw during a user-initiated backup
             // restore must never crash the app — guard the whole restore.
             // Round 3 Area A P3: but cancellation still rethrows (below).
+            var personalRestoreSucceeded = false
             try {
             // Fix 129 (Round 8 P3-5): the backup JSON parse ran on Main.
             val result = withContext(Dispatchers.IO) {
                 repository.restoreBackupJson(currentUserId, jsonText)
             }
+            personalRestoreSucceeded = result.isSuccess
             // Round 1 P1-3: merge the backup's groups back into the local
             // registry (newer updatedAtMillis wins per group; locally deleted
             // groups are never resurrected).
             var restoredGroups = 0
             var restoredLedgerDays = 0
+            // Round 4 Area A P3: a throw in the GROUP half must not
+            // report "Invalid backup file." when the personal restore
+            // already landed, nor skip the sync below — partial
+            // success is reported as partial success.
+            var groupRestoreFailed = false
             if (result.isSuccess) {
+                try {
                 // Fix 129 (Round 8 P3-5): the group decode + registry
                 // restore are disk IO — off Main.
                 val backupGroups = withContext(Dispatchers.IO) {
@@ -1758,17 +1807,29 @@ class MainViewModel(
                     }
                     if (restoredLedgerDays > 0) reloadUserGroupsAndCelebrations()
                 }
-                val profile = repository.getProfileOnce(currentUserId)
-                if (profile != null && profile.setupCompleted) {
-                    ReminderScheduler.scheduleReminders(
-                        context = appContext,
-                        enabled = profile.remindersEnabled,
-                        r1Hour = profile.reminder1Hour,
-                        r1Minute = profile.reminder1Minute,
-                        r2Hour = profile.reminder2Hour,
-                        r2Minute = profile.reminder2Minute,
-                        userId = currentUserId
-                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("MainViewModel", "Group restore from backup failed", e)
+                    groupRestoreFailed = true
+                }
+                try {
+                    val profile = repository.getProfileOnce(currentUserId)
+                    if (profile != null && profile.setupCompleted) {
+                        ReminderScheduler.scheduleReminders(
+                            context = appContext,
+                            enabled = profile.remindersEnabled,
+                            r1Hour = profile.reminder1Hour,
+                            r1Minute = profile.reminder1Minute,
+                            r2Hour = profile.reminder2Hour,
+                            r2Minute = profile.reminder2Minute,
+                            userId = currentUserId
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Reminder reschedule is best-effort after restore.
                 }
             }
             statusMessageFlow.value = result.fold(
@@ -1781,19 +1842,36 @@ class MainViewModel(
                     "Restored $totalRestored records safely (higher local counts preserved)." +
                         (if (restoredGroups > 0) " Includes $restoredGroups group${if (restoredGroups == 1) "" else "s"}." else "") +
                         (if (restoredLedgerDays > 0) " Includes $restoredLedgerDays group history day${if (restoredLedgerDays == 1) "" else "s"}." else "") +
-                        (if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else "")
+                        (if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else "") +
+                        (if (groupRestoreFailed) " Groups could not be restored — try restoring again." else "")
                 },
-                onFailure = { "Invalid backup file." }
+                onFailure = { error ->
+                    // Round 4 Area A P3: empty-backup refusal says so
+                    // instead of the generic invalid-file line.
+                    if (error.message?.contains("empty", ignoreCase = true) == true) {
+                        "Backup file is empty — nothing was restored."
+                    } else {
+                        "Invalid backup file."
+                    }
+                }
             )
-            SyncWorker.enqueueWhenOnline(appContext)
-            if (NetworkMonitor.isCurrentlyOnline(appContext)) {
-                triggerSync(silent = true)
-            }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w("MainViewModel", "Backup restore failed", e)
-                statusMessageFlow.value = "Invalid backup file."
+                statusMessageFlow.value = if (personalRestoreSucceeded) {
+                    "Restored your counts, but part of the backup could not be restored — try restoring again."
+                } else {
+                    "Invalid backup file."
+                }
+            } finally {
+                accountOperationInFlight.set(false)
+            }
+            // Round 4 Area A P3: sync runs even when the group half
+            // threw — restored personal rows are pending either way.
+            SyncWorker.enqueueWhenOnline(appContext)
+            if (NetworkMonitor.isCurrentlyOnline(appContext)) {
+                triggerSync(silent = true)
             }
         }
     }
@@ -4880,11 +4958,33 @@ class MainViewModel(
     }
 
     fun deleteAccount(onSuccess: () -> Unit) {
-        viewModelScope.launch {
-             
-             
-                        if (!NetworkMonitor.isCurrentlyOnline(appContext)) {
+        // Round 4 Area A P2: double-tap guard, claimed synchronously
+        // before launching — a second tap used to launch a second
+        // delete (double group-leave / tombstone / wipe). Also
+        // blocks delete during a restore/export (P1 race).
+        if (!accountOperationInFlight.compareAndSet(false, true)) {
+            statusMessageFlow.value =
+                "Another account operation is in progress — please wait."
+            return
+        }
+        deleteInFlight = true
+        // Round 4 Area A P1: cancel the in-flight sync and block new
+        // ones (triggerSync checks deleteInFlight) so nothing
+        // re-pushes counts while the account is being deleted. The
+        // repository delete additionally waits on syncMutex.
+        syncGeneration++
+        syncJob?.cancel()
+        syncJob = null
+        isSyncingFlow.value = false
+        syncInFlight.set(false)
+        fun releaseDeleteGuard() {
+            deleteInFlight = false
+            accountOperationInFlight.set(false)
+        }
+        val deleteJob = viewModelScope.launch {
+            if (!NetworkMonitor.isCurrentlyOnline(appContext)) {
                 statusMessageFlow.value = "Connect to the internet to delete your account"
+                releaseDeleteGuard()
                 return@launch
             }
             // Fix R4-U-P3-1 (Round 4): stop the floating button and clear
@@ -4953,6 +5053,7 @@ class MainViewModel(
                     // PRIOR state only (off stays off, group stays group).
                     restorePriorPill()
                     statusMessageFlow.value = leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
+                    releaseDeleteGuard()
                     return@launch
                 }
             }
@@ -4984,6 +5085,7 @@ class MainViewModel(
                     // Reminder restore is best-effort on failed delete.
                 }
                 statusMessageFlow.value = result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
+                releaseDeleteGuard()
                 return@launch
             }
         result.onSuccess({
@@ -5001,9 +5103,17 @@ class MainViewModel(
                 // groups with no way back. The surviving groups — and
                 // their pending-leave flags — belong to those accounts
                 // and must stay.
-                onSuccess()
+                try {
+                    onSuccess()
+                } finally {
+                    releaseDeleteGuard()
+                }
                 }
             )
+        }
+        // A cancelled delete must not wedge the guard forever.
+        deleteJob.invokeOnCompletion { cause ->
+            if (cause is CancellationException) releaseDeleteGuard()
         }
     }
 

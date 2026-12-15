@@ -194,7 +194,9 @@ class AreaARound3Test {
         // Stale snapshot: must not land.
         assertFalse(
             db.dailyCountDao().upsertDayIfUnchanged(
-                expectedCount = 99L, expectedUpdatedAtMillis = 500L,
+                expected = DailyCountEntity(
+                    userId = userId, dateKey = today, count = 99L, updatedAtMillis = 500L
+                ),
                 entity = DailyCountEntity(userId = userId, dateKey = today, count = 50L)
             )
         )
@@ -202,14 +204,14 @@ class AreaARound3Test {
         // Exact snapshot: lands.
         assertTrue(
             db.dailyCountDao().upsertDayIfUnchanged(
-                expectedCount = 100L, expectedUpdatedAtMillis = 500L,
+                expected = db.dailyCountDao().getDay(userId, today),
                 entity = DailyCountEntity(userId = userId, dateKey = today, count = 150L)
             )
         )
         // Insert-if-absent refuses when a row appeared meanwhile.
         assertFalse(
             db.dailyCountDao().upsertDayIfUnchanged(
-                expectedCount = null, expectedUpdatedAtMillis = null,
+                expected = null,
                 entity = DailyCountEntity(userId = userId, dateKey = today, count = 1L)
             )
         )

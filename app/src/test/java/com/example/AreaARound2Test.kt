@@ -238,8 +238,10 @@ class AreaARound2Test {
         } catch (expected: IllegalArgumentException) {
             assertTrue(expected.message!!.contains(today))
         }
-        // Export future day: loud failure.
-        val future = LocalDate.now().plusDays(1).toString()
+        // Export future day beyond the +2d timezone allowance
+        // (Round 4 Area A P3): loud failure. Tomorrow itself is a
+        // legitimate day on a timezone-ahead phone and exports fine.
+        val future = LocalDate.now().plusDays(3).toString()
         try {
             BackupCodec.encode(
                 null,

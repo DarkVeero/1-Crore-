@@ -22,6 +22,11 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
     ) {
         val (cachedToday, cachedTotal) = WidgetAndFloatingBridge.getCachedCounts(context)
         for (appWidgetId in appWidgetIds) {
+            // Round 4 Area A P3: a FRESH RemoteViews per widget id —
+            // RemoteViews is a mutable action list, and handing the
+            // same instance to several ids lets one widget's update
+            // alias another's (stale counts/buttons on the second
+            // widget until the next push).
             val views = buildRemoteViews(context, cachedToday, cachedTotal)
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
@@ -275,19 +280,32 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             runCatching {
                 val manager = AppWidgetManager.getInstance(appContext) ?: return
                 val component = ComponentName(appContext, OneCroreWidgetProvider::class.java)
-                val views = buildRemoteViews(
-                    context = appContext,
-                    todayCount = todayCount,
-                    totalCount = totalCount,
-                    isFloatingRunning = isFloatingRunning
-                )
                 val ids = manager.getAppWidgetIds(component)
                 if (ids != null && ids.isNotEmpty()) {
                     for (id in ids) {
-                        manager.updateAppWidget(id, views)
+                        // Round 4 Area A P3: fresh RemoteViews per
+                        // id (see onUpdate) — never share one
+                        // instance across widgets.
+                        manager.updateAppWidget(
+                            id,
+                            buildRemoteViews(
+                                context = appContext,
+                                todayCount = todayCount,
+                                totalCount = totalCount,
+                                isFloatingRunning = isFloatingRunning
+                            )
+                        )
                     }
                 } else {
-                    manager.updateAppWidget(component, views)
+                    manager.updateAppWidget(
+                        component,
+                        buildRemoteViews(
+                            context = appContext,
+                            todayCount = todayCount,
+                            totalCount = totalCount,
+                            isFloatingRunning = isFloatingRunning
+                        )
+                    )
                 }
                 // C-P3-7: remember the push ONLY after it succeeded. The old
                 // code recorded it first, so one failed push froze the widget

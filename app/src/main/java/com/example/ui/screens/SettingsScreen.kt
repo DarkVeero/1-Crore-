@@ -1342,6 +1342,18 @@ private fun EditPlanDialog(
     // on Save (field showed 99,999,999, plan became 10,000,000).
     // Say so and block Save until it is in range.
     val dailyOverMax = (dailyInput.toLongOrNull() ?: 0L) > DuroodRepository.ONE_CRORE
+    // Round 4 Area A P3: years input whose implied daily target is
+    // out of range was silently clamped (tiny years -> 10,000,000/day,
+    // huge years -> 1/day) with no warning. Surface it and block
+    // Save until the years value is in range; editing the daily
+    // field recomputes years back into range.
+    val parsedYears = yearsInput.toDoubleOrNull()
+    val yearsOutOfRange = remainingCount > 0L &&
+        parsedYears != null && parsedYears > 0.0 &&
+        run {
+            val impliedDaily = remainingCount.toDouble() / (parsedYears * 365.0)
+            impliedDaily > DuroodRepository.ONE_CRORE.toDouble() || impliedDaily < 1.0
+        }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1366,6 +1378,17 @@ private fun EditPlanDialog(
                         }
                     },
                     label = { Text("Years to finish") },
+                    supportingText = if (yearsOutOfRange) {
+                        {
+                            Text(
+                                "That needs a daily target outside 1 to 10,000,000.",
+                                color = palette.onCardSubtext
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    isError = yearsOutOfRange,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     colors = appOutlinedTextFieldColors(),
@@ -1374,7 +1397,12 @@ private fun EditPlanDialog(
                 OutlinedTextField(
                     value = dailyInput,
                     onValueChange = { raw ->
-                        val filtered = raw.filter { it.isDigit() }.take(8)
+                        // Round 4 Area A P3: no silent truncation —
+                        // take(8) turned a typed 100000000 into
+                        // 10000000 (the max) with no warning. Keep
+                        // enough digits for the over-max warning
+                        // above to show and block Save instead.
+                        val filtered = raw.filter { it.isDigit() }.take(12)
                         dailyInput = filtered
                         val daily = filtered.toLongOrNull()
                         if (daily != null && daily > 0L) {
@@ -1403,7 +1431,7 @@ private fun EditPlanDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = parsedDaily > 0 && !dailyOverMax,
+                    enabled = parsedDaily > 0 && !dailyOverMax && !yearsOutOfRange,
                     onClick = { onSave(parsedDaily) }
                 )
             }

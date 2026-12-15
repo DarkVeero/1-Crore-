@@ -78,6 +78,23 @@ object BackupCodec {
     // started-date/streak maths. Nothing in this app predates 2000.
     private val MIN_DATE: LocalDate = LocalDate.of(2000, 1, 1)
     private const val MIN_MILLIS = 946_684_800_000L // 2000-01-01T00:00Z
+    // Round 4 Area A P2: future-timestamp allowance aligned with the
+    // cloud bound (DuroodRepository.boundedCloudMillis, +7 days). A
+    // row stamped by a clock-ahead device (or pulled from cloud with
+    // such a stamp) used to make EXPORT fail outright, and decode
+    // dropped the stamp so the round-trip gate failed too.
+    const val FUTURE_MILLIS_ALLOWANCE = 7L * 24L * 60L * 60L * 1000L
+    // Round 4 Area A P3: date-key allowance aligned with the cloud
+    // bound (+2 days) — a backup exported in a timezone ahead of the
+    // restoring phone carries "tomorrow" as a legitimate day; the old
+    // strict <= today dropped it (and failed export on that phone).
+    const val FUTURE_DATE_ALLOWANCE_DAYS = 2L
+
+    internal fun maxAllowedMillis(nowMillis: Long = System.currentTimeMillis()): Long =
+        nowMillis + FUTURE_MILLIS_ALLOWANCE
+
+    internal fun isAllowedMillis(millis: Long, nowMillis: Long = System.currentTimeMillis()): Boolean =
+        millis in MIN_MILLIS..maxAllowedMillis(nowMillis)
     // Round 2 Area A P2-8: restore reads are capped — a multi-GB
     // "backup" picked by mistake OOM-crashed the restore.
     const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
@@ -125,7 +142,8 @@ object BackupCodec {
             // sit in History/streak maths as a day that has not happened.
             // Ancient days likewise (P3-9).
             val parsed = LocalDate.parse(dateKey)
-            !parsed.isAfter(LocalDate.now()) && !parsed.isBefore(MIN_DATE)
+            !parsed.isAfter(LocalDate.now().plusDays(FUTURE_DATE_ALLOWANCE_DAYS)) &&
+                !parsed.isBefore(MIN_DATE)
         } catch (_: DateTimeParseException) {
             false
         }
@@ -174,7 +192,7 @@ object BackupCodec {
                 "Cannot export backup: reminder time is invalid."
             }
             require(profile.startedAtMillis == 0L ||
-                profile.startedAtMillis in MIN_MILLIS..System.currentTimeMillis()) {
+                isAllowedMillis(profile.startedAtMillis)) {
                 "Cannot export backup: start date is invalid."
             }
         }
@@ -193,7 +211,7 @@ object BackupCodec {
                 "Cannot export backup: target for ${day.dateKey} is invalid."
             }
             require(day.updatedAtMillis == 0L ||
-                day.updatedAtMillis in MIN_MILLIS..System.currentTimeMillis()) {
+                isAllowedMillis(day.updatedAtMillis)) {
                 "Cannot export backup: edit time for ${day.dateKey} is invalid."
             }
             require(day.lastSyncedCount == -1L || day.lastSyncedCount in 0L..MAX_COUNT) {
@@ -218,7 +236,7 @@ object BackupCodec {
                 "Cannot export backup: sync state for counter ${counter.name} is invalid."
             }
             require(counter.updatedAtMillis == 0L ||
-                counter.updatedAtMillis in MIN_MILLIS..System.currentTimeMillis()) {
+                isAllowedMillis(counter.updatedAtMillis)) {
                 "Cannot export backup: edit time for counter ${counter.name} is invalid."
             }
         }
@@ -322,7 +340,7 @@ object BackupCodec {
     fun decode(jsonText: String): BackupPayload {
         val root = JSONObject(jsonText)
         val exportedAtMillis = root.optLong("exportedAtMillis", 0L)
-            .takeIf { it in MIN_MILLIS..System.currentTimeMillis() } ?: 0L
+            .takeIf { isAllowedMillis(it) } ?: 0L
         val profileObj = root.optJSONObject("profile")
         val arr = root.optJSONArray("dailyCounts") ?: JSONArray()
         val dayUpdatedAtMillisMap = mutableMapOf<String, Long>()
@@ -353,7 +371,7 @@ object BackupCodec {
                     val updatedAt = item.optLong("updatedAtMillis", 0L)
                     // A future edit time would poison manual-edit
                     // conflict comparisons after restore; drop it.
-                    if (updatedAt >= MIN_MILLIS && updatedAt <= System.currentTimeMillis()) {
+                    if (isAllowedMillis(updatedAt)) {
                         val previousUpdatedAt = dayUpdatedAtMillisMap[dateKey] ?: 0L
                         if (updatedAt > previousUpdatedAt) {
                             dayUpdatedAtMillisMap[dateKey] = updatedAt
@@ -403,7 +421,7 @@ object BackupCodec {
                 val counterBaseline = item.optLong("lastSyncedCount", -1L)
                     .takeIf { it in 0L..MAX_COUNT } ?: -1L
                 val counterUpdatedAt = item.optLong("updatedAtMillis", 0L)
-                    .takeIf { it in MIN_MILLIS..System.currentTimeMillis() } ?: 0L
+                    .takeIf { isAllowedMillis(it) } ?: 0L
                 val candidate = BackupCustomCounter(
                     id, name.take(80), target, current, counterBaseline, counterUpdatedAt
                 )
@@ -495,7 +513,7 @@ object BackupCodec {
             },
             // Round 1 Area A: a future start time is not a start time.
             startedAtMillis = profileObj?.optLong("startedAtMillis", 0L)
-                ?.takeIf { it >= MIN_MILLIS && it <= System.currentTimeMillis() },
+                ?.takeIf { isAllowedMillis(it) },
             days = days,
             customCounters = counters,
         droppedDays = invalidDays,

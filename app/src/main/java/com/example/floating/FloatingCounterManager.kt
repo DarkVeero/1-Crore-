@@ -298,7 +298,17 @@ object FloatingCounterManager {
         }
     }
 
-    fun startFloatingButton(context: Context): Boolean {
+    fun startFloatingButton(context: Context): Boolean =
+        startFloatingButton(context, restorePriorOnFailure = true)
+
+    private fun startFloatingButton(
+        context: Context,
+        restorePriorOnFailure: Boolean
+    ): Boolean {
+        // Round 4 Area A P3: switching pills (group -> main) that
+        // FAILED tore down the old pill too, leaving nothing running.
+        // Remember the prior pill and restore it on failure.
+        val priorState = _state.value
         bumpGeneration()
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -343,6 +353,7 @@ object FloatingCounterManager {
             _state.value = FloatingBubbleUiState()
             cleanupFailedStart(appContext)
             runCatching { OneCroreWidgetProvider.updateAllWidgetsState(appContext) }
+            if (restorePriorOnFailure) restorePriorPill(appContext, priorState)
             return false
         } else {
             runCatching { OneCroreWidgetProvider.updateAllWidgetsState(appContext) }
@@ -351,7 +362,38 @@ object FloatingCounterManager {
         }
     }
 
-    fun startGroupFloatingButton(context: Context, group: GroupItem): Boolean {
+    // Round 4 Area A P3: bring back the pill that was running before
+    // a failed switch (main <-> group). The retry itself does not
+    // restore again, so a persistently failing start cannot loop.
+    private fun restorePriorPill(appContext: Context, priorState: FloatingBubbleUiState) {
+        if (!priorState.isRunning) return
+        runCatching {
+            if (priorState.mode == FloatingTargetMode.GROUP &&
+                !priorState.activeGroupId.isNullOrBlank()
+            ) {
+                val group = GroupRepository.getGroupById(
+                    appContext, priorState.activeGroupId
+                )
+                if (group != null) {
+                    startGroupFloatingButton(
+                        appContext, group, restorePriorOnFailure = false
+                    )
+                }
+            } else if (priorState.mode == FloatingTargetMode.MAIN) {
+                startFloatingButton(appContext, restorePriorOnFailure = false)
+            }
+        }
+    }
+
+    fun startGroupFloatingButton(context: Context, group: GroupItem): Boolean =
+        startGroupFloatingButton(context, group, restorePriorOnFailure = true)
+
+    private fun startGroupFloatingButton(
+        context: Context,
+        group: GroupItem,
+        restorePriorOnFailure: Boolean
+    ): Boolean {
+        val priorState = _state.value
         bumpGeneration()
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -397,6 +439,14 @@ object FloatingCounterManager {
             _state.value = FloatingBubbleUiState()
             cleanupFailedStart(appContext)
             runCatching { OneCroreWidgetProvider.updateAllWidgetsState(appContext) }
+            // Round 4 Area A P3: restore the pre-switch pill — but
+            // not when it WAS this same group (that start just failed).
+            val priorWasSameGroup = priorState.isRunning &&
+                priorState.mode == FloatingTargetMode.GROUP &&
+                priorState.activeGroupId == group.id
+            if (restorePriorOnFailure && !priorWasSameGroup) {
+                restorePriorPill(appContext, priorState)
+            }
             return false
         } else {
             runCatching { OneCroreWidgetProvider.updateAllWidgetsState(appContext) }

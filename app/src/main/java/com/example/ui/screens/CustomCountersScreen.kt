@@ -602,12 +602,17 @@ fun CustomCounterDetailScreen(
         // the live counter.currentCount as initialCount would re-init the
         // dialog's input on every tap made while it is open (remember is
         // keyed on initialCount) and lose the open-time baseline.
-        val openCount = remember { counter.currentCount }
+        // Round 4 Area A P3: capture the WHOLE counter, not just the
+        // count — name/target were still live, so a sync/rename
+        // landing while typing re-initialised those fields (remember
+        // is keyed on the initial values) and wiped the user's edit.
+        val openCounter = remember { counter }
+        val openCount = openCounter.currentCount
         CreateOrEditCustomCounterDialog(
             title = "Edit Counter",
             confirmLabel = "Save",
-            initialName = counter.name,
-            initialTarget = counter.targetCount.toString(),
+            initialName = openCounter.name,
+            initialTarget = openCounter.targetCount.toString(),
             initialCount = openCount,
             onDismiss = { showEditDialog = false },
             onSave = { name, target, count ->

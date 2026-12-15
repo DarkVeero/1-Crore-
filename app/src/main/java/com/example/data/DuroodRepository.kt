@@ -270,14 +270,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     suspend fun setDayCount(userId: String, dateKey: String, newCount: Long) {
-        dailyDao.setDayCount(userId, dateKey, newCount, System.currentTimeMillis())
+        // Round 4 Area A P3: stamp the target in force now when the
+        // logged (possibly past) date has none recorded.
+        val target = profileDao.getProfile(userId)?.dailyTarget?.takeIf { it > 0 }
+            ?: DEFAULT_DAILY_TARGET
+        dailyDao.setDayCount(userId, dateKey, newCount, System.currentTimeMillis(), target = target)
         // Fix 162: a re-edit of a conflict-blocked day re-bases it — see
         // rebaseConflictBlockedDay.
         rebaseConflictBlockedDay(userId, dateKey)
     }
 
     suspend fun adjustDayCount(userId: String, dateKey: String, delta: Long) {
-        dailyDao.adjustDay(userId, dateKey, delta, System.currentTimeMillis())
+        // Round 4 Area A P3: same past-date target stamp as setDayCount.
+        val target = profileDao.getProfile(userId)?.dailyTarget?.takeIf { it > 0 }
+            ?: DEFAULT_DAILY_TARGET
+        dailyDao.adjustDay(userId, dateKey, delta, System.currentTimeMillis(), target = target)
         // Fix 162: a re-edit of a conflict-blocked day re-bases it — see
         // rebaseConflictBlockedDay.
         rebaseConflictBlockedDay(userId, dateKey)
@@ -323,6 +330,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         customDao.updateCounterDetails(
             userId, counterId, name, targetCount, currentCount, System.currentTimeMillis()
         )
+        // Round 4 Area A P2: re-editing a conflict-blocked counter
+        // re-bases it (twin of rebaseConflictBlockedDay).
+        rebaseConflictBlockedCounter(userId, counterId)
     }
 
     /** R3-P2-35: apply a signed delta to a custom counter's count (positive
@@ -333,6 +343,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     suspend fun adjustCustomCounter(userId: String, counterId: String, delta: Long) {
         // Fix R2-U-P3-2: atomic DAO transaction (see Daos.adjustCounter).
         customDao.adjustCounter(userId, counterId, delta, System.currentTimeMillis())
+        // Round 4 Area A P2: same conflict re-base as above.
+        if (delta != 0L) rebaseConflictBlockedCounter(userId, counterId)
     }
 
     /** R3-P2-35: set only a custom counter's name/target, leaving the live
@@ -371,14 +383,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix 322 Step 7: the group daily ledger (groupId -> dateKey ->
         // count), supplied by the caller the same way as the groups.
         groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
-    ): String {
-        val profile = profileDao.getProfile(userId)
-        val days = dailyDao.getAllDays(userId)
-        val counters = customDao.getActiveCounters(userId)
+    ): String = syncMutex.withLock {
+        // Round 4 Area A P1/P2: export runs under the same mutex as
+        // sync/restore/delete — an export racing a delete could read
+        // the profile before the wipe and the days after it (or hand
+        // back a resurrectable backup of a just-deleted account), and
+        // an export racing a sync merged half-pushed baselines. The
+        // three reads also run in ONE Room transaction, so the backup
+        // is a single consistent snapshot, not three instants.
+        val (profile, days, counters) = localDb.withTransaction {
+            Triple(
+                profileDao.getProfile(userId),
+                dailyDao.getAllDays(userId),
+                customDao.getActiveCounters(userId)
+            )
+        }
         val encoded = BackupCodec.encode(profile, days, counters, groupJson, groupDailyLedger)
         // Restore-test gate on export: guarantee exported backup is valid and round-trip restorable
         BackupCodec.verifyBackupRoundTrip(encoded).getOrThrow()
-        return encoded
+        encoded
     }
 
     // Round 1 P1-3: groupsJson carries the backup's groups as raw JSON — the
@@ -407,6 +430,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val payload = BackupCodec.verifyBackupRoundTrip(jsonText).getOrElse { err ->
                 return Result.failure(err)
             }
+            // Round 4 Area A P3: an EMPTY backup (recognised shell, no
+            // profile/days/counters/groups) must not complete setup —
+            // restoring one used to create a "Friend" profile with
+            // setupCompleted=true, skipping Setup entirely.
+            val hasBackupContent = payload.displayName != null ||
+                payload.dailyTarget != null || payload.startedAtMillis != null ||
+                payload.days.isNotEmpty() || payload.customCounters.isNotEmpty() ||
+                payload.groups.isNotEmpty() || payload.groupDailyLedger.isNotEmpty()
+            if (!hasBackupContent) {
+                return Result.failure(
+                    IllegalArgumentException("Backup file is empty — nothing to restore.")
+                )
+            }
             val existingProfile = profileDao.getProfile(userId)
             val now = System.currentTimeMillis()
             val backupStarted = payload.startedAtMillis?.takeIf { it > 0L }
@@ -434,7 +470,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )).copy(
                 displayName = payload.displayName ?: existingProfile?.displayName ?: "Friend",
                 dailyTarget = payload.dailyTarget ?: existingProfile?.dailyTarget ?: DEFAULT_DAILY_TARGET,
-                setupCompleted = true,
+                // Round 4 Area A P3: setup completes only when the
+                // backup actually carries a profile or data (checked
+                // above) or was already complete locally.
+                setupCompleted = hasBackupContent ||
+                    (existingProfile?.setupCompleted == true),
                 reminder1Hour = payload.reminder1Hour ?: existingProfile?.reminder1Hour ?: 18,
                 reminder1Minute = payload.reminder1Minute ?: existingProfile?.reminder1Minute ?: 0,
                 reminder2Hour = payload.reminder2Hour ?: existingProfile?.reminder2Hour ?: 21,
@@ -442,7 +482,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 remindersEnabled = payload.remindersEnabled ?: existingProfile?.remindersEnabled ?: true,
                 startedAtMillis = resolvedStartedAt,
                 pendingSync = true,
-                updatedAtMillis = now,
+                // Round 4 Area A P2: preserve the BACKUP's time for
+                // restored metadata, not restore-time "now" — stamping
+                // now made stale backup metadata beat newer edits from
+                // another device in every timestamp merge. Falls back
+                // to the local row's time, then now only when neither
+                // side carries any timestamp evidence.
+                updatedAtMillis = listOfNotNull(
+                    payload.exportedAtMillis.takeIf { it > 0L },
+                    existingProfile?.updatedAtMillis?.takeIf { it > 0L }
+                ).maxOrNull() ?: now,
                 themeMode = payload.themeMode?.let {
                     com.example.ui.theme.AppThemeMode.fromStorageKey(it).storageKey
                 } ?: existingProfile?.themeMode ?: com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE.storageKey
@@ -498,7 +547,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             // is already in the cloud re-pushed the
                             // difference as a fresh delta (double).
                             isManualEdit = localExisting?.isManualEdit ?: false,
-                            updatedAtMillis = maxOf(now, backupUpdatedAtMillis ?: 0L),
+                            // Round 4 Area A P2: the row's own time
+                            // (backup edit time / local edit time /
+                            // export time), never restore-time now —
+                            // see the profile stamp above.
+                            updatedAtMillis = listOfNotNull(
+                                backupUpdatedAtMillis,
+                                localExisting?.updatedAtMillis?.takeIf { it > 0L },
+                                payload.exportedAtMillis.takeIf { it > 0L }
+                            ).maxOrNull() ?: now,
                             dailyTarget = restoredTarget,
                             lastSyncedCount = restoreBaseline(
                                 localCount = localExisting?.count ?: 0L,
@@ -542,8 +599,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // as restored days above.
                         isManualEdit = localExisting?.isManualEdit ?: false,
                         isDeleted = false,
-                        createdAtMillis = localExisting?.createdAtMillis ?: now,
-                        updatedAtMillis = maxOf(now, counter.updatedAtMillis),
+                        createdAtMillis = localExisting?.createdAtMillis
+                            ?: counter.updatedAtMillis.takeIf { it > 0L }
+                            ?: payload.exportedAtMillis.takeIf { it > 0L }
+                            ?: now,
+                        // Round 4 Area A P2: backup/local row time,
+                        // not restore-time now (see profile stamp).
+                        updatedAtMillis = listOfNotNull(
+                            counter.updatedAtMillis.takeIf { it > 0L },
+                            localExisting?.updatedAtMillis?.takeIf { it > 0L },
+                            payload.exportedAtMillis.takeIf { it > 0L }
+                        ).maxOrNull() ?: now,
                         lastSyncedCount = restoreBaseline(
                             localCount = localExisting?.currentCount ?: 0L,
                             localBaseline = localExisting?.lastSyncedCount ?: -1L,
@@ -651,7 +717,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // keeps pendingSync and the next sync uploads it. (A branch-1/2
             // upsert already sets pendingSync=false, so falling through to
             // stampLastSyncedAt there is safe.)
-            val profileSnapshotBeforePush = localProfile
+            // Round 4 Area A P1: var — the push branches below re-read the
+            // row and snapshot the FRESH row they actually push.
+            var profileSnapshotBeforePush = localProfile
             val cloudProfileSnap = try {
                 profileRef.get().await()
             } catch (e: CancellationException) {
@@ -711,8 +779,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // since the pre-fetch snapshot, skip the pull; the edit stays
             // pending and its own push path uploads it on the next sync.
             val freshLocalProfile = profileDao.getProfile(uid)
-            val profileChangedDuringFetch = freshLocalProfile?.updatedAtMillis != localProfile?.updatedAtMillis ||
-                freshLocalProfile?.pendingSync != localProfile?.pendingSync
+            // Round 4 Area A P1: full-row compare, not
+            // updatedAt+pending only — a same-millisecond Settings
+            // edit was invisible to the old check and the pull/push
+            // below used the stale row.
+            val profileChangedDuringFetch = freshLocalProfile != localProfile
 
             if (cloudProfileSnap != null && (cloudProfile == null || !cloudProfileSnap.exists())) {
                 // Fix 112 (Round 6 S6-P1-1): never recreate a cloud profile
@@ -729,20 +800,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
                     )
                 }
-                if (localProfile != null && localProfile.setupCompleted) {
+                // Round 4 Area A P1: push the FRESH row (re-read after
+                // the cloud fetch), never the pre-fetch snapshot — an
+                // edit landing during the fetch was overwritten in
+                // the cloud by stale values and then cleared as synced.
+                val createProfile = freshLocalProfile
+                if (createProfile != null && createProfile.setupCompleted &&
+                    createProfile.lastSyncedAtMillis <= 0L
+                ) {
+                    profileSnapshotBeforePush = createProfile
                     val createPayload = mapOf(
                         "userId" to uid,
-                        "displayName" to localProfile.displayName.ifBlank { "Friend" }.take(80),
-                        "dailyTarget" to localProfile.dailyTarget.toLong(),
+                        "displayName" to createProfile.displayName.ifBlank { "Friend" }.take(80),
+                        "dailyTarget" to createProfile.dailyTarget.toLong(),
                         "setupCompleted" to true,
-                        "reminder1Hour" to localProfile.reminder1Hour.toLong(),
-                        "reminder1Minute" to localProfile.reminder1Minute.toLong(),
-                        "reminder2Hour" to localProfile.reminder2Hour.toLong(),
-                        "reminder2Minute" to localProfile.reminder2Minute.toLong(),
-                        "remindersEnabled" to localProfile.remindersEnabled,
-                        "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(localProfile.themeMode).storageKey,
+                        "reminder1Hour" to createProfile.reminder1Hour.toLong(),
+                        "reminder1Minute" to createProfile.reminder1Minute.toLong(),
+                        "reminder2Hour" to createProfile.reminder2Hour.toLong(),
+                        "reminder2Minute" to createProfile.reminder2Minute.toLong(),
+                        "remindersEnabled" to createProfile.remindersEnabled,
+                        "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(createProfile.themeMode).storageKey,
                         "createdAt" to FieldValue.serverTimestamp(),
-                        "startedAtMillis" to localProfile.startedAtMillis,
+                        "startedAtMillis" to createProfile.startedAtMillis,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                     try {
@@ -785,12 +864,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // fresh read — an edit landing during the cloud fetch
                 // is not overwritten by this pull.
                 profileDao.upsertProfileIfUnchanged(
-                    expectedUpdatedAtMillis = freshLocalProfile?.updatedAtMillis,
-                    expectedPendingSync = freshLocalProfile?.pendingSync,
+                    expected = freshLocalProfile,
                     entity = UserProfileEntity(
                         userId = uid,
                         displayName = sanitizeCloudName(
-                            cloudProfile.displayName, localProfile?.displayName ?: "Friend"
+                            cloudProfile.displayName, freshLocalProfile?.displayName ?: "Friend"
                         ),
                         dailyTarget = resolvedTarget,
                         setupCompleted = cloudDocHasSetup || (localProfile?.setupCompleted == true),
@@ -800,7 +878,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         reminder2Minute = resolvedR2Minute,
                         remindersEnabled = resolvedRemindersEnabled,
                         startedAtMillis = resolvedStartedAt,
-                        lastSyncedAtMillis = localProfile?.lastSyncedAtMillis ?: 0L,
+                        lastSyncedAtMillis = freshLocalProfile?.lastSyncedAtMillis ?: 0L,
                         pendingSync = false,
                         updatedAtMillis = System.currentTimeMillis(),
                         themeMode = resolvedThemeMode
@@ -819,22 +897,43 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     } catch (_: Exception) {
                     }
                 }
-            } else if (cloudProfileSnap != null && localProfile != null && localProfile.pendingSync && localProfile.setupCompleted) {
+            } else if (cloudProfileSnap != null && freshLocalProfile != null &&
+                freshLocalProfile.pendingSync && freshLocalProfile.setupCompleted
+            ) {
+                // Round 4 Area A P1: the push payload AND the
+                // end-of-sync snapshot come from the fresh row. The
+                // old code pushed the pre-fetch snapshot: an edit
+                // during the fetch never reached the cloud, yet the
+                // snapshot compare cleared its pending flag.
+                var pushProfile = freshLocalProfile
                 val cloudStarted = cloudStartedMillis.takeIf { it > 0L }
-                if (cloudStarted != null && (localProfile.startedAtMillis <= 0L || cloudStarted < localProfile.startedAtMillis)) {
-                    profileDao.upsertProfile(localProfile.copy(startedAtMillis = cloudStarted))
+                if (cloudStarted != null && (pushProfile.startedAtMillis <= 0L || cloudStarted < pushProfile.startedAtMillis)) {
+                    val adjusted = pushProfile.copy(startedAtMillis = cloudStarted)
+                    // Compare-and-upsert: only land the startedAt
+                    // adjustment if the row is still the fresh row.
+                    if (profileDao.upsertProfileIfUnchanged(
+                            expected = pushProfile, entity = adjusted
+                        )
+                    ) {
+                        pushProfile = adjusted
+                    } else {
+                        // Row changed under us — push its latest
+                        // values instead of the stale adjustment.
+                        pushProfile = profileDao.getProfile(uid) ?: adjusted
+                    }
                 }
+                profileSnapshotBeforePush = pushProfile
                 val updatePayload = mapOf(
-                    "startedAtMillis" to (cloudStarted?.takeIf { localProfile.startedAtMillis <= 0L || it < localProfile.startedAtMillis } ?: localProfile.startedAtMillis),
-                    "displayName" to localProfile.displayName.ifBlank { "Friend" }.take(80),
-                    "dailyTarget" to localProfile.dailyTarget.toLong(),
+                    "startedAtMillis" to pushProfile.startedAtMillis,
+                    "displayName" to pushProfile.displayName.ifBlank { "Friend" }.take(80),
+                    "dailyTarget" to pushProfile.dailyTarget.toLong(),
                     "setupCompleted" to true,
-                    "reminder1Hour" to localProfile.reminder1Hour.toLong(),
-                    "reminder1Minute" to localProfile.reminder1Minute.toLong(),
-                    "reminder2Hour" to localProfile.reminder2Hour.toLong(),
-                    "reminder2Minute" to localProfile.reminder2Minute.toLong(),
-                    "remindersEnabled" to localProfile.remindersEnabled,
-                    "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(localProfile.themeMode).storageKey,
+                    "reminder1Hour" to pushProfile.reminder1Hour.toLong(),
+                    "reminder1Minute" to pushProfile.reminder1Minute.toLong(),
+                    "reminder2Hour" to pushProfile.reminder2Hour.toLong(),
+                    "reminder2Minute" to pushProfile.reminder2Minute.toLong(),
+                    "remindersEnabled" to pushProfile.remindersEnabled,
+                    "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(pushProfile.themeMode).storageKey,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 try {
@@ -945,8 +1044,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // still the snapshot resolved from — a tap/edit in
                     // between stays and merges next sync.
                     val landed = dailyDao.upsertDayIfUnchanged(
-                        expectedCount = local?.count,
-                        expectedUpdatedAtMillis = local?.updatedAtMillis,
+                        expected = local,
                         entity = resolved
                     )
                     if (landed) localMapAfterEdits[dateKey] = resolved
@@ -1080,7 +1178,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // the merge loop below (its maxOf would revert
                         // the new reduction); it waits for the next
                         // sync's manual push.
-                        reconcilePushedCounter(local, finalCount)
+                        // Round 4 Area A P2: null = conflicted —
+                        // never reconcile/mark synced; the id still
+                        // counts as handled so the merge loop below
+                        // cannot revert the blocked edit via maxOf.
+                        if (finalCount != null) reconcilePushedCounter(local, finalCount)
                         pushedManualCustomIds.add(local.id)
                     }
                 }
@@ -1236,7 +1338,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // reconciliation — an edit landing during the await stays
                 // pending; a row the cloud overtook adopts the cloud
                 // count instead of being marked synced below it.
-                reconcilePushedCounter(pending, finalCount)
+                if (finalCount != null) reconcilePushedCounter(pending, finalCount)
                 // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
                 // The Fix-79 purge below runs against the pre-push snapshot
                 // (cloudCustomById) and checks pendingSync AFTER this loop
@@ -1377,12 +1479,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // the push was in flight. A mid-sync edit keeps pendingSync
                 // set (the next sync uploads the new values); the sync
                 // timestamp still advances either way.
-                if (profileSnapshotBeforePush != null &&
-                    currentProfile.updatedAtMillis == profileSnapshotBeforePush.updatedAtMillis &&
-                    currentProfile.pendingSync == profileSnapshotBeforePush.pendingSync
-                ) {
-                    profileDao.markProfileSynced(uid, syncedAt)
-                } else {
+                // Round 4 Area A P1/P2: full-row compare-and-mark in
+                // one transaction — the old updatedAt+pending check
+                // (then an unconditional mark) cleared a
+                // same-millisecond edit that landed mid-push.
+                val snapshot = profileSnapshotBeforePush
+                val marked = snapshot != null && currentProfile == snapshot &&
+                    profileDao.markProfileSyncedIfUnchanged(snapshot, syncedAt)
+                if (!marked) {
                     profileDao.stampLastSyncedAt(uid, syncedAt)
                 }
             }
@@ -1425,12 +1529,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * the next foreground sync too.
      */
     data class ManualEditConflict(
+        // Day dateKey, or "counter:<id>" for a custom counter
+        // (Round 4 Area A P2 — counters share the day conflict store).
         val dateKey: String,
         val localCount: Long,
         val cloudCount: Long,
         // Round 2 Area A P2-4: which account the conflict belongs to,
         // so draining can mark exactly that block as surfaced.
-        val userId: String = ""
+        val userId: String = "",
+        // Human label for the message (counter name); blank = dateKey.
+        val label: String = ""
     )
 
     private val manualEditConflictPrefsName = "one_crore_manual_edit_conflicts"
@@ -1461,7 +1569,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         return prefs.getLong(surfacedPrefsKey(uid, dateKey), -1L).takeIf { it >= 0L }
     }
 
-    private fun recordManualEditConflict(uid: String, dateKey: String, localCount: Long, cloudCount: Long) {
+    private fun recordManualEditConflict(
+        uid: String, dateKey: String, localCount: Long, cloudCount: Long,
+        label: String = ""
+    ) {
         appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
             ?.edit()?.putLong(conflictPrefsKey(uid, dateKey), cloudCount)?.apply()
         // Already told the user about this exact cloud count — do
@@ -1469,7 +1580,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (getSurfacedManualEditCloudCount(uid, dateKey) == cloudCount) return
         synchronized(manualEditConflictLock) {
             if (newManualEditConflicts.none { it.dateKey == dateKey && it.userId == uid }) {
-                newManualEditConflicts.add(ManualEditConflict(dateKey, localCount, cloudCount, uid))
+                newManualEditConflicts.add(ManualEditConflict(dateKey, localCount, cloudCount, uid, label))
             }
         }
         Log.w(
@@ -1535,6 +1646,43 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         clearManualEditConflict(uid, dateKey)
     }
 
+    // Round 4 Area A P2: custom-counter twin of the day conflict
+    // check. A manual counter edit (increase or reduction typed in
+    // the edit dialog) absolute-set the cloud count with NO baseline
+    // check, silently overwriting taps another phone had pushed
+    // since this row's baseline. Same rule as days (Fix 162): cloud
+    // moved since baseline -> reject, keep pending+manual, tell the
+    // user; re-editing the counter re-bases it.
+    internal fun counterConflictKey(counterId: String) = "counter:$counterId"
+
+    internal fun isManualCounterConflicted(
+        uid: String,
+        counter: CustomCounterEntity,
+        cloudCount: Long,
+        record: Boolean = true
+    ): Boolean {
+        val key = counterConflictKey(counter.id)
+        if (getBlockedManualEditCloudCount(uid, key) != null) {
+            if (record) {
+                recordManualEditConflict(uid, key, counter.currentCount, cloudCount, counter.name)
+            }
+            return true
+        }
+        if (counter.lastSyncedCount < 0L) return false
+        if (cloudCount == counter.lastSyncedCount) return false
+        if (record) {
+            recordManualEditConflict(uid, key, counter.currentCount, cloudCount, counter.name)
+        }
+        return true
+    }
+
+    private suspend fun rebaseConflictBlockedCounter(uid: String, counterId: String) {
+        val key = counterConflictKey(counterId)
+        val cloudCount = getBlockedManualEditCloudCount(uid, key) ?: return
+        customDao.updateCounterLastSyncedCount(counterId, cloudCount)
+        clearManualEditConflict(uid, key)
+    }
+
     // True when this manual day must NOT be written: the cloud count
     // moved since the row's baseline, or a previous sync already blocked
     // it. Records the conflict the first time it is seen.
@@ -1569,7 +1717,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     internal fun recordManualEditConflicts(conflicts: Collection<ManualEditConflict>) {
         for (conflict in conflicts) {
             recordManualEditConflict(
-                conflict.userId, conflict.dateKey, conflict.localCount, conflict.cloudCount
+                conflict.userId, conflict.dateKey, conflict.localCount,
+                conflict.cloudCount, conflict.label
             )
         }
     }
@@ -1681,6 +1830,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * lambda cannot suspend); the post-write reconciliation below is the
      * same per-day logic as before.
      */
+    // Round 4 Area A P2: pre-push day snapshot (count, updatedAt,
+    // baseline, dailyTarget) for post-push reconciliation.
+    private data class DayPushSnapshot(
+        val first: Long,
+        val second: Long,
+        val third: Long,
+        val fourth: Int
+    )
+
     private suspend fun pushPendingDaysRaceSafeBatch(
         uid: String,
         pendingDays: List<DailyCountEntity>,
@@ -1692,7 +1850,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // Fix 120 (Round 7 S-P2-3): the pre-transaction snapshot — the
             // reconciliation below only clears rows unchanged since this
             // read, so an edit landing mid-push is never cleared unpushed.
-            val snapshotByKey = days.associate { it.dateKey to Triple(it.count, it.updatedAtMillis, it.lastSyncedCount) }
+            // Round 4 Area A P2: snapshot carries dailyTarget too, so a
+            // mid-push target edit keeps the row pending after rebase.
+            val snapshotByKey = days.associate {
+                it.dateKey to DayPushSnapshot(it.count, it.updatedAtMillis, it.lastSyncedCount, it.dailyTarget)
+            }
             // Round 3 Area A P3: conflicts found inside the tx are
             // collected and recorded only after it commits — the tx
             // lambda may retry/abort, and recording inside it queued
@@ -1856,7 +2018,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     } else if (snapCount == null) {
                         dailyDao.updateLastSyncedCount(uid, dateKey, finalCount)
                     } else {
-                        dailyDao.rebaseDayAfterPush(uid, dateKey, snapCount, finalCount)
+                        dailyDao.rebaseDayAfterPush(
+                            uid, dateKey, snapCount, finalCount,
+                            snapshotUpdatedAtMillis = snap?.second ?: -1L,
+                            snapshotDailyTarget = snap?.fourth ?: -1
+                        )
                     }
                     continue
                 }
@@ -1922,12 +2088,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Normal pushes leave the flag untouched — it is the last manual
         // correction's time, not this push's time.
         isManualEdit: Boolean = false
-    ): Long {
+        // Round 4 Area A P2: null = manual edit rejected as
+        // conflicted (cloud moved since baseline) — nothing was
+        // written; the row stays pending+manual until re-edit.
+    ): Long? {
         val docRef = firestore.collection("users").document(uid)
             .collection("custom_counters").document(counter.id)
 
+        // Conflicts found inside the tx are recorded only after it
+        // commits (tx lambda may retry/abort) — same as days.
+        val txConflicts = mutableListOf<ManualEditConflict>()
         return try {
-            firestore.runTransaction { tx ->
+            val result: Long? = firestore.runTransaction { tx ->
+                txConflicts.clear()
                 val snap = tx.get(docRef)
                 if (!snap.exists()) {
                     val createPayload = mutableMapOf<String, Any>(
@@ -1944,7 +2117,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     counter.currentCount
                 } else {
                     val cloudCount = (snap.getLong("currentCount") ?: 0L).coerceIn(0L, MAX_COUNT)
-                    if (isManualEdit) {
+                    if (isManualEdit &&
+                        isManualCounterConflicted(uid, counter, cloudCount, record = false)
+                    ) {
+                        txConflicts.add(
+                            ManualEditConflict(
+                                counterConflictKey(counter.id), counter.currentCount,
+                                cloudCount, uid, counter.name
+                            )
+                        )
+                        null
+                    } else if (isManualEdit) {
                         // Manual edits keep the absolute-set semantics
                         // (Fix 118/120) — a correction is authoritative,
                         // not a delta. The write is unconditional: it
@@ -1997,6 +2180,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
             }.await()
+            recordManualEditConflicts(txConflicts)
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2043,7 +2228,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // the daily reconciliation: rebase to the pushed cloud value
             // plus only taps after the push snapshot — keeping the local
             // count would re-send a corrected-away gap as a fresh delta.
-            customDao.rebaseCounterAfterPush(snapshot.id, snapshot.currentCount, finalCount)
+            customDao.rebaseCounterAfterPush(
+                snapshot.id, snapshot.currentCount, finalCount,
+                snapshotUpdatedAtMillis = snapshot.updatedAtMillis,
+                snapshotName = snapshot.name,
+                snapshotTargetCount = snapshot.targetCount
+            )
             return@withContext
         }
         if (finalCount > localAfter.currentCount && !localAfter.isManualEdit) {
@@ -2065,7 +2255,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
         }
 
-    suspend fun deleteAllUserData(userId: String): Result<Unit> {
+    suspend fun deleteAllUserData(userId: String): Result<Unit> =
+        // Round 4 Area A P1: delete runs under syncMutex — the same
+        // lock as sync/export/restore. Before, a sync in flight (or
+        // starting mid-delete) could push counts back after the
+        // tombstone/wipe, recreate docs the wipe had removed, or
+        // resurrect the profile; an export/restore racing the delete
+        // read/wrote half-deleted state. Delete now waits for the
+        // in-flight sync (bounded by its 10s timeout; the ViewModel
+        // also cancels its sync job first), and every sync/export/
+        // restore starting during the delete queues behind it (sync
+        // tryLock fails fast and retries later, by then signed out).
+        syncMutex.withLock { deleteAllUserDataLocked(userId) }
+
+    private suspend fun deleteAllUserDataLocked(userId: String): Result<Unit> {
         return try {
             val uid = requireUserId()
             require(uid == userId) { "Authenticated UID mismatch." }

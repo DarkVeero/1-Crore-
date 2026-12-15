@@ -34,24 +34,36 @@ interface UserProfileDao {
     @Query("DELETE FROM user_profiles WHERE userId = :userId")
     suspend fun deleteProfile(userId: String)
 
-    // Round 3 Area A P2-2: compare-and-upsert for the cloud profile
-    // pull — a Settings edit landing between the merge read and the
-    // pull upsert must not be overwritten by stale cloud values.
+    // Round 3 Area A P2-2 + Round 4 Area A P2: compare-and-upsert
+    // for the cloud profile pull — a Settings edit landing between
+    // the merge read and the pull upsert must not be overwritten by
+    // stale cloud values. The comparison is the FULL row: comparing
+    // only updatedAtMillis+pendingSync missed an edit that landed in
+    // the same millisecond (or one that restored the same timestamp),
+    // and the pull then silently reverted it.
     @Transaction
     suspend fun upsertProfileIfUnchanged(
-        expectedUpdatedAtMillis: Long?,
-        expectedPendingSync: Boolean?,
+        expected: UserProfileEntity?,
         entity: UserProfileEntity
     ): Boolean {
         val current = getProfile(entity.userId)
-        val unchanged = if (expectedUpdatedAtMillis == null) {
-            current == null
-        } else {
-            current != null && current.updatedAtMillis == expectedUpdatedAtMillis &&
-                (expectedPendingSync == null || current.pendingSync == expectedPendingSync)
-        }
-        if (!unchanged) return false
+        if (current != expected) return false
         upsertProfile(entity)
+        return true
+    }
+
+    // Round 4 Area A P1: compare-and-mark-synced — pendingSync is
+    // cleared only if the row is still exactly the row that was
+    // pushed (full-field compare, one transaction). An edit landing
+    // between the end-of-sync read and an unconditional mark was
+    // cleared unpushed and reverted by the next pull.
+    @Transaction
+    suspend fun markProfileSyncedIfUnchanged(
+        expected: UserProfileEntity,
+        syncedAt: Long
+    ): Boolean {
+        if (getProfile(expected.userId) != expected) return false
+        markProfileSynced(expected.userId, syncedAt)
         return true
     }
 }
@@ -154,7 +166,7 @@ interface DailyCountDao {
     }
 
     @Transaction
-    suspend fun adjustDay(userId: String, dateKey: String, delta: Long, nowMillis: Long) {
+    suspend fun adjustDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0) {
         if (delta == 0L) return
         val existing = getDay(userId, dateKey)
         // Round 3 Area A P3: logging/editing an absent date to 0 (or
@@ -178,7 +190,11 @@ interface DailyCountDao {
                 pendingSync = true,
                 isManualEdit = true,
                 updatedAtMillis = nowMillis,
-                dailyTarget = existing?.dailyTarget ?: 0,
+                // Round 4 Area A P3: logging a past date stamps the
+                // target in force now (like incrementDay) when the row
+                // has none recorded — a 0 target made History judge
+                // that day by whatever target is set later.
+                dailyTarget = (existing?.dailyTarget ?: 0).takeIf { it > 0 } ?: target,
                 // Fix 144 (Round 9 L3-P1-1): preserve the baseline — the
                 // manual push path re-baselines it to the pushed count.
                 lastSyncedCount = existing?.lastSyncedCount ?: -1L
@@ -187,7 +203,7 @@ interface DailyCountDao {
     }
 
     @Transaction
-    suspend fun setDayCount(userId: String, dateKey: String, count: Long, nowMillis: Long) {
+    suspend fun setDayCount(userId: String, dateKey: String, count: Long, nowMillis: Long, target: Int = 0) {
         val existing = getDay(userId, dateKey)
         // Round 3 Area A P3: setting an absent date to 0 creates no row.
         if (existing == null && count <= 0L) return
@@ -199,7 +215,8 @@ interface DailyCountDao {
                 pendingSync = true,
                 isManualEdit = true,
                 updatedAtMillis = nowMillis,
-                dailyTarget = existing?.dailyTarget ?: 0,
+                // Round 4 Area A P3: same past-date target stamp as adjustDay.
+                dailyTarget = (existing?.dailyTarget ?: 0).takeIf { it > 0 } ?: target,
                 // Fix 144 (Round 9 L3-P1-1): preserve the baseline — the
                 // manual push path re-baselines it to the pushed count.
                 lastSyncedCount = existing?.lastSyncedCount ?: -1L
@@ -230,14 +247,25 @@ interface DailyCountDao {
     // and adds on top) instead of being overwritten by an upsert of a
     // stale read. Manual rows are excluded: their absolute push owns
     // the count.
+    // Round 4 Area A P2: pendingSync also stays set when METADATA
+    // changed mid-push (dailyTarget edit bumps updatedAtMillis and/or
+    // changes dailyTarget) — the old count-only CASE cleared pending
+    // and the new target never uploaded. Sentinels (-1) keep the old
+    // count-only behaviour for callers without a snapshot.
     @Query(
         "UPDATE daily_counts SET " +
             "count = MIN(100000000, :finalCount + MAX(count - :snapshotCount, 0)), " +
-            "pendingSync = CASE WHEN count > :snapshotCount THEN 1 ELSE 0 END, " +
+            "pendingSync = CASE WHEN count > :snapshotCount " +
+            "OR (:snapshotUpdatedAtMillis >= 0 AND updatedAtMillis != :snapshotUpdatedAtMillis) " +
+            "OR (:snapshotDailyTarget >= 0 AND dailyTarget != :snapshotDailyTarget) " +
+            "THEN 1 ELSE 0 END, " +
             "isManualEdit = 0, lastSyncedCount = :finalCount " +
             "WHERE userId = :userId AND dateKey = :dateKey AND isManualEdit = 0"
     )
-    suspend fun rebaseDayAfterPush(userId: String, dateKey: String, snapshotCount: Long, finalCount: Long)
+    suspend fun rebaseDayAfterPush(
+        userId: String, dateKey: String, snapshotCount: Long, finalCount: Long,
+        snapshotUpdatedAtMillis: Long = -1L, snapshotDailyTarget: Int = -1
+    )
 
     // Fix 135 (Round 9 B1): atomic compare-and-clear — the clear only
     // lands if the row still holds exactly the count + timestamp just
@@ -285,20 +313,14 @@ interface DailyCountDao {
     // resolved value. The write lands only if the row is still
     // exactly the snapshot the resolution was based on (or still
     // absent, when expectedCount is null).
+    // Round 4 Area A P2: full-row compare (was count+updatedAt only —
+    // a same-millisecond target/manual/baseline change slipped past).
     @Transaction
     suspend fun upsertDayIfUnchanged(
-        expectedCount: Long?,
-        expectedUpdatedAtMillis: Long?,
+        expected: DailyCountEntity?,
         entity: DailyCountEntity
     ): Boolean {
-        val current = getDay(entity.userId, entity.dateKey)
-        val unchanged = if (expectedCount == null) {
-            current == null
-        } else {
-            current != null && current.count == expectedCount &&
-                current.updatedAtMillis == (expectedUpdatedAtMillis ?: current.updatedAtMillis)
-        }
-        if (!unchanged) return false
+        if (getDay(entity.userId, entity.dateKey) != expected) return false
         upsertDay(entity)
         return true
     }
@@ -434,14 +456,25 @@ interface CustomCounterDao {
 
     // Round 1 Area A: atomic post-push rebase, mirroring
     // rebaseDayAfterPush for custom counters.
+    // Round 4 Area A P2: counter twin of the day rebase — a rename /
+    // target edit landing mid-push keeps pendingSync set so the new
+    // metadata uploads on the next sync instead of being cleared.
     @Query(
         "UPDATE custom_counters SET " +
             "currentCount = MIN(100000000, :finalCount + MAX(currentCount - :snapshotCount, 0)), " +
-            "pendingSync = CASE WHEN currentCount > :snapshotCount THEN 1 ELSE 0 END, " +
+            "pendingSync = CASE WHEN currentCount > :snapshotCount " +
+            "OR (:snapshotUpdatedAtMillis >= 0 AND updatedAtMillis != :snapshotUpdatedAtMillis) " +
+            "OR (:snapshotName != '' AND name != :snapshotName) " +
+            "OR (:snapshotTargetCount >= 0 AND targetCount != :snapshotTargetCount) " +
+            "THEN 1 ELSE 0 END, " +
             "isManualEdit = 0, lastSyncedCount = :finalCount " +
             "WHERE id = :id AND isManualEdit = 0"
     )
-    suspend fun rebaseCounterAfterPush(id: String, snapshotCount: Long, finalCount: Long)
+    suspend fun rebaseCounterAfterPush(
+        id: String, snapshotCount: Long, finalCount: Long,
+        snapshotUpdatedAtMillis: Long = -1L, snapshotName: String = "",
+        snapshotTargetCount: Long = -1L
+    )
 
     // Fix 135 (Round 9 B1): same atomic compare-and-clear as
     // markDaySyncedIfUnchanged, for the custom-counter ensure loop.
@@ -482,18 +515,10 @@ interface CustomCounterDao {
     ): Boolean {
         val current = getCounter(entity.id)
         if (current != null && current.userId != entity.userId) return false
-        val unchanged = if (expected == null) {
-            current == null
-        } else {
-            current != null && current.userId == expected.userId &&
-                current.currentCount == expected.currentCount &&
-                current.updatedAtMillis == expected.updatedAtMillis &&
-                current.name == expected.name &&
-                current.targetCount == expected.targetCount &&
-                current.isDeleted == expected.isDeleted &&
-                current.isManualEdit == expected.isManualEdit
-        }
-        if (!unchanged) return false
+        // Round 4 Area A P2: full-row compare — pendingSync /
+        // lastSyncedCount / createdAtMillis changes also block the
+        // stale merge write now.
+        if (current != expected) return false
         upsertCounter(entity)
         return true
     }
