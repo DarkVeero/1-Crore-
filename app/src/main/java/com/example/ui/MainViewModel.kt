@@ -219,7 +219,13 @@ internal fun restoreSuccessMessage(
     restoredLedgerDays: Int,
     skippedEntries: Int,
     warning: String?,
-    groupRestoreFailed: Boolean
+    groupRestoreFailed: Boolean,
+    // Round 29 Area B F1: the group half (or its
+    // ledger part) was refused because the account
+    // changed mid-restore — the personal half that
+    // already landed is reported as the partial
+    // success it is, never as a full restore.
+    groupRestoreAccountChanged: Boolean = false
 ): String {
     val base = when {
         restoredItems == 1 ->
@@ -256,11 +262,16 @@ internal fun restoreSuccessMessage(
             ""
         }) +
         (warning?.let { " $it" } ?: "") +
-        (if (groupRestoreFailed) {
-            " Groups could not be restored — " +
-                "try restoring again."
-        } else {
-            ""
+        (when {
+            groupRestoreAccountChanged ->
+                " Part of the group backup was not " +
+                    "restored because the account " +
+                    "changed — sign in to the original " +
+                    "account and try restoring again."
+            groupRestoreFailed ->
+                " Groups could not be restored — " +
+                    "try restoring again."
+            else -> ""
         })
 }
 
@@ -3076,6 +3087,14 @@ class MainViewModel(
             // already landed, nor skip the sync below — partial
             // success is reported as partial success.
             var groupRestoreFailed = false
+            // Round 29 Area B F1: set when the group half
+            // is refused for an account change — the
+            // personal half above may already have
+            // landed, so the message below reports a
+            // partial restore, and no group writes run
+            // under the signed-out/other session (the
+            // repository entry fences are the backstop).
+            var groupRestoreAccountChanged = false
             if (result.isSuccess) {
                 try {
                 // Fix 129 (Round 8 P3-5): the group decode + registry
@@ -3085,26 +3104,51 @@ class MainViewModel(
                         ?.mapNotNull { GroupRepository.decodeGroupFromBackup(it) }
                         .orEmpty()
                 }
+                // Fix 322 Step 7: the group's daily ledger
+                // rides with the groups (restored below,
+                // after the groups so its registry filter
+                // sees them).
+                val backupLedger = result.getOrNull()?.groupDailyLedger.orEmpty()
+                if ((backupGroups.isNotEmpty() ||
+                        backupLedger.isNotEmpty()) &&
+                    !groupActorStillCurrent(currentUserId)
+                ) {
+                    groupRestoreAccountChanged = true
+                } else {
                 if (backupGroups.isNotEmpty()) {
                     restoredGroups = withContext(Dispatchers.IO) {
                         GroupRepository.restoreGroupsFromBackup(
                             appContext, currentUserId, backupGroups
                         )
                     }
+                    // -1 = the repository fence refused
+                    // (switch between the recheck above
+                    // and its entry): partial restore.
+                    if (restoredGroups < 0) {
+                        restoredGroups = 0
+                        groupRestoreAccountChanged = true
+                    }
                     if (restoredGroups > 0) reloadUserGroupsAndCelebrations()
                 }
-                // Fix 322 Step 7: restore the group's daily ledger
-                // alongside the groups (per-day max; only for groups
-                // still in the registry). Runs after the groups restore
-                // so the filter sees the restored groups.
-                val backupLedger = result.getOrNull()?.groupDailyLedger.orEmpty()
                 if (backupLedger.isNotEmpty()) {
-                    restoredLedgerDays = withContext(Dispatchers.IO) {
-                        GroupRepository.restoreGroupDailyLedgerFromBackup(
-                            appContext, currentUserId, backupLedger
-                        )
+                    // Recheck between the halves: a switch
+                    // during the groups restore refuses
+                    // the ledger half alone.
+                    if (!groupActorStillCurrent(currentUserId)) {
+                        groupRestoreAccountChanged = true
+                    } else {
+                        restoredLedgerDays = withContext(Dispatchers.IO) {
+                            GroupRepository.restoreGroupDailyLedgerFromBackup(
+                                appContext, currentUserId, backupLedger
+                            )
+                        }
+                        if (restoredLedgerDays < 0) {
+                            restoredLedgerDays = 0
+                            groupRestoreAccountChanged = true
+                        }
+                        if (restoredLedgerDays > 0) reloadUserGroupsAndCelebrations()
                     }
-                    if (restoredLedgerDays > 0) reloadUserGroupsAndCelebrations()
+                }
                 }
                 } catch (e: CancellationException) {
                     throw e
@@ -3136,7 +3180,9 @@ class MainViewModel(
                         skippedEntries = outcome.skippedEntries,
                         // Round 6 Area A P2: stale-backup warning.
                         warning = outcome.warning,
-                        groupRestoreFailed = groupRestoreFailed
+                        groupRestoreFailed = groupRestoreFailed,
+                        groupRestoreAccountChanged =
+                            groupRestoreAccountChanged
                     )
                 },
                 onFailure = { error ->
@@ -7783,7 +7829,7 @@ class MainViewModel(
             val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
-            GroupRepository.adjustMainGroupCount(
+            val result = GroupRepository.adjustMainGroupCount(
                 context = appContext,
                 userId = actorUserId,
                 displayName = displayName,
@@ -7791,7 +7837,17 @@ class MainViewModel(
                 delta = delta,
                 todayDateKey = todayKey,
                 pushToCloud = false
-            ).onSuccess {
+            )
+            // Round 29 Area B F3: post-await actor check
+            // (remove-member twin) — a queued tap landing
+            // after sign-out/switch must not post its
+            // status (or flush/reload) into the next
+            // session. The count itself is deliberately
+            // unfenced and already landed with its
+            // persistent dirty flag; only the session
+            // effects are suppressed.
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
+            result.onSuccess {
                 dirtyGroupSyncIds.add(groupId)
                 if (openGroupIdFlow.value == groupId) {
                     scheduleDebouncedOpenGroupFlush(groupId)
@@ -7824,7 +7880,7 @@ class MainViewModel(
             val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
-            GroupRepository.incrementCustomZikrGroup(
+            val result = GroupRepository.incrementCustomZikrGroup(
                 context = appContext,
                 userId = actorUserId,
                 displayName = displayName,
@@ -7832,7 +7888,11 @@ class MainViewModel(
                 delta = delta,
                 todayDateKey = todayKey,
                 pushToCloud = false
-            ).onSuccess {
+            )
+            // Round 29 Area B F3: post-await actor check
+            // (see onAdjustMainGroupCount).
+            if (!groupActorStillCurrent(actorUserId)) return@launchSafe
+            result.onSuccess {
                 dirtyGroupSyncIds.add(groupId)
                 if (openGroupIdFlow.value == groupId) {
                     scheduleDebouncedOpenGroupFlush(groupId)

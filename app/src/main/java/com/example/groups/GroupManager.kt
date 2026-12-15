@@ -793,6 +793,54 @@ object GroupRepository {
         }
     }
 
+    /**
+     * Round 29 Area B F2: a legacy BARE pending entry
+     * (owner unknown, written before user-keying) may
+     * only be replayed or cleared by an account that
+     * could plausibly own it — the same gates the
+     * create/join/delete/owner-remove/invite arms
+     * already apply. Owner-write intents (rename /
+     * weekly target / target period / owner change)
+     * could only have been written by a group owner,
+     * so a bare entry is untouched (not rolled back,
+     * not cleared, value not reconstructed) while a
+     * member-not-owner or non-member is signed in; it
+     * stays owed for the owner's return. A keyed entry
+     * reaching the retry is the signed-in user's own
+     * (entriesForUser filtered it) and always may
+     * replay, demoted-owner rollback included. No
+     * local copy proves nothing about ownership, so a
+     * bare entry for a locally-gone group also stays
+     * owed instead of being cleared as dead by
+     * whoever happens to be signed in.
+     */
+    internal fun pendingOwnerWriteMayReplay(
+        entryOwner: String?,
+        localGroup: GroupItem?,
+        userId: String
+    ): Boolean =
+        entryOwner != null ||
+            (localGroup != null && localGroup.isOwner(userId))
+
+    /**
+     * Round 29 Area B F2 (mirror twin): a bare mirror
+     * entry could only have been owed by a member
+     * (the mirror pushes that member's own history),
+     * so a non-member's refresh must not run its own
+     * mirror and clear the bare entry on the way —
+     * that killed the owner's owed mirror. A member
+     * (the single-account upgraded install included)
+     * replays and clears it as before.
+     */
+    internal fun pendingMirrorMayReplay(
+        entryOwner: String?,
+        localGroup: GroupItem?,
+        userId: String
+    ): Boolean =
+        entryOwner != null ||
+            (localGroup != null &&
+                localGroup.members.any { it.userId == userId })
+
     /** True when [set] holds any entry (any user, or legacy) for [groupId]. */
     private fun hasPendingForGroup(set: Set<String>, groupId: String): Boolean =
         set.any { it == groupId || it.startsWith("$groupId|") }
@@ -1731,6 +1779,37 @@ object GroupRepository {
                     val group = localGroup(parts[0])
                     group == null ||
                         group.members.any { it.userId == userId }
+                }
+            }
+            // Round 29 Area B F2: bare owner-write entries
+            // (rename / target / period / owner) wake only
+            // a local owner and a bare mirror only a
+            // member — the same plausibility gates the
+            // refresh retry applies. Counting them for
+            // every account woke SyncWorker forever for
+            // an entry refresh (rightly) leaves untouched
+            // under anyone else (join twin, Round 17
+            // P3-7). The owner's/member's return wakes
+            // and replays as before.
+            KEY_PENDING_RENAME_SYNC_IDS,
+            KEY_PENDING_WEEKLY_TARGET_SYNC_IDS,
+            KEY_PENDING_TARGET_PERIOD_SYNC_IDS,
+            KEY_PENDING_OWNER_SYNC_IDS -> {
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    parts[1] == userId
+                } else {
+                    pendingOwnerWriteMayReplay(
+                        null, localGroup(parts[0]), userId
+                    )
+                }
+            }
+            KEY_PENDING_MIRROR_SYNC_IDS -> {
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    parts[1] == userId
+                } else {
+                    pendingMirrorMayReplay(
+                        null, localGroup(parts[0]), userId
+                    )
                 }
             }
             // "groupId|userId"; bare legacy counts for whoever is
@@ -8596,12 +8675,20 @@ object GroupRepository {
         for ((pendingId, entryOwner) in entriesForUser(KEY_PENDING_RENAME_SYNC_IDS)) {
             if (actorGone()) return false
             val pendingGroup = readAllGroups(context)[pendingId]
+            // Round 29 Area B F2: bare entry + signed-in
+            // user not a local owner = another account's
+            // owed rename — leave entry and value
+            // untouched (no rollback, no clear, no value
+            // reconstruction below).
+            if (!pendingOwnerWriteMayReplay(
+                    entryOwner, pendingGroup, userId
+                )
+            ) {
+                continue
+            }
             if (pendingGroup == null) {
                 markPendingRenameSync(context, pendingId, null, pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
-            }
-            if (pendingGroup.members.none { it.userId == userId } && entryOwner == null) {
-                continue // another account's legacy entry
             }
             val storedName = readPendingRenameName(
                 context, pendingId, userId, entryOwner == null
@@ -8675,11 +8762,17 @@ object GroupRepository {
         for ((pendingId, entryOwner) in entriesForUser(KEY_PENDING_WEEKLY_TARGET_SYNC_IDS)) {
             if (actorGone()) return false
             val pendingGroup = readAllGroups(context)[pendingId]
+            // Round 29 Area B F2: see the rename arm.
+            if (!pendingOwnerWriteMayReplay(
+                    entryOwner, pendingGroup, userId
+                )
+            ) {
+                continue
+            }
             if (pendingGroup == null) {
                 markPendingWeeklyTargetSync(context, pendingId, null, pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
             }
-            if (pendingGroup.members.none { it.userId == userId } && entryOwner == null) continue
             if (!pendingGroup.isOwner(userId)) {
                 when (val fetch = fetchCloudGroup(context, pendingId)) {
                     is CloudGroupFetch.Found -> {
@@ -8753,6 +8846,15 @@ object GroupRepository {
         for ((pendingId, entryOwner) in entriesForUser(KEY_PENDING_TARGET_PERIOD_SYNC_IDS)) {
             if (actorGone()) return false
             val pendingGroup = readAllGroups(context)[pendingId]
+            // Round 29 Area B F2: see the rename arm —
+            // gated BEFORE the value reconstruction
+            // below, which re-marks the bare entry.
+            if (!pendingOwnerWriteMayReplay(
+                    entryOwner, pendingGroup, userId
+                )
+            ) {
+                continue
+            }
             if (pendingGroup == null) {
                 markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
@@ -8776,7 +8878,6 @@ object GroupRepository {
                     userId = if (entryOwner == null) "" else userId
                 )
             }
-            if (pendingGroup.members.none { it.userId == userId } && entryOwner == null) continue
             if (!pendingGroup.isOwner(userId)) {
                 when (val fetch = fetchCloudGroup(context, pendingId)) {
                     is CloudGroupFetch.Found -> {
@@ -8850,11 +8951,20 @@ object GroupRepository {
         for ((pendingId, entryOwner) in entriesForUser(KEY_PENDING_OWNER_SYNC_IDS)) {
             if (actorGone()) return false
             val pendingGroup = readAllGroups(context)[pendingId]
+            // Round 29 Area B F2: see the rename arm —
+            // a member-not-owner must not run the owner
+            // transaction, classify NotOwnerInCloud and
+            // clear another account's owed owner intent.
+            if (!pendingOwnerWriteMayReplay(
+                    entryOwner, pendingGroup, userId
+                )
+            ) {
+                continue
+            }
             if (pendingGroup == null) {
                 markPendingOwnerSync(context, pendingId, pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
             }
-            if (pendingGroup.members.none { it.userId == userId } && entryOwner == null) continue
             if (hasPendingForGroup(readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS), pendingId)) {
                 continue // kept owed until create + joins land
             }
@@ -9047,6 +9157,21 @@ object GroupRepository {
         // marks/clears its own flag.
         for ((pendingId, mirrorOwner) in entriesForUser(KEY_PENDING_MIRROR_SYNC_IDS)) {
             if (actorGone()) return false
+            // Round 29 Area B F2: a bare mirror entry is
+            // another account's owed history push while
+            // the signed-in user holds no member row —
+            // running this user's mirror cleared the
+            // bare entry (markPendingEntry drops the
+            // legacy form) and killed the owner's owed
+            // mirror. Leave it owed for a member.
+            if (!pendingMirrorMayReplay(
+                    mirrorOwner,
+                    readAllGroups(context)[pendingId],
+                    userId
+                )
+            ) {
+                continue
+            }
             // Round 13 P3: future-only mirror waits for its
             // date (periodic refresh promotes it then) —
             // attempting it now only re-pushes arrived days.
@@ -14986,6 +15111,17 @@ object GroupRepository {
 
     fun restoreGroupsFromBackup(context: Context, userId: String, backupGroups: List<GroupItem>): Int {
         if (userId.isBlank() || backupGroups.isEmpty()) return 0
+        // Round 29 Area B F1: strict actor fence at
+        // entry — the caller checks sign-out only
+        // before the restore IO, so a sign-out/switch
+        // during it wrote the actor's registry groups
+        // + dirty/mirror/pending-create under the
+        // signed-out/other session. Refuse whole: no
+        // partial group writes. -1 (not 0) so the
+        // caller can tell a fence refusal from a
+        // legitimate nothing-newer restore and report
+        // the partial restore honestly.
+        if (!actorStillSignedIn(userId)) return -1
         if (deletionBlocked(context, userId)) return 0
         return synchronized(registryLock) {
         val all = readAllGroups(context)
@@ -15114,6 +15250,13 @@ object GroupRepository {
         backupLedger: Map<String, Map<String, Long>>
     ): Int {
         if (userId.isBlank() || backupLedger.isEmpty()) return 0
+        // Round 29 Area B F1: strict actor fence at
+        // entry (see restoreGroupsFromBackup) — a
+        // switch between the groups half and this
+        // ledger half must not write the actor's
+        // ledger + mirror flags under the new session.
+        // -1 = fence refusal (see above).
+        if (!actorStillSignedIn(userId)) return -1
         if (deletionBlocked(context, userId)) return 0
         return synchronized(registryLock) {
         val all = readAllGroups(context)
