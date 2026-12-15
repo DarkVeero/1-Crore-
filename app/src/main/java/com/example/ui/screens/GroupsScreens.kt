@@ -1212,6 +1212,12 @@ fun GroupDetailScreen(
                                     "This invite code could not be shared. Please try again after reconnecting.",
                                     Toast.LENGTH_LONG
                                 ).show()
+                            ShareInviteOutcome.BlockedInvalidCode ->
+                                Toast.makeText(
+                                    context,
+                                    "This group's invite code is not valid yet. Please try again after reconnecting.",
+                                    Toast.LENGTH_LONG
+                                ).show()
                             ShareInviteOutcome.Published,
                             ShareInviteOutcome.AlreadySharing -> Unit
                         }

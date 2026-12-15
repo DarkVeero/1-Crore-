@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -18,6 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.announcements.AnnouncementLaunchRequest
 import com.example.announcements.AnnouncementNotificationHelper
 import com.example.groups.InviteLink
+import com.example.groups.PendingInviteSaveResult
 import com.example.groups.PendingInviteStore
 import com.example.ui.AppNavigation
 import com.example.ui.auth.extractVerificationOobCode
@@ -83,7 +85,10 @@ class MainActivity : ComponentActivity() {
         // left. The persisted pending invite is still peeked.
         if (savedInstanceState == null) {
             InviteLink.extractCodeFromUri(intent?.data?.toString())?.let { code ->
-                PendingInviteStore.save(this, code, userId = inviteUid)
+                showKeptInviteNoticeIfNeeded(
+                    PendingInviteStore.save(this, code, userId = inviteUid),
+                    inviteUid
+                )
             }
             intent?.data = null
         }
@@ -142,6 +147,31 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Round 13 Area B P3: a tapped invite that could not
+     * replace another account's bound invite is never lost
+     * silently — say so at once, with the code to enter
+     * manually. The stored notice is consumed here; if the
+     * process died before this ran, AppNavigation consumes
+     * and shows it on the next sign-in instead.
+     */
+    private fun showKeptInviteNoticeIfNeeded(
+        result: PendingInviteSaveResult,
+        inviteUid: String
+    ) {
+        if (result != PendingInviteSaveResult.KEPT_OTHER_ACCOUNT) return
+        val code = PendingInviteStore.consumeKeptInviteNotice(
+            this, userId = inviteUid
+        ) ?: return
+        Toast.makeText(
+            this,
+            "Another invite is already waiting for a different " +
+                "account on this phone. Enter code $code manually " +
+                "in Groups to join this group.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun consumeWidgetAction(
         intent: Intent?,
         isFreshCreate: Boolean
@@ -175,7 +205,10 @@ class MainActivity : ComponentActivity() {
         InviteLink.extractCodeFromUri(intent.data?.toString())?.let { code ->
             val inviteUid = runCatching { Firebase.auth.currentUser?.uid }
                 .getOrNull().orEmpty()
-            PendingInviteStore.save(this, code, userId = inviteUid)
+            showKeptInviteNoticeIfNeeded(
+                PendingInviteStore.save(this, code, userId = inviteUid),
+                inviteUid
+            )
             pendingInviteCode = PendingInviteStore.peek(this, userId = inviteUid)
         }
         intent.data = null

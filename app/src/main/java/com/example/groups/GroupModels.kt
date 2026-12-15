@@ -66,7 +66,18 @@ data class GroupMemberProgress(
     // (wipe) the member's member_history doc to zero. Local
     // only: never written to Firestore; a real row written by
     // a stats/join push clears it.
-    val statsRowSynthesized: Boolean = false
+    val statsRowSynthesized: Boolean = false,
+    // Round 13 Area B P1: ids of the last stats pushes that
+    // LANDED for this row (bounded, newest last). A push whose
+    // commit outcome is ambiguous (timeout / denial after
+    // commit / cancellation) is proven landed only by its id
+    // appearing here on the server row, or by an exact counted-
+    // field match — never by the server merely being at-or-
+    // beyond the attempted values (an unchanged server is
+    // beyond a REDUCTION, and a foreign push can be beyond a
+    // positive delta that never landed). Written to Firestore
+    // inside the member row; old clients ignore the key.
+    val statsPushStamps: List<String> = emptyList()
 ) {
     fun effectiveTodayCount(currentDateKey: String = LocalDate.now().toString()): Long {
         return if (todayDateKey == currentDateKey) todayCount.coerceAtLeast(0L) else 0L
@@ -316,9 +327,9 @@ object GroupLogic {
     // /join/ABC234/extra are not this group's link (the old
     // lookahead accepted the ABC234 prefix of both).
     private val HTTPS_JOIN_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
     private val SCHEME_JOIN_LINK =
-        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
+        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
     // Round 11 Area B P3-2: the query form the landing page
     // and InviteLink already accept — /join?code=CODE (and
     // /join/?code=CODE) pasted into the manual join box used
@@ -333,15 +344,21 @@ object GroupLogic {
     // those parsers. The lookaheads reject a duplicate
     // code= on EITHER side of the matched one.
     private val HTTPS_JOIN_QUERY_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
     private val SCHEME_JOIN_QUERY_LINK =
-        Regex("""(?i)onecrore://join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
+        Regex("""(?i)onecrore://join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
+    // Round 13 Area B P3 (parser parity): percent-escapes
+    // never decode a code into validity (%41BC234,
+    // ABC234%2Fextra), a semicolon is not a query separator
+    // (?code=ABC234;x=1 and ?x=1;code=ABC234 reject, exactly
+    // as InviteLink and the landing page parse them), and a
+    // label code followed by /extra is not this code.
     // Exactly six alphanumeric characters after "Invite Code:"
     // — a hyphenated ABC-234 no longer normalizes into a valid
     // code here (the link/landing shape is strict; a bare
     // hand-typed code still normalizes below).
     private val INVITE_CODE_LABEL =
-        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-])""")
+        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%])""")
 
     fun normalizeInviteCode(raw: String): String {
         return raw.trim()

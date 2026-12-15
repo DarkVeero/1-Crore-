@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.widget.Toast
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -367,6 +368,21 @@ fun AppNavigation(
         }
         PendingInviteStore.peek(context, userId = uid)?.let { code ->
             effectivePendingInviteCode = code
+        }
+        // Round 13 Area B P3: a tapped invite kept behind
+        // another account's bound invite surfaces here if
+        // MainActivity's immediate toast never ran (process
+        // death between save and toast) — never silent.
+        PendingInviteStore.consumeKeptInviteNotice(
+            context, userId = uid
+        )?.let { code ->
+            Toast.makeText(
+                context,
+                "Another invite is already waiting for a different " +
+                    "account on this phone. Enter code $code manually " +
+                    "in Groups to join this group.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 

@@ -81,19 +81,23 @@ class GroupRound12AreaBTest {
         updatedAtMillis = 100L
     )
 
-    // P2-1: at-or-beyond server row = delta already
-    // included (other device pushed past our commit);
-    // below on any counted field, or an older day, is not.
+    // P2-1, superseded by Round 13 P1: at-or-beyond is
+    // NOT proof (direction-blind: reductions and foreign
+    // deltas falsely "landed"). Only the push stamp or an
+    // exact counted-field match proves the commit.
     @Test
-    fun statsPushDeltaIncluded_atOrBeyond() {
+    fun statsPushDeltaIncluded_stampOrExactOnly() {
         val attempted = member(
             todayCount = 501L, lifetime = 1501L, weekly = 501L
-        )
+        ).copy(statsPushStamps = listOf("stamp-1"))
+        // Exact match proves it.
         assertTrue(
             GroupRepository.statsPushDeltaAlreadyIncluded(
                 attempted, attempted
             )
         )
+        // Beyond WITH our stamp: another device pushed past
+        // our landed commit — proven.
         assertTrue(
             GroupRepository.statsPushDeltaAlreadyIncluded(
                 attempted.copy(
@@ -104,34 +108,32 @@ class GroupRound12AreaBTest {
                 attempted
             )
         )
+        // Beyond WITHOUT our stamp: foreign delta, not proof.
         assertFalse(
-            GroupRepository.statsPushDeltaAlreadyIncluded(
-                attempted.copy(lifetimeTotalCount = 1500L),
-                attempted
-            )
-        )
-        assertFalse(
-            GroupRepository.statsPushDeltaAlreadyIncluded(
-                attempted.copy(todayCount = 500L), attempted
-            )
-        )
-        // Newer day on server: lifetime proof carries.
-        assertTrue(
             GroupRepository.statsPushDeltaAlreadyIncluded(
                 attempted.copy(
-                    todayCount = 5L,
-                    todayDateKey = today.plusDays(1).toString()
+                    todayCount = 600L,
+                    lifetimeTotalCount = 1600L,
+                    weeklyCount = 600L,
+                    statsPushStamps = listOf("foreign")
                 ),
                 attempted
             )
         )
-        // Older day proves nothing.
+        // Reduction: unchanged server above the attempted
+        // value is NOT a landed reduction.
+        val reduction = member(
+            todayCount = 400L, lifetime = 900L, weekly = 400L
+        ).copy(statsPushStamps = listOf("stamp-r"))
         assertFalse(
             GroupRepository.statsPushDeltaAlreadyIncluded(
-                attempted.copy(
-                    todayDateKey = today.minusDays(1).toString()
+                reduction.copy(
+                    todayCount = 500L,
+                    lifetimeTotalCount = 1000L,
+                    weeklyCount = 500L,
+                    statsPushStamps = emptyList()
                 ),
-                attempted
+                reduction
             )
         )
         assertFalse(

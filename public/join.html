@@ -47,6 +47,29 @@
     if (!raw || !/^[A-Za-z0-9]{6}$/.test(raw)) return "";
     return raw.toUpperCase();
   }
+  // Round 13 P3: sessionStorage can throw (blocked
+  // cookies/storage, some WebViews) — every bound below
+  // (auto intent attempts, tried/opened stamps) silently
+  // reset, so the intent/download loop was unbounded.
+  // In-memory fallback keeps the bounds for this page's
+  // lifetime when storage fails.
+  var memoryStorage = {};
+  function storageGet(key) {
+    try {
+      var value = sessionStorage.getItem(key);
+      if (value !== null) return value;
+    } catch (e) {}
+    return Object.prototype.hasOwnProperty.call(memoryStorage, key)
+      ? memoryStorage[key] : null;
+  }
+  function storageSet(key, value) {
+    memoryStorage[key] = String(value);
+    try { sessionStorage.setItem(key, String(value)); } catch (e) {}
+  }
+  function storageRemove(key) {
+    delete memoryStorage[key];
+    try { sessionStorage.removeItem(key); } catch (e) {}
+  }
   var code = "";
   // Round 10 P3-13: join segment case-insensitive, as in
   // the app (/JOIN/CODE works in both).
@@ -54,7 +77,24 @@
   if (pathMatch) {
     code = strictCode(pathMatch[1]);
   } else if (/^\/join\/?$/i.test(location.pathname)) {
-    var codeValues = new URLSearchParams(location.search).getAll("code");
+    // Round 13 P3 (parser parity): raw query split, never
+    // URLSearchParams — it percent-decodes, so
+    // ?code=ABC%32%33%34 became ABC234 here while the app
+    // parser rejects it. Semicolon is not a separator in
+    // either parser: ?code=ABC234;foo keeps the semicolon
+    // in the value and strictCode rejects it. Duplicate
+    // code= parameters reject, as in the app.
+    var rawQuery = location.search.replace(/^\?/, "");
+    var codeValues = [];
+    if (rawQuery) {
+      rawQuery.split("&").forEach(function (pair) {
+        var eq = pair.indexOf("=");
+        var name = eq === -1 ? pair : pair.slice(0, eq);
+        if (name === "code") {
+          codeValues.push(eq === -1 ? "" : pair.slice(eq + 1));
+        }
+      });
+    }
     if (codeValues.length === 1) code = strictCode(codeValues[0]);
   }
   var statusEl = document.getElementById("status");
@@ -145,7 +185,7 @@
   function autoIntentAttempts() {
     try {
       return parseInt(
-        sessionStorage.getItem("inviteIntentAttempts:" + code) || "0", 10
+        storageGet("inviteIntentAttempts:" + code) || "0", 10
       ) || 0;
     } catch (e) { return 0; }
   }
@@ -156,12 +196,12 @@
     // after installing (retry the intent first).
     if (!code) return;
     try {
-      sessionStorage.setItem("inviteTried:" + code, "1");
-      sessionStorage.setItem(
+      storageSet("inviteTried:" + code, "1");
+      storageSet(
         "inviteTriedAt:" + code, String(Date.now())
       );
       if (countAutoAttempt) {
-        sessionStorage.setItem(
+        storageSet(
           "inviteIntentAttempts:" + code,
           String(autoIntentAttempts() + 1)
         );
@@ -188,7 +228,7 @@
     // inviteOpened and went manual-only, so the download
     // never auto-started for people without the app.
     if (!code) return;
-    try { sessionStorage.setItem("inviteOpened:" + code, "1"); } catch (e) {}
+    try { storageSet("inviteOpened:" + code, "1"); } catch (e) {}
   }
   // Tab-discard protection without breaking P2-2: stamp
   // when the page hides after an open attempt. A fallback
@@ -198,7 +238,7 @@
   function stampHidden() {
     if (!code || !intentAttempted) return;
     try {
-      sessionStorage.setItem(
+      storageSet(
         "inviteHiddenAt:" + code, String(Date.now())
       );
     } catch (e) {}
@@ -272,7 +312,20 @@
     autoPhase = "";
     if (!code) return; // plain manual download, nothing to copy
     event.preventDefault();
+    // Round 13 P3: manual-download race — the app may open
+    // while the clipboard copy is in flight (intent
+    // fallback resolving late, Open tapped in another
+    // tab). Navigating to the download then yanked the
+    // user out of the just-opened app flow. Only an
+    // app-open AFTER this click aborts; a deliberate
+    // download tap after returning from the app stands.
+    var appOpenedAtClick = appOpened;
     copyText(inviteLink).then(function (copied) {
+      if (document.hidden ||
+          (appOpened && !appOpenedAtClick)) {
+        statusEl.textContent = "";
+        return;
+      }
       // Round 11 P3-5: a failed copy used to proceed
       // silently — the deferred join then never happened
       // and nobody knew why. Surface it with the code to
@@ -341,14 +394,14 @@
     var triedAt = 0;
     var alreadyOpened = false;
     try {
-      alreadyTried = sessionStorage.getItem(triedKey) === "1";
+      alreadyTried = storageGet(triedKey) === "1";
       triedAt = parseInt(
-        sessionStorage.getItem("inviteTriedAt:" + code) || "0", 10
+        storageGet("inviteTriedAt:" + code) || "0", 10
       );
-      alreadyOpened = sessionStorage.getItem("inviteOpened:" + code) === "1";
+      alreadyOpened = storageGet("inviteOpened:" + code) === "1";
       if (!alreadyOpened) {
         var hiddenAt = parseInt(
-          sessionStorage.getItem("inviteHiddenAt:" + code) || "0", 10
+          storageGet("inviteHiddenAt:" + code) || "0", 10
         );
         // Discarded while the app was in front, restored
         // well after any fallback reload would have run.
@@ -369,7 +422,7 @@
       // manual reload of this tab still auto-downloads
       // instead of reading as a discarded already-opened
       // tab.
-      try { sessionStorage.removeItem("inviteHiddenAt:" + code); } catch (e) {}
+      try { storageRemove("inviteHiddenAt:" + code); } catch (e) {}
       scheduleDownloadFlow();
     } else if (autoIntentAttempts() >= MAX_AUTO_INTENT_ATTEMPTS) {
       // Round 12 P3-3: auto attempts exhausted (slow

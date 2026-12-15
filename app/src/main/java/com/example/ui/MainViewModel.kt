@@ -5421,109 +5421,170 @@ class MainViewModel(
             // and the seed below reads its todayCount. A stale registry
             // copy made the seed a no-op, which is how the history
             // screen ended up all-zeros while members[] had real counts.
-            val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
-                ?: GroupRepository.getGroupById(appContext, groupId)
-            // Round 7 P3: histories load only for a group
-            // this user actually belongs to (see
-            // openGroupDetail) — a non-member load fetched
-            // every member's doc against the rules and
-            // rendered the denial as a partial history.
-            if (group == null || group.type != GroupType.MAIN_DUROOD ||
-                group.members.none { it.userId == currentUserId }
-            ) {
-                if (stillCurrent()) {
-                    groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
-                }
-                return@launch
-            }
-            if (!stillCurrent()) return@launch
-            val previous = groupPeriodHistoriesFlow.value
-            val previousHistories = if (previous.groupId == groupId) previous.histories else emptyMap()
-            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, histories = previousHistories, isLoading = true)
-            val histories = LinkedHashMap<String, MemberHistoryDoc>()
-            var failures = 0
-            val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
-            // Fix 322 Step 5: seed today's missing delta BEFORE reading
-            // the ledger, so history shows the counts added on the old
-            // build right away (not only after the next mirror push).
-            GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
-            val (selfDays, selfFetchOk) = selfGroupDaysWithDocFallback(group, groupId)
-            // P3-15: self-fetch failure = not clean (see above).
-            if (!selfFetchOk) failures++
-            histories[currentUserId] = MemberHistoryDoc(
-                userId = currentUserId,
-                displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
-                dailyTarget = profile?.dailyTarget ?: 0,
-                // Fix 321: creation-date guard (see openMemberHistory).
-                // Fix 324 Item 2: self-doc fallback — if the ledger is
-                // empty (fresh re-join), the doc's days fill the self
-                // view instead of showing nothing.
-                days = selfDays,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-            val fetched = group.members
-                .filter { it.userId != currentUserId }
-                .map { member ->
-                    async {
-                        member.userId to GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+            var attempt = 0
+            while (true) {
+                val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
+                    ?: GroupRepository.getGroupById(appContext, groupId)
+                // Round 7 P3: histories load only for a group
+                // this user actually belongs to (see
+                // openGroupDetail) — a non-member load fetched
+                // every member's doc against the rules and
+                // rendered the denial as a partial history.
+                if (group == null || group.type != GroupType.MAIN_DUROOD ||
+                    group.members.none { it.userId == currentUserId }
+                ) {
+                    if (stillCurrent()) {
+                        groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
                     }
-                }.awaitAll()
-            for ((userId, result) in fetched) {
-                result.fold(
-                    // Fix 321: creation-date guard — a member's OLD app
-                    // mirrored personal days from before the group
-                    // existed; they never reach the totals.
-                    onSuccess = { doc ->
-                        val memberProgress = group.members.firstOrNull { it.userId == userId }
-                        val cleanDays = filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, memberProgress?.joinedAtMillis ?: 0L)
-                        histories[userId] = doc.copy(
-                            days = if (memberProgress != null) {
-                                sanitizeGroupMemberDays(cleanDays, memberProgress)
-                            } else {
-                                dropFutureGroupDays(cleanDays)
-                            }
-                        )
-                    },
-                    onFailure = { failures++ }
+                    return@launch
+                }
+                if (!stillCurrent()) return@launch
+                val previous = groupPeriodHistoriesFlow.value
+                val previousHistories = if (previous.groupId == groupId) previous.histories else emptyMap()
+                groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, histories = previousHistories, isLoading = true)
+                val histories = LinkedHashMap<String, MemberHistoryDoc>()
+                var failures = 0
+                val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+                // Fix 322 Step 5: seed today's missing delta BEFORE reading
+                // the ledger, so history shows the counts added on the old
+                // build right away (not only after the next mirror push).
+                GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
+                val (selfDays, selfFetchOk) = selfGroupDaysWithDocFallback(group, groupId)
+                // P3-15: self-fetch failure = not clean (see above).
+                if (!selfFetchOk) failures++
+                histories[currentUserId] = MemberHistoryDoc(
+                    userId = currentUserId,
+                    displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
+                    dailyTarget = profile?.dailyTarget ?: 0,
+                    // Fix 321: creation-date guard (see openMemberHistory).
+                    // Fix 324 Item 2: self-doc fallback — if the ledger is
+                    // empty (fresh re-join), the doc's days fill the self
+                    // view instead of showing nothing.
+                    days = selfDays,
+                    updatedAtMillis = System.currentTimeMillis()
                 )
-            }
-            // Fix 324 Item 3: invariant — docs sum must not exceed
-            // members[] lifetimes on clean data. Log only; the
-            // display still uses the docs.
-            if (com.example.groups.historyLifetimeInvariantViolated(histories, group.members)) {
-                Log.w("MainViewModel", "Group $groupId: member_history docs sum exceeds members[] lifetime total — possible leak (Fix 324 Item 3).")
-            }
-            if (!stillCurrent()) return@launch
-            groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(
-                groupId = groupId,
-                histories = histories,
-                isLoading = false,
-                errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null
-            )
-            // P2-15: MONTH/CUSTOM target completion is judged HERE,
-            // from the authoritative period histories on detail
-            // open — never guessed from weekly totals at app open.
-            // Clean load only; deterministic id + seen store show
-            // it once.
-            if (failures == 0 && group.targetPeriodKind != GroupPeriodKind.WEEK) {
-                val (periodStart, periodEnd, _) = targetPeriodRange(group)
-                val periodTotal = histories.values.sumOf { doc ->
-                    doc.days.entries.sumOf { (dateKey, count) ->
-                        val date = runCatching { java.time.LocalDate.parse(dateKey) }.getOrNull()
-                        if (date != null && !date.isBefore(periodStart) && !date.isAfter(periodEnd)) {
-                            count.coerceAtLeast(0L)
-                        } else {
-                            0L
+                val fetched = group.members
+                    .filter { it.userId != currentUserId }
+                    .map { member ->
+                        async {
+                            member.userId to GroupRepository.fetchMemberHistory(appContext, groupId, member.userId)
+                        }
+                    }.awaitAll()
+                for ((userId, result) in fetched) {
+                    result.fold(
+                        // Fix 321: creation-date guard — a member's OLD app
+                        // mirrored personal days from before the group
+                        // existed; they never reach the totals.
+                        onSuccess = { doc ->
+                            val memberProgress = group.members.firstOrNull { it.userId == userId }
+                            val cleanDays = filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, memberProgress?.joinedAtMillis ?: 0L)
+                            histories[userId] = doc.copy(
+                                days = if (memberProgress != null) {
+                                    sanitizeGroupMemberDays(cleanDays, memberProgress)
+                                } else {
+                                    dropFutureGroupDays(cleanDays)
+                                }
+                            )
+                        },
+                        onFailure = { failures++ }
+                    )
+                }
+                // Round 13 Area B P3: reload/recheck after the
+                // fetch. The snapshot above can be stale by the
+                // time histories land (member removed/joined,
+                // aggregates moved) — sanitize/filter/judge
+                // against the FRESH group, restarting the load
+                // (bounded) when membership/rows changed.
+                val freshGroup = userGroupsFlow.value
+                    .firstOrNull { it.id == groupId }
+                    ?: GroupRepository.getGroupById(appContext, groupId)
+                if (freshGroup == null ||
+                    freshGroup.type != GroupType.MAIN_DUROOD ||
+                    freshGroup.members.none { it.userId == currentUserId }
+                ) {
+                    if (stillCurrent()) {
+                        groupPeriodHistoriesFlow.value =
+                            GroupPeriodHistoriesUiState(groupId = groupId)
+                    }
+                    return@launch
+                }
+                fun memberSignature(g: com.example.groups.GroupItem) =
+                    g.members.associate { m ->
+                        m.userId to listOf(
+                            m.joinedAtMillis, m.lifetimeTotalCount,
+                            m.todayCount, m.weeklyCount
+                        )
+                    } to listOf(
+                        g.createdAtMillis,
+                        g.targetPeriodKind.ordinal,
+                        g.targetPeriodStartDateKey,
+                        g.targetPeriodEndDateKey
+                    )
+                if (memberSignature(freshGroup) != memberSignature(group) &&
+                    attempt < 2
+                ) {
+                    attempt++
+                    continue
+                }
+                // Final attempt (or unchanged): filter to fresh
+                // members and re-sanitize with fresh rows; a
+                // fresh member with no fetched history is a
+                // failure, never a clean load.
+                val freshMemberIds = freshGroup.members.map { it.userId }.toSet()
+                histories.keys.retainAll(freshMemberIds)
+                for (member in freshGroup.members) {
+                    val doc = histories[member.userId]
+                    if (doc == null) {
+                        failures++
+                    } else {
+                        val cleanDays = filterDaysFromGroupAndJoin(
+                            doc.days, freshGroup.createdAtMillis,
+                            member.joinedAtMillis
+                        )
+                        histories[member.userId] = doc.copy(
+                            days = sanitizeGroupMemberDays(cleanDays, member)
+                        )
+                    }
+                }
+                // Fix 324 Item 3: invariant — docs sum must not exceed
+                // members[] lifetimes on clean data. Log only; the
+                // display still uses the docs.
+                if (com.example.groups.historyLifetimeInvariantViolated(histories, freshGroup.members)) {
+                    Log.w("MainViewModel", "Group $groupId: member_history docs sum exceeds members[] lifetime total — possible leak (Fix 324 Item 3).")
+                }
+                if (!stillCurrent()) return@launch
+                groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(
+                    groupId = groupId,
+                    histories = histories,
+                    isLoading = false,
+                    errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null
+                )
+                // P2-15: MONTH/CUSTOM target completion is judged HERE,
+                // from the authoritative period histories on detail
+                // open — never guessed from weekly totals at app open.
+                // Clean load only; deterministic id + seen store show
+                // it once.
+                if (failures == 0 && freshGroup.targetPeriodKind != GroupPeriodKind.WEEK) {
+                    val (periodStart, periodEnd, _) = targetPeriodRange(freshGroup)
+                    val periodTotal = histories.values.sumOf { doc ->
+                        doc.days.entries.sumOf { (dateKey, count) ->
+                            val date = runCatching { java.time.LocalDate.parse(dateKey) }.getOrNull()
+                            if (date != null && !date.isBefore(periodStart) && !date.isAfter(periodEnd)) {
+                                count.coerceAtLeast(0L)
+                            } else {
+                                0L
+                            }
                         }
                     }
+                    val notice = GroupLogic.periodTargetCompleteNotice(freshGroup, periodTotal)
+                    if (notice != null &&
+                        notice.id !in GroupCelebrationStore.getSeenIds(appContext, currentUserId) &&
+                        pendingGroupCelebrationFlow.value == null
+                    ) {
+                        pendingGroupCelebrationFlow.value = notice
+                    }
                 }
-                val notice = GroupLogic.periodTargetCompleteNotice(group, periodTotal)
-                if (notice != null &&
-                    notice.id !in GroupCelebrationStore.getSeenIds(appContext, currentUserId) &&
-                    pendingGroupCelebrationFlow.value == null
-                ) {
-                    pendingGroupCelebrationFlow.value = notice
-                }
+            break
             }
             } catch (e: CancellationException) {
                 settleLoading(null)

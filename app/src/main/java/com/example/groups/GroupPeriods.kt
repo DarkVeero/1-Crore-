@@ -260,6 +260,12 @@ fun mergeMemberHistoryDaysForPush(
     groupCreatedAtMillis: Long,
     member: GroupMemberProgress?,
     today: LocalDate = LocalDate.now(),
+    // Round 13 Area B P2: dateKey -> the exact value an
+    // EXPLICIT reduction on this phone set that day to. Only
+    // these days may decrease the cloud day; every other day
+    // merges max(ledger, doc), so a stale ledger (100) can
+    // never overwrite a newer same-account cloud day (150).
+    explicitReduceDays: Map<String, Long> = emptyMap(),
     // Round 3 Area B P2-6: true only when the caller refreshed the
     // member aggregates from the SERVER (not cache) and the doc
     // still exceeds them — the excess is then proven leak, so the
@@ -272,10 +278,27 @@ fun mergeMemberHistoryDaysForPush(
     val startMillis = maxOf(groupCreatedAtMillis, member?.joinedAtMillis ?: 0L)
     val cleanDocDays = filterDaysFromGroupCreation(existingDocDays, startMillis)
         .filterValues { it > 0L }
-    val merged = mergeSelfGroupDays(
-        filterDaysFromGroupCreation(ledgerDays, startMillis),
-        cleanDocDays
-    ).filterValues { it > 0L }
+    val cleanLedgerDays = filterDaysFromGroupCreation(ledgerDays, startMillis)
+        .filterValues { it > 0L }
+    val cleanReduceDays = filterDaysFromGroupCreation(
+        explicitReduceDays.filterValues { it >= 0L }, startMillis
+    )
+    // Round 13 Area B P2: max per day, never ledger-wins. The
+    // old mergeSelfGroupDays (ledger wins) let a stale ledger
+    // on this phone (100, from before another device pushed
+    // 150 for the same account) overwrite the newer cloud
+    // day on the next mirror. An explicit-reduce day is the
+    // one exception: its recorded target wins exactly (0
+    // removes the day), so a deliberate reduction still lands.
+    val merged = (cleanDocDays.keys + cleanLedgerDays.keys)
+        .associateWith { dateKey ->
+            maxOf(cleanDocDays[dateKey] ?: 0L, cleanLedgerDays[dateKey] ?: 0L)
+        }
+        .toMutableMap()
+    for ((dateKey, target) in cleanReduceDays) {
+        if (target > 0L) merged[dateKey] = target else merged.remove(dateKey)
+    }
+    merged.entries.removeIf { it.value <= 0L }
     if (member == null) return merged
     // Round 2 Area B P1-1: the sanitize cap is max(local aggregates,
     // doc-implied aggregates). The local members[] row can be STALE

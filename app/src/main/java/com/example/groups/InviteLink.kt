@@ -270,11 +270,35 @@ fun isClipboardDismissalActive(
  * next cold start. Also remembers a clipboard code the user said
  * "Not now" to, so the deferred prompt never nags twice for it.
  */
+/** Round 13 Area B P3: what a fresh invite tap did. */
+enum class PendingInviteSaveResult {
+    /** Stored (or replaced this account's own / an unbound code). */
+    SAVED,
+    /**
+     * Kept the stored code: it is bound to a DIFFERENT account
+     * and must not be clobbered. The tapped code is NOT lost
+     * silently — a notice is stored for the tapping account
+     * (see PendingInviteStore.consumeKeptInviteNotice) and the
+     * caller surfaces it at once.
+     */
+    KEPT_OTHER_ACCOUNT,
+    /** Not a well-formed code; nothing stored. */
+    INVALID
+}
+
 object PendingInviteStore {
     private const val PREFS = "pending_invite"
     private const val KEY_CODE = "pending_code"
     private const val KEY_SAVED_AT_MILLIS = "pending_saved_at_millis"
     private const val KEY_BOUND_USER_ID = "pending_bound_user_id"
+    // Round 13 P3: the tapped code that could not replace
+    // another account's bound invite, kept as a one-shot
+    // notice for the tapping account (blank = tapped signed
+    // out; shown to whoever signs in next) instead of being
+    // silently dropped.
+    private const val KEY_KEPT_NOTICE_CODE = "kept_notice_code"
+    private const val KEY_KEPT_NOTICE_USER_ID = "kept_notice_user_id"
+    private const val KEY_KEPT_NOTICE_AT_MILLIS = "kept_notice_at_millis"
     private const val KEY_DISMISSED_CLIPBOARD_CODE = "dismissed_clipboard_code"
     // Round 6 P3: per-user, expiring dismissals (see
     // isClipboardDismissalActive). The legacy single-code key
@@ -294,13 +318,15 @@ object PendingInviteStore {
         code: String,
         userId: String = "",
         nowMillis: Long = System.currentTimeMillis()
-    ) {
+    ): PendingInviteSaveResult {
         // Round 6 P2/P3: only a well-formed code is ever
         // persisted (a malformed pending code retried forever
         // and could never clear), and another account's bound
         // code is never clobbered (shouldSavePendingInvite).
         val normalized = code.trim().uppercase(java.util.Locale.US)
-        if (!InviteLink.isValidInviteCode(normalized)) return
+        if (!InviteLink.isValidInviteCode(normalized)) {
+            return PendingInviteSaveResult.INVALID
+        }
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!shouldSavePendingInvite(
@@ -311,13 +337,66 @@ object PendingInviteStore {
                 nowMillis = nowMillis
             )
         ) {
-            return
+            // Round 13 P3: explicit feedback path — the bound
+            // invite stays, and the tapped code is stored as a
+            // one-shot notice for the tapping account so the
+            // user learns why nothing joined and can still
+            // enter the code manually. Never silent.
+            prefs.edit()
+                .putString(KEY_KEPT_NOTICE_CODE, normalized)
+                .putString(KEY_KEPT_NOTICE_USER_ID, userId.trim())
+                .putLong(KEY_KEPT_NOTICE_AT_MILLIS, nowMillis)
+                .apply()
+            return PendingInviteSaveResult.KEPT_OTHER_ACCOUNT
         }
         prefs.edit()
             .putString(KEY_CODE, normalized)
             .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
             .putString(KEY_BOUND_USER_ID, userId.trim())
+            .remove(KEY_KEPT_NOTICE_CODE)
+            .remove(KEY_KEPT_NOTICE_USER_ID)
+            .remove(KEY_KEPT_NOTICE_AT_MILLIS)
             .apply()
+        return PendingInviteSaveResult.SAVED
+    }
+
+    /**
+     * Round 13 P3: the one-shot kept-invite notice for
+     * [userId] — the code they tapped while another account's
+     * invite was bound on this phone. Consuming clears it.
+     * A notice tapped signed-out (blank owner) is shown to
+     * the next account that reaches the app; a notice owned
+     * by a different account stays hidden. Expired notices
+     * (same TTL as the invite itself) drop silently.
+     */
+    fun consumeKeptInviteNotice(
+        context: Context,
+        userId: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ): String? {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val code = prefs.getString(KEY_KEPT_NOTICE_CODE, null)
+            ?.takeIf { InviteLink.isValidInviteCode(it) } ?: return null
+        val owner = prefs.getString(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
+        val atMillis = prefs.getLong(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
+        if (atMillis <= 0L || atMillis > nowMillis ||
+            nowMillis - atMillis > PENDING_INVITE_TTL_MILLIS
+        ) {
+            prefs.edit()
+                .remove(KEY_KEPT_NOTICE_CODE)
+                .remove(KEY_KEPT_NOTICE_USER_ID)
+                .remove(KEY_KEPT_NOTICE_AT_MILLIS)
+                .apply()
+            return null
+        }
+        if (owner.isNotEmpty() && owner != userId.trim()) return null
+        prefs.edit()
+            .remove(KEY_KEPT_NOTICE_CODE)
+            .remove(KEY_KEPT_NOTICE_USER_ID)
+            .remove(KEY_KEPT_NOTICE_AT_MILLIS)
+            .apply()
+        return code
     }
 
     /**

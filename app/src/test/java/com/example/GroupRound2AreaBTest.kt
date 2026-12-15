@@ -86,9 +86,12 @@ class GroupRound2AreaBTest {
             member = staleSelf,
             today = today
         )
-        // Yesterday's doc day survives; today's ledger value wins.
+        // Yesterday's doc day survives. Round 13 P2: today's
+        // day merges MAX — the stale ledger (5) no longer
+        // overwrites the newer cloud day (20); only an
+        // explicit-reduce marker may decrease a cloud day.
         assertEquals(10L, merged["2026-12-14"])
-        assertEquals(5L, merged["2026-12-15"])
+        assertEquals(20L, merged["2026-12-15"])
     }
 
     // P1-1: pre-join doc days are still filtered on push.
