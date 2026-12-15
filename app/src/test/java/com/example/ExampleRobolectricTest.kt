@@ -7813,11 +7813,11 @@ class ExampleRobolectricTest {
         }
         composeTestRule.waitForIdle()
 
-        // Code pill is shown with exact text; "Copied" pill is initially hidden
+        // Invite-link pill is shown with exact text (Round 43 Area B F4); "Copied" pill is initially hidden
         composeTestRule.onNodeWithTag("group_invite_code_label")
             .performScrollTo()
             .assertIsDisplayed()
-            .assertTextContains("Code: QG25JU", substring = true)
+            .assertTextContains("Invite link · QG25JU", substring = true)
         assertEquals(0, composeTestRule.onAllNodesWithTag("group_invite_copied_pill").fetchSemanticsNodes().size)
 
         // Tap code -> publication unproven (signed out):

@@ -285,14 +285,47 @@ fun pendingInvitePeekDecision(
     }
 }
 
+/**
+ * Round 43 Area B F3: bounded canonical key for a
+ * stored/expected invite code — padded-short and
+ * lowercase forms (which peek accepts and the join
+ * succeeds on) canonicalize to the exact uppercase
+ * code; anything else (mega, punctuated, non-ASCII,
+ * wrong length) is no key and never matches. Raw
+ * length is judged before trim (boundedTrimmed-
+ * OrNull), and only ASCII alphanumerics survive,
+ * so uppercasing can never manufacture a code
+ * (ß -> SS). Pure for tests.
+ */
+internal fun boundedPendingCodeKey(raw: String?): String? {
+    val trimmed = boundedTrimmedOrNull(
+        raw, InviteLink.MAX_PADDED_CODE_CHARS
+    ) ?: return null
+    if (trimmed.length != 6 ||
+        !trimmed.all {
+            it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9'
+        }
+    ) {
+        return null
+    }
+    return trimmed.uppercase(java.util.Locale.US)
+}
+
 fun shouldClearPendingInviteForAccount(
     storedCode: String?,
     expectedCode: String,
     boundUserId: String,
     clearUserId: String
 ): Boolean {
-    if (storedCode == null ||
-        storedCode != GroupLogic.normalizeInviteCode(expectedCode)
+    // Round 43 Area B F3: normalize BOTH sides. The
+    // stored code was compared verbatim against the
+    // normalized expected code, so a padded/lowercase
+    // stored code (accepted by peek, joined fine)
+    // never cleared — every cold start re-joined and
+    // re-navigated until the 7-day TTL.
+    val storedKey = boundedPendingCodeKey(storedCode)
+    if (storedKey == null ||
+        storedKey != boundedPendingCodeKey(expectedCode)
     ) {
         return false
     }
@@ -405,7 +438,14 @@ fun isClipboardDismissalActive(
         val parts = entry.split("|")
         if (parts.size != 3) continue
         val dismissedAt = parts[2].toLongOrNull() ?: continue
-        if (parts[0] == normalized && parts[1] == uid &&
+        // Round 43 Area B F3: a lowercase/padded stored
+        // entry canonicalizes the same way (bounded —
+        // the entry is already length-capped above);
+        // verbatim compare never matched it, so the
+        // clipboard prompt re-asked forever. The entry
+        // uid trims like the actor uid.
+        if (boundedPendingCodeKey(parts[0]) == normalized &&
+            parts[1].trim() == uid &&
             dismissedAt > 0L && dismissedAt <= nowMillis &&
             nowMillis - dismissedAt <=
             PendingInviteStore.PENDING_INVITE_TTL_MILLIS
@@ -1095,7 +1135,12 @@ object PendingInviteStore {
             ) {
                 continue
             }
-            val key = parts[0] to parts[1]
+            // Round 43 Area B F3: dedupe on the
+            // canonical code + trimmed uid, so a
+            // lowercase and an uppercase entry for the
+            // same dismissal are one, not two cap slots.
+            val key = (boundedPendingCodeKey(parts[0])
+                ?: parts[0]) to parts[1].trim()
             val existing = newestByKey[key]
             if (existing == null || at > existing.second) {
                 newestByKey[key] = entry to at
@@ -1147,8 +1192,12 @@ object PendingInviteStore {
         }
         val kept = pruned.filterNot { entry ->
             val parts = entry.split("|")
-            parts.size == 3 && parts[0] == normalized &&
-                parts[1] == uid
+            // Round 43 Area B F3: replace a lowercase/
+            // padded entry for this code too, not only
+            // the exact-uppercase form.
+            parts.size == 3 &&
+                boundedPendingCodeKey(parts[0]) == normalized &&
+                parts[1].trim() == uid
         }.toMutableSet()
         kept.add("$normalized|$uid|$nowMillis")
         prefs.edit()

@@ -550,16 +550,24 @@ class GroupRound42AreaBTest {
 
     @Test
     fun n6_sanitizeCache_copyIsolation() {
+        // Round 43 Area B F1: the result is the shared
+        // immutable cached instance (no copy is made
+        // or registered) — mutation is refused, so it
+        // can never poison the cached sanitize.
         val m = member(lifetime = 1_000L, weeklyCount = 1_000L)
         val days = mapOf("2026-12-15" to 5L)
         val first = cachedSanitizeGroupMemberDays(days, m, today)
         assertEquals(days, first)
-        (first as MutableMap)["2026-12-15"] = 999L
-        // Mutating the returned copy never poisons
-        // the cached sanitize.
+        var refused = false
+        try {
+            (first as MutableMap)["2026-12-15"] = 999L
+        } catch (_: UnsupportedOperationException) {
+            refused = true
+        }
+        assertTrue(refused)
         assertEquals(
             days,
-            cachedSanitizeGroupMemberDays(days, m, today)
+            cachedSanitizeGroupMemberDays(first, m, today)
         )
     }
 

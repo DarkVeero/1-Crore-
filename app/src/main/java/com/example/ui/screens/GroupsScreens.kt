@@ -114,6 +114,7 @@ import com.example.groups.ShareInviteOutcome
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.memberPeriodCountForDisplay
 import com.example.groups.noPeriodTargetLabel
+import com.example.groups.periodDeferredNote
 import com.example.groups.periodTargetKindLabel
 import com.example.groups.periodTotals
 import com.example.groups.targetPeriodRange
@@ -1406,7 +1407,7 @@ fun GroupDetailScreen(
                                     }
                                 }
                                 .semantics {
-                                    contentDescription = "Invite code $displayInviteCode, tap to copy invite link"
+                                    contentDescription = "Invite link $displayInviteCode, tap to copy invite link"
                                 }
                                 .testTag("group_invite_code_label")
                         ) {
@@ -1416,7 +1417,15 @@ fun GroupDetailScreen(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    text = "Code: $displayInviteCode",
+                                    // Round 43 Area B F4: the
+                                    // chip names what the tap
+                                    // copies — the invite LINK
+                                    // (code stays visible) —
+                                    // never "Code:", which
+                                    // promised a bare code.
+                                    text = inviteLinkChipLabel(
+                                        displayInviteCode
+                                    ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.onCard,
                                     fontWeight = FontWeight.SemiBold
@@ -1494,12 +1503,15 @@ fun GroupDetailScreen(
                         modifier = Modifier.testTag("group_period_retry_button")
                     )
                 }
-                if (periodHistoriesDeferredCount > 0) {
+                // Round 43 Area B F2: truthful partial
+                // note (periodDeferredNote) — the old
+                // "top members" claim was false under
+                // join-order budget allocation.
+                periodDeferredNote(
+                    periodHistoriesDeferredCount
+                )?.let { deferredNote ->
                     Text(
-                        text = "Period counts are shown for the " +
-                            "top members; " +
-                            "$periodHistoriesDeferredCount more " +
-                            "members are not loaded yet.",
+                        text = deferredNote,
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.onCardSubtext,
                         modifier = Modifier.testTag(
@@ -3263,6 +3275,17 @@ fun GroupCelebrationPopupDialog(
         }
     }
 }
+
+/**
+ * Round 43 Area B F4: visible copy-chip label. The
+ * tap copies the FULL invite link (owner order),
+ * so the chip says "Invite link" with the code
+ * still visible for manual entry — the old
+ * "Code: ABC123" promised a bare-code copy.
+ * Pure for tests.
+ */
+internal fun inviteLinkChipLabel(displayCode: String): String =
+    "Invite link · $displayCode"
 
 /**
  * Owner order (Round 21): the copy tap copies the FULL

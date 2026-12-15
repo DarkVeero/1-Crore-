@@ -510,13 +510,13 @@ class GroupRound41AreaBTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Code: $cappedCode")
+        composeTestRule.onNodeWithText("Invite link · $cappedCode")
             .assertExists()
         val chip = composeTestRule
             .onNodeWithTag("group_invite_code_label")
         assertEquals(
             listOf(
-                "Invite code $cappedCode, " +
+                "Invite link $cappedCode, " +
                     "tap to copy invite link"
             ),
             chip.fetchSemanticsNode().config[

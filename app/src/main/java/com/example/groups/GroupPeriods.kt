@@ -445,24 +445,94 @@ internal fun sanitizeGroupMemberDaysFrom(
  * The same fetched doc was re-sanitized at fetch,
  * at the fresh-roster judge, at render and at
  * settle — each a full pass over up to 4,000 days,
- * x512 docs. Keyed by the days map's IDENTITY
- * (a re-fetched doc is a new map and re-sanitizes;
- * the same instance with the same member-aggregate
- * signature / floor / today is the same sanitize),
- * bounded by a clear past [MAX_CACHED_SANITIZED_DOCS]
- * docs. The result instance is registered too, so
- * the fresh judge over the fetch-sanitized map
- * hits instead of re-running. Callers get a copy —
- * nobody mutates the cached form. Synchronized:
- * fetch/judge/render run on different threads.
+ * x512 docs.
+ *
+ * Round 43 Area B F1: retention is bounded by
+ * TOTAL retained day entries with LRU eviction,
+ * not by a doc count cleared only at 1,024. The
+ * old strong IdentityHashMap registered THREE
+ * instances per doc (raw, sanitized, returned
+ * copy), so ~341 max-size docs pinned ~4M day
+ * entries for the process life, surviving group
+ * close. Now only ONE instance is registered:
+ * the immutable result handed to callers. The
+ * raw input is never a key (a mutated raw map
+ * therefore can never stale-hit; re-calling with
+ * it re-sanitizes), no copy is made or registered
+ * (the result is unmodifiable, so no caller can
+ * poison the cached form), and every repeat path
+ * holds exactly this instance (fetch stores it in
+ * the doc, the fresh judge / render re-judge it,
+ * member history retains it). Top3 totals cache
+ * by raw identity above this layer, so raw
+ * registration bought nothing there either.
+ * Identity + signature is the content guard: the
+ * key instance cannot change content, and the
+ * signature carries every aggregate/floor/today
+ * input the sanitize caps read. Eviction is
+ * least-recently-used past
+ * [MAX_CACHED_SANITIZED_TOTAL_ENTRIES] retained
+ * entries (each registration also counts a small
+ * overhead so empty docs cannot pile up) or
+ * [MAX_CACHED_SANITIZED_DOCS] registrations,
+ * whichever binds first; a single result larger
+ * than the whole budget is returned unregistered.
+ * Normal groups (a few hundred days per member)
+ * stay fully cached. Synchronized: fetch/judge/
+ * render run on different threads.
  */
 internal const val MAX_CACHED_SANITIZED_DOCS = 1_024
+internal const val MAX_CACHED_SANITIZED_TOTAL_ENTRIES =
+    262_144
+private const val CACHED_SANITIZED_ENTRY_OVERHEAD = 8
 
+private class SanitizedDaysCacheKey(
+    val days: Map<String, Long>,
+    val signature: String
+) {
+    override fun hashCode(): Int =
+        System.identityHashCode(days) * 31 +
+            signature.hashCode()
+
+    override fun equals(other: Any?): Boolean =
+        other is SanitizedDaysCacheKey &&
+            other.days === days &&
+            other.signature == signature
+}
+
+private class SanitizedDaysCacheEntry(
+    val result: Map<String, Long>,
+    val retainedEntries: Int
+)
+
+// Access-order LinkedHashMap = LRU order.
 private val sanitizedDaysCache =
-    java.util.IdentityHashMap<
-        Map<String, Long>,
-        MutableMap<String, Map<String, Long>>
-    >()
+    LinkedHashMap<
+        SanitizedDaysCacheKey,
+        SanitizedDaysCacheEntry
+    >(16, 0.75f, true)
+
+private var sanitizedDaysCacheRetainedEntries = 0
+
+/** Retained-entry total, for tests/diagnostics. */
+internal fun sanitizedDaysCacheRetainedEntries(): Int =
+    synchronized(sanitizedDaysCache) {
+        sanitizedDaysCacheRetainedEntries
+    }
+
+/** Registration count, for tests/diagnostics. */
+internal fun sanitizedDaysCacheSize(): Int =
+    synchronized(sanitizedDaysCache) {
+        sanitizedDaysCache.size
+    }
+
+/** Drop every registration (tests). */
+internal fun clearSanitizedDaysCache() {
+    synchronized(sanitizedDaysCache) {
+        sanitizedDaysCache.clear()
+        sanitizedDaysCacheRetainedEntries = 0
+    }
+}
 
 internal fun cachedSanitizeGroupMemberDays(
     days: Map<String, Long>,
@@ -470,50 +540,65 @@ internal fun cachedSanitizeGroupMemberDays(
     today: LocalDate = LocalDate.now(),
     minDateKey: String? = null
 ): Map<String, Long> {
+    // Round 43 Area B F1: userId is not a sanitize
+    // input (caps read aggregates/joined/floor/
+    // today only) and a corrupt mega uid must not
+    // be retained whole in every cache key.
     val signature = listOf(
-        member.userId, member.joinedAtMillis,
+        member.joinedAtMillis,
         member.todayCount, member.todayDateKey.take(16),
         member.weeklyCount, member.weeklyDateKey.take(16),
         member.lifetimeTotalCount, today.toString(),
         minDateKey ?: ""
     ).joinToString("|")
     synchronized(sanitizedDaysCache) {
-        sanitizedDaysCache[days]?.get(signature)?.let { cached ->
-            // Register the copy too — the next pass
-            // (fresh judge / render) holds the copy,
-            // and must hit rather than re-sanitize.
-            val copy = LinkedHashMap(cached)
-            if (sanitizedDaysCache.size >=
-                MAX_CACHED_SANITIZED_DOCS
-            ) {
-                sanitizedDaysCache.clear()
-            }
-            sanitizedDaysCache[copy] =
-                mutableMapOf(signature to cached)
-            return copy
-        }
+        sanitizedDaysCache[
+            SanitizedDaysCacheKey(days, signature)
+        ]?.let { return it.result }
     }
     val sanitized = sanitizeGroupMemberDaysFrom(
         days, member, today, minDateKey
     )
-    synchronized(sanitizedDaysCache) {
-        if (sanitizedDaysCache.size >= MAX_CACHED_SANITIZED_DOCS) {
-            sanitizedDaysCache.clear()
-        }
-        sanitizedDaysCache.getOrPut(days) { mutableMapOf() }[signature] =
-            sanitized
-        // Register the result instance under the same
-        // signature: sanitizing it again with the same
-        // caps is idempotent, and the fresh judge /
-        // render passes hold exactly this instance.
-        sanitizedDaysCache.getOrPut(sanitized) {
-            mutableMapOf()
-        }[signature] = sanitized
-        val copy = LinkedHashMap(sanitized)
-        sanitizedDaysCache[copy] =
-            mutableMapOf(signature to sanitized)
-        return copy
+    // Immutable result: callers share the cached
+    // instance safely; nobody can mutate it into a
+    // poisoned cache entry or a stale content hit.
+    val result: Map<String, Long> =
+        java.util.Collections.unmodifiableMap(sanitized)
+    val retained = result.size +
+        CACHED_SANITIZED_ENTRY_OVERHEAD
+    if (retained > MAX_CACHED_SANITIZED_TOTAL_ENTRIES) {
+        return result
     }
+    synchronized(sanitizedDaysCache) {
+        val key = SanitizedDaysCacheKey(result, signature)
+        val replaced = sanitizedDaysCache.put(
+            key,
+            SanitizedDaysCacheEntry(result, retained)
+        )
+        if (replaced != null) {
+            sanitizedDaysCacheRetainedEntries -=
+                replaced.retainedEntries
+        }
+        sanitizedDaysCacheRetainedEntries += retained
+        // LRU eviction: eldest (least recently used)
+        // first, until both bounds hold. The entry
+        // just registered is most-recent, so it is
+        // evicted last and only if it alone busts a
+        // bound (already excluded above).
+        val iterator = sanitizedDaysCache.entries.iterator()
+        while (iterator.hasNext() &&
+            (sanitizedDaysCacheRetainedEntries >
+                MAX_CACHED_SANITIZED_TOTAL_ENTRIES ||
+                sanitizedDaysCache.size >
+                MAX_CACHED_SANITIZED_DOCS)
+        ) {
+            val eldest = iterator.next()
+            iterator.remove()
+            sanitizedDaysCacheRetainedEntries -=
+                eldest.value.retainedEntries
+        }
+    }
+    return result
 }
 
 /**
@@ -699,7 +784,6 @@ fun freshPeriodHistories(
         return null
     }
     val freshMembers = group.members.distinctBy { it.userId }
-    val result = LinkedHashMap<String, MemberHistoryDoc>()
     // Round 42 Area B N6: total day-entry budget.
     // 512 fetched docs x 4,000 days = 2M entries
     // re-sanitized at every judge/render. Docs past
@@ -709,15 +793,52 @@ fun freshPeriodHistories(
     // instead of silently truncating days inside a
     // doc. Normal groups (a few hundred days per
     // member) never reach it.
-    var entryBudget = MAX_PERIOD_TOTAL_DAY_ENTRIES
-    for (member in freshMembers) {
-        val doc = histories[member.userId] ?: continue
+    // Round 43 Area B F2: the budget is allocated in
+    // fetch-plan rank order (lifetime desc, then
+    // name, then uid — periodHistoryFetchPlan), with
+    // the viewer first, never in roster join order:
+    // join order could spend the whole budget on
+    // early joiners and defer the highest-lifetime
+    // member and the viewer themselves. Only doc
+    // holders are ranked (the fetched set), and the
+    // result below is still built in roster order,
+    // so a fully-funded judge is byte-stable.
+    val candidates = freshMembers.filter { member ->
+        val doc = histories[member.userId]
         // mergedDays sums doc VALUES, so a doc parked
         // under a current member's key but naming a
         // removed/other user must not ride in either.
-        if (doc.userId != member.userId) continue
+        doc != null && doc.userId == member.userId
+    }
+    val ranked = candidates
+        .map { member ->
+            Triple(
+                member,
+                member.lifetimeTotalCount.coerceAtLeast(0L),
+                boundedNameForDisplay(member.displayName, "")
+                    .lowercase(Locale.US)
+            )
+        }
+        .sortedWith(
+            compareByDescending<Triple<GroupMemberProgress, Long, String>> {
+                it.first.userId == viewerUserId
+            }.thenByDescending { it.second }
+                .thenBy { it.third }
+                .thenBy { it.first.userId }
+        )
+        .map { it.first }
+    var entryBudget = MAX_PERIOD_TOTAL_DAY_ENTRIES
+    val fundedIds = HashSet<String>()
+    for (member in ranked) {
+        val doc = histories.getValue(member.userId)
         if (doc.days.size > entryBudget) continue
         entryBudget -= doc.days.size
+        fundedIds += member.userId
+    }
+    val result = LinkedHashMap<String, MemberHistoryDoc>()
+    for (member in freshMembers) {
+        if (member.userId !in fundedIds) continue
+        val doc = histories.getValue(member.userId)
         result[member.userId] = doc.copy(
             days = cachedSanitizeGroupMemberDays(
                 doc.days,
@@ -965,6 +1086,32 @@ const val MAX_PERIOD_HISTORY_FETCHES = 512
  * freshPeriodHistories). 512 members x 512 days.
  */
 const val MAX_PERIOD_TOTAL_DAY_ENTRIES = 262_144
+
+/**
+ * Round 43 Area B F2: the honest-partial note for
+ * members deferred past a bounded period-history
+ * load (fetch cap or day-entry budget). The old
+ * wording claimed counts were "shown for the top
+ * members" — false when allocation followed join
+ * order, and still not guaranteed for every
+ * deferral shape (a bound-zero member can hold a
+ * top lifetime), so the note now claims only what
+ * is true: some members are not loaded yet and
+ * the counts are partial. Null = nothing deferred.
+ * One wording for the detail and history screens.
+ * Pure for tests.
+ */
+fun periodDeferredNote(deferredMemberCount: Int): String? =
+    when {
+        deferredMemberCount <= 0 -> null
+        deferredMemberCount == 1 ->
+            "Period counts may be incomplete: " +
+                "1 member is not loaded yet."
+        else ->
+            "Period counts may be incomplete: " +
+                "$deferredMemberCount members are not " +
+                "loaded yet."
+    }
 
 /** Upper bound on a member's period total (sanitize caps days at lifetime). */
 fun memberPeriodUpperBound(

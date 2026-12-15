@@ -49,6 +49,7 @@ import com.example.groups.MemberHistoryDoc
 import com.example.groups.freshPeriodHistories
 import com.example.groups.isoWeekRange
 import com.example.groups.mergedDays
+import com.example.groups.periodDeferredNote
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.WhiteBorderPillButton
 import com.example.ui.components.FaintGridBackground
@@ -446,7 +447,9 @@ private enum class GroupHistoryTab { WEEK, MONTH, CUSTOM }
  * Round 40 Area B F1: the honest-partial note for
  * members deferred past the bounded period-history
  * fetch cap — same wording as the group detail
- * screen's note. The history route never received
+ * screen's note (periodDeferredNote; Round 43
+ * Area B F2 dropped the false "top members"
+ * claim). The history route never received
  * the deferred count, so past-cap members' days were
  * silently missing from these totals and the screen
  * read as complete (errorMessage stays null for a
@@ -455,13 +458,7 @@ private enum class GroupHistoryTab { WEEK, MONTH, CUSTOM }
  */
 internal fun groupHistoryDeferredNote(
     deferredMemberCount: Int
-): String? = if (deferredMemberCount > 0) {
-    "Period counts are shown for the top members; " +
-        "$deferredMemberCount more members are not " +
-        "loaded yet."
-} else {
-    null
-}
+): String? = periodDeferredNote(deferredMemberCount)
 
 @Composable
 fun GroupHistoryScreen(

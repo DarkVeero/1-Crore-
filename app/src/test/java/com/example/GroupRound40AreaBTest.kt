@@ -124,8 +124,8 @@ class GroupRound40AreaBTest {
         assertNull(groupHistoryDeferredNote(0))
         assertNull(groupHistoryDeferredNote(-3))
         assertEquals(
-            "Period counts are shown for the top members; " +
-                "7 more members are not loaded yet.",
+            "Period counts may be incomplete: " +
+                "7 members are not loaded yet.",
             groupHistoryDeferredNote(7)
         )
     }
@@ -165,8 +165,8 @@ class GroupRound40AreaBTest {
             .onNodeWithTag("group_history_deferred_note")
             .assertIsDisplayed()
         composeTestRule.onNodeWithText(
-            "Period counts are shown for the top members; " +
-                "7 more members are not loaded yet."
+            "Period counts may be incomplete: " +
+                "7 members are not loaded yet."
         ).assertIsDisplayed()
         // Bounded subtitle, never the mega name whole.
         composeTestRule.onNodeWithText(cappedMega).assertExists()
