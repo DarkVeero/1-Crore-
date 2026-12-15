@@ -383,6 +383,29 @@ fun sanitizedSelfGroupDaysMerge(
  * to the fresh creation/join dates and sanitized
  * against the fresh member row.
  */
+/**
+ * Round 25 Area B P3: the member-history ROSTER gate,
+ * judged on the fresh group alone — a MAIN_DUROOD
+ * group whose fresh roster still lists BOTH the viewer
+ * and the member. The retained member-history state
+ * rendered with no such gate: a member (or the viewer)
+ * removed while the screen was open, a deleted group,
+ * or an auth switch kept the retained days and the
+ * stale display name on screen until a reload happened
+ * to land. Blank viewer/member fails closed.
+ */
+fun memberHistoryRosterValid(
+    freshGroup: GroupItem?,
+    viewerUserId: String,
+    memberId: String
+): Boolean {
+    val group = freshGroup ?: return false
+    return group.type == GroupType.MAIN_DUROOD &&
+        viewerUserId.isNotBlank() && memberId.isNotBlank() &&
+        group.members.any { it.userId == viewerUserId } &&
+        group.members.any { it.userId == memberId }
+}
+
 fun freshOtherMemberHistoryDays(
     freshGroup: GroupItem?,
     viewerUserId: String,
@@ -391,7 +414,9 @@ fun freshOtherMemberHistoryDays(
     today: LocalDate = LocalDate.now()
 ): Map<String, Long>? {
     val group = freshGroup ?: return null
-    if (group.members.none { it.userId == viewerUserId }) {
+    // Round 25: type + blank ids fail closed too (a
+    // custom-zikr group has no member history at all).
+    if (!memberHistoryRosterValid(group, viewerUserId, memberId)) {
         return null
     }
     val freshMember = group.members
@@ -404,6 +429,28 @@ fun freshOtherMemberHistoryDays(
         today
     )
 }
+
+/**
+ * Round 25 Area B P3: RETAINED member-history days
+ * (self or other) re-judged at RENDER against the
+ * fresh roster — the navigation twin of
+ * [freshPeriodHistories]. Null = display nothing (and
+ * auto-back): no fresh group, a non-MAIN_DUROOD group,
+ * or the viewer/member off the fresh roster.
+ * Otherwise the retained days are re-filtered to the
+ * fresh creation/join dates and re-sanitized against
+ * the fresh member row, so aggregates that shrank
+ * since the load are the caps now.
+ */
+fun freshMemberHistoryDays(
+    freshGroup: GroupItem?,
+    viewerUserId: String,
+    memberId: String,
+    retainedDays: Map<String, Long>,
+    today: LocalDate = LocalDate.now()
+): Map<String, Long>? = freshOtherMemberHistoryDays(
+    freshGroup, viewerUserId, memberId, retainedDays, today
+)
 
 /**
  * Round 24 Area B P3: period/group histories judged

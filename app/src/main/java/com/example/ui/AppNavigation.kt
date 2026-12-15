@@ -56,6 +56,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
@@ -89,10 +90,13 @@ import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementLaunchRequest
 import com.example.announcements.AnnouncementOwnerConfig
 import com.example.data.DuroodRepository
+import com.example.data.local.DailyCountEntity
 import com.example.floating.FloatingCounterManager
 import com.example.groups.InviteLink
 import com.example.groups.PendingInviteStore
+import com.example.groups.freshMemberHistoryDays
 import com.example.groups.freshPeriodHistories
+import com.example.groups.memberHistoryRosterValid
 import com.example.groups.shouldClearPendingInvite
 import com.example.ui.auth.AuthFlowStore
 import com.example.ui.auth.AuthScreen
@@ -1584,8 +1588,19 @@ internal fun MainTabScaffold(
                     ) { entry ->
                         val groupId = entry.arguments?.getString("groupId").orEmpty()
                         val memberId = entry.arguments?.getString("memberId").orEmpty()
+                        // Round 25 Area B P3: same viewer source
+                        // as the detail/history routes, and the
+                        // load is keyed on it — an auth switch
+                        // while this screen is open re-runs the
+                        // load (whose actor fence clears the
+                        // previous account's retained state)
+                        // instead of rendering it under the new
+                        // account.
+                        val uid = uiState.profile?.userId
+                            ?: com.google.firebase.Firebase.auth.currentUser?.uid
+                            ?: ""
                         val memberHistoryState by viewModel.memberHistoryState.collectAsStateWithLifecycle()
-                        androidx.compose.runtime.LaunchedEffect(groupId, memberId) {
+                        androidx.compose.runtime.LaunchedEffect(groupId, memberId, uid) {
                             viewModel.openMemberHistory(groupId, memberId)
                         }
                         // Round 10 Area B P3-12: identity guard —
@@ -1595,29 +1610,89 @@ internal fun MainTabScaffold(
                         val state = memberHistoryState?.takeIf {
                             it.groupId == groupId && it.memberId == memberId
                         }
-                        // The name is known immediately from the local
-                        // group (the tap came from there); the fetched
-                        // doc's name is the fallback.
-                        val memberName = uiState.userGroups.firstOrNull { it.id == groupId }
-                            ?.members?.firstOrNull { it.userId == memberId }?.displayName
-                            ?.takeIf { it.isNotBlank() }
-                            ?: state?.displayName?.takeIf { it.isNotBlank() }
-                            ?: ""
-                        MemberHistoryScreen(
-                            memberDisplayName = memberName,
-                            days = state?.days.orEmpty(),
-                            dailyTarget = state?.dailyTarget ?: 0,
-                            currentDate = uiState.currentDate,
-                            isLoading = state?.isLoading ?: true,
-                            errorMessage = state?.errorMessage,
-                            onBack = {
-                                viewModel.closeMemberHistory()
-                                if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_MEMBER_HISTORY) {
-                                    navController.popBackStack()
-                                }
-                            },
-                            onRetry = { viewModel.openMemberHistory(groupId, memberId) }
+                        // Round 25 Area B P3: fresh-roster
+                        // render gate. The retained state
+                        // rendered unjudged, so a member/viewer
+                        // removed while the screen was open (or
+                        // a deleted/custom group, or a switched
+                        // viewer off the roster) kept the
+                        // retained days AND the stale state
+                        // display name on screen. Days now
+                        // re-judge against the fresh roster at
+                        // render, the name comes from the fresh
+                        // member row ONLY (never the retained
+                        // state's), and roster absence shows a
+                        // spinner + auto-backs like the
+                        // detail/history screens.
+                        val selectedGroup = uiState.userGroups
+                            .firstOrNull { it.id == groupId }
+                        val rosterValid = memberHistoryRosterValid(
+                            selectedGroup, uid, memberId
                         )
+                        if (!rosterValid) {
+                            var didAutoReturn by remember(groupId, memberId, uid) {
+                                mutableStateOf(false)
+                            }
+                            androidx.compose.runtime.LaunchedEffect(groupId, memberId, uid) {
+                                // Grace like detail/history: a
+                                // transient roster rewrite must
+                                // not kick the viewer out; a
+                                // roster that re-lists viewer +
+                                // member within it cancels this
+                                // (the branch leaves composition).
+                                kotlinx.coroutines.delay(1500L)
+                                if (!didAutoReturn) {
+                                    didAutoReturn = true
+                                    viewModel.closeMemberHistory()
+                                    if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_MEMBER_HISTORY) {
+                                        navController.popBackStack()
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        } else {
+                            val freshDays = state?.let {
+                                freshMemberHistoryDays(
+                                    selectedGroup, uid, memberId,
+                                    it.days.associate { day ->
+                                        day.dateKey to day.count
+                                    }
+                                )
+                            }
+                            val memberName = selectedGroup?.members
+                                ?.firstOrNull { it.userId == memberId }
+                                ?.displayName?.trim()
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "Friend"
+                            MemberHistoryScreen(
+                                memberDisplayName = memberName,
+                                days = freshDays.orEmpty().entries.map { (dateKey, count) ->
+                                    DailyCountEntity(
+                                        userId = memberId,
+                                        dateKey = dateKey,
+                                        count = count,
+                                        pendingSync = false,
+                                        dailyTarget = state?.dailyTarget ?: 0
+                                    )
+                                }.sortedByDescending { it.dateKey },
+                                dailyTarget = state?.dailyTarget ?: 0,
+                                currentDate = uiState.currentDate,
+                                isLoading = state?.isLoading ?: true,
+                                errorMessage = state?.errorMessage,
+                                onBack = {
+                                    viewModel.closeMemberHistory()
+                                    if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_MEMBER_HISTORY) {
+                                        navController.popBackStack()
+                                    }
+                                },
+                                onRetry = { viewModel.openMemberHistory(groupId, memberId) }
+                            )
+                        }
                     }
                     // Fix 321: the GROUP's history — all members
                     // together + each member separately. Same period

@@ -403,7 +403,14 @@ enum class ShareInviteOutcome {
     // Round 14 P3-3: the sharer is no longer a member (left /
     // removed / group deleted locally / account switched) —
     // a stale detail snapshot must never share the code.
-    BlockedNotMember
+    BlockedNotMember,
+    // Round 25 Area B P3: neither WhatsApp nor the
+    // chooser actually launched. The old code swallowed
+    // the chooser failure and still returned
+    // Published/Unpublished — silent nothing (Published
+    // shows no toast) or a warning implying a share
+    // that never happened. The UI now toasts honestly.
+    LaunchFailed
 }
 
 /**
@@ -9299,6 +9306,95 @@ object GroupRepository {
         return local.members.any { it.userId == actorUserId }
     }
 
+    /**
+     * Round 25 Area B P3 (share final launch): judge
+     * the launch moment, not the publish moment. A
+     * removal / leave / delete / pending-out / account
+     * switch landing between the publish verdict and
+     * the Main-thread startActivity (or between a
+     * failed WhatsApp attempt and the chooser) still
+     * handed out the live invite. Null = launch may
+     * proceed; otherwise the blocked outcome to return
+     * instead. A current code that no longer matches
+     * the bound code blocks as a collision (the bound
+     * verdict says nothing about the new code, and the
+     * old code may have been rotated away). Pure.
+     */
+    internal fun shareLaunchRecheckDecision(
+        membershipValid: Boolean,
+        currentCode: String,
+        boundCode: String
+    ): ShareInviteOutcome? = when {
+        !membershipValid -> ShareInviteOutcome.BlockedNotMember
+        GroupLogic.normalizeInviteCode(currentCode) !=
+            GroupLogic.normalizeInviteCode(boundCode) ->
+            ShareInviteOutcome.BlockedCollision
+        else -> null
+    }
+
+    /**
+     * Round 25 Area B P3: a share that never launched
+     * is LaunchFailed, whatever the publish verdict
+     * was — never Published (silent) or Unpublished
+     * (implies shared). Pure for tests.
+     */
+    internal fun shareLaunchFinalOutcome(
+        publishOutcome: ShareInviteOutcome,
+        launched: Boolean
+    ): ShareInviteOutcome =
+        if (launched) publishOutcome
+        else ShareInviteOutcome.LaunchFailed
+
+    /**
+     * Round 25 Area B P3 (copy prepare→clipboard gap):
+     * prepareInviteLinkCopy returning Ready and the UI
+     * writing the clipboard are two moments — a
+     * removal/switch/code rotation in between copied a
+     * link the copier may no longer hand out (or a
+     * rotated-away code). Re-judged synchronously at
+     * the clipboard write: membership gone =
+     * BlockedNotMember, current code no longer EXACTLY
+     * the prepared code = NotReady (copy nothing, the
+     * full-link contract is unchanged). Pure.
+     */
+    internal fun copyClipboardRecheckDecision(
+        membershipValid: Boolean,
+        currentCode: String,
+        preparedCode: String
+    ): CopyInviteLinkOutcome = when {
+        !membershipValid -> CopyInviteLinkOutcome.BlockedNotMember
+        currentCode != preparedCode ||
+            !InviteLink.isExactInviteCode(preparedCode) ->
+            CopyInviteLinkOutcome.NotReady
+        else -> CopyInviteLinkOutcome.Ready
+    }
+
+    /**
+     * Round 25: the clipboard-moment recheck for a
+     * prepared copy (see copyClipboardRecheckDecision).
+     * Call immediately before writing the clipboard.
+     */
+    fun preparedInviteLinkCopyStillValid(
+        context: Context,
+        groupId: String,
+        userId: String,
+        preparedCode: String
+    ): CopyInviteLinkOutcome {
+        val appContext = context.applicationContext
+        val actorUserId = userId.trim().ifBlank {
+            runCatching { Firebase.auth.currentUser?.uid }
+                .getOrNull().orEmpty()
+        }
+        return copyClipboardRecheckDecision(
+            membershipValid = inviteMembershipValid(
+                appContext, groupId, actorUserId
+            ),
+            currentCode = getGroupById(appContext, groupId)
+                ?.inviteCode.orEmpty(),
+            preparedCode = preparedCode
+        )
+    }
+
     /** True while an invite publish for [groupId] is still owed. */
     internal fun hasPendingInvitePublish(
         context: Context,
@@ -9739,8 +9835,23 @@ object GroupRepository {
                 val message = GroupLogic.buildMergedWhatsAppInviteMessage(
                     group = shareGroup
                 )
-                lastSharedInviteMessageForTest = message
-                withContext(Dispatchers.Main) {
+                // Round 25 Area B P3: the launch is
+                // re-judged on Main at each startActivity
+                // (removal/switch/code rotation since the
+                // publish verdict blocks), and a launch
+                // that never happens returns LaunchFailed
+                // instead of silently swallowing the
+                // chooser failure under Published/
+                // Unpublished.
+                val launchOutcome = withContext(Dispatchers.Main) {
+                    fun launchRecheck(): ShareInviteOutcome? =
+                        shareLaunchRecheckDecision(
+                            membershipValid = shareMembershipValid(),
+                            currentCode = getGroupById(
+                                appContext, group.id
+                            )?.inviteCode.orEmpty(),
+                            boundCode = boundVerdict!!.boundCode
+                        )
                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, message)
@@ -9760,26 +9871,39 @@ object GroupRepository {
                         }.getOrDefault(false)
                     }
                     if (whatsappPackage != null) {
+                        launchRecheck()?.let { return@withContext it }
                         val waIntent = Intent(sendIntent).apply {
                             `package` = whatsappPackage
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
+                        lastSharedInviteMessageForTest = message
                         val launchedWa = runCatching {
                             appContext.startActivity(waIntent)
                             true
                         }.getOrDefault(false)
-                        if (launchedWa) return@withContext
+                        if (launchedWa) {
+                            return@withContext shareLaunchFinalOutcome(
+                                outcome!!, launched = true
+                            )
+                        }
                     }
-                    runCatching {
+                    // Re-judge again before the chooser: a
+                    // removal/switch during the WhatsApp
+                    // attempt must not fall through to it.
+                    launchRecheck()?.let { return@withContext it }
+                    lastSharedInviteMessageForTest = message
+                    val launchedChooser = runCatching {
                         val chooser = Intent.createChooser(
                             sendIntent, "Invite via WhatsApp"
                         ).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         appContext.startActivity(chooser)
-                    }
+                        true
+                    }.getOrDefault(false)
+                    shareLaunchFinalOutcome(outcome!!, launchedChooser)
                 }
-                outcome!!
+                launchOutcome
             } finally {
                 _shareInviteBusyGroupIds.update { it - group.id }
             }

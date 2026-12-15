@@ -74,6 +74,42 @@ fun top3EligibleGroups(groups: List<GroupItem>, currentUserId: String): List<Gro
         .distinctBy { it.id }
 
 /**
+ * Round 25 Area B P3: the Top 3 group as judged at
+ * MARK/POST time from a FRESH getGroupsForUser read —
+ * never the raw getGroupById registry copy. That copy
+ * carries groups deleted for this user / left /
+ * removed-from (it lingers for other accounts), and
+ * the old pre-mark check never judged the TYPE, so a
+ * group that stopped being MAIN_DUROOD still posted.
+ * Null on any doubt: absent from the fresh list (not a
+ * member / deleted for this user), non-MAIN_DUROOD,
+ * viewer off the roster, deleted flag set, or a
+ * pending create/join/delete/leave/removal exclusion.
+ * The caller leaves the week unmarked (pre-mark) or
+ * unmarks it (inside post) so a later run can retry.
+ * Pure for tests.
+ */
+fun top3FreshPostGroup(
+    groupsForUser: List<GroupItem>,
+    groupId: String,
+    currentUserId: String,
+    pendingExcludedIds: Set<String>,
+    deletedForUser: Boolean = false
+): GroupItem? {
+    if (deletedForUser || groupId in pendingExcludedIds ||
+        currentUserId.isBlank()
+    ) {
+        return null
+    }
+    val fresh = groupsForUser.firstOrNull { it.id == groupId }
+        ?: return null
+    return fresh.takeIf {
+        it.type == GroupType.MAIN_DUROOD &&
+            it.members.any { member -> member.userId == currentUserId }
+    }
+}
+
+/**
  * Top 3 by closed-week total, count > 0 only, most-read first.
  * Round 3 Area C: ties break deterministically by name (the old
  * count-only sort kept member-list order, which differs per
@@ -312,8 +348,11 @@ class GroupWeeklyTop3Worker(
         // the periodic run (see top3ImmediateRetryExcludedGroupIds).
         val immediateRetryExcludedIds = GroupRepository
             .top3ImmediateRetryExcludedGroupIds(context, currentUser.uid)
+        // Round 25: fresh per-user read, not the raw
+        // registry (getAllGroups) — deleted-for-user /
+        // other-account copies never enter ranking.
         val eligibleGroups = top3EligibleGroups(
-            GroupRepository.getAllGroups(context),
+            GroupRepository.getGroupsForUser(context, currentUser.uid),
             currentUser.uid
         ).filterNot { group ->
             // Round 6 P2: a group deleted for THIS user (the
@@ -499,17 +538,20 @@ class GroupWeeklyTop3Worker(
             ) {
                 return
             }
-            val freshGroup = GroupRepository.getGroupById(context, group.id)
-            if (freshGroup == null ||
-                freshGroup.members.none { it.userId == currentUserId } ||
-                GroupRepository.isGroupDeletedForUser(
-                    context, group.id, currentUserId
-                ) ||
-                group.id in GroupRepository
-                    .top3ExcludedPendingGroupIds(context, currentUserId)
-            ) {
-                return
-            }
+            // Round 25: fresh getGroupsForUser judge
+            // (membership + MAIN_DUROOD type + deleted +
+            // pending), not raw getGroupById with no type
+            // check. Doubt returns unmarked.
+            val freshGroup = top3FreshPostGroup(
+                groupsForUser = GroupRepository
+                    .getGroupsForUser(context, currentUserId),
+                groupId = group.id,
+                currentUserId = currentUserId,
+                pendingExcludedIds = GroupRepository
+                    .top3ExcludedPendingGroupIds(context, currentUserId),
+                deletedForUser = GroupRepository
+                    .isGroupDeletedForUser(context, group.id, currentUserId)
+            ) ?: return
             // Round 15 P3-4: ranking revalidated against the
             // fresh roster/rows (see top3FreshRanking). A
             // roster the fetch cannot prove throws for a
@@ -602,6 +644,40 @@ class GroupWeeklyTop3Worker(
         ) {
             return false
         }
+        // Round 25 Area B P3: mark/post removal gap —
+        // the week is already marked fired when this
+        // runs, and the old post rechecked only uid/
+        // deletion/channel, so a removal / leave /
+        // delete / pending-out / type change landing
+        // between mark and post still notified (with the
+        // captured group name). Re-judge from a fresh
+        // getGroupsForUser read here, and again as the
+        // last step before notify below; any doubt
+        // returns false and the caller UNMARKS, so a
+        // later run retries instead of the week being
+        // lost or wrongly posted.
+        fun freshPostGroup(): GroupItem? =
+            if (Firebase.auth.currentUser?.uid != currentUserId ||
+                GroupRepository.deletionBlocked(appContext, currentUserId)
+            ) {
+                null
+            } else {
+                top3FreshPostGroup(
+                    groupsForUser = GroupRepository
+                        .getGroupsForUser(appContext, currentUserId),
+                    groupId = group.id,
+                    currentUserId = currentUserId,
+                    pendingExcludedIds = GroupRepository
+                        .top3ExcludedPendingGroupIds(
+                            appContext, currentUserId
+                        ),
+                    deletedForUser = GroupRepository
+                        .isGroupDeletedForUser(
+                            appContext, group.id, currentUserId
+                        )
+                )
+            }
+        val freshGroup = freshPostGroup() ?: return false
         val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -617,7 +693,8 @@ class GroupWeeklyTop3Worker(
             // same one-line sanitize for the title.
             .setContentTitle(
                 GroupLogic.sanitizeNameForMessage(
-                    group.name, "1 Crore Group"
+                    // Fresh name, never the captured copy.
+                    freshGroup.name, "1 Crore Group"
                 )
             )
             .setContentText(message)
@@ -626,6 +703,10 @@ class GroupWeeklyTop3Worker(
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
             .build()
+        // Round 25: final fence immediately before
+        // notify — doubt unmarks via the false return.
+        if (freshPostGroup() == null) return false
+        if (!canPostTop3(appContext)) return false
         return try {
             NotificationManagerCompat.from(appContext).notify(
                 top3NotificationIdFor(context, group.id, closedWeekKey, currentUserId), notification

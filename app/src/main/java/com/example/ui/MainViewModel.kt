@@ -5785,31 +5785,53 @@ class MainViewModel(
     // the complete self history.
     private suspend fun selfGroupDaysWithDocFallback(
         group: com.example.groups.GroupItem,
-        groupId: String
+        groupId: String,
+        // Round 25 Area B P3: the actor bound by the
+        // caller. This helper had NO actor fence — the
+        // self member-history path fetched and merged the
+        // previous account's doc/ledger after an auth
+        // switch under the live VM and published it.
+        actorUserId: String = currentUserId
     ): Pair<Map<String, Long>, Boolean> {
-        val docResult = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId)
+        if (!groupActorStillCurrent(actorUserId)) {
+            return emptyMap<String, Long>() to false
+        }
+        val docResult = GroupRepository.fetchMemberHistory(appContext, groupId, actorUserId)
+        // Round 25: an auth switch during the fetch shows
+        // nothing — never the previous account's days.
+        if (!groupActorStillCurrent(actorUserId)) {
+            return emptyMap<String, Long>() to false
+        }
         // Round 22 Area B P3: re-read the FRESH group/member
         // and ledger AFTER the fetch. The captured group row
         // predates any taps landed during the fetch, and
         // sanitizing the merge against its stale aggregates
         // capped today/lifetime to the pre-tap values,
         // cutting those taps from the displayed history.
-        // A fresh group that no longer lists the viewer
-        // (left/removed during the fetch) shows nothing;
-        // no fresh group at all falls back to the captured
-        // copy the caller validated.
-        val freshGroup = userGroupsFlow.value.firstOrNull { it.id == groupId }
-        val effectiveGroup = freshGroup ?: group
+        // Round 25: fresh = getGroupsForUser under the
+        // actor (member + not-deleted-for-user), never the
+        // retained userGroupsFlow copy or the captured
+        // group — a viewer removed / group deleted during
+        // the fetch shows nothing, no captured fallback.
+        val freshGroup = GroupRepository
+            .getGroupsForUser(appContext, actorUserId)
+            .firstOrNull { it.id == groupId }
+        if (freshGroup == null ||
+            freshGroup.type != GroupType.MAIN_DUROOD
+        ) {
+            return emptyMap<String, Long>() to docResult.isSuccess
+        }
+        val effectiveGroup = freshGroup
         val selfMember = effectiveGroup.members
-            .firstOrNull { it.userId == currentUserId }
-        if (freshGroup != null && selfMember == null) {
+            .firstOrNull { it.userId == actorUserId }
+        if (selfMember == null) {
             return emptyMap<String, Long>() to docResult.isSuccess
         }
         // P2-10: days before this member JOINED never show either —
         // group history starts at joining, not at group creation.
         val selfJoinedAt = selfMember?.joinedAtMillis ?: 0L
         val ledgerDays = filterDaysFromGroupAndJoin(
-            GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
+            GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, actorUserId),
             effectiveGroup.createdAtMillis, selfJoinedAt
         )
         val docDays = docResult.getOrNull()
@@ -5826,7 +5848,7 @@ class MainViewModel(
             sanitizedSelfGroupDaysMerge(
                 ledgerDays, docDays,
                 GroupRepository.readPendingHistoryReduceDays(
-                    appContext, groupId, currentUserId
+                    appContext, groupId, actorUserId
                 ),
                 selfMember
             )
@@ -5835,7 +5857,7 @@ class MainViewModel(
                 mergeSelfGroupDays(
                     ledgerDays, docDays,
                     GroupRepository.readPendingHistoryReduceDays(
-                        appContext, groupId, currentUserId
+                        appContext, groupId, actorUserId
                     )
                 )
             )
@@ -5860,23 +5882,48 @@ class MainViewModel(
             return
         }
         val loadGeneration = ++memberHistoryLoadGeneration
-        val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
-        val member = group?.members?.firstOrNull { it.userId == memberId }
-        val isViewerMember = group?.members?.any { it.userId == currentUserId } == true
-        if (group == null || member == null || !isViewerMember) {
+        // Round 25 Area B P3: bind the actor and fence
+        // EVERY stage on it. The self path had no actor
+        // fence at all (entry instant-ledger render,
+        // background doc merge, empty-ledger fallback):
+        // an auth switch under the live VM re-opened /
+        // retried / merged the PREVIOUS account's self
+        // history and published it under the new account.
+        // Blocked publishes carry NO name and NO days —
+        // the old blocked state still carried the
+        // member's display name.
+        val actorUserId = currentUserId
+        fun showMembersOnly() {
             memberHistoryStateFlow.value = MemberHistoryUiState(
                 groupId = groupId,
                 memberId = memberId,
-                displayName = member?.displayName.orEmpty(),
+                displayName = "",
                 days = emptyList(),
                 dailyTarget = 0,
                 isLoading = false,
                 errorMessage = "This history is only available to group members."
             )
+        }
+        if (!groupActorStillCurrent(actorUserId)) {
+            showMembersOnly()
+            return
+        }
+        // Round 25: entry roster is the FRESH registry
+        // read for the actor (member + not-deleted), not
+        // the retained userGroupsFlow copy, which can
+        // still list a removed viewer/member.
+        val group = GroupRepository.getGroupsForUser(appContext, actorUserId)
+            .firstOrNull { it.id == groupId }
+        val member = group?.members?.firstOrNull { it.userId == memberId }
+        val isViewerMember = group?.members?.any { it.userId == actorUserId } == true
+        if (group == null || member == null || !isViewerMember ||
+            group.type != GroupType.MAIN_DUROOD
+        ) {
+            showMembersOnly()
             return
         }
         val displayName = member.displayName.trim().ifBlank { "Friend" }
-        if (memberId == currentUserId) {
+        if (memberId == actorUserId) {
             // Fix 320: own GROUP history only — this group's daily
             // ledger, never the local Room personal rows.
             // Fix 321: drop days before the group was created — a
@@ -5884,10 +5931,10 @@ class MainViewModel(
             // from before the group existed; they never show here.
             // Fix 322 Step 5: seed today's missing delta first, so
             // your own history shows the counts added on the old build.
-            GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
+            GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, actorUserId)
             val ledgerDays = sanitizeGroupMemberDays(
                 filterDaysFromGroupAndJoin(
-                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
+                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, actorUserId),
                     group.createdAtMillis, member.joinedAtMillis
                 ),
                 member
@@ -5922,8 +5969,23 @@ class MainViewModel(
                 // (not the captured copy): the viewer may have tapped
                 // since this screen opened, and the merged state must
                 // never overwrite fresh ledger days with stale ones.
-                launchTracked(onAborted = { /* instant ledger render stands */ }) {
-                    val rawDocDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
+                launchTracked(onAborted = {
+                    // Round 25: instant render stands only
+                    // while the actor is still current; a
+                    // switch clears the retained self days.
+                    if (loadGeneration == memberHistoryLoadGeneration &&
+                        !groupActorStillCurrent(actorUserId)
+                    ) {
+                        showMembersOnly()
+                    }
+                }) {
+                    if (!groupActorStillCurrent(actorUserId)) {
+                        if (loadGeneration == memberHistoryLoadGeneration) {
+                            showMembersOnly()
+                        }
+                        return@launchTracked
+                    }
+                    val rawDocDays = GroupRepository.fetchMemberHistory(appContext, groupId, actorUserId).getOrNull()
                         ?.days ?: emptyMap()
                     // Round 22 Area B P3: re-read the FRESH
                     // group/member after the fetch, not only
@@ -5935,18 +5997,34 @@ class MainViewModel(
                     // group that no longer lists the viewer
                     // (left/removed mid-fetch) never gets
                     // overwritten by this merge.
-                    val freshGroup = userGroupsFlow.value
-                        .firstOrNull { it.id == groupId }
-                    val effectiveGroup = freshGroup ?: group
-                    val freshMember = effectiveGroup.members
-                        .firstOrNull { it.userId == currentUserId }
-                    if (freshMember == null) return@launchTracked
+                    // Round 25: fresh = getGroupsForUser
+                    // under the actor fence, never the
+                    // retained flow / captured group; any
+                    // doubt clears the retained instant
+                    // render instead of leaving it standing.
+                    val freshGroup = if (groupActorStillCurrent(actorUserId)) {
+                        GroupRepository.getGroupsForUser(appContext, actorUserId)
+                            .firstOrNull { it.id == groupId }
+                    } else {
+                        null
+                    }
+                    val freshMember = freshGroup
+                        ?.takeIf { it.type == GroupType.MAIN_DUROOD }
+                        ?.members
+                        ?.firstOrNull { it.userId == actorUserId }
+                    if (freshGroup == null || freshMember == null) {
+                        if (loadGeneration == memberHistoryLoadGeneration) {
+                            showMembersOnly()
+                        }
+                        return@launchTracked
+                    }
+                    val effectiveGroup = freshGroup
                     val docDays = filterDaysFromGroupAndJoin(
                         rawDocDays, effectiveGroup.createdAtMillis,
                         freshMember.joinedAtMillis
                     )
                     val freshLedgerDays = filterDaysFromGroupAndJoin(
-                        GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
+                        GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, actorUserId),
                         effectiveGroup.createdAtMillis,
                         freshMember.joinedAtMillis
                     )
@@ -5956,10 +6034,14 @@ class MainViewModel(
                     // group/member equality alone let the stale
                     // merge overwrite the fresh screen.
                     if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
+                    if (!groupActorStillCurrent(actorUserId)) {
+                        showMembersOnly()
+                        return@launchTracked
+                    }
                     val merged = sanitizedSelfGroupDaysMerge(
                         freshLedgerDays, docDays,
                         GroupRepository.readPendingHistoryReduceDays(
-                            appContext, groupId, currentUserId
+                            appContext, groupId, actorUserId
                         ),
                         freshMember
                     )
@@ -5982,7 +6064,13 @@ class MainViewModel(
                                 dailyTarget = uiState.value.dailyTarget
                             )
                         }.sortedByDescending { it.dateKey }
-                        memberHistoryStateFlow.value = current.copy(days = mergedDays)
+                        memberHistoryStateFlow.value = current.copy(
+                            days = mergedDays,
+                            // Fresh row name, never the
+                            // captured-at-open name.
+                            displayName = freshMember.displayName.trim()
+                                .ifBlank { "Friend" }
+                        )
                     }
                 }
                 return
@@ -6003,17 +6091,40 @@ class MainViewModel(
             launchTracked(
                 onAborted = {
                     if (loadGeneration == memberHistoryLoadGeneration) {
-                        memberHistoryStateFlow.value =
-                            memberHistoryStateFlow.value?.copy(
-                                isLoading = false,
-                                errorMessage =
-                                    "Could not load history. Check your connection and try again."
-                            )
+                        if (!groupActorStillCurrent(actorUserId)) {
+                            showMembersOnly()
+                        } else {
+                            memberHistoryStateFlow.value =
+                                memberHistoryStateFlow.value?.copy(
+                                    isLoading = false,
+                                    errorMessage =
+                                        "Could not load history. Check your connection and try again."
+                                )
+                        }
                     }
                 }
             ) {
-                val fallbackDays = selfGroupDaysWithDocFallback(group, groupId).first
+                val fallbackDays = selfGroupDaysWithDocFallback(
+                    group, groupId, actorUserId
+                ).first
                 if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
+                // Round 25: publish only under the actor
+                // fence + fresh roster; doubt clears to
+                // members-only (no name, no days).
+                val freshGroup = if (groupActorStillCurrent(actorUserId)) {
+                    GroupRepository.getGroupsForUser(appContext, actorUserId)
+                        .firstOrNull { it.id == groupId }
+                } else {
+                    null
+                }
+                val freshMember = freshGroup
+                    ?.takeIf { it.type == GroupType.MAIN_DUROOD }
+                    ?.members
+                    ?.firstOrNull { it.userId == actorUserId }
+                if (freshMember == null) {
+                    showMembersOnly()
+                    return@launchTracked
+                }
                 val days = fallbackDays.entries.map { (dateKey, count) ->
                     DailyCountEntity(
                         userId = memberId,
@@ -6026,7 +6137,8 @@ class MainViewModel(
                 memberHistoryStateFlow.value = MemberHistoryUiState(
                     groupId = groupId,
                     memberId = memberId,
-                    displayName = displayName,
+                    displayName = freshMember.displayName.trim()
+                        .ifBlank { "Friend" },
                     days = days,
                     dailyTarget = uiState.value.dailyTarget,
                     isLoading = false,
@@ -6047,12 +6159,16 @@ class MainViewModel(
         launchTracked(
             onAborted = {
                 if (loadGeneration == memberHistoryLoadGeneration) {
-                    memberHistoryStateFlow.value =
-                        memberHistoryStateFlow.value?.copy(
-                            isLoading = false,
-                            errorMessage =
-                                "Could not load history. Check your connection and try again."
-                        )
+                    if (!groupActorStillCurrent(actorUserId)) {
+                        showMembersOnly()
+                    } else {
+                        memberHistoryStateFlow.value =
+                            memberHistoryStateFlow.value?.copy(
+                                isLoading = false,
+                                errorMessage =
+                                    "Could not load history. Check your connection and try again."
+                            )
+                    }
                 }
             }
         ) {
@@ -6070,28 +6186,17 @@ class MainViewModel(
             // nothing either. No fresh viewer/member
             // roster = no display, whatever the fetch
             // returned.
-            val freshGroup = if (groupActorStillCurrent(currentUserId)) {
-                GroupRepository.getGroupsForUser(appContext, currentUserId)
+            val freshGroup = if (groupActorStillCurrent(actorUserId)) {
+                GroupRepository.getGroupsForUser(appContext, actorUserId)
                     .firstOrNull { it.id == groupId }
             } else {
                 null
             }
             val freshMember = freshGroup?.members
                 ?.firstOrNull { it.userId == memberId }
-            fun showMembersOnly() {
-                memberHistoryStateFlow.value = MemberHistoryUiState(
-                    groupId = groupId,
-                    memberId = memberId,
-                    displayName = displayName,
-                    days = emptyList(),
-                    dailyTarget = 0,
-                    isLoading = false,
-                    errorMessage =
-                        "This history is only available to group members."
-                )
-            }
             if (freshGroup == null || freshMember == null ||
-                freshGroup.members.none { it.userId == currentUserId }
+                freshGroup.type != GroupType.MAIN_DUROOD ||
+                freshGroup.members.none { it.userId == actorUserId }
             ) {
                 showMembersOnly()
                 return@launchTracked
@@ -6102,7 +6207,7 @@ class MainViewModel(
                     // F2: filter/sanitize against the FRESH
                     // group/member, never the captured row.
                     val freshDays = freshOtherMemberHistoryDays(
-                        freshGroup, currentUserId, memberId, doc.days
+                        freshGroup, actorUserId, memberId, doc.days
                     )
                     if (freshDays == null) {
                         showMembersOnly()
@@ -6119,10 +6224,11 @@ class MainViewModel(
                         memberHistoryStateFlow.value = MemberHistoryUiState(
                             groupId = groupId,
                             memberId = memberId,
-                            displayName = doc.displayName.trim().ifBlank {
-                                freshMember.displayName.trim()
-                                    .ifBlank { displayName }
-                            },
+                            // Round 25: fresh roster name
+                            // only — the doc/captured name
+                            // is stale after a rename.
+                            displayName = freshMember.displayName.trim()
+                                .ifBlank { "Friend" },
                             days = days,
                             dailyTarget = doc.dailyTarget,
                             isLoading = false,
@@ -6134,7 +6240,8 @@ class MainViewModel(
                     memberHistoryStateFlow.value = MemberHistoryUiState(
                         groupId = groupId,
                         memberId = memberId,
-                        displayName = displayName,
+                        displayName = freshMember.displayName.trim()
+                            .ifBlank { "Friend" },
                         days = emptyList(),
                         dailyTarget = 0,
                         isLoading = false,
@@ -6358,7 +6465,7 @@ class MainViewModel(
                 // the ledger, so history shows the counts added on the old
                 // build right away (not only after the next mirror push).
                 GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, actorUserId)
-                val (selfDays, selfFetchOk) = selfGroupDaysWithDocFallback(group, groupId)
+                val (selfDays, selfFetchOk) = selfGroupDaysWithDocFallback(group, groupId, actorUserId)
                 // P3-15: self-fetch failure = not clean (see above).
                 if (!selfFetchOk) failures++
                 if (!stillCurrent()) return@launch

@@ -1198,7 +1198,30 @@ fun GroupDetailScreen(
                                                 tappedGroup,
                                                 currentUserId
                                             )
-                                        when (prepared.outcome) {
+                                        // Round 25 Area B P3:
+                                        // prepare→clipboard gap —
+                                        // re-judge membership +
+                                        // exact code synchronously
+                                        // at the clipboard write; a
+                                        // removal/switch/rotation
+                                        // since prepare copies
+                                        // nothing. Full link only,
+                                        // as before.
+                                        val finalOutcome =
+                                            if (prepared.outcome ==
+                                                CopyInviteLinkOutcome.Ready
+                                            ) {
+                                                GroupRepository
+                                                    .preparedInviteLinkCopyStillValid(
+                                                        context,
+                                                        tappedGroup.id,
+                                                        currentUserId,
+                                                        prepared.inviteCode
+                                                    )
+                                            } else {
+                                                prepared.outcome
+                                            }
+                                        when (finalOutcome) {
                                             CopyInviteLinkOutcome.Ready -> {
                                                 if (copyInviteLinkToClipboard(
                                                         context,
@@ -1385,6 +1408,16 @@ fun GroupDetailScreen(
                                 Toast.makeText(
                                     context,
                                     "You are no longer a member of this group.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            // Round 25: neither WhatsApp
+                            // nor the chooser launched —
+                            // say so honestly instead of
+                            // silent nothing.
+                            ShareInviteOutcome.LaunchFailed ->
+                                Toast.makeText(
+                                    context,
+                                    "Could not open sharing. Please try again.",
                                     Toast.LENGTH_LONG
                                 ).show()
                             ShareInviteOutcome.Published,
