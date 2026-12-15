@@ -277,6 +277,16 @@ object AppUpdateManager {
     private val KEY_LATEST_APK_VERSION_NAME = stringPreferencesKey("latest_apk_version_name")
     private val KEY_PENDING_DOWNLOAD_ID = longPreferencesKey("pending_download_id")
 
+    // Round 31 Area A F2: progress in the tray while
+    // downloading, but NO DownloadManager "completed"
+    // item — VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+    // duplicated the app's own install tray item
+    // (7001, posted by the completion receiver) and
+    // the DM copy lingered after install/cancel. The
+    // update stays noticeable: DM progress + 7001.
+    internal const val UPDATE_DOWNLOAD_VISIBILITY =
+        DownloadManager.Request.VISIBILITY_VISIBLE
+
     @Volatile
     private var dismissedVersionInSession: Int = 0
 
@@ -1169,7 +1179,7 @@ object AppUpdateManager {
                 setTitle("1 Crore ${update.versionName}")
                 setDescription("Downloading app update")
                 setMimeType("application/vnd.android.package-archive")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setNotificationVisibility(UPDATE_DOWNLOAD_VISIBILITY)
                 setDestinationInExternalFilesDir(appContext, Environment.DIRECTORY_DOWNLOADS, fileName)
                 setAllowedOverMetered(true)
                 setAllowedOverRoaming(false)
@@ -1342,19 +1352,86 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
         }
     }
 
-    /** U-P3-3: forget a persisted download id (damaged file, superseded version) so the next attempt re-downloads fresh. */
-    suspend fun clearPendingDownload(context: Context) {
-        context.applicationContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+    /**
+     * U-P3-3: forget a persisted download id (damaged
+     * file, superseded version) so the next attempt
+     * re-downloads fresh.
+     *
+     * Round 31 Area A F2: also remove the
+     * DownloadManager ROW. Clearing only the pref
+     * left the row (and its tray/Downloads entry)
+     * behind on the damaged-APK and cancel paths —
+     * the file was deleted under a live DM entry.
+     * [expectedDownloadId] is the id the caller knows
+     * it is abandoning: if a newer download has
+     * already persisted a different id, nothing is
+     * touched, so a late cleanup can never kill the
+     * fresh download. The pref is likewise only
+     * cleared when it still holds the snapshot id.
+     */
+    suspend fun clearPendingDownload(
+        context: Context,
+        expectedDownloadId: Long? = null
+    ) {
+        val appContext = context.applicationContext
+        var readFailed = false
+        val persistedId = try {
+            appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+        } catch (_: Exception) {
+            readFailed = true
+            null
+        }
+        if (expectedDownloadId != null &&
+            persistedId != expectedDownloadId
+        ) {
+            return
+        }
+        if (persistedId != null && persistedId > 0L) {
+            removeDownloadManagerRow(appContext, persistedId)
+        }
+        try {
+            appContext.updatePrefs.edit {
+                // A failed snapshot read keeps the old
+                // unconditional clear (the DM row id is
+                // simply unknown then).
+                if (readFailed ||
+                    it[KEY_PENDING_DOWNLOAD_ID] == persistedId
+                ) {
+                    it.remove(KEY_PENDING_DOWNLOAD_ID)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Round 31 Area A F2: remove one DownloadManager
+     * row (stops the download, deletes its file and
+     * its tray/Downloads entry). Returns how many
+     * rows were removed. Never throws.
+     */
+    internal fun removeDownloadManagerRow(
+        context: Context,
+        downloadId: Long?
+    ): Int {
+        if (downloadId == null || downloadId <= 0L) return 0
+        return try {
+            val dm = context.applicationContext
+                .getSystemService(Context.DOWNLOAD_SERVICE)
+                as? DownloadManager ?: return 0
+            dm.remove(downloadId)
+        } catch (_: Exception) {
+            0
+        }
     }
 
     fun cancelDownload(context: Context, downloadId: Long?, versionCode: Int? = null) {
-        if (downloadId != null) {
-            try {
-                val dm = context.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-                dm?.remove(downloadId)
-            } catch (_: Exception) {
-            }
-        }
+        // Round 31 Area A F2: when the caller has no
+        // active id (download finished / restored),
+        // the persisted row is removed by the caller's
+        // clearPendingDownload — this synchronous half
+        // cannot read the DataStore.
+        removeDownloadManagerRow(context, downloadId)
         cleanupPartialApkFiles(context, versionCode)
     }
 

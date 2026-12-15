@@ -164,6 +164,68 @@ object ReminderScheduler {
         return todayCount < dailyTarget.coerceAtLeast(1L)
     }
 
+    /**
+     * Round 31 Area A F4: retract the posted reminder
+     * tray items (both slots). A reminder says
+     * "Today's target ... is not complete yet
+     * (today / target, remaining)" — once today
+     * reaches the target that item is stale, but
+     * nothing retracted it (autoCancel on tap only),
+     * so it sat in the shade contradicting the
+     * completed count. Only this scheduler's two
+     * slot ids; never throws.
+     */
+    fun cancelPostedReminders(context: Context) {
+        try {
+            val nm = NotificationManagerCompat.from(
+                context.applicationContext
+            )
+            nm.cancel(NOTIFICATION_ID_SLOT_1)
+            nm.cancel(NOTIFICATION_ID_SLOT_2)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Round 31 Area A F4: how long a reminder posted
+     * at [now] may stay in the tray — until local
+     * midnight, when its "Today's target" counts
+     * become yesterday's. Always positive (a post in
+     * the last millisecond of the day still gets
+     * that millisecond). Pure for tests.
+     */
+    internal fun millisUntilMidnight(now: ZonedDateTime): Long {
+        val midnight = now.toLocalDate().plusDays(1)
+            .atStartOfDay(now.zone)
+        return Duration.between(now, midnight)
+            .toMillis().coerceAtLeast(1L)
+    }
+
+    /**
+     * Round 31 Area A F4: build the reminder
+     * notification. setTimeoutAfter(midnight) so an
+     * untouched item cannot greet the user next
+     * morning with yesterday's counts (API 26+;
+     * pre-26 the completion cancel and the sign-out
+     * cancel cover it). Extracted for tests.
+     */
+    internal fun buildReminderNotification(
+        context: Context,
+        message: String,
+        contentIntent: PendingIntent,
+        now: ZonedDateTime
+    ): Notification =
+        NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_one_crore)
+            .setContentTitle("1 Crore — Daily Target")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(contentIntent)
+            .setAutoCancel(true)
+            .setTimeoutAfter(millisUntilMidnight(now))
+            .build()
+
     fun computeNextTrigger(
         now: ZonedDateTime,
         hour: Int,
@@ -624,14 +686,7 @@ object ReminderScheduler {
             // previous account's counts. Only this
             // scheduler's two slot ids; announcement tray
             // items are AnnouncementNotificationHelper's.
-            try {
-                val nm = NotificationManagerCompat.from(
-                    context.applicationContext
-                )
-                nm.cancel(NOTIFICATION_ID_SLOT_1)
-                nm.cancel(NOTIFICATION_ID_SLOT_2)
-            } catch (_: Exception) {
-            }
+            cancelPostedReminders(context)
         }
         cancellation?.let { throw it }
     }
@@ -977,15 +1032,9 @@ object ReminderScheduler {
         )
 
         val message = "Today's target of $targetStr is not complete yet ($todayStr / $targetStr, $remainingStr remaining)."
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_one_crore)
-            .setContentTitle("1 Crore — Daily Target")
-            .setContentText(message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentIntent(contentIntent)
-            .setAutoCancel(true)
-            .build()
+        val notification = buildReminderNotification(
+            appContext, message, contentIntent, now
+        )
 
         // Round 7 Area A P2: re-check immediately before
         // notifying — the entry check was before profile/day

@@ -859,6 +859,18 @@ private fun Modifier.tabSwipeToNavigate(
     }
 }
 
+/**
+ * Round 31 Area A F1: an update-tray tap is acted on
+ * once the APK is ready OR the check has settled
+ * without one (stale tap). Either way the user lands
+ * on Home first — the dialog lives there. Pure for
+ * tests.
+ */
+internal fun updateInstallTapSettled(
+    ready: Boolean,
+    checkSettled: Boolean
+): Boolean = ready || checkSettled
+
 @Composable
 internal fun MainTabScaffold(
     viewModel: MainViewModel,
@@ -1091,17 +1103,28 @@ internal fun MainTabScaffold(
     // never pops a dialog for a later update.
     LaunchedEffect(pendingOpenUpdateInstall, uiState.pendingApkInstallReady, uiState.isUpdateCheckSettled) {
         if (!pendingOpenUpdateInstall) return@LaunchedEffect
+        if (!updateInstallTapSettled(
+                ready = uiState.pendingApkInstallReady,
+                checkSettled = uiState.isUpdateCheckSettled
+            )
+        ) return@LaunchedEffect
+        // Round 31 Area A F1: go Home for BOTH arms.
+        // The update dialog renders only on Home, so
+        // the stale arm (update exists, not downloaded)
+        // opened it invisibly on whatever tab was
+        // showing and it popped up later on Home. The
+        // message-only arm landing on Home is harmless
+        // — a tray tap means "take me to the update".
+        navigateToTab(AppTab.HOME.route)
         if (uiState.pendingApkInstallReady) {
-            navigateToTab(AppTab.HOME.route)
             viewModel.openUpdateDialog()
-            onConsumeOpenUpdateInstall()
-        } else if (uiState.isUpdateCheckSettled) {
+        } else {
             // Round 30 Area A F4: stale tray tap —
             // retract it and surface an honest message
             // instead of consuming it silently.
             viewModel.onStaleUpdateInstallTap()
-            onConsumeOpenUpdateInstall()
         }
+        onConsumeOpenUpdateInstall()
     }
 
     LaunchedEffect(currentRoute) {

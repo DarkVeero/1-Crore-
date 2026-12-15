@@ -198,8 +198,26 @@ object BackupCodec {
             }
             out.write(buffer, 0, read)
         }
+        // Round 31 Area A F8: sniff the BOM bytes. An
+        // editor re-save as UTF-16LE/BE (FF FE / FE FF)
+        // decoded as UTF-8 produced replacement chars
+        // and a valid backup was refused. The UTF-8 BOM
+        // (EF BB BF) decodes to U+FEFF and stripLeadingBom
+        // removes it, as does the UTF-16 BOM decoded
+        // with the explicit LE/BE charset. No BOM =
+        // UTF-8, exactly as before.
+        val bytes = out.toByteArray()
+        val charset = when {
+            bytes.size >= 2 &&
+                bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            bytes.size >= 2 &&
+                bytes[0] == 0xFE.toByte() &&
+                bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            else -> Charsets.UTF_8
+        }
         return stripLeadingBom(
-            out.toString(Charsets.UTF_8.name())
+            String(bytes, charset)
         )
     }
 

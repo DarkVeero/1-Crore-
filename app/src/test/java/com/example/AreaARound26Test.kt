@@ -96,7 +96,7 @@ class AreaARound26Test {
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
-                    onRestoreBackupJson = {},
+                    onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = "amina@example.com",
                     hasPasswordLinkedOverride = false

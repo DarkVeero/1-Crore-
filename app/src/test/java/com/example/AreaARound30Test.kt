@@ -210,7 +210,7 @@ class AreaARound30Test {
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
-                    onRestoreBackupJson = {},
+                    onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = "amina@example.com",
                     hasPasswordLinkedOverride = hasPasswordLinked
@@ -249,7 +249,7 @@ class AreaARound30Test {
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
-                    onRestoreBackupJson = {},
+                    onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = "amina@example.com",
                     hasPasswordLinkedOverride = true

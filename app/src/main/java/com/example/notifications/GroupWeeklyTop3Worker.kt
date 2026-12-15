@@ -283,14 +283,22 @@ fun formatTopThreeMessage(topThree: List<Pair<String, Long>>): String {
 // user+group+week accumulated forever. Week keys are
 // zero-padded ("2026-W50"), so a lexicographic compare drops
 // everything older than the oldest week still checked.
+// Round 31 Area A F3: the notification-id MAPPINGS are
+// NOT pruned. An allocated id (0x60000000+counter) is
+// not derivable from the hash fallback, so pruning a
+// mapping older than the checked weeks orphaned a
+// still-posted tray item: leave/remove/delete and
+// pre-API-26 sign-out could no longer cancel a 4+
+// week old item. A mapping is one small int per
+// user+group+week (~52/year/group) — keeping them is
+// the least-risk bound; the fired keys still prune.
 internal fun pruneTop3FiredKeys(context: Context, prefsName: String, keepFromWeekKey: String) {
     val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
     val editor = prefs.edit()
     var changed = false
     for (key in prefs.all.keys) {
         val weekKey = key.substringAfterLast('_')
-        if ((key.startsWith("group_top3_notified_") ||
-                key.startsWith("group_top3_notification_id_")) &&
+        if (key.startsWith("group_top3_notified_") &&
             weekKey < keepFromWeekKey
         ) {
             editor.remove(key)

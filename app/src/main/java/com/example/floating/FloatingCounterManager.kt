@@ -580,8 +580,32 @@ object FloatingCounterManager {
         if (!canEnableFloatingButton(context)) {
             return@withDeletionGuardLock false
         }
+        // Round 31 Area A F6: refuse a KNOWN non-member
+        // here, inside the one start every caller
+        // funnels through. restorePersistedFloatingMode
+        // already guarded (R3-P2-24), but the pending-
+        // permission return and the delete-failure
+        // restore restarted the pill on a stale local
+        // copy of a group the user is no longer in.
+        // Unknown user id defers, as before.
+        val userId = WidgetAndFloatingBridge
+            .getStoredActiveUserId(context.applicationContext)
+        if (isKnownNonMemberForGroupPill(userId, group)) {
+            return@withDeletionGuardLock false
+        }
         startGroupFloatingButtonLocked(context, group, restorePriorOnFailure)
     }
+
+    /**
+     * Round 31 Area A F6: true only when the user id
+     * is known AND absent from the group's members.
+     * Pure for tests.
+     */
+    internal fun isKnownNonMemberForGroupPill(
+        userId: String?,
+        group: GroupItem
+    ): Boolean = !userId.isNullOrBlank() &&
+        group.members.none { it.userId == userId }
 
     private fun startGroupFloatingButtonLocked(
         context: Context,
@@ -677,8 +701,8 @@ object FloatingCounterManager {
             // active user), defer the decision to syncActiveGroupState instead
             // of stopping a pill that may still be valid.
             val userId = WidgetAndFloatingBridge.getStoredActiveUserId(appContext)
-            val knownNonMember = !userId.isNullOrBlank() &&
-                group?.members?.none { it.userId == userId } == true
+            val knownNonMember = group != null &&
+                isKnownNonMemberForGroupPill(userId, group)
             if (group != null && !knownNonMember) {
                 return startGroupFloatingButton(appContext, group)
             }

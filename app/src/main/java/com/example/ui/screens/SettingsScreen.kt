@@ -177,7 +177,10 @@ fun SettingsScreen(
     onSyncNow: () -> Unit,
     onClearStatusMessage: (Long) -> Unit,
     onExportBackupJson: suspend () -> String,
-    onRestoreBackupJson: (String) -> Unit,
+    // Round 31 Area A F9: returns whether the restore
+    // was ACCEPTED — a refusal (sign-out/delete/claim)
+    // must keep the picked file for retry.
+    onRestoreBackupJson: (String) -> Boolean,
     onDeleteAccount: ((() -> Unit) -> Unit) -> Unit,
     onVerifyPasswordForDelete: (suspend (String) -> Result<Unit>)? = null,
     userEmail: String? = null,
@@ -1419,18 +1422,31 @@ fun SettingsScreen(
                         // Round 28 Area A F8: disabled
                         // during delete, matching the guard
                         // below (was an enabled no-op).
+                        // Round 31 Area A F9: sign-out too —
+                        // it was missing, so the tap cleared
+                        // the picked file and the VM then
+                        // refused, losing the backup pick.
                         enabled = !deleteConfirmInFlight &&
-                            !uiState.isDeletingAccount,
+                            !uiState.isDeletingAccount &&
+                            !uiState.isSigningOut,
                         onClick = {
                             // Round 11 Area A P2-3: no restore
                             // in the delete-confirm window; keep
                             // the picked file for after.
                             if (deleteConfirmInFlight ||
-                                uiState.isDeletingAccount
+                                uiState.isDeletingAccount ||
+                                uiState.isSigningOut
                             ) return@BlackPillButton
                             val json = pendingRestoreJson
-                            transfer.pendingRestoreJson.value = null
-                            if (json != null) onRestoreBackupJson(json)
+                                ?: return@BlackPillButton
+                            // Round 31 Area A F9: clear the
+                            // pick only once the VM accepts
+                            // the restore — a refusal keeps
+                            // the dialog (and file) honest.
+                            if (onRestoreBackupJson(json)) {
+                                transfer.pendingRestoreJson
+                                    .value = null
+                            }
                         }
                     )
                 }
@@ -1607,6 +1623,39 @@ fun SettingsScreen(
             }
         )
     }
+}
+
+internal enum class ChangePasswordSubmitOutcome {
+    SUCCESS, BLOCKED
+}
+
+/**
+ * Round 31 Area A F5: the change-password sequence.
+ * The save fence (delete/sign-out starting) is
+ * judged live BEFORE each auth write — but once
+ * updatePassword has SUCCEEDED the outcome is
+ * SUCCESS regardless of the fence. The old code
+ * re-judged the fence after the write and reported
+ * "please wait", implying the password had not
+ * changed; the old password then failed at the next
+ * sign-in. Auth failures throw to the caller.
+ * Extracted for tests (settings gating only; the
+ * auth calls are unchanged).
+ */
+internal suspend fun runChangePasswordSequence(
+    isSubmitEnabled: () -> Boolean,
+    reauthenticate: suspend () -> Unit,
+    updatePassword: suspend () -> Unit
+): ChangePasswordSubmitOutcome {
+    if (!isSubmitEnabled()) {
+        return ChangePasswordSubmitOutcome.BLOCKED
+    }
+    reauthenticate()
+    if (!isSubmitEnabled()) {
+        return ChangePasswordSubmitOutcome.BLOCKED
+    }
+    updatePassword()
+    return ChangePasswordSubmitOutcome.SUCCESS
 }
 
 @Composable
@@ -1802,43 +1851,50 @@ private fun ChangePasswordDialog(
                                 // never run; and it would have linked with
                                 // an empty new password (the fields are
                                 // hidden in Google-only mode).
-                                // Round 30 Area A F2: re-judge
-                                // the fence live before each
-                                // auth step — a delete/sign-out
-                                // starting mid-flight must not
-                                // be raced, and no success is
-                                // reported into the teardown.
-                                // (Settings gating only; the
-                                // auth calls are unchanged.)
-                                if (!currentSubmitEnabled) {
-                                    isSaving = false
-                                    dialogError =
-                                        currentBlockedMessage
-                                            ?: "Please wait."
-                                    return@launch
-                                }
-                                val credential = EmailAuthProvider.getCredential(email, currentPassword)
-                                runAuthWithTimeout {
-                                    user.reauthenticate(credential).await()
-                                }.getOrThrow()
-                                if (!currentSubmitEnabled) {
-                                    isSaving = false
-                                    dialogError =
-                                        currentBlockedMessage
-                                            ?: "Please wait."
-                                    return@launch
-                                }
-                                runAuthWithTimeout {
-                                    user.updatePassword(newPassword).await()
-                                }.getOrThrow()
+                                // Round 30 Area A F2 + Round 31
+                                // Area A F5: fence judged live
+                                // before each auth write; a
+                                // landed updatePassword reports
+                                // success even if the fence rose
+                                // during it (see
+                                // runChangePasswordSequence).
+                                val outcome =
+                                    runChangePasswordSequence(
+                                        isSubmitEnabled = {
+                                            currentSubmitEnabled
+                                        },
+                                        reauthenticate = {
+                                            val credential =
+                                                EmailAuthProvider
+                                                    .getCredential(
+                                                        email,
+                                                        currentPassword
+                                                    )
+                                            runAuthWithTimeout {
+                                                user.reauthenticate(
+                                                    credential
+                                                ).await()
+                                            }.getOrThrow()
+                                        },
+                                        updatePassword = {
+                                            runAuthWithTimeout {
+                                                user.updatePassword(
+                                                    newPassword
+                                                ).await()
+                                            }.getOrThrow()
+                                        }
+                                    )
                                 isSaving = false
-                                if (!currentSubmitEnabled) {
-                                    dialogError =
-                                        currentBlockedMessage
-                                            ?: "Please wait."
-                                    return@launch
+                                when (outcome) {
+                                    ChangePasswordSubmitOutcome
+                                        .SUCCESS ->
+                                        onPasswordChanged()
+                                    ChangePasswordSubmitOutcome
+                                        .BLOCKED ->
+                                        dialogError =
+                                            currentBlockedMessage
+                                                ?: "Please wait."
                                 }
-                                onPasswordChanged()
                             } catch (e: Exception) {
                                 isSaving = false
                                 dialogError = mapFirebaseAuthError(e)

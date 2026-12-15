@@ -1760,6 +1760,35 @@ class MainViewModel(
                  
             }
         }
+        // Round 31 Area A F4: retract a posted reminder
+        // the moment today reaches the target. This
+        // flow is the central count-change hook — tap
+        // (optimistic + persisted), sync pull, history
+        // edit, plan change and backup restore all
+        // land here — so no path can leave "target not
+        // complete yet" in the tray after completion.
+        // Transition-only (plus first emission, for a
+        // stale item from before this process), so a
+        // completed day does not cancel on every emit.
+        viewModelScope.launch {
+            var wasComplete: Boolean? = null
+            countMetricsFlow.collect { metrics ->
+                val profile = metrics.profile
+                if (profile == null || !profile.setupCompleted) {
+                    return@collect
+                }
+                val complete = !ReminderScheduler
+                    .isTargetIncomplete(
+                        metrics.today,
+                        profile.dailyTarget.toLong()
+                    )
+                if (complete && wasComplete != true) {
+                    ReminderScheduler
+                        .cancelPostedReminders(appContext)
+                }
+                wasComplete = complete
+            }
+        }
         ensureRemindersScheduled()
         refreshGlobalStats()
         loadInitialUserSession()
@@ -3017,17 +3046,23 @@ class MainViewModel(
         }
     }
 
-    fun restoreBackupJson(jsonText: String) {
+    /**
+     * Round 31 Area A F9: returns true only when the
+     * restore was accepted and launched. Every refusal
+     * returns false so Settings keeps the picked file
+     * instead of clearing it into a silent no-op.
+     */
+    fun restoreBackupJson(jsonText: String): Boolean {
         // Round 10 Area A P2-1: no restore during sign-out.
         if (isSignOutInFlight()) {
             statusMessageFlow.value = "Signing out — please wait."
-            return
+            return false
         }
         // Round 11 Area A P2-3: nor in the delete-confirm window.
         if (backupTransferState.deleteConfirmInFlight.value) {
             statusMessageFlow.value =
                 "Account deletion is starting — please wait."
-            return
+            return false
         }
         // Round 4 Area A P1: restore vs delete/export — claimed
         // synchronously so a Delete tap during the restore (or a
@@ -3036,7 +3071,7 @@ class MainViewModel(
         if (claimToken == null) {
             statusMessageFlow.value =
                 "Another account operation is in progress — please wait and retry restore."
-            return
+            return false
         }
         val restoreClaimToken: Long = claimToken
         restoreInFlightFlow.value = true
@@ -3237,6 +3272,7 @@ class MainViewModel(
                 triggerSync(silent = true)
             }
         }
+        return true
     }
 
     fun refreshGlobalStats() {
@@ -5621,7 +5657,18 @@ class MainViewModel(
         // Round 30 Area A F4: no download, no tray item.
         UpdateDownloadCompleteReceiver
             .cancelInstallNotification(appContext)
-        AppUpdateManager.cancelDownload(appContext, activeDownloadId, current?.versionCode)
+        val cancelledDownloadId = activeDownloadId
+        AppUpdateManager.cancelDownload(appContext, cancelledDownloadId, current?.versionCode)
+        // Round 31 Area A F2: remove the persisted
+        // DownloadManager row too — with no active id
+        // the file was deleted but the DM entry stayed.
+        // Expected-id fenced, so a download started
+        // right after the cancel is never touched.
+        viewModelScope.launch {
+            AppUpdateManager.clearPendingDownload(
+                appContext, cancelledDownloadId
+            )
+        }
         activeDownloadId = null
         downloadedApkFile = null
         updateStateFlow.value = state.copy(
@@ -5647,10 +5694,16 @@ class MainViewModel(
         UpdateDownloadCompleteReceiver
             .cancelInstallNotification(appContext)
         downloadedApkFile = null
+        val damagedDownloadId = activeDownloadId
         activeDownloadId = null
         AppUpdateManager.cleanupPartialApkFiles(appContext, versionCode)
         viewModelScope.launch {
-            AppUpdateManager.clearPendingDownload(appContext)
+            // Round 31 Area A F2: this also removes the
+            // DownloadManager row that pointed at the
+            // damaged file (expected-id fenced).
+            AppUpdateManager.clearPendingDownload(
+                appContext, damagedDownloadId
+            )
         }
         updateStateFlow.value = updateStateFlow.value.copy(
             needsInstallPermission = false,

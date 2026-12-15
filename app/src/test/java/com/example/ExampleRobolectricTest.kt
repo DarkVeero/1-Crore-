@@ -2288,7 +2288,7 @@ class ExampleRobolectricTest {
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
-                    onRestoreBackupJson = {},
+                    onRestoreBackupJson = { true },
                     onDeleteAccount = {}
                 )
             }
@@ -4058,7 +4058,7 @@ class ExampleRobolectricTest {
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
-                    onRestoreBackupJson = {},
+                    onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = currentEmail,
                     onScheduleAnnouncement = { scheduledItems.add(it) }
@@ -4351,7 +4351,7 @@ class ExampleRobolectricTest {
                             onSyncNow = {},
                             onClearStatusMessage = {},
                             onExportBackupJson = { "{}" },
-                            onRestoreBackupJson = {},
+                            onRestoreBackupJson = { true },
                             onDeleteAccount = {}
                         )
                     }
@@ -8577,7 +8577,7 @@ class ExampleRobolectricTest {
                     onSyncNow = {},
                     onClearStatusMessage = {},
                     onExportBackupJson = { "{}" },
-                    onRestoreBackupJson = {},
+                    onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = "tester@example.com"
                 )

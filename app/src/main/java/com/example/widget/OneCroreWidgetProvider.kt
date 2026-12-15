@@ -358,7 +358,14 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             )
             views.setOnClickPendingIntent(R.id.widget_btn_floating, floatingPendingIntent)
 
-            // Tapping the counts header also opens the Counter screen
+            // Tapping the counts header also opens the Counter screen.
+            // Round 31 Area A F7: the root is clickable, so
+            // it needs a spoken name too — TalkBack landed
+            // on a nameless clickable covering the counts.
+            views.setContentDescription(
+                R.id.widget_root,
+                "Open counter"
+            )
             views.setOnClickPendingIntent(R.id.widget_root, openCounterPendingIntent)
 
             return views
