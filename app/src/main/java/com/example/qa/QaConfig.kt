@@ -3,7 +3,10 @@ package com.example.qa
 import android.content.Context
 import com.example.R
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Fix 253 (Ask backend config, 2 Dec 2026): behaviour that used to need
 // an app update now lives in Firestore (qa_config/main) — the owner
@@ -161,13 +164,50 @@ internal fun isCacheFresh(cachedAtMillis: Long, nowMillis: Long, ttlMillis: Long
 // the built-in default, exactly as before.
 internal const val MAX_WEBSITE_BUTTON_TEXT_LENGTH = 40
 
+/**
+ * Round 13 Area C (P3-11): truncation must never split a
+ * surrogate pair — a plain take() at an emoji boundary left a
+ * lone high surrogate that renders as a broken glyph and can
+ * poison JSON/Firestore writes downstream.
+ */
+internal fun String.truncateSurrogateSafe(maxLength: Int): String {
+    if (maxLength <= 0) return ""
+    if (length <= maxLength) return this
+    var end = maxLength
+    if (this[end - 1].isHighSurrogate()) end--
+    return substring(0, end)
+}
+
 internal fun boundedWebsiteButtonText(raw: String?): String =
-    raw?.trim()?.take(MAX_WEBSITE_BUTTON_TEXT_LENGTH)
+    raw?.trim()?.truncateSurrogateSafe(MAX_WEBSITE_BUTTON_TEXT_LENGTH)
         ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_BUTTON_TEXT
+
+// Round 13 Area C (P3-2): every cloud string is bounded — a
+// hostile/accidental mega-value in qa_config must not be held
+// in memory, sent to Gemini, or rendered whole. Instructions
+// keep generous room (owner-edited prompts); display strings
+// and the URL are tight. An over-long URL is dropped to the
+// default, never truncated into a different link.
+internal const val MAX_CONFIG_INSTRUCTION_LENGTH = 8_000
+internal const val MAX_CONFIG_DISPLAY_LENGTH = 500
+internal const val MAX_CONFIG_LABEL_LENGTH = 100
+internal const val MAX_CONFIG_URL_LENGTH = 2_048
+internal const val MAX_CONFIG_LANGUAGES = 20
+internal const val MAX_CONFIG_LANGUAGE_LENGTH = 16
+
+internal fun boundedConfigString(raw: String?, default: String, maxLength: Int): String =
+    raw?.takeIf { it.isNotBlank() }?.truncateSurrogateSafe(maxLength) ?: default
+
+internal fun boundedConfigUrl(raw: String?, default: String): String =
+    raw?.trim()?.takeIf { it.isNotBlank() && it.length <= MAX_CONFIG_URL_LENGTH }
+        ?: default
 
 object QaConfigStore {
     private const val CONFIG_DOC_ID = "main"
     private const val CACHE_TTL_MILLIS = 60L * 60L * 1000L // 1 hour
+    // Round 13 Area C (P2-1): the fetch had NO timeout — a hung
+    // Firestore read hung every Ask/Book search behind it.
+    private const val FETCH_TIMEOUT_MILLIS = 10_000L
 
     @Volatile
     private var cached: QaConfig? = null
@@ -175,67 +215,128 @@ object QaConfigStore {
     @Volatile
     private var cachedAtMillis: Long = 0L
 
+    // Round 13 Area C (P2-1): single-flight — concurrent fetches
+    // (Ask + Book Finder opening together) each fired their own
+    // cloud read and raced the cache write; a slow older load
+    // could land after a newer one and re-stamp stale config as
+    // fresh. One load at a time; waiters re-check the cache.
+    private val fetchMutex = Mutex()
+
+    // Generation of the cache slot, bumped on every accepted
+    // write. A load writes back only if the slot is still the
+    // generation it started from, so a superseded load can
+    // never overwrite a newer cache entry.
+    @Volatile
+    private var cacheGeneration: Long = 0L
+
     /**
      * Reads qa_config/main (cached for an hour). Any failure — no doc,
      * no network, no permission — returns the built-in defaults, never
      * throws, so the app works exactly as before.
      */
     suspend fun fetch(context: Context): QaConfig {
-        val now = System.currentTimeMillis()
-        cached?.let { if (isCacheFresh(cachedAtMillis, now, CACHE_TTL_MILLIS)) return it }
-        val loaded = try {
-            val firestore = FirebaseFirestore.getInstance(
-                context.applicationContext.getString(R.string.firestore_database_id)
-            )
-            val doc = firestore.collection("qa_config").document(CONFIG_DOC_ID).get().await()
-            val data = doc.data
-            if (data == null) {
-                QaConfig()
-            } else {
-                QaConfig(
-                    aiEnabled = data["aiEnabled"] as? Boolean ?: true,
-                    aiBookInstruction = (data["aiBookInstruction"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_INSTRUCTION,
-                    aiBookRerankInstruction = (data["aiBookRerankInstruction"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_RERANK_INSTRUCTION,
-                    aiTopicInstruction = (data["aiTopicInstruction"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_TOPIC_INSTRUCTION,
-                    aiAskFindInstruction = (data["aiAskFindInstruction"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_ASK_FIND_INSTRUCTION,
-                    aiBookTopicInstruction = (data["aiBookTopicInstruction"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_AI_BOOK_TOPIC_INSTRUCTION,
-                    emptyStateText = (data["emptyStateText"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_EMPTY_STATE_TEXT,
-                    shareLabel = (data["shareLabel"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_SHARE_LABEL,
-                    languages = (data["languages"] as? List<*>)
-                        ?.mapNotNull { it as? String }
-                        ?.filter { it.isNotBlank() }
-                        ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar"),
-                    websiteButtonText = boundedWebsiteButtonText(
-                        data["websiteButtonText"] as? String
-                    ),
-                    websiteUrl = (data["websiteUrl"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_URL
-                )
+        cached?.let {
+            if (isCacheFresh(cachedAtMillis, System.currentTimeMillis(), CACHE_TTL_MILLIS)) {
+                return it
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            // Round 6 Area C (P3): cancellation is not a failed
-            // fetch — rethrow, never return the AI-off fallback
-            // into a cancelled scope.
-            throw e
-        } catch (e: Exception) {
-            // Fix 277 (B-NEW-19): a FAILED fetch is NOT cached and does
-            // NOT fall back to aiEnabled=true. Before, the catch returned
-            // QaConfig() (AI on) and cached it for an hour — a transient
-            // failure both delayed owner config edits and silently
-            // re-enabled AI rerank even when the owner had turned it off.
-            // Now the failure returns AI-off and leaves the cache alone,
-            // so the next fetch retries the cloud immediately.
-            return QaConfig(aiEnabled = false)
         }
-        cached = loaded
-        cachedAtMillis = now
-        return loaded
+        return fetchMutex.withLock {
+            // Single-flight: a waiter whose twin just loaded
+            // returns that load instead of reading again.
+            cached?.let {
+                if (isCacheFresh(cachedAtMillis, System.currentTimeMillis(), CACHE_TTL_MILLIS)) {
+                    return@withLock it
+                }
+            }
+            val generationAtStart = cacheGeneration
+            val loaded = try {
+                val firestore = FirebaseFirestore.getInstance(
+                    context.applicationContext.getString(R.string.firestore_database_id)
+                )
+                // Round 13 Area C (P2-1): bounded wait — a timeout
+                // is a failed fetch (AI-off, cache untouched,
+                // next call retries), never a hung search.
+                // Outer cancellation still propagates as
+                // CancellationException, not a timeout null.
+                val doc = withTimeoutOrNull(FETCH_TIMEOUT_MILLIS) {
+                    firestore.collection("qa_config").document(CONFIG_DOC_ID).get().await()
+                } ?: return@withLock QaConfig(aiEnabled = false)
+                val data = doc.data
+                if (data == null) {
+                    QaConfig()
+                } else {
+                    QaConfig(
+                        aiEnabled = data["aiEnabled"] as? Boolean ?: true,
+                        aiBookInstruction = boundedConfigString(
+                            data["aiBookInstruction"] as? String,
+                            DEFAULT_AI_BOOK_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
+                        ),
+                        aiBookRerankInstruction = boundedConfigString(
+                            data["aiBookRerankInstruction"] as? String,
+                            DEFAULT_AI_BOOK_RERANK_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
+                        ),
+                        aiTopicInstruction = boundedConfigString(
+                            data["aiTopicInstruction"] as? String,
+                            DEFAULT_AI_TOPIC_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
+                        ),
+                        aiAskFindInstruction = boundedConfigString(
+                            data["aiAskFindInstruction"] as? String,
+                            DEFAULT_AI_ASK_FIND_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
+                        ),
+                        aiBookTopicInstruction = boundedConfigString(
+                            data["aiBookTopicInstruction"] as? String,
+                            DEFAULT_AI_BOOK_TOPIC_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
+                        ),
+                        emptyStateText = boundedConfigString(
+                            data["emptyStateText"] as? String,
+                            DEFAULT_EMPTY_STATE_TEXT, MAX_CONFIG_DISPLAY_LENGTH
+                        ),
+                        shareLabel = boundedConfigString(
+                            data["shareLabel"] as? String,
+                            DEFAULT_SHARE_LABEL, MAX_CONFIG_LABEL_LENGTH
+                        ),
+                        languages = (data["languages"] as? List<*>)
+                            ?.mapNotNull { it as? String }
+                            ?.map { it.trim().truncateSurrogateSafe(MAX_CONFIG_LANGUAGE_LENGTH) }
+                            ?.filter { it.isNotBlank() }
+                            ?.take(MAX_CONFIG_LANGUAGES)
+                            ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar"),
+                        websiteButtonText = boundedWebsiteButtonText(
+                            data["websiteButtonText"] as? String
+                        ),
+                        websiteUrl = boundedConfigUrl(
+                            data["websiteUrl"] as? String, DEFAULT_WEBSITE_URL
+                        )
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // Round 6 Area C (P3): cancellation is not a failed
+                // fetch — rethrow, never return the AI-off fallback
+                // into a cancelled scope.
+                throw e
+            } catch (e: Exception) {
+                // Fix 277 (B-NEW-19): a FAILED fetch is NOT cached and does
+                // NOT fall back to aiEnabled=true. Before, the catch returned
+                // QaConfig() (AI on) and cached it for an hour — a transient
+                // failure both delayed owner config edits and silently
+                // re-enabled AI rerank even when the owner had turned it off.
+                // Now the failure returns AI-off and leaves the cache alone,
+                // so the next fetch retries the cloud immediately.
+                return@withLock QaConfig(aiEnabled = false)
+            }
+            // Round 13 Area C (P2-1): stamp AFTER the load, not
+            // from before it — a slow load used to be born
+            // already aged (or, with a backwards clock, stamped
+            // in the future and "fresh" for over an hour). And
+            // write only into the generation this load started
+            // from, so a superseded load never clobbers a
+            // newer entry.
+            if (cacheGeneration == generationAtStart) {
+                cached = loaded
+                cachedAtMillis = System.currentTimeMillis()
+                cacheGeneration++
+            }
+            loaded
+        }
     }
 }

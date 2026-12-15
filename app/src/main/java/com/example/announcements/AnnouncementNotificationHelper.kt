@@ -15,6 +15,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.qa.truncateSurrogateSafe
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -386,6 +387,15 @@ object AnnouncementNotificationHelper {
         updatedAtMillis: Long = 0L
     ): PendingIntent {
         val appContext = context.applicationContext
+        // Round 13 Area C (P3-2): bounded extras — an unbounded
+        // title/body/URL in a PendingIntent risks
+        // TransactionTooLarge and renders whole on tap.
+        val cleanTitle = title?.trim()
+            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
+        val cleanBody = body?.trim()
+            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
+        val cleanUrl = url?.trim()?.takeIf { isValidHttpUrlWithHost(it) }
+        val cleanImageUrl = imageUrl?.trim()?.takeIf { isValidHttpUrlWithHost(it) }
         val intent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -394,17 +404,17 @@ object AnnouncementNotificationHelper {
             if (!announcementId.isNullOrBlank()) {
                 putExtra(EXTRA_ANNOUNCEMENT_ID, announcementId)
             }
-            if (!title.isNullOrBlank()) {
-                putExtra(EXTRA_ANNOUNCEMENT_TITLE, title)
+            if (!cleanTitle.isNullOrBlank()) {
+                putExtra(EXTRA_ANNOUNCEMENT_TITLE, cleanTitle)
             }
-            if (!body.isNullOrBlank()) {
-                putExtra(EXTRA_ANNOUNCEMENT_BODY, body)
+            if (!cleanBody.isNullOrBlank()) {
+                putExtra(EXTRA_ANNOUNCEMENT_BODY, cleanBody)
             }
-            if (!url.isNullOrBlank()) {
-                putExtra(EXTRA_ANNOUNCEMENT_URL, url)
+            if (!cleanUrl.isNullOrBlank()) {
+                putExtra(EXTRA_ANNOUNCEMENT_URL, cleanUrl)
             }
-            if (!imageUrl.isNullOrBlank()) {
-                putExtra(EXTRA_ANNOUNCEMENT_IMAGE_URL, imageUrl)
+            if (!cleanImageUrl.isNullOrBlank()) {
+                putExtra(EXTRA_ANNOUNCEMENT_IMAGE_URL, cleanImageUrl)
             }
             if (isUrgent) {
                 putExtra(EXTRA_ANNOUNCEMENT_URGENT, true)
@@ -480,8 +490,13 @@ object AnnouncementNotificationHelper {
             ?: WidgetAndFloatingBridge.getStoredActiveUserId(
                 context.applicationContext
             )
-        val cleanTitle = title.trim().ifBlank { context.getString(R.string.app_name) }
+        // Round 13 Area C (P3-2): tray text bounded like the
+        // parser/form caps, surrogate-safe.
+        val cleanTitle = title.trim()
+            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
+            .ifBlank { context.getString(R.string.app_name) }
         val cleanBody = body.trim()
+            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         if (cleanBody.isEmpty() && title.isBlank()) return false
 
         ensureNotificationChannel(context)
@@ -567,7 +582,8 @@ object AnnouncementNotificationHelper {
     // falls back to the text-only style.
     private fun downloadNotificationPicture(imageUrl: String?): android.graphics.Bitmap? {
         val url = imageUrl?.trim()?.takeIf {
-            it.startsWith("https://", ignoreCase = true)
+            it.startsWith("https://", ignoreCase = true) &&
+                isValidHttpUrlWithHost(it)
         } ?: return null
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
         return runCatching {

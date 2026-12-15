@@ -20,7 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import java.time.LocalDate
+import java.time.Instant
 import java.time.ZoneOffset
 
 class AnnouncementMessagingService : FirebaseMessagingService() {
@@ -577,7 +577,13 @@ class AnnouncementFcmRetryWorker(
             announcementId: String? = null
         ) {
             val appContext = context.applicationContext
-            val nextMidnightUtc = LocalDate.now(ZoneOffset.UTC).plusDays(1)
+            // Round 13 Area C (P3-8): derive the date from
+            // nowMillis, not the real today — a stale/passed
+            // nowMillis (dispatch decision time) computed the
+            // delay against a different day, arming the retry
+            // a day late (or at 0, re-chaining immediately).
+            val nextMidnightUtc = Instant.ofEpochMilli(nowMillis)
+                .atZone(ZoneOffset.UTC).toLocalDate().plusDays(1)
                 .atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
             val delayMillis = (nextMidnightUtc - nowMillis).coerceAtLeast(0L)
             val builder = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()

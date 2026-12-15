@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.SystemClock
 import com.example.BuildConfig
+import com.example.qa.truncateSurrogateSafe
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -209,6 +210,54 @@ object AnnouncementOwnerConfig {
     }
 }
 
+// Round 13 Area C (P3-2): announcement text is bounded at
+// EVERY entry point — the owner form, the cloud/FCM parser
+// and the tray helper. Before, a mega title/body/button/URL
+// (console edit, hostile doc, paste accident) was stored,
+// re-serialized into prefs/history/intents and rendered
+// whole. URLs over the cap are dropped, never truncated
+// into a different link.
+internal const val MAX_ANNOUNCEMENT_TITLE_LENGTH = 200
+internal const val MAX_ANNOUNCEMENT_BODY_LENGTH = 4_000
+internal const val MAX_ANNOUNCEMENT_BUTTON_LENGTH = 40
+internal const val MAX_ANNOUNCEMENT_URL_LENGTH = 2_048
+
+/**
+ * Round 13 Area C (P3-11): a link is valid only with a real
+ * host. The old startsWith check accepted "https://" alone
+ * and "https://exa mple" — dead buttons and broken banner
+ * fetches. Scheme + parseable URI + non-blank host, bounded.
+ */
+internal fun isValidHttpUrlWithHost(url: String): Boolean {
+    val clean = url.trim()
+    if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
+    if (!clean.startsWith("https://", ignoreCase = true) &&
+        !clean.startsWith("http://", ignoreCase = true)
+    ) return false
+    val host = runCatching { java.net.URI(clean).host }.getOrNull()
+    return !host.isNullOrBlank()
+}
+
+/**
+ * Round 13 Area C (P3-11): versioned guard/tombstone entries
+ * are "id:version", but an id may itself contain ':' (cloud
+ * doc ids are not restricted here). Splitting on the FIRST
+ * colon read id "a:b" as "a" — its guard/tombstone never
+ * matched, so a deleted/dispatched announcement flowed
+ * again. Parse from the LAST colon, and only when the tail
+ * is a plain non-negative number; otherwise the whole entry
+ * is a bare id (permanent tombstone / version-less guard).
+ * Returns id to version (null = bare).
+ */
+internal fun parseVersionedIdEntry(entry: String): Pair<String, Long?> {
+    val idx = entry.lastIndexOf(':')
+    if (idx <= 0 || idx == entry.lastIndex) return entry to null
+    val tail = entry.substring(idx + 1)
+    if (tail.isEmpty() || !tail.all { it.isDigit() }) return entry to null
+    val version = tail.toLongOrNull() ?: return entry to null
+    return entry.substring(0, idx) to version
+}
+
 data class AnnouncementItem(
     val id: String,
     val title: String,
@@ -288,11 +337,21 @@ data class AnnouncementItem(
     // create/edit (default true); the retry passes false when the doc
     // already exists server-side.
     fun toFirestoreMap(nowMillis: Long = System.currentTimeMillis(), stampUpdatedAt: Boolean = true): Map<String, Any?> {
-        val effectiveStart = effectiveStartAtMillis.takeIf { it > 0L } ?: nowMillis
+        val effectiveStart = (effectiveStartAtMillis.takeIf { it > 0L } ?: nowMillis)
+            .coerceAtMost(AnnouncementParser.MAX_TIMESTAMP_MILLIS)
+        // Round 13 Area C (P3-5): saturating add — an extreme
+        // start (near Long.MAX_VALUE) overflowed start + 7d
+        // into a negative end, and Timestamp(Date(negative))
+        // wrote a pre-1970 window. Clamp at the parser's max.
         val effectiveEnd = if (endAtMillis == Long.MAX_VALUE) {
-            effectiveStart + 7L * ONE_DAY_MILLIS
+            val plusWeek = effectiveStart + 7L * ONE_DAY_MILLIS
+            if (plusWeek < effectiveStart) {
+                AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            } else {
+                minOf(plusWeek, AnnouncementParser.MAX_TIMESTAMP_MILLIS)
+            }
         } else {
-            endAtMillis
+            endAtMillis.coerceAtMost(AnnouncementParser.MAX_TIMESTAMP_MILLIS)
         }
         val map = mutableMapOf<String, Any?>(
             "id" to id,
@@ -330,8 +389,10 @@ data class AnnouncementItem(
             map["authorEmail"] = authorEmail
         }
         if (scheduledAtMillis > 0L) {
-            map["scheduledAt"] = com.google.firebase.Timestamp(Date(scheduledAtMillis))
-            map["scheduledAtMillis"] = scheduledAtMillis
+            val cleanScheduledAt = scheduledAtMillis
+                .coerceAtMost(AnnouncementParser.MAX_TIMESTAMP_MILLIS)
+            map["scheduledAt"] = com.google.firebase.Timestamp(Date(cleanScheduledAt))
+            map["scheduledAtMillis"] = cleanScheduledAt
             map["dispatched"] = scheduledAtMillis <= nowMillis
         } else {
             map["dispatched"] = true
@@ -501,12 +562,16 @@ object AnnouncementParser {
         }
         if (isExplicitlyInactive && !allowInactiveOrExpired) return null
 
-        val title = (data["title"] as? String ?: data["heading"] as? String)?.trim().orEmpty()
+        // Round 13 Area C (P3-2): bounded at parse (see caps).
+        val title = (data["title"] as? String ?: data["heading"] as? String)
+            ?.trim().orEmpty()
+            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
         val body = (
             data["body"] as? String
                 ?: data["message"] as? String
                 ?: data["description"] as? String
             )?.trim().orEmpty()
+            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         if (title.isEmpty() && body.isEmpty()) return null
 
         val rawImageUrl = (data["imageUrl"] as? String)
@@ -517,8 +582,7 @@ object AnnouncementParser {
             ?: (data["banner_url"] as? String)
             ?: (data["image"] as? String)
         val cleanImageUrl = rawImageUrl?.trim()?.takeIf {
-            it.startsWith("https://", ignoreCase = true) ||
-                it.startsWith("http://", ignoreCase = true)
+            isValidHttpUrlWithHost(it)
         }
 
         val buttonMap = data["button"] as? Map<*, *>
@@ -526,7 +590,9 @@ object AnnouncementParser {
             ?: (buttonMap?.get("label") as? String)
             ?: (data["buttonText"] as? String)
             ?: (data["button_text"] as? String)
-        val cleanButtonText = rawButtonText?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanButtonText = rawButtonText?.trim()
+            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
+            ?.takeIf { it.isNotEmpty() }
 
         val rawButtonAction = (buttonMap?.get("action") as? String)
             ?: (buttonMap?.get("type") as? String)
@@ -542,8 +608,7 @@ object AnnouncementParser {
             ?: (data["url"] as? String)
             ?: (data["link"] as? String)
         val cleanButtonUrl = rawButtonUrl?.trim()?.takeIf {
-            it.startsWith("https://", ignoreCase = true) ||
-                it.startsWith("http://", ignoreCase = true)
+            isValidHttpUrlWithHost(it)
         }
 
         val effectiveButtonText = when {
@@ -669,6 +734,7 @@ object AnnouncementParser {
             updatedAtMillis = updatedAtMillis,
             // Fix 118 (Round 6 S6-P3-1): carry the author's email.
             authorEmail = (data["authorEmail"] as? String)?.trim().orEmpty()
+                .truncateSurrogateSafe(254)
         )
     }
 
@@ -710,9 +776,24 @@ object AnnouncementParser {
         )
     }
 
+    // Round 13 Area C (P3-5): parsed timestamps are clamped
+    // to 2020..2100. Extreme values overflowed seconds*1000
+    // (a hostile/broken doc wrapped into a negative or
+    // far-past window) and unbounded nanoseconds added years.
+    // 0/negative stays as-is (unset sentinels: scheduledAt /
+    // updatedAt), and Long.MAX_VALUE stays the open-ended
+    // endAt sentinel the stored-copy round-trip relies on.
+    const val MIN_TIMESTAMP_MILLIS = 1_577_836_800_000L // 2020-01-01 UTC
+    const val MAX_TIMESTAMP_MILLIS = 4_102_444_800_000L // 2100-01-01 UTC
+
+    internal fun clampTimestampMillis(value: Long): Long = when {
+        value <= 0L || value == Long.MAX_VALUE -> value
+        else -> value.coerceIn(MIN_TIMESTAMP_MILLIS, MAX_TIMESTAMP_MILLIS)
+    }
+
     internal fun parseTimestampMillis(raw: Any?, defaultMillis: Long): Long {
         if (raw == null) return defaultMillis
-        return when (raw) {
+        val parsed = when (raw) {
             is com.google.firebase.Timestamp -> raw.toDate().time
             is java.util.Date -> raw.time
             is Number -> {
@@ -723,11 +804,17 @@ object AnnouncementParser {
             is Map<*, *> -> {
                 val secondsRaw = (raw["seconds"] as? Number)?.toLong()
                     ?: (raw["_seconds"] as? Number)?.toLong()
-                if (secondsRaw != null) {
+                if (secondsRaw != null && secondsRaw > 0L) {
+                    // Bound seconds BEFORE multiplying (overflow)
+                    // and nanoseconds to a real sub-second part.
+                    val seconds = secondsRaw.coerceIn(
+                        MIN_TIMESTAMP_MILLIS / 1000L, MAX_TIMESTAMP_MILLIS / 1000L
+                    )
                     val nanosRaw = (raw["nanoseconds"] as? Number)?.toLong()
                         ?: (raw["_nanoseconds"] as? Number)?.toLong()
                         ?: 0L
-                    secondsRaw * 1000L + (nanosRaw / 1_000_000L)
+                    seconds * 1000L +
+                        (nanosRaw.coerceIn(0L, 999_999_999L) / 1_000_000L)
                 } else {
                     defaultMillis
                 }
@@ -736,7 +823,13 @@ object AnnouncementParser {
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) return defaultMillis
                 trimmed.toLongOrNull()?.let { numeric ->
-                    return if (numeric in 1_000_000_000L..9_999_999_999L) numeric * 1000L else numeric
+                    return clampTimestampMillis(
+                        if (numeric in 1_000_000_000L..9_999_999_999L) {
+                            numeric * 1000L
+                        } else {
+                            numeric
+                        }
+                    )
                 }
                 runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
                     ?: runCatching { OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }.getOrNull()
@@ -756,6 +849,9 @@ object AnnouncementParser {
             }
             else -> defaultMillis
         }
+        // The default itself (0 / Long.MAX_VALUE sentinel) is
+        // never clamped into a real window.
+        return if (parsed == defaultMillis) parsed else clampTimestampMillis(parsed)
     }
 
     private fun parsePositiveInt(raw: Any?, defaultVal: Int): Int {
@@ -1299,9 +1395,12 @@ object AnnouncementScheduleStore {
         }
     }
 
-    private fun dispatchedEntryId(entry: String): String = entry.substringBefore(':')
+    // Round 13 Area C (P3-11): last-colon parse — ids may
+    // contain ':' (see parseVersionedIdEntry).
+    private fun dispatchedEntryId(entry: String): String =
+        parseVersionedIdEntry(entry).first
     private fun dispatchedEntryVersion(entry: String): Long =
-        entry.substringAfter(':', "").toLongOrNull() ?: 0L
+        parseVersionedIdEntry(entry).second ?: 0L
 
     private fun dispatchedEntryMatches(entry: String, announcementId: String, versionMillis: Long): Boolean {
         if (canonicalGuardId(dispatchedEntryId(entry)) != canonicalGuardId(announcementId)) return false

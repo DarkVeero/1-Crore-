@@ -138,6 +138,16 @@ fun AnnouncementDialog(
                     .heightIn(max = 600.dp)
                     .fillMaxWidth()
                     .border(1.dp, palette.strongBorder, RoundedCornerShape(16.dp))
+                    // Round 13 Area C (P3-9): the card consumes
+                    // its own taps — without this, tapping the
+                    // card (not a button) fell through to the
+                    // scrim's dismiss. cardInteraction existed
+                    // for exactly this and was never wired.
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null,
+                        onClick = {}
+                    )
                     .testTag("announcement_dialog_card")
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {

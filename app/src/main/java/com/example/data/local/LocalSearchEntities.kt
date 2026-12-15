@@ -97,18 +97,28 @@ data class LocalBookEntity(
 ) {
     fun toBookEntry(): BookEntry {
         val fileId = id.removePrefix("qb_")
+        // Round 13 Area C (P3-1): normalize on READ too. Import
+        // normalization (Rounds 3/12) only fixes rows written
+        // after it landed — rows already on the phone keep
+        // " Notes " / " DawatEIslami " / " UR " until the next
+        // data file, and every exact comparison downstream
+        // (source link rule, type rank/filter, language chip)
+        // missed them. The entry the scorer sees is always
+        // canonical, whatever the stored row carries.
+        val cleanType = cleanNullText(type).trim().lowercase().ifBlank { "book" }
+        val cleanSource = cleanNullText(source).trim().lowercase().ifBlank { "drive" }
         return BookEntry(
             id = id,
             title = title,
-            type = cleanNullText(type).ifBlank { "book" },
-            source = cleanNullText(source).ifBlank { "drive" },
+            type = cleanType,
+            source = cleanSource,
             driveUrl = driveUrl,
             // Same rule as BookRepository.scoreEntries (Fix 252/277/282):
             // Dawat-e-Islami books keep their stored direct link; a
             // Drive book's download link is built from the STORED
             // driveUrl's file id (/file/d/ or ?id=), falling back to
             // the doc id only when no file id parses out.
-            downloadUrl = if (source == "dawateislami") {
+            downloadUrl = if (cleanSource == "dawateislami") {
                 downloadUrl
             } else {
                 val driveFileId = Regex("/file/d/([^/]+)")
@@ -121,12 +131,14 @@ data class LocalBookEntity(
             coverUrl = cleanNullText(coverUrl),
             bookName = cleanNullText(bookName),
             topic = cleanNullText(topic),
-            darja = cleanNullText(darja),
+            // Round 13 Area C (P3-1): darja trimmed — a stored
+            // " Sadisa " never equalled the parsed label.
+            darja = cleanNullText(darja).trim(),
             volume = cleanNullTextOrNull(volume),
             year = cleanNullTextOrNull(year),
             yearUr = cleanNullTextOrNull(yearUr),
             audience = cleanNullTextOrNull(audience),
-            language = cleanNullText(language).ifBlank { "ur" },
+            language = cleanNullText(language).trim().lowercase().ifBlank { "ur" },
             sizeBytes = sizeBytes,
             sizeMB = sizeMB,
             keywords = keywordsFromJson(keywordsJson),
@@ -140,8 +152,11 @@ data class LocalBookEntity(
             return LocalBookEntity(
                 id = entry.id,
                 title = entry.title,
-                type = entry.type,
-                source = entry.source,
+                // Round 13 Area C (P3-1): canonical on write as
+                // well, so a re-stored row never reintroduces
+                // the unnormalized form the read side cleans.
+                type = entry.type.trim().lowercase().ifBlank { "book" },
+                source = entry.source.trim().lowercase().ifBlank { "drive" },
                 driveUrl = entry.driveUrl,
                 // Stored as-is; toBookEntry() rebuilds the Drive
                 // download link from driveUrl, exactly like scoreEntries.
@@ -149,12 +164,12 @@ data class LocalBookEntity(
                 coverUrl = entry.coverUrl,
                 bookName = entry.bookName,
                 topic = entry.topic,
-                darja = entry.darja,
+                darja = entry.darja.trim(),
                 volume = entry.volume,
                 year = entry.year,
                 yearUr = entry.yearUr,
                 audience = entry.audience,
-                language = entry.language,
+                language = entry.language.trim().lowercase().ifBlank { "ur" },
                 sizeBytes = entry.sizeBytes,
                 sizeMB = entry.sizeMB,
                 keywordsJson = keywordsToJson(keywords),

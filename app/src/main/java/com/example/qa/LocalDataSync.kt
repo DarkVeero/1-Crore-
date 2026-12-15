@@ -1131,10 +1131,15 @@ object LocalDataSync {
         // Round 1 Area C: one pass has a deadline, so a trickling
         // server cannot hold the sync (and its retry chain) forever;
         // the part file keeps progress for the next trigger.
-        val deadlineMillis = System.currentTimeMillis() + DOWNLOAD_DEADLINE_MILLIS
+        // Round 13 Area C (P3-6): monotonic deadline — the
+        // wall clock can jump (NTP/user change) mid-download,
+        // stretching the pass for hours or killing it at once.
+        // elapsedRealtime never jumps.
+        val deadlineElapsedMillis =
+            android.os.SystemClock.elapsedRealtime() + DOWNLOAD_DEADLINE_MILLIS
         var attempt = 0
         while (attempt < MAX_DOWNLOAD_ATTEMPTS_PER_PASS &&
-            System.currentTimeMillis() < deadlineMillis
+            android.os.SystemClock.elapsedRealtime() < deadlineElapsedMillis
         ) {
             attempt++
             try {
@@ -1227,7 +1232,7 @@ object LocalDataSync {
                                         "File $key exceeds manifest size ${file.bytes}"
                                     )
                                 }
-                                if (System.currentTimeMillis() > deadlineMillis) {
+                                if (android.os.SystemClock.elapsedRealtime() > deadlineElapsedMillis) {
                                     throw IllegalStateException(
                                         "File $key download deadline exceeded"
                                     )
@@ -1416,7 +1421,10 @@ object LocalDataSync {
                     coverUrl = obj.strOr("coverUrl", ""),
                     bookName = obj.strOr("bookName", ""),
                     topic = obj.strOr("topic", ""),
-                    darja = obj.strOr("darja", ""),
+                    // Round 13 Area C (P3-1): trim darja at
+                    // import like type/source/language — a
+                    // padded darja missed the equality fetch.
+                    darja = obj.strOr("darja", "").trim(),
                     volume = obj.strOrNull("volume"),
                     // Fix 322 Step 12: a bare 4-digit calendar year
                     // ("2022", 157 books in v12) is not a course year —

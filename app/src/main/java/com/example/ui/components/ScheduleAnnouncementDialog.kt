@@ -54,6 +54,12 @@ import com.example.announcements.AnnouncementAction
 import com.example.announcements.AnnouncementAudience
 import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementItem
+import com.example.announcements.MAX_ANNOUNCEMENT_BODY_LENGTH
+import com.example.announcements.MAX_ANNOUNCEMENT_BUTTON_LENGTH
+import com.example.announcements.MAX_ANNOUNCEMENT_TITLE_LENGTH
+import com.example.announcements.MAX_ANNOUNCEMENT_URL_LENGTH
+import com.example.announcements.isValidHttpUrlWithHost
+import com.example.qa.truncateSurrogateSafe
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.appOutlinedTextFieldColors
 import java.time.DayOfWeek
@@ -179,7 +185,8 @@ fun ScheduleAnnouncementDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = {
-                        title = it
+                        // Round 13 Area C (P3-2): bounded input.
+                        title = it.truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
                         validationError = null
                     },
                     label = { Text("Title (optional, emojis supported)") },
@@ -193,7 +200,7 @@ fun ScheduleAnnouncementDialog(
                 OutlinedTextField(
                     value = body,
                     onValueChange = {
-                        body = it
+                        body = it.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
                         validationError = null
                     },
                     label = { Text("Message text") },
@@ -249,7 +256,7 @@ fun ScheduleAnnouncementDialog(
                     OutlinedTextField(
                         value = linkUrl,
                         onValueChange = {
-                            linkUrl = it
+                            linkUrl = it.truncateSurrogateSafe(MAX_ANNOUNCEMENT_URL_LENGTH)
                             validationError = null
                         },
                         label = { Text("Link URL (https://...)") },
@@ -264,7 +271,7 @@ fun ScheduleAnnouncementDialog(
                     OutlinedTextField(
                         value = buttonText,
                         onValueChange = {
-                            buttonText = it
+                            buttonText = it.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
                             validationError = null
                         },
                         label = { Text("Button Text (e.g. Join)") },
@@ -285,7 +292,7 @@ fun ScheduleAnnouncementDialog(
                 OutlinedTextField(
                     value = imageUrl,
                     onValueChange = {
-                        imageUrl = it
+                        imageUrl = it.truncateSurrogateSafe(MAX_ANNOUNCEMENT_URL_LENGTH)
                         validationError = null
                     },
                     label = { Text("Banner Image URL (optional https://...)") },
@@ -975,11 +982,10 @@ private fun MonochromeOptionChip(
     }
 }
 
-internal fun isValidHttpUrl(url: String): Boolean {
-    val clean = url.trim()
-    return clean.startsWith("https://", ignoreCase = true) ||
-        clean.startsWith("http://", ignoreCase = true)
-}
+internal fun isValidHttpUrl(url: String): Boolean =
+    // Round 13 Area C (P3-11): scheme alone is not a link —
+    // a real host is required ("https://" passed before).
+    isValidHttpUrlWithHost(url)
 
 internal fun buildAnnouncementItemFromForm(
     title: String,
@@ -1024,10 +1030,17 @@ internal fun buildAnnouncementItemFromForm(
     // so edits silently re-attributed the announcement.
     existingAuthorEmail: String? = null
 ): AnnouncementItem {
+    // Round 13 Area C (P3-2): caps enforced here too, not
+    // only in the text fields — existing-item pass-through
+    // values and direct callers are bounded the same way.
     val cleanTitle = title.trim()
+        .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
     val cleanBody = body.trim()
+        .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
     val cleanLink = linkUrl.trim()
-    val cleanButtonText = buttonText.trim().ifBlank { "Join" }
+    val cleanButtonText = buttonText.trim()
+        .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
+        .ifBlank { "Join" }
     val cleanImage = imageUrl?.trim()?.takeIf { isValidHttpUrl(it) }
     val id = existingId?.takeIf { it.isNotBlank() } ?: "ann_${UUID.randomUUID()}"
     val effectiveStart = if (existingId != null && existingStartAtMillis > 0L) {

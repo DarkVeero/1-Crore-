@@ -84,7 +84,7 @@ fun buildTokenQueryForType(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE type = ? AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE LOWER(TRIM(type)) = ? AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -121,7 +121,7 @@ fun buildTokenQueryForCategory(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE category = ? AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE TRIM(category) = ? AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -131,9 +131,13 @@ interface LocalBookDao {
     // Fix 299 (darja equality fetch): the darja's newest docs first,
     // newest = createdAtMillis desc. Same shape as the Firestore
     // branch (equality on darja [+ type], limit 30).
+    // Round 13 Area C (P3-1): TRIM/LOWER in the query — rows
+    // imported before import normalization carry " Sadisa " /
+    // " Notes ", and the exact equality fetch missed them
+    // until the next data file landed.
     @Query(
-        "SELECT * FROM local_books WHERE darja = :darja " +
-            "AND (:type IS NULL OR type = :type) " +
+        "SELECT * FROM local_books WHERE TRIM(darja) = :darja " +
+            "AND (:type IS NULL OR LOWER(TRIM(type)) = :type) " +
             "ORDER BY createdAtMillis DESC LIMIT :limit"
     )
     suspend fun getByDarja(darja: String, type: String?, limit: Int): List<LocalBookEntity>
@@ -151,13 +155,13 @@ interface LocalBookDao {
     // Fix 303: the books file holds every non-notes book; the notes
     // live in the starter file. The merge keeps the starter's notes
     // and swaps the rest (see LocalDataSync.mergeBooks).
-    @Query("SELECT * FROM local_books WHERE type = :type")
+    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type)) = :type")
     suspend fun getByType(type: String): List<LocalBookEntity>
 
     // Fix 303 (bundled starter, owner spec 15:06): the starter import
     // must NOT wipe the books catalog — it keeps every non-notes book
     // and swaps only the notes (see LocalDataSync.mergeNotes).
-    @Query("SELECT * FROM local_books WHERE type != 'notes'")
+    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type)) != 'notes'")
     suspend fun getNonNotes(): List<LocalBookEntity>
 
     @Query("SELECT COUNT(*) FROM local_books")
@@ -165,10 +169,10 @@ interface LocalBookDao {
 
     // Round 2 Area C: per-category readiness counts — a table with
     // only notes (or only books) is not a complete catalog.
-    @Query("SELECT COUNT(*) FROM local_books WHERE type = :type")
+    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type)) = :type")
     suspend fun countByType(type: String): Int
 
-    @Query("SELECT COUNT(*) FROM local_books WHERE type != 'notes'")
+    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type)) != 'notes'")
     suspend fun countNonNotes(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -208,10 +212,10 @@ interface LocalQaDao {
     // reads them back before its replaceAll so a starter update
     // never wipes them; the durood import deletes + re-inserts only
     // its own category, so it never touches the Q&As.
-    @Query("SELECT * FROM local_qa WHERE category = :category")
+    @Query("SELECT * FROM local_qa WHERE TRIM(category) = :category")
     suspend fun getByCategory(category: String): List<LocalQaEntity>
 
-    @Query("DELETE FROM local_qa WHERE category = :category")
+    @Query("DELETE FROM local_qa WHERE TRIM(category) = :category")
     suspend fun deleteByCategory(category: String)
 
     @RawQuery
@@ -220,12 +224,12 @@ interface LocalQaDao {
     @Query("SELECT COUNT(*) FROM local_qa")
     suspend fun count(): Int
 
-    @Query("SELECT COUNT(*) FROM local_qa WHERE category = :category")
+    @Query("SELECT COUNT(*) FROM local_qa WHERE TRIM(category) = :category")
     suspend fun countByCategory(category: String): Int
 
     // Round 2 Area C: starter Q&As excluding the durood rows that
     // share this table — durood alone must not read as starter-ready.
-    @Query("SELECT COUNT(*) FROM local_qa WHERE category != :category")
+    @Query("SELECT COUNT(*) FROM local_qa WHERE TRIM(category) != :category")
     suspend fun countExcludingCategory(category: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

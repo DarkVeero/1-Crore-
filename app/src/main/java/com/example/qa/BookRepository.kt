@@ -1252,9 +1252,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             aiEntries.filter { matchesFilters(it, filters) }
         } else aiEntries
         if (aiFiltered.isNotEmpty()) {
-            val ordered = if (setRequest) {
+            // Round 13 Area C (P3-10): final cap like the
+            // keyword pass — the per-title merge could exceed
+            // MAX (whole title lists added before the break
+            // check) and the set branch returned it uncapped.
+            val ordered = (if (setRequest) {
                 orderSet(aiFiltered, firstN)
-            } else filterToVolume(aiFiltered.take(MAX_RESULTS), requestedVol)
+            } else {
+                filterToVolume(aiFiltered, requestedVol)
+            }).take(
+                if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults
+            )
             // Fix 288: no rerank on AI-suggested titles, as before.
             return BookSearchOutcome(entries = ordered, rerankable = false)
         }

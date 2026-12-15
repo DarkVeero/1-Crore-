@@ -87,7 +87,11 @@ object AnnouncementHistoryStore {
         return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId)))
     }
 
-    private fun tombstoneEntryId(entry: String): String = entry.substringBefore(':')
+    // Round 13 Area C (P3-11): last-colon parse — an id with
+    // ':' in it read back as its first segment, so its
+    // tombstone never matched (see parseVersionedIdEntry).
+    private fun tombstoneEntryId(entry: String): String =
+        parseVersionedIdEntry(entry).first
 
     /**
      * -1 = permanent (bare id, a genuine delete); >= 0 = expiry
@@ -98,8 +102,7 @@ object AnnouncementHistoryStore {
      * forever exactly like a delete.
      */
     private fun tombstoneEntryVersion(entry: String): Long =
-        if (':' !in entry) -1L
-        else entry.substringAfter(':').toLongOrNull() ?: -1L
+        parseVersionedIdEntry(entry).second ?: -1L
 
     /**
      * Round 5 Area C (P2): does a tombstone block [announcementId] at

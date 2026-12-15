@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.example.data.DuroodRepository
+import com.example.qa.runCatchingCancellable
 import com.example.data.local.AppDatabase
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
@@ -477,7 +478,16 @@ object AnnouncementScheduledDispatcher {
             // its delete was armed again on every app start /
             // boot. Version-aware, fresh read per item, the
             // armFuture rule.
-            if (tombstoneBlocksItem(appContext, ownerUid, item)) continue
+            if (tombstoneBlocksItem(appContext, ownerUid, item)) {
+                // Round 13 Area C (P3-7): skipping left the
+                // stored copy AND its already-armed alarm in
+                // place — every boot re-skipped it while the
+                // alarm still fired into dispatch. Remove the
+                // copy + cancel the alarm (pending-owner and
+                // newer-version guards inside).
+                removeTombstonedStoredCopy(appContext, ownerUid, item)
+                continue
+            }
             // Fix 113 (Round 6 P2-1): never re-arm an alarm for a paused
             // announcement — a reload must not resurrect its push.
             if (!item.active) continue
@@ -759,8 +769,12 @@ object AnnouncementScheduledDispatcher {
         val appContext = context.applicationContext
         val userId = WidgetAndFloatingBridge.resolveUserId(appContext, db, userIdOverride)
         val todayKey = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
-        val profile = runCatching { db.userProfileDao().getProfile(userId) }.getOrNull()
-        val todayCount = runCatching { db.dailyCountDao().getDay(userId, todayKey)?.count ?: 0L }.getOrDefault(0L)
+        // Round 13 Area C (P3-4): runCatchingCancellable — plain
+        // runCatching swallowed CancellationException from the
+        // suspend DAO reads, so a cancelled dispatch kept
+        // resolving (and caching) an audience in a dead scope.
+        val profile = runCatchingCancellable { db.userProfileDao().getProfile(userId) }.getOrNull()
+        val todayCount = runCatchingCancellable { db.dailyCountDao().getDay(userId, todayKey)?.count ?: 0L }.getOrDefault(0L)
         val dailyTarget = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
 
         // S-P3-2: the old code loaded EVERY daily row (getAllDays) just to
@@ -769,9 +783,9 @@ object AnnouncementScheduledDispatcher {
         // past dateKey. dateStart is monotonic in dateKey, so the max
         // dateStart is the latest key's start — maxOf over the set equals
         // max(max(updatedAt), dateStart(latest key)).
-        val latestActiveDateKey = runCatching { db.dailyCountDao().getLatestActiveDateKey(userId) }.getOrNull()
-        val latestPastDateKey = runCatching { db.dailyCountDao().getLatestPastActiveDateKey(userId, todayKey) }.getOrNull()
-        val maxPastUpdatedAtMillis = runCatching { db.dailyCountDao().getMaxPastActiveUpdatedAtMillis(userId, todayKey) }.getOrNull() ?: 0L
+        val latestActiveDateKey = runCatchingCancellable { db.dailyCountDao().getLatestActiveDateKey(userId) }.getOrNull()
+        val latestPastDateKey = runCatchingCancellable { db.dailyCountDao().getLatestPastActiveDateKey(userId, todayKey) }.getOrNull()
+        val maxPastUpdatedAtMillis = runCatchingCancellable { db.dailyCountDao().getMaxPastActiveUpdatedAtMillis(userId, todayKey) }.getOrNull() ?: 0L
         // Fix R2-S-P3-1 (Round 2): cap the updatedAt contribution at the
         // latest counted day's end. A History edit of an old day stamps
         // updatedAtMillis = now on that row, and without the cap the edit

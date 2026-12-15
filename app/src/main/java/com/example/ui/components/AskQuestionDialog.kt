@@ -80,6 +80,7 @@ import com.example.qa.QaEntry
 import com.example.qa.QaRepository
 import com.example.qa.QaTopicRow
 import com.example.qa.runCatchingCancellable
+import com.example.qa.truncateSurrogateSafe
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -100,6 +101,9 @@ import kotlinx.coroutines.launch
 // answers carry a title and **bold** main lines; Copy / "Share to your
 // bro" are black pill buttons; every search is saved to this phone's
 // history (tap re-runs it, × deletes one, Clear all empties it).
+
+// Round 13 Area C (P3-3): Ask/Book query cap.
+internal const val MAX_ASK_QUERY_LENGTH = 500
 
 private const val QA_PAGE_SIZE = 3
 
@@ -947,7 +951,11 @@ fun AskQuestionDialog(
     // is gone; the mode chooser decides. Every search is saved to the
     // phone's history.
     fun runSearch(queryOverride: String? = null) {
+        // Round 13 Area C (P3-3): the query is bounded — a
+        // pasted mega-text was tokenized, sent to Gemini and
+        // saved to history whole.
         val question = (queryOverride ?: queryText).trim()
+            .truncateSurrogateSafe(MAX_ASK_QUERY_LENGTH)
         if (question.isEmpty() || isSearching) return
         // Fix 312: remember the searched question for the topic filter.
         lastSearchQuestion = question
@@ -1484,7 +1492,9 @@ fun AskQuestionDialog(
 
                     OutlinedTextField(
                         value = queryText,
-                        onValueChange = { queryText = it },
+                        onValueChange = {
+                            queryText = it.truncateSurrogateSafe(MAX_ASK_QUERY_LENGTH)
+                        },
                         placeholder = {
                             Text(
                                 text = if (askMode == AskMode.BOOK) "Search a book…" else "Ask any question…"
