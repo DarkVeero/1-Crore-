@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -1485,6 +1486,69 @@ fun FloatingButtonHomeToggleRow(
 internal const val AK_QURBAT_ORDER_URL =
     "https://wa.me/923277375491?text=%D8%A7%D9%8E%D9%84%D8%B3%D9%8E%D9%91%D9%84%D9%8E%D8%A7%D9%85%D9%8F%20%D8%B9%D9%8E%D9%84%D9%8E%D9%8A%D9%92%D9%83%D9%8F%D9%85%D9%92%20%D9%88%D9%8E%D8%B1%D9%8E%D8%AD%D9%92%D9%85%D9%8E%D8%A9%D9%8F%20%D8%A7%D9%84%D9%84%D9%91%D9%B0%D9%87%D9%90%20%D9%88%D9%8E%D8%A8%D9%8E%D8%B1%D9%8E%D9%83%D9%8E%D8%A7%D8%AA%D9%8F%D9%87%D9%8F"
 
+/**
+ * Round 25 Area A F6: the AK Qurbat website pill.
+ * It was a bare clickable Box: no Role (TalkBack did
+ * not announce a button), ~26dp tall (below the 48dp
+ * minimum touch target), and in the invalid
+ * "Coming Soon" state a DISABLED clickable — an
+ * actionable-looking node that does nothing.
+ * Now: valid = one Role.Button node with a 48dp
+ * minimum target (the visual pill stays compact,
+ * centred inside the target); invalid = plain
+ * non-actionable text in the same 48dp slot (no
+ * clickable, no role, no Disabled semantics), dimmed
+ * as before (Round 11 D-NEW-1).
+ */
+@Composable
+internal fun AkQurbatWebsitePill(
+    text: String,
+    websiteUrlValid: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = AppThemeColors.palette
+    Box(
+        modifier = modifier
+            .padding(top = 4.dp)
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .then(
+                if (websiteUrlValid) {
+                    Modifier.clickable(
+                        role = Role.Button,
+                        onClickLabel = "Open AK Qurbat website",
+                        onClick = onClick
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .testTag("home_ak_qurbat_website_button"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .alpha(if (websiteUrlValid) 1f else 0.6f)
+                .border(
+                    1.dp,
+                    Color(0xFFB8860B),
+                    RoundedCornerShape(50)
+                )
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = palette.onCanvas,
+                // Round 11 Lane D (D-NEW-2): overflow guard.
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 // Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats
 // grid and above the counter buttons. Black + gold (brand identity), exact
 // transparent gold monogram — the logo file is used as-is, no changes.
@@ -1630,47 +1694,34 @@ private fun AkQurbatBrandCard(
                         // Fix 260: website pill in the card's top-right empty space.
                         // "Coming Soon" now; when websiteUrl is set in qa_config it
                         // shows the cloud text and opens the link — no app update.
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 4.dp)
-                                // Round 11 Lane D (D-NEW-1): "Coming Soon"
-                                // pill is dimmed so it no longer looks
-                                // identical to the clickable Visit state.
-                                // No toast/snackbar helper is in scope in
-                                // this file, so dimming (not a toast) is
-                                // the fix. Visit state stays full opacity.
-                                .alpha(if (websiteUrlValid) 1f else 0.6f)
-                                .border(
-                                    1.dp,
-                                    Color(0xFFB8860B),
-                                    RoundedCornerShape(50)
-                                )
-                                .clickable(enabled = websiteUrlValid) {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(
-                                                Intent.ACTION_VIEW,
-                                                Uri.parse(websiteConfig.websiteUrl.trim())
-                                            ).apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                        )
-                                    }
+                        // Round 25 F6: Role.Button + 48dp target
+                        // when valid, non-actionable when not
+                        // (see AkQurbatWebsitePill).
+                        AkQurbatWebsitePill(
+                            text = websiteConfig.websiteButtonText +
+                                if (!websiteUrlValid) {
+                                    ".".repeat(comingSoonDots)
+                                } else {
+                                    ""
+                                },
+                            websiteUrlValid = websiteUrlValid,
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse(
+                                                websiteConfig.websiteUrl.trim()
+                                            )
+                                        ).apply {
+                                            addFlags(
+                                                Intent.FLAG_ACTIVITY_NEW_TASK
+                                            )
+                                        }
+                                    )
                                 }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                                .testTag("home_ak_qurbat_website_button")
-                        ) {
-                            Text(
-                                text = websiteConfig.websiteButtonText +
-                                    if (!websiteUrlValid) ".".repeat(comingSoonDots) else "",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.onCanvas,
-                                // Round 11 Lane D (D-NEW-2): overflow guard.
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                            }
+                        )
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(

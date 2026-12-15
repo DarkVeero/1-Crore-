@@ -48,8 +48,7 @@ class AreaARound24Test {
                 SubmitAttemptWrapper(
                     actionLabel = "Start Journey",
                     attemptEnabled = true,
-                    testTag = "setup_start_button",
-                    onAttempt = { attempts++ }
+                    testTag = "setup_start_button"
                 ) {
                     BlackPillButton(
                         text = "Start Journey",

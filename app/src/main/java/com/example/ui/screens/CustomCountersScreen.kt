@@ -785,8 +785,7 @@ private fun CreateOrEditCustomCounterDialog(
                 SubmitAttemptWrapper(
                     actionLabel = confirmLabel,
                     attemptEnabled = !saveEnabled,
-                    testTag = "save_custom_counter_button",
-                    onAttempt = { submitAttempted = true }
+                    testTag = "save_custom_counter_button"
                 ) {
                     // Round 24 Area A F1: enabled pill
                     // with disabled styling while invalid

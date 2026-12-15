@@ -269,6 +269,49 @@ internal fun hubJoinCodeAlreadyMember(
     }
 }
 
+/**
+ * Round 25 Area A F3: the hub/detail status banner,
+ * rendered in the STICKY header (outside the scrolling
+ * list/column, and on the detail spinner branch too).
+ * It used to sit at the top of the scroll content —
+ * and not render at all while the detail showed its
+ * loading spinner — while AppNavigation marked the
+ * status consumed purely from the route, so a status
+ * set from an action far below (or during loading)
+ * was consumed unseen and never snackbared on leaving.
+ * Sticky = actually shown whenever the route is
+ * composed, which is what makes the route-level
+ * consume true. Tap dismisses (generation-guarded).
+ */
+@Composable
+internal fun GroupStatusBanner(
+    statusMessage: String,
+    statusMessageGeneration: Long,
+    testTag: String,
+    onClearStatusMessage: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = AppThemeColors.palette
+    Surface(
+        color = palette.subtleSurface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
+            .clickable {
+                onClearStatusMessage(statusMessageGeneration)
+            }
+            .testTag(testTag)
+    ) {
+        Text(
+            text = statusMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.onCard,
+            modifier = Modifier.padding(14.dp)
+        )
+    }
+}
+
 @Composable
 fun GroupsHubScreen(
     groups: List<GroupItem>,
@@ -307,16 +350,19 @@ fun GroupsHubScreen(
         // in a scrolling Column — every other list in the app is a keyed
         // lazy list. The static sections are items; the group cards are
         // keyed items, so a long group list only composes what is on screen.
-        LazyColumn(
+        // Round 25 Area A F3: header + status banner are
+        // STICKY above the list (see GroupStatusBanner) —
+        // a status from an action scrolled far below is
+        // shown where the user is, not consumed offscreen
+        // at the top of the list.
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 600.dp)
                 .align(Alignment.TopCenter)
-                .padding(horizontal = 24.dp, vertical = 16.dp)
-                .testTag("groups_list"),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -356,33 +402,24 @@ fun GroupsHubScreen(
                     )
                 }
             }
-            }
 
             if (!statusMessage.isNullOrBlank()) {
-                item {
-                Surface(
-                    color = palette.subtleSurface,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
-                        .clickable {
-                            onClearStatusMessage(
-                                statusMessageGeneration
-                            )
-                        }
-                        .testTag("groups_status_banner")
-                ) {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.onCard,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
-                }
+                GroupStatusBanner(
+                    statusMessage = statusMessage,
+                    statusMessageGeneration =
+                        statusMessageGeneration,
+                    testTag = "groups_status_banner",
+                    onClearStatusMessage = onClearStatusMessage
+                )
             }
 
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("groups_list"),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
             // Join with invite code card
             item {
             Surface(
@@ -516,6 +553,7 @@ fun GroupsHubScreen(
                         onClick = { onOpenGroup(group.id) }
                     )
                 }
+            }
             }
         }
     }
@@ -790,11 +828,40 @@ fun GroupDetailScreen(
                 }
             }
             // Loading placeholder while the group is momentarily absent.
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
+            // Round 25 Area A F3: the status banner renders
+            // here too — this branch used to show only the
+            // spinner while AppNavigation consumed the
+            // status from the route alone, so it was never
+            // shown anywhere (no banner, no snackbar on
+            // leaving). Sticky banner above the spinner.
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 600.dp)
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                CircularProgressIndicator(color = AppThemeColors.palette.onCard)
+                if (!statusMessage.isNullOrBlank()) {
+                    GroupStatusBanner(
+                        statusMessage = statusMessage,
+                        statusMessageGeneration =
+                            statusMessageGeneration,
+                        testTag = "group_detail_status_banner",
+                        onClearStatusMessage =
+                            onClearStatusMessage
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = AppThemeColors.palette.onCard
+                    )
+                }
             }
             return@Box
         }
@@ -854,13 +921,18 @@ fun GroupDetailScreen(
         )
         val weeklyTarget = group.weeklyTargetCount
 
+        // Round 25 Area A F3: header + status banner are
+        // STICKY above the scrolling content (see
+        // GroupStatusBanner) — actions far below (leave /
+        // delete / owner changes) report in view, not in
+        // a banner scrolled off the top.
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 600.dp)
                 .align(Alignment.TopCenter)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .padding(horizontal = 24.dp)
+                .padding(top = 16.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             Row(
@@ -941,30 +1013,26 @@ fun GroupDetailScreen(
             // Fix 142 (Round 9 L2-P1-2): status banner on the detail
             // screen, same style as the hub — group sync failures and
             // owner-change results are visible here, where the actions
-            // happen. Tap dismisses.
+            // happen. Tap dismisses. Round 25 F3: sticky
+            // (above the scroll column opened next).
             if (!statusMessage.isNullOrBlank()) {
-                Surface(
-                    color = palette.subtleSurface,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
-                        .clickable {
-                            onClearStatusMessage(
-                                statusMessageGeneration
-                            )
-                        }
-                        .testTag("group_detail_status_banner")
-                ) {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.onCard,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
+                GroupStatusBanner(
+                    statusMessage = statusMessage,
+                    statusMessageGeneration =
+                        statusMessageGeneration,
+                    testTag = "group_detail_status_banner",
+                    onClearStatusMessage = onClearStatusMessage
+                )
             }
 
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
             // Group Total + Member Count Card
             Surface(
                 color = palette.cardSurface,
@@ -1572,6 +1640,7 @@ fun GroupDetailScreen(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+            }
         }
 
         AnimatedVisibility(
@@ -2141,7 +2210,7 @@ fun GroupDetailScreen(
 }
 
 @Composable
-private fun GroupFloatingButtonToggleRow(
+internal fun GroupFloatingButtonToggleRow(
     groupName: String,
     isEnabled: Boolean,
     onToggle: () -> Unit,
@@ -2218,17 +2287,22 @@ private fun GroupFloatingButtonToggleRow(
                 Spacer(modifier = Modifier.width(12.dp))
             }
 
+            // Round 25 Area A F1: visual only, like Home
+            // (Round 24 F3) — the row above is the one
+            // labeled Role.Switch node. This pill carried
+            // its own unlabeled clickable + testTag, so
+            // TalkBack/keyboard landed on a second,
+            // nameless toggle inside the switch. No
+            // clickable and no testTag here; tests drive
+            // the row tag.
             Surface(
                 color = if (isEnabled) palette.accent else palette.cardSurface,
                 shape = RoundedCornerShape(999.dp),
-                modifier = Modifier
-                    .border(
-                        width = 1.dp,
-                        color = if (isEnabled) palette.accent else palette.hairline,
-                        shape = RoundedCornerShape(999.dp)
-                    )
-                    .clickable(onClick = onToggle)
-                    .testTag("group_floating_button_toggle")
+                modifier = Modifier.border(
+                    width = 1.dp,
+                    color = if (isEnabled) palette.accent else palette.hairline,
+                    shape = RoundedCornerShape(999.dp)
+                )
             ) {
                 Text(
                     text = if (isEnabled) "ON" else "OFF",

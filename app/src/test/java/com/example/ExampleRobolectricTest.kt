@@ -7088,7 +7088,7 @@ class ExampleRobolectricTest {
         selectedGroup = com.example.groups.GroupRepository.getGroupById(context, groupA.id)!!
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("group_floating_button_row").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("group_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("group_floating_button_row").assertTextContains("OFF")
 
         // Fix 323 Item C: "+ Custom" and the Floating toggle sit side by
         // side, equal halves — same top edge, toggle to the right of Custom.
@@ -7101,9 +7101,9 @@ class ExampleRobolectricTest {
         assertTrue("Expected toggle row right of Custom", toggleBounds.left >= customBounds.right - 1f)
 
         // 3. Turn Group A floating button ON via detail toggle
-        composeTestRule.onNodeWithTag("group_floating_button_toggle").performClick()
+        composeTestRule.onNodeWithTag("group_floating_button_row").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("group_floating_button_toggle").assertTextEquals("ON")
+        composeTestRule.onNodeWithTag("group_floating_button_row").assertTextContains("ON")
         assertTrue(FloatingCounterManager.isGroupRunning(groupA.id))
         assertFalse(FloatingCounterManager.isMainRunning(context))
         assertEquals(120L, FloatingCounterManager.state.value.activeGroupTotal)
@@ -7446,9 +7446,9 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("group_total_value").assertTextEquals("20")
 
         // Enable Floating button for this Other Zikr group and tap pill twice -> becomes 22, personal Durood stays 400
-        composeTestRule.onNodeWithTag("group_floating_button_toggle").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("group_floating_button_row").performScrollTo().performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("group_floating_button_toggle").assertTextEquals("ON")
+        composeTestRule.onNodeWithTag("group_floating_button_row").assertTextContains("ON")
         val tasbihGroupId = selectedGroupId!!
         assertTrue(FloatingCounterManager.isGroupRunning(tasbihGroupId))
 

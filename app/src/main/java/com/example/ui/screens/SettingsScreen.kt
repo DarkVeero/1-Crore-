@@ -485,13 +485,21 @@ fun SettingsScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
 
+        // Round 25 Area A F4: title + banner are STICKY
+        // above the scrolling sections. The banner used
+        // to sit at the top of the scroll content while
+        // its 4s auto-clear timer ran from composition —
+        // an action far below (export / restore / delete
+        // / sync) set a message that expired offscreen,
+        // never seen. In the sticky header the banner is
+        // in view for its whole timer, wherever the user
+        // is scrolled to.
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 24.dp)
                 .widthIn(max = 600.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(vertical = 20.dp)
+                .padding(top = 20.dp)
                 .align(Alignment.TopCenter),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -550,6 +558,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
+                        .testTag("settings_status_banner")
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -595,6 +604,14 @@ fun SettingsScreen(
                 }
             }
 
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
             // Plan & Profile
             SettingsSectionCard(title = "PLAN & PROFILE") {
                 SettingsActionRow(
@@ -1207,6 +1224,7 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+            }
         }
     }
 

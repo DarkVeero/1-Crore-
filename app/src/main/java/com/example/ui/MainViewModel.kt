@@ -7581,7 +7581,17 @@ class MainViewModel(
         // silently behind a logout.
         fun dropDelete(message: String) {
             backupTransferState.clearDeleteConfirm()
-            backupTransferState.setNotice(message)
+            // Round 25 Area A F2: ONE source only. This
+            // used to set BOTH the Settings local notice
+            // and the status to the same text: the banner
+            // showed the notice, its timer/X cleared only
+            // the notice, and the identical status was
+            // then revealed for a second full display —
+            // the same message twice. Status alone (like
+            // every other delete-failure path below)
+            // shows once in the Settings banner, waits
+            // under any unrelated local notice, and
+            // snackbars if the user has left Settings.
             statusMessageFlow.value = message
         }
         // Round 10 Area A P2-1: no delete during sign-out.
@@ -7650,9 +7660,9 @@ class MainViewModel(
             deleteInFlightFlow.value = false
             accountOperationClaim.release(deleteClaimToken)
             backupTransferState.clearDeleteConfirm()
-            backupTransferState.setNotice(
-                "Account deletion could not start — please try again."
-            )
+            // Round 25 Area A F2: status only, never the
+            // same text in the local notice too (see
+            // dropDelete — dual-set revealed it twice).
             statusMessageFlow.value =
                 "Account deletion could not start — please try again."
             return

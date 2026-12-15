@@ -1,8 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,7 +28,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -120,15 +117,13 @@ internal fun submitAttemptContentDescription(
  * wrappers (Custom counter, Log a Date, Setup) were
  * unlabeled clickables — TalkBack landed on a
  * nameless node next to the disabled "Save" button.
- * While the confirm is not yet valid this wrapper is
- * the ONE actionable node: Role.Button, merged
- * descendants, content description
- * "<action>, show what's missing", on-click label
- * "Show what's missing", and it carries the confirm
- * testTag so the tag always sits on the node that
- * takes the tap. Once the confirm is valid the
- * wrapper adds no clickable/semantics at all and the
- * inner button is the sole node, tag included.
+ * While the confirm is not yet valid the merged
+ * node is labeled "<action>, show what's missing"
+ * and carries the confirm testTag, so the tag always
+ * sits on the node that takes the tap. Once the
+ * confirm is valid the wrapper adds no semantics at
+ * all and the inner button is the sole node, tag
+ * included.
  *
  * Round 24 Area A F1: the inner pill must NOT be a
  * truly disabled Button in the attempt state. The
@@ -142,6 +137,20 @@ internal fun submitAttemptContentDescription(
  * visualDisabled) and route its tap to the attempt;
  * no Disabled property exists to merge, and the
  * merged node is an enabled button.
+ *
+ * Round 25 Area A F5: the wrapper itself must NOT be
+ * clickable either. Round 23/24 had BOTH this
+ * wrapper's clickable and the enabled inner pill —
+ * two focusable/clickable nodes for one control
+ * (keyboard/D-pad landed twice; merged TalkBack
+ * semantics hid it). The wrapper is now semantics
+ * ONLY (merged content description + testTag, no
+ * clickable, no focusable): the inner enabled pill
+ * is the sole clickable/focusable node and its
+ * Role.Button + OnClick merge up into the labeled
+ * node. Callers route the pill's tap to the attempt
+ * while invalid, so no onAttempt callback is needed
+ * here at all.
  */
 @Composable
 internal fun SubmitAttemptWrapper(
@@ -149,25 +158,19 @@ internal fun SubmitAttemptWrapper(
     attemptEnabled: Boolean,
     modifier: Modifier = Modifier,
     testTag: String? = null,
-    onAttempt: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    val attemptInteraction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier.then(
             if (attemptEnabled) {
+                // Semantics only — NO clickable/focusable
+                // here (Round 25 F5); the inner pill is
+                // the one actionable node.
                 Modifier
                     .semantics(mergeDescendants = true) {
                         contentDescription =
                             submitAttemptContentDescription(actionLabel)
                     }
-                    .clickable(
-                        interactionSource = attemptInteraction,
-                        indication = null,
-                        role = Role.Button,
-                        onClickLabel = "Show what's missing",
-                        onClick = onAttempt
-                    )
                     .then(
                         if (testTag != null) {
                             Modifier.testTag(testTag)
@@ -556,8 +559,7 @@ fun SetupScreen(
                 actionLabel = "Start Journey",
                 attemptEnabled = !startEnabled,
                 modifier = Modifier.fillMaxWidth(),
-                testTag = "setup_start_button",
-                onAttempt = { submitAttempted = true }
+                testTag = "setup_start_button"
             ) {
                 // Round 24 Area A F1: enabled pill with
                 // disabled styling while invalid — its

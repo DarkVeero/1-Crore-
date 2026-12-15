@@ -658,8 +658,7 @@ private fun AddPastDateDialog(
                 // SubmitAttemptWrapper).
                 SubmitAttemptWrapper(
                     actionLabel = "Save",
-                    attemptEnabled = !saveEnabled,
-                    onAttempt = { submitAttempted = true }
+                    attemptEnabled = !saveEnabled
                 ) {
                     // Round 24 Area A F1: enabled pill
                     // with disabled styling while invalid

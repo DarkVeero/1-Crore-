@@ -164,6 +164,17 @@ internal val NESTED_TAB_SUB_ROUTES = listOf(
  * (it shows when the notice clears, or snackbars on
  * leaving). Consumed tracking is by generation, so a
  * same-text replacement is a new message again.
+ *
+ * Round 25 Area A F3: "shown" must be literally true.
+ * The hub/detail banners sat at the top of the scroll
+ * content (offscreen from actions below) and the
+ * detail spinner branch rendered no banner at all,
+ * yet the route alone marked the status consumed.
+ * Those banners (and Settings', F4) are now sticky
+ * headers rendered whenever their route is composed
+ * — spinner branch included — and consumption also
+ * waits while popups cannot present (splash/intro
+ * covering the route), so consumed = actually shown.
  */
 internal enum class StatusPresentation {
     CONSUME_BANNER, SNACKBAR, WAIT
@@ -176,7 +187,11 @@ internal fun statusPresentation(
     generation: Long,
     consumedGeneration: Long?
 ): StatusPresentation = when {
-    statusHasBanner && statusShownInBanner ->
+    // Round 25 F3: never consume behind the splash /
+    // intro cover — wait until the sticky banner can
+    // actually be seen.
+    statusHasBanner && statusShownInBanner &&
+        canPresentPopups ->
         StatusPresentation.CONSUME_BANNER
     statusHasBanner -> StatusPresentation.WAIT
     !canPresentPopups -> StatusPresentation.WAIT
@@ -1119,6 +1134,12 @@ internal fun MainTabScaffold(
     val settingsLocalNotice by
         viewModel.backupTransferState.notice
             .collectAsStateWithLifecycle()
+    // Round 25 F3: hub/detail banners are sticky
+    // headers (detail spinner branch included), so on
+    // those routes the banner is rendered in view
+    // whenever the screen is composed — shown is true,
+    // not assumed from the route over offscreen /
+    // unrendered content.
     val statusShownInBanner = when {
         currentRoute == ROUTE_GROUPS ||
             currentRoute.startsWith("group_detail") -> true
