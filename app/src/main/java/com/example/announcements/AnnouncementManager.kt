@@ -1947,12 +1947,27 @@ object AnnouncementScheduleStore {
         val guardId = canonicalGuardId(announcementId)
         val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
         val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toMutableSet()
+        // Round 21 Area C (P3-1): marking never DOWNGRADES
+        // the guard. The old replace wrote whatever version
+        // the caller carried, so a stale delivery / stale
+        // cloud sync / version-less mark landing after a
+        // newer version was dispatched erased the newer
+        // entry — wasPushDispatched(newer) went false and
+        // the newer version could post a second time (a
+        // bare entry blocks only version-less checks). The
+        // guard keeps the highest version it has ever
+        // recorded for the id (canonical variants included);
+        // clearPushDispatched stays the explicit reset.
+        val existingVersion = current
+            .filter { canonicalGuardId(dispatchedEntryId(it)) == guardId }
+            .maxOfOrNull { dispatchedEntryVersion(it) } ?: 0L
+        val effectiveVersion = maxOf(versionMillis, existingVersion)
         // Round 14 Area C (P3-4): structured (escaped) entry —
         // a bare guard id ending in ":digits" stays bare.
         kept.add(
             encodeVersionedIdEntry(
                 guardId,
-                if (versionMillis > 0L) versionMillis else null
+                if (effectiveVersion > 0L) effectiveVersion else null
             )
         )
         val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
@@ -2116,9 +2131,17 @@ object AnnouncementScheduleStore {
         if (announcementId.isBlank()) return 0L
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
-        return set.firstOrNull {
-            canonicalGuardId(dispatchedEntryId(it)) == canonicalGuardId(announcementId)
-        }?.let { dispatchedEntryVersion(it) } ?: 0L
+        // Round 21 Area C (P3-1): the HIGHEST recorded
+        // version — legacy + canonical entries for one id
+        // can coexist, and firstOrNull read whichever the
+        // set yielded, so a repeat removal could re-mark
+        // (and, before the no-downgrade mark, downgrade to)
+        // the older one.
+        return set
+            .filter {
+                canonicalGuardId(dispatchedEntryId(it)) == canonicalGuardId(announcementId)
+            }
+            .maxOfOrNull { dispatchedEntryVersion(it) } ?: 0L
     }
 
     // Round 7 Area C (P2): owner stamps (see KEY_STORE_OWNER_USER_ID).

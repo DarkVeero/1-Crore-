@@ -1789,13 +1789,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Parts replace the whole, distinct, so one glued
             // keyword counts exactly like the same two
             // keywords stored separately.
+            // Round 21 Area C (P3-2): words split on
+            // non-letter/digit, like normSingles — the
+            // whitespace-only split left "(پیپر2023)" /
+            // "پیپر2023،" punctuated, the anchored glued-year
+            // rule never matched, and the scorer judged the
+            // punctuated whole zero even after the fetch
+            // text carried the parts. (normalizeKeywords
+            // folds airaab first, so no shattering.)
             val matched = normalizeKeywords(entry.keywords)
                 .flatMap { kw ->
                     // Only a keyword actually carrying a
                     // glued year expands; every other keyword
                     // (phrases included) scores exactly as
                     // before.
-                    val words = kw.split(Regex("\\s+"))
+                    val words = kw.split(Regex("[^\\p{L}\\p{N}]+"))
+                        .filter { it.isNotEmpty() }
                     val parts = words.flatMap {
                         splitGluedCalendarYear(it)
                     }

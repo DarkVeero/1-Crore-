@@ -902,14 +902,49 @@ object AnnouncementNotificationHelper {
                 // local edit of the same announcement.
                 AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
                 // Round 20 Area C (P3-3): the stored copy as
-                // the banner download starts. A preserved
-                // pending local edit is the baseline too —
-                // what matters is that it does not CHANGE
-                // (pause / edit / retract / delete) while the
-                // banner downloads.
+                // the banner download starts; the pre-post
+                // gate below requires it unchanged at the
+                // post (pause / edit / retract / delete
+                // during the download blocks).
+                // Round 21 Area C (P3-1): unchanged is not
+                // enough — the baseline must BE the incoming
+                // announcement. saveAnnouncement preserves a
+                // newer stored copy / pending local edit
+                // instead of overwriting it, so a stale
+                // delivery's baseline differed from the
+                // incoming item, yet the gate passed on
+                // current == baseline and the post (and the
+                // eligibility / dispatched / tombstone
+                // judgements) ran on the STALE incoming
+                // content — resurrecting the pre-edit /
+                // pre-pause form, then marking its older
+                // version dispatched. The dispatcher never
+                // has this hole (its gate is current ==
+                // item, the stored copy it judges). A
+                // differing baseline now fails the delivery
+                // outright: nothing posts, nothing is
+                // marked or recorded, and the preserved
+                // copy stays for the dispatcher / the
+                // service's retry worker to judge on its
+                // OWN content, version and owner. Two
+                // baselines are still the incoming
+                // announcement: identical content + version
+                // differing only in the local-only pending
+                // flags/owner saveAnnouncement itself
+                // rewrites, and no baseline at all (the
+                // save was cap-evicted — no copy supersedes
+                // the delivery, and the gate still requires
+                // it absent at the post).
                 val storedBaseline =
                     AnnouncementScheduleStore.getAnnouncementById(appContext, item.id)
-                val shown = showAnnouncementPushNotification(
+                val baselineSupersedesIncoming = storedBaseline != null &&
+                    (storedBaseline.updatedAtMillis != item.updatedAtMillis ||
+                        !AnnouncementScheduleStore.sameAnnouncementContent(
+                            storedBaseline, item
+                        ))
+                val shown = if (baselineSupersedesIncoming) {
+                    false
+                } else showAnnouncementPushNotification(
                     context = appContext,
                     title = item.title,
                     body = item.body,

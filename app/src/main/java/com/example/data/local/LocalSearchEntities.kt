@@ -255,9 +255,17 @@ internal fun keywordsToText(keywords: List<String>): String =
     // stays (a glued query token still meets it) and its
     // parts join it. Rows already on the phone refresh on
     // the next data-file import, like every fetch-text fix.
+    // Round 21 Area C (P3-2): words split on non-letter/
+    // digit, like normSingles — whitespace-only splitting
+    // left "(پیپر2023)" / "پیپر2023،" as one punctuated
+    // word the anchored glued-year rule never matched, so
+    // the parts never reached the fetch text. (Airaab is
+    // already folded by normalizeKeywords, so the split
+    // cannot shatter a vocalised word.)
     normalizeKeywords(keywords)
         .flatMap { keyword ->
-            val words = keyword.split(Regex("\\s+"))
+            val words = keyword.split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.isNotEmpty() }
             val parts = words.flatMap { word ->
                 splitGluedCalendarYearToken(word)
             }
