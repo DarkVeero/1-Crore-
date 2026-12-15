@@ -372,7 +372,21 @@ object BackupCodec {
      * check. Only an exact integral value inside [range] counts;
      * fractional, non-finite and out-of-range values are dropped.
      */
-    internal fun boundedInt(obj: JSONObject, key: String, range: IntRange): Int? {
+    internal fun boundedInt(obj: JSONObject, key: String, range: IntRange): Int? =
+        boundedLong(obj, key, range.first.toLong()..range.last.toLong())?.toInt()
+
+    /**
+     * Round 10 Area A P3-8: exact bounded long read, the Long twin
+     * of [boundedInt]. JSONObject optLong truncates through
+     * Number.longValue(), so a crafted fractional count (1.9)
+     * silently restored as 1 and a fractional timestamp/baseline
+     * was accepted as its floor. Only an exact integral value
+     * inside [range] counts; fractional, non-finite and
+     * out-of-range values return null and the caller drops (and
+     * counts) the entry. Ranges used here stay far below 2^53,
+     * so the Double integrality check is exact.
+     */
+    internal fun boundedLong(obj: JSONObject, key: String, range: LongRange): Long? {
         val raw = obj.opt(key) ?: return null
         val value: Long = when (raw) {
             is Number -> {
@@ -387,14 +401,35 @@ object BackupCodec {
             is String -> raw.trim().toLongOrNull() ?: return null
             else -> return null
         }
-        return value.takeIf { it in range.first.toLong()..range.last.toLong() }
-            ?.toInt()
+        return value.takeIf { it in range }
+    }
+
+    // P3-8: a present-but-fractional optional long field rejects
+    // its entry instead of being silently floored. (An integral
+    // out-of-range stamp keeps the old normalize-to-0 handling —
+    // only the truncation is new poison.)
+    private fun hasFractionalLongField(
+        obj: JSONObject,
+        key: String
+    ): Boolean {
+        val raw = obj.opt(key) ?: return false
+        return when (raw) {
+            is Number -> {
+                val asDouble = raw.toDouble()
+                !asDouble.isFinite() || asDouble % 1.0 != 0.0
+            }
+            is String -> raw.trim().toLongOrNull() == null &&
+                raw.trim().toDoubleOrNull()
+                    ?.let { !it.isFinite() || it % 1.0 != 0.0 } == true
+            else -> false
+        }
     }
 
     fun decode(jsonText: String): BackupPayload {
         val root = JSONObject(jsonText)
-        val exportedAtMillis = root.optLong("exportedAtMillis", 0L)
-            .takeIf { isAllowedMillis(it) } ?: 0L
+        val exportedAtMillis = boundedLong(
+            root, "exportedAtMillis", MIN_MILLIS..maxAllowedMillis()
+        ) ?: 0L
         val profileObj = root.optJSONObject("profile")
         val arr = root.optJSONArray("dailyCounts") ?: JSONArray()
         val dayUpdatedAtMillisMap = mutableMapOf<String, Long>()
@@ -421,10 +456,14 @@ object BackupCodec {
             val item = arr.optJSONObject(i)
             if (item == null) { invalidDays++; continue }
             val dateKey = item.optString("dateKey", "").trim()
-            val count = item.optLong("count", -1L)
-            if (isValidDateKey(dateKey) && count in 0L..MAX_COUNT) {
-                val updatedAt = item.optLong("updatedAtMillis", 0L)
-                    .takeIf { isAllowedMillis(it) } ?: 0L
+            val count = boundedLong(item, "count", 0L..MAX_COUNT)
+            if (isValidDateKey(dateKey) && count != null &&
+                !hasFractionalLongField(item, "updatedAtMillis") &&
+                !hasFractionalLongField(item, "lastSyncedCount")
+            ) {
+                val updatedAt = boundedLong(
+                    item, "updatedAtMillis", 0L..maxAllowedMillis()
+                )?.takeIf { isAllowedMillis(it) } ?: 0L
                 val previousCount = dayCountsByKey[dateKey]
                 val previousStamp = dayWinnerStampByKey[dateKey] ?: -1L
                 val wins = previousCount == null ||
@@ -438,10 +477,10 @@ object BackupCodec {
                     } else {
                         dayUpdatedAtMillisMap.remove(dateKey)
                     }
-                    val baseline = item.optLong("lastSyncedCount", -1L)
-                    if (item.has("lastSyncedCount") &&
-                        baseline in 0L..MAX_COUNT
-                    ) {
+                    val baseline = boundedLong(
+                        item, "lastSyncedCount", 0L..MAX_COUNT
+                    )
+                    if (baseline != null) {
                         dayLastSyncedCountsMap[dateKey] = baseline
                     } else {
                         dayLastSyncedCountsMap.remove(dateKey)
@@ -476,15 +515,19 @@ object BackupCodec {
             if (item == null) { invalidCounters++; continue }
             val id = item.optString("id", "").trim()
             val name = item.optString("name", "").trim()
-            val target = item.optLong("targetCount", 0L)
-            val current = item.optLong("currentCount", -1L)
+            val target = boundedLong(item, "targetCount", 1L..MAX_COUNT)
+            val current = boundedLong(item, "currentCount", 0L..MAX_COUNT)
             if (isValidId(id) && name.isNotEmpty() &&
-                target in 1L..MAX_COUNT && current in 0L..MAX_COUNT
+                target != null && current != null &&
+                !hasFractionalLongField(item, "lastSyncedCount") &&
+                !hasFractionalLongField(item, "updatedAtMillis")
             ) {
-                val counterBaseline = item.optLong("lastSyncedCount", -1L)
-                    .takeIf { it in 0L..MAX_COUNT } ?: -1L
-                val counterUpdatedAt = item.optLong("updatedAtMillis", 0L)
-                    .takeIf { isAllowedMillis(it) } ?: 0L
+                val counterBaseline = boundedLong(
+                    item, "lastSyncedCount", 0L..MAX_COUNT
+                ) ?: -1L
+                val counterUpdatedAt = boundedLong(
+                    item, "updatedAtMillis", 0L..maxAllowedMillis()
+                )?.takeIf { isAllowedMillis(it) } ?: 0L
                 val candidate = BackupCustomCounter(
                     id, name.take(80), target, current, counterBaseline, counterUpdatedAt
                 )
@@ -517,7 +560,9 @@ object BackupCodec {
         for (i in 0 until minOf(groupsArr.length(), MAX_BACKUP_GROUPS)) {
             val item = groupsArr.optJSONObject(i)
             val gid = item?.optString("id", "")?.trim().orEmpty()
-            if (item != null && isValidId(gid)) {
+            if (item != null && isValidId(gid) &&
+                !hasFractionalLongField(item, "updatedAtMillis")
+            ) {
                 // Duplicate group ids collapse to the newest
                 // copy (not a skip, P3-9) — first-wins kept a
                 // stale registry entry over a newer one.
@@ -531,12 +576,15 @@ object BackupCodec {
                 // normalize the surviving copy, so downstream
                 // never sees the poisoned stamp.
                 seenGroupIds.add(gid)
-                val boundedStamp = item.optLong("updatedAtMillis", 0L)
-                    .takeIf { isAllowedMillis(it) } ?: 0L
+                val boundedStamp = boundedLong(
+                    item, "updatedAtMillis", 0L..maxAllowedMillis()
+                )?.takeIf { isAllowedMillis(it) } ?: 0L
                 item.put("updatedAtMillis", boundedStamp)
                 val previous = groupsById[gid]
                 if (previous == null ||
-                    boundedStamp >= previous.optLong("updatedAtMillis", 0L)
+                    boundedStamp >= (boundedLong(
+                        previous, "updatedAtMillis", 0L..maxAllowedMillis()
+                    ) ?: 0L)
                 ) {
                     groupsById[gid] = item
                 }
@@ -576,8 +624,10 @@ object BackupCodec {
                                 droppedLedgerDays++
                                 continue
                             }
-                            val count = daysObj.optLong(dateKey, -1L)
-                            if (isValidDateKey(dateKey) && count in 1L..MAX_COUNT) {
+                            val count = boundedLong(
+                                daysObj, dateKey, 1L..MAX_COUNT
+                            )
+                            if (isValidDateKey(dateKey) && count != null) {
                                 put(dateKey, count)
                             } else {
                                 droppedLedgerDays++
@@ -604,8 +654,9 @@ object BackupCodec {
                 null
             },
             // Round 1 Area A: a future start time is not a start time.
-            startedAtMillis = profileObj?.optLong("startedAtMillis", 0L)
-                ?.takeIf { isAllowedMillis(it) },
+            startedAtMillis = profileObj?.let {
+                boundedLong(it, "startedAtMillis", MIN_MILLIS..maxAllowedMillis())
+            },
             days = days,
             customCounters = counters,
         droppedDays = invalidDays,
@@ -621,18 +672,18 @@ object BackupCodec {
             droppedLedgerDays = droppedLedgerDays,
             exportedAtMillis = exportedAtMillis,
             dayLastSyncedCounts = dayLastSyncedCountsMap,
-            displayNameUpdatedAtMillis = profileObj
-                ?.optLong("displayNameUpdatedAtMillis", 0L)
-                ?.takeIf { isAllowedMillis(it) } ?: 0L,
-            dailyTargetUpdatedAtMillis = profileObj
-                ?.optLong("dailyTargetUpdatedAtMillis", 0L)
-                ?.takeIf { isAllowedMillis(it) } ?: 0L,
-            remindersUpdatedAtMillis = profileObj
-                ?.optLong("remindersUpdatedAtMillis", 0L)
-                ?.takeIf { isAllowedMillis(it) } ?: 0L,
-            themeUpdatedAtMillis = profileObj
-                ?.optLong("themeUpdatedAtMillis", 0L)
-                ?.takeIf { isAllowedMillis(it) } ?: 0L
+            displayNameUpdatedAtMillis = profileObj?.let {
+                boundedLong(it, "displayNameUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
+            } ?: 0L,
+            dailyTargetUpdatedAtMillis = profileObj?.let {
+                boundedLong(it, "dailyTargetUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
+            } ?: 0L,
+            remindersUpdatedAtMillis = profileObj?.let {
+                boundedLong(it, "remindersUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
+            } ?: 0L,
+            themeUpdatedAtMillis = profileObj?.let {
+                boundedLong(it, "themeUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
+            } ?: 0L
         )
     }
 

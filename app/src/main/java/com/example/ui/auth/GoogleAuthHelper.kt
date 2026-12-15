@@ -31,6 +31,11 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -571,22 +576,93 @@ fun onGoogleSignInClicked(
     }
 }
 
+// Round 10 Area A P2-1/P3-3: sign-out is a process-wide in-flight
+// operation, claimed SYNCHRONOUSLY on the caller's thread before any
+// coroutine launches. The ViewModel blocks mutable operations
+// (counters, restore, export, delete, sync) while it is set, and
+// Settings shows it — previously sign-out had no in-flight state at
+// all, so taps/restores raced the teardown and could write under
+// the account being signed out. The work itself runs on an app
+// scope, never the caller's composition scope: leaving Settings
+// (or the delete dialog) cancelled the launched sign-out silently.
+private val signOutInFlightFlow = MutableStateFlow(false)
+val signOutInFlightState: StateFlow<Boolean> =
+    signOutInFlightFlow.asStateFlow()
+
+fun isSignOutInFlight(): Boolean = signOutInFlightFlow.value
+
+// Test seam: drive the in-flight fence without a real sign-out.
+internal fun setSignOutInFlightForTest(inFlight: Boolean) {
+    signOutInFlightFlow.value = inFlight
+}
+
+private val signOutScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+// Completion callbacks queued while a sign-out is already running
+// (e.g. delete-success landing during a logout): every caller that
+// handed work to sign-out must learn when it lands — the delete
+// guard is held until then. Guarded by signOutCallbacksLock.
+private val signOutCallbacksLock = Any()
+private val pendingSignOutCallbacks = mutableListOf<() -> Unit>()
+
+internal const val CLEAR_CREDENTIAL_STATE_TIMEOUT_MS = 5_000L
+
+/**
+ * Sign out, tearing down every per-account surface. Returns true
+ * when this call started the sign-out, false when one was already
+ * in flight (the completion callback is still queued and fires
+ * when that sign-out lands). [scope] is retained for call-site
+ * compatibility but deliberately unused — see above.
+ */
 fun signOutUser(
     context: Context,
     credentialManager: CredentialManager,
-    scope: CoroutineScope,
+    @Suppress("UNUSED_PARAMETER") scope: CoroutineScope,
     onSignOutComplete: () -> Unit = {}
-) {
-    scope.launch {
+): Boolean {
+    synchronized(signOutCallbacksLock) {
+        if (signOutInFlightFlow.value) {
+            pendingSignOutCallbacks.add(onSignOutComplete)
+            return false
+        }
+        signOutInFlightFlow.value = true
+        pendingSignOutCallbacks.add(onSignOutComplete)
+    }
+    val appContext = context.applicationContext
+    signOutScope.launch {
         withContext(NonCancellable) {
+            val signingOutUid = runCatching {
+                Firebase.auth.currentUser?.uid
+            }.getOrNull()
             try {
-                credentialManager.clearCredentialState(ClearCredentialStateRequest())
-            } catch (e: Exception) {
-                Log.w("Auth", "Failed to clear credential state: ${e.message}")
-            } finally {
-                val signingOutUid = Firebase.auth.currentUser?.uid
-                AuthFlowStore.clearFreshLogin(signingOutUid)
-                EmailVerificationAutoSender.clearForUser(context, signingOutUid)
+                // Fence the external counters FIRST: the floating
+                // pill / widget kept counting into the signing-out
+                // account for the whole credential clear below.
+                // Sign-out always proceeds from here, so early
+                // teardown cannot strand a signed-in session.
+                runCatching { FloatingCounterManager.stopFloatingButton(appContext) }
+                runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
+                runCatching { ReminderScheduler.cancelAll(appContext) }
+                try {
+                    // Bounded like the delete path (5s): an
+                    // unbounded clearCredentialState could hang
+                    // sign-out (and every blocked mutation) forever.
+                    withTimeoutOrNull(CLEAR_CREDENTIAL_STATE_TIMEOUT_MS) {
+                        credentialManager.clearCredentialState(
+                            ClearCredentialStateRequest()
+                        )
+                    } ?: Log.w(
+                        "Auth",
+                        "clearCredentialState timed out — continuing sign-out"
+                    )
+                } catch (e: Exception) {
+                    Log.w("Auth", "Failed to clear credential state: ${e.message}")
+                }
+                runCatching { AuthFlowStore.clearFreshLogin(signingOutUid) }
+                runCatching {
+                    EmailVerificationAutoSender.clearForUser(appContext, signingOutUid)
+                }
                 // Round 1 A-P2-1 / C-P2-3: sign-out cleanup lives HERE, not at
                 // the call sites — the Settings logout path missed it, so the
                 // widget / floating button kept counting into the signed-out
@@ -595,14 +671,10 @@ fun signOutUser(
                 // call sites only stopped the group button, leaving the main
                 // one running. Each step is guarded so a cleanup failure can
                 // never block the sign-out itself.
-                runCatching { FloatingCounterManager.stopFloatingButton(context) }
-                runCatching { WidgetAndFloatingBridge.setActiveUserId(context, null) }
-                runCatching { ReminderScheduler.cancelAll(context) }
                 // Fix R5-S-P2-1 (Round 5): leave the announcements FCM topic,
                 // or pushes keep arriving after sign-out / account deletion
-                // (delete-account reaches here via onSuccess). Each step is
-                // guarded so a cleanup failure can never block sign-out.
-                runCatching { com.example.announcements.AnnouncementNotificationHelper.unsubscribeFromAnnouncementsTopic(context) }
+                // (delete-account reaches here via onSuccess).
+                runCatching { com.example.announcements.AnnouncementNotificationHelper.unsubscribeFromAnnouncementsTopic(appContext) }
                 // Round 7 Area C (P2): tear down scheduled
                 // announcements — alarms, FCM retry worker, retry
                 // attempts and dispatchable store copies. They
@@ -612,15 +684,32 @@ fun signOutUser(
                 // Round 8 Area C (P3): pass the signing-out uid so
                 // unstamped pending work is stamped with its owner
                 // instead of being adopted by the next account.
-                runCatching { com.example.announcements.AnnouncementScheduledDispatcher.clearScheduledAnnouncementsForSignOut(context, signingOutUid) }
+                runCatching { com.example.announcements.AnnouncementScheduledDispatcher.clearScheduledAnnouncementsForSignOut(appContext, signingOutUid) }
                 // Fix 324 Item 1: drop this user's group ledgers on
                 // sign-out, so the next sign-in starts with a clean
                 // per-user ledger (the self view falls back to the
                 // member_history doc while the ledger is empty).
-                runCatching { com.example.groups.GroupRepository.clearAllGroupDailyLedgersForUser(context, signingOutUid.orEmpty()) }
-                Firebase.auth.signOut()
-                onSignOutComplete()
+                runCatching { com.example.groups.GroupRepository.clearAllGroupDailyLedgersForUser(appContext, signingOutUid.orEmpty()) }
+            } finally {
+                try {
+                    runCatching { Firebase.auth.signOut() }
+                } finally {
+                    // Drain + clear atomically: a callback queued
+                    // after the drain would otherwise wait for a
+                    // sign-out that already landed. Guards handed
+                    // over to sign-out (delete) stay held until
+                    // their callback runs below, so clearing the
+                    // flag first opens no mutation gap for them.
+                    val callbacks = synchronized(signOutCallbacksLock) {
+                        val queued = pendingSignOutCallbacks.toList()
+                        pendingSignOutCallbacks.clear()
+                        signOutInFlightFlow.value = false
+                        queued
+                    }
+                    callbacks.forEach { runCatching { it() } }
+                }
             }
         }
     }
+    return true
 }

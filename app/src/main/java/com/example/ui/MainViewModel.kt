@@ -47,6 +47,8 @@ import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
 import com.example.ui.auth.AuthFlowStore
+import com.example.ui.auth.isSignOutInFlight
+import com.example.ui.auth.signOutInFlightState
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.ThemePreferenceStore
 import com.example.update.ApkDownloadState
@@ -218,6 +220,10 @@ data class MainUiState(
     // They exposed no state before, so only delete blocked it.
     val isRestoringBackup: Boolean = false,
     val isExportingBackup: Boolean = false,
+    // Round 10 Area A P2-1: sign-out in flight — Settings blocks
+    // logout/delete/export/restore rows and the VM blocks every
+    // mutable operation until the teardown lands.
+    val isSigningOut: Boolean = false,
     val statusMessage: String? = null,
     val lastSyncErrorMessage: String? = null,
     val accountCreatedAtMillis: Long = 0L,
@@ -365,6 +371,48 @@ data class GroupPeriodHistoriesUiState(
     val errorMessage: String? = null
 )
 
+/**
+ * Round 10 Area A P3-2: backup export/restore transfer state held
+ * by the ViewModel, not by Settings composition. The export bytes
+ * and the picked restore JSON used to live in plain `remember`:
+ * rotating with the file picker open lost them, and the picker
+ * callback then left the (already truncated) chosen file empty
+ * with no error. VM-held state survives rotation and navigation;
+ * only process death can still lose the bytes, and Settings
+ * reports that instead of silently writing nothing.
+ */
+class BackupTransferState {
+    val pendingRestoreJson = MutableStateFlow<String?>(null)
+    val exportInFlight = MutableStateFlow(false)
+    val restoreReadInFlight = MutableStateFlow(false)
+    // Export bytes are generated before the picker launches; if
+    // generation finishes while Settings is not composed, the
+    // picker launch waits here until Settings returns.
+    val exportPickerPending = MutableStateFlow(false)
+
+    @Volatile
+    var pendingExportBytes: ByteArray? = null
+        private set
+
+    fun stashExportBytes(bytes: ByteArray) {
+        pendingExportBytes = bytes
+        exportPickerPending.value = true
+    }
+
+    fun takeExportBytes(): ByteArray? {
+        val bytes = pendingExportBytes
+        pendingExportBytes = null
+        exportPickerPending.value = false
+        return bytes
+    }
+
+    fun clearExport() {
+        pendingExportBytes = null
+        exportPickerPending.value = false
+        exportInFlight.value = false
+    }
+}
+
 class MainViewModel(
     private val repository: DuroodRepository,
     private val currentUserId: String,
@@ -405,6 +453,8 @@ class MainViewModel(
     // accountOperationInFlight claim, cleared on every exit.
     private val restoreInFlightFlow = MutableStateFlow(false)
     private val exportInFlightFlow = MutableStateFlow(false)
+    // Round 10 Area A P3-2: see BackupTransferState.
+    val backupTransferState = BackupTransferState()
     // Round 9 Area A P2: the init stores load, kept so a
     // failed delete can tell it was cancelled and re-run it.
     private var initialStoresJob: Job? = null
@@ -547,6 +597,13 @@ class MainViewModel(
     private var globalStatsRefreshJob: Job? = null
     private var globalStatsRetryJob: Job? = null
     private var globalStatsListenerRemover: (() -> Unit)? = null
+    // Round 10 Area A P3-6: true only once a SERVER snapshot/fetch
+    // has landed this session. A cache-source snapshot used to
+    // stop bootstrap recovery (removing the listener) before the
+    // server snapshot ever arrived, pinning the stale cached
+    // total. Recovery now ends only on server confirmation.
+    @Volatile
+    private var globalStatsServerConfirmed = false
     private var openGroupListenerRemover: (() -> Unit)? = null
     private var openGroupListenerGroupId: String? = null
     private var openGroupFlushJob: Job? = null
@@ -792,9 +849,10 @@ class MainViewModel(
     private val statusAndThemeFlow = combine(
         combine(
             isSyncingFlow, deleteInFlightFlow,
-            restoreInFlightFlow, exportInFlightFlow
-        ) { syncing, deleting, restoring, exporting ->
-            listOf(syncing, deleting, restoring, exporting)
+            restoreInFlightFlow, exportInFlightFlow,
+            signOutInFlightState
+        ) { syncing, deleting, restoring, exporting, signingOut ->
+            listOf(syncing, deleting, restoring, exporting, signingOut)
         },
         statusMessageFlow,
         lastSyncErrorFlow,
@@ -806,6 +864,7 @@ class MainViewModel(
             isDeletingAccount = flags[1],
             isRestoringBackup = flags[2],
             isExportingBackup = flags[3],
+            isSigningOut = flags[4],
             statusMessage = statusMsg,
             lastSyncErrorMessage = lastSyncError,
             initialized = initialized,
@@ -839,6 +898,7 @@ class MainViewModel(
             isDeletingAccount = statusAndTheme.isDeletingAccount,
             isRestoringBackup = statusAndTheme.isRestoringBackup,
             isExportingBackup = statusAndTheme.isExportingBackup,
+            isSigningOut = statusAndTheme.isSigningOut,
             statusMessage = statusAndTheme.statusMessage,
             lastSyncErrorMessage = statusAndTheme.lastSyncErrorMessage,
             accountCreatedAtMillis = accountCreatedAtMillis,
@@ -1617,9 +1677,21 @@ class MainViewModel(
     // rows after the wipe (resurrecting counts under the deleted
     // uid) or raced the group-leave loop; only sync was blocked.
     private fun blockedByDelete(): Boolean {
-        if (!deleteInFlight) return false
-        statusMessageFlow.value = "Account deletion in progress — please wait."
-        return true
+        if (deleteInFlight) {
+            statusMessageFlow.value = "Account deletion in progress — please wait."
+            return true
+        }
+        // Round 10 Area A P2-1: same fence while sign-out runs —
+        // a counter tap / edit landing mid-teardown wrote under
+        // the account being signed out (and its sync then raced
+        // the credential clear). launchSafe/launchTracked check
+        // this at entry and at execution, so every mutable VM
+        // operation is covered.
+        if (isSignOutInFlight()) {
+            statusMessageFlow.value = "Signing out — please wait."
+            return true
+        }
+        return false
     }
 
     private fun launchSafe(
@@ -1800,7 +1872,8 @@ class MainViewModel(
     fun triggerSync(silent: Boolean = false) {
         // Round 4 Area A P1: no sync may start during account
         // deletion — it could re-push counts after the tombstone.
-        if (deleteInFlight) return
+        // Round 10 Area A P2-1: nor during sign-out.
+        if (deleteInFlight || isSignOutInFlight()) return
         val now = System.currentTimeMillis()
         val currentJob = syncJob
         val isReallyActive = currentJob?.isActive == true
@@ -1977,6 +2050,14 @@ class MainViewModel(
     }
 
     suspend fun exportBackupJson(): String {
+        // Round 10 Area A P2-1: no export during sign-out — the
+        // snapshot would race the teardown and could hand back a
+        // backup of an account already signed out.
+        if (isSignOutInFlight()) {
+            throw IllegalStateException(
+                "Signing out — please wait and retry export."
+            )
+        }
         // Round 4 Area A P1/P2: export vs delete/restore — see
         // accountOperationInFlight. The repository export also runs
         // under syncMutex with a transactional snapshot; this guard
@@ -2043,6 +2124,11 @@ class MainViewModel(
     }
 
     fun restoreBackupJson(jsonText: String) {
+        // Round 10 Area A P2-1: no restore during sign-out.
+        if (isSignOutInFlight()) {
+            statusMessageFlow.value = "Signing out — please wait."
+            return
+        }
         // Round 4 Area A P1: restore vs delete/export — claimed
         // synchronously so a Delete tap during the restore (or a
         // second Restore tap) cannot interleave with it.
@@ -2235,7 +2321,13 @@ class MainViewModel(
             ) {
                 is DuroodRepository.GlobalStatsLoadOutcome.Loaded -> {
                     onGlobalStatsUpdated(outcome.stats)
-                    stopGlobalStatsBootstrapRecovery()
+                    // P3-6: a cache-source load must not stop
+                    // recovery / detach the listener — the server
+                    // snapshot is still owed.
+                    if (outcome.fromServer) {
+                        globalStatsServerConfirmed = true
+                        stopGlobalStatsBootstrapRecovery()
+                    }
                 }
 
                 is DuroodRepository.GlobalStatsLoadOutcome.ConfirmedMissing -> {
@@ -2244,13 +2336,15 @@ class MainViewModel(
                         "refreshGlobalStats outcome=ConfirmedMissing on primary DB"
                     )
                     globalStatsFlow.value = null
+                    globalStatsServerConfirmed = true
                     stopGlobalStatsBootstrapRecovery()
                 }
 
                 is DuroodRepository.GlobalStatsLoadOutcome.TransientUnavailable -> {
                     if (outcome.fallbackCached != null) {
+                        // P3-6: show the cache, keep recovery and
+                        // the listener alive for the server copy.
                         onGlobalStatsUpdated(outcome.fallbackCached)
-                        stopGlobalStatsBootstrapRecovery()
                     } else if (globalStatsFlow.value == null) {
                         Log.w(
                             DuroodRepository.GLOBAL_STATS_LOG_TAG,
@@ -2282,7 +2376,7 @@ class MainViewModel(
 
     internal fun attachGlobalStatsListenerIfNeeded(
         attachObserver: (
-            onStatsLoaded: (GlobalCounterStats) -> Unit,
+            onStatsLoaded: (GlobalCounterStats, Boolean) -> Unit,
             onConfirmedMissing: () -> Unit,
             onError: (Exception) -> Unit
         ) -> (() -> Unit)? = { onLoaded, onMissing, onErr ->
@@ -2297,15 +2391,22 @@ class MainViewModel(
         if (deleteInFlight) return false
         if (globalStatsListenerRemover != null) return true
         val remover = attachObserver(
-            { stats ->
+            { stats, fromServer ->
                 if (!deleteInFlight) {
                     onGlobalStatsUpdated(stats)
-                    stopGlobalStatsBootstrapRecovery()
+                    // P3-6: Firestore delivers the cached snapshot
+                    // first — stopping recovery there removed the
+                    // listener before the server snapshot arrived.
+                    if (fromServer) {
+                        globalStatsServerConfirmed = true
+                        stopGlobalStatsBootstrapRecovery()
+                    }
                 }
             },
             {
                 if (!deleteInFlight) {
                     globalStatsFlow.value = null
+                    globalStatsServerConfirmed = true
                     stopGlobalStatsBootstrapRecovery()
                 }
             },
@@ -2329,7 +2430,7 @@ class MainViewModel(
         viewModelScope.launch {
             globalStatsListenerRemover?.invoke()
             globalStatsListenerRemover = null
-            if (!deleteInFlight && globalStatsFlow.value == null) {
+            if (!deleteInFlight && !globalStatsServerConfirmed) {
                 startGlobalStatsBootstrapRecovery(attachImmediately = false)
             }
         }
@@ -2346,7 +2447,7 @@ class MainViewModel(
             for (waitMs in delays) {
                 delay(waitMs)
                 if (deleteInFlight) return@launch
-                if (globalStatsFlow.value != null) {
+                if (globalStatsServerConfirmed) {
                     stopGlobalStatsBootstrapRecovery()
                     break
                 }
@@ -2362,8 +2463,12 @@ class MainViewModel(
                 ) {
                     is DuroodRepository.GlobalStatsLoadOutcome.Loaded -> {
                         onGlobalStatsUpdated(outcome.stats)
-                        stopGlobalStatsBootstrapRecovery()
-                        break
+                        if (outcome.fromServer) {
+                            globalStatsServerConfirmed = true
+                            stopGlobalStatsBootstrapRecovery()
+                            break
+                        }
+                        // Cache-source load: keep recovering.
                     }
 
                     is DuroodRepository.GlobalStatsLoadOutcome.ConfirmedMissing -> {
@@ -2372,6 +2477,7 @@ class MainViewModel(
                             "Bootstrap retry outcome=ConfirmedMissing on primary DB"
                         )
                         globalStatsFlow.value = null
+                        globalStatsServerConfirmed = true
                         stopGlobalStatsBootstrapRecovery()
                         break
                     }
@@ -2384,7 +2490,7 @@ class MainViewModel(
                     }
                 }
             }
-            if (!deleteInFlight && globalStatsFlow.value == null) {
+            if (!deleteInFlight && !globalStatsServerConfirmed) {
                 attachGlobalStatsListenerIfNeeded()
             }
         }
@@ -5813,7 +5919,22 @@ class MainViewModel(
             .sumOf { it.count.coerceAtLeast(0L) }
     }
 
-    fun deleteAccount(onSuccess: () -> Unit) {
+    /**
+     * [onSuccess] receives the sign-out-landed callback: it must
+     * start sign-out and invoke the callback when sign-out
+     * completes. Round 10 Area A P2-1: the delete guard (VM flags
+     * + persisted closed-system guard) is held until that callback
+     * fires — previously it released in the delete coroutine's
+     * finally, immediately after merely LAUNCHING the async
+     * sign-out, so widget/counter taps could write under the
+     * deleted uid during the credential clear.
+     */
+    fun deleteAccount(onSuccess: (() -> Unit) -> Unit) {
+        // Round 10 Area A P2-1: no delete during sign-out.
+        if (isSignOutInFlight()) {
+            statusMessageFlow.value = "Signing out — please wait."
+            return
+        }
         // Round 4 Area A P2: double-tap guard, claimed synchronously
         // before launching — a second tap used to launch a second
         // delete (double group-leave / tombstone / wipe). Also
@@ -5945,6 +6066,9 @@ class MainViewModel(
         // until expiry/retry — taps must not resume under an
         // account whose tombstone/Auth delete may still land.
         var keepPersistedGuard = false
+        // Round 10 Area A P2-1: true once the delete succeeded and
+        // the guard's release was handed to the sign-out callback.
+        var awaitingSignOutAfterDelete = false
         fun releaseDeleteGuard() {
             if (!guardReleased.compareAndSet(false, true)) return
             if (!keepPersistedGuard) {
@@ -6306,6 +6430,7 @@ class MainViewModel(
                 runCatching { AuthFlowStore.clearUser(appContext, currentUserId) }
                 runCatching { MilestoneBadgeManager.clearUser(appContext, currentUserId) }
                 runCatching { GroupCelebrationStore.clearUser(appContext, currentUserId) }
+                awaitingSignOutAfterDelete = true
                 // Fix R5-S-P1-1 (Round 5): NO global groups wipe here. The
                 // leave loop above already removed this user from every
                 // group and deleted groups left empty, so nothing of this
@@ -6316,7 +6441,27 @@ class MainViewModel(
                 // groups with no way back. The surviving groups — and
                 // their pending-leave flags — belong to those accounts
                 // and must stay.
-                runCatching { onSuccess() }
+                val signOutHandoff = runCatching {
+                    onSuccess { releaseDeleteGuard() }
+                }
+                if (signOutHandoff.isFailure) {
+                    // No sign-out was started — release here rather
+                    // than wedging the guard on a callback that
+                    // will never fire.
+                    awaitingSignOutAfterDelete = false
+                    releaseDeleteGuard()
+                } else {
+                    // Safety bound: if the callback never fires
+                    // (sign-out path broken), release after a
+                    // generous window instead of fencing the phone
+                    // until process death. releaseDeleteGuard is
+                    // idempotent, and the persisted guard has its
+                    // own expiry besides.
+                    viewModelScope.launch {
+                        delay(DELETE_SIGN_OUT_HANDOFF_TIMEOUT_MS)
+                        releaseDeleteGuard()
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -6331,7 +6476,11 @@ class MainViewModel(
                     )
                 }
             } finally {
-                releaseDeleteGuard()
+                // Round 10 Area A P2-1: on success the guard stays
+                // held until sign-out lands (callback above).
+                if (!awaitingSignOutAfterDelete) {
+                    releaseDeleteGuard()
+                }
             }
         }
         // A delete cancelled before it starts must not wedge the
@@ -6402,6 +6551,7 @@ class MainViewModel(
         val isDeletingAccount: Boolean,
         val isRestoringBackup: Boolean = false,
         val isExportingBackup: Boolean = false,
+        val isSigningOut: Boolean = false,
         val statusMessage: String?,
         val lastSyncErrorMessage: String?,
         val initialized: Boolean,
@@ -6446,6 +6596,10 @@ class MainViewModel(
         // Round 9 Area A P3: export snapshot consistency retries.
         const val EXPORT_SNAPSHOT_ATTEMPTS = 3
         const val DELETE_PHASE_TIMEOUT_MS = 20_000L
+        // Round 10 Area A P2-1: bound on holding the delete guard
+        // for the post-delete sign-out (credential clear is itself
+        // bounded at 5s; this is only a never-fires backstop).
+        const val DELETE_SIGN_OUT_HANDOFF_TIMEOUT_MS = 30_000L
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"

@@ -1167,6 +1167,7 @@ internal fun MainTabScaffold(
                             onExportBackupJson = viewModel::exportBackupJson,
                             onRestoreBackupJson = viewModel::restoreBackupJson,
                             onDeleteAccount = viewModel::deleteAccount,
+                            backupTransferState = viewModel.backupTransferState,
                             userEmail = userEmail,
                             onScheduleAnnouncement = viewModel::scheduleOrPublishAnnouncement,
                             announcementDailyCap = announcementDailyCap,

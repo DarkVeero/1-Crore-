@@ -51,6 +51,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,7 @@ import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementOwnerConfig
 import com.example.data.DuroodRepository
 import com.example.notifications.ReminderScheduler
+import com.example.ui.BackupTransferState
 import com.example.ui.MainUiState
 import com.example.ui.auth.mapFirebaseAuthError
 import com.example.ui.auth.runAuthWithTimeout
@@ -94,6 +96,8 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -105,6 +109,15 @@ import java.time.LocalDate
 import java.util.Locale
 import kotlin.math.ceil
 
+// Round 10 Area A P3-3: confirmed Settings operations (delete
+// handoff, export generation/write, restore read, change
+// password) run on this process scope, never the composition
+// scope — leaving Settings used to cancel them silently mid-way
+// (a confirmed delete simply never happened). Results that need
+// the UI land in VM-held state / notices on return.
+private val settingsAppScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
@@ -115,7 +128,7 @@ fun SettingsScreen(
     onClearStatusMessage: () -> Unit,
     onExportBackupJson: suspend () -> String,
     onRestoreBackupJson: (String) -> Unit,
-    onDeleteAccount: (() -> Unit) -> Unit,
+    onDeleteAccount: ((() -> Unit) -> Unit) -> Unit,
     onVerifyPasswordForDelete: (suspend (String) -> Result<Unit>)? = null,
     userEmail: String? = null,
     onScheduleAnnouncement: (AnnouncementItem) -> Unit = {},
@@ -132,7 +145,10 @@ fun SettingsScreen(
     // computes this per recomposition — hoist it in instead of a second
     // remember-once copy here, so the two can never disagree while
     // Settings is composed. Null keeps the local computation (tests).
-    hasPasswordLinkedOverride: Boolean? = null
+    hasPasswordLinkedOverride: Boolean? = null,
+    // Round 10 Area A P3-2: VM-held export/restore transfer state
+    // (survives rotation/navigation). Null = local holder (tests).
+    backupTransferState: BackupTransferState? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -149,20 +165,26 @@ fun SettingsScreen(
     // while offline" notice for this Settings visit; the ids themselves
     // are cleared from prefs, so it stays gone.
     var missedWindowNoticeDismissed by remember { mutableStateOf(false) }
-    var pendingRestoreJson by remember { mutableStateOf<String?>(null) }
     var localNotice by remember { mutableStateOf<String?>(null) }
-    // Round 9 Area A P2/P3: export generation + file write and
-    // the restore file read run in this composition scope —
-    // their in-flight state lives here (the VM exposes the
-    // restore/export operations themselves), so Logout can be
-    // blocked for the whole operation, not only during delete.
-    var exportInFlightLocal by remember { mutableStateOf(false) }
-    var restoreReadInFlight by remember { mutableStateOf(false) }
-    var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    // Round 9 Area A P2/P3 + Round 10 Area A P3-2/P3-3: export
+    // generation/write and the restore read run on the app scope
+    // above, and their in-flight state + payloads live in the
+    // VM-held BackupTransferState — rotation with the picker open
+    // used to lose the export bytes (empty file, no error) and
+    // leaving Settings cancelled the operations silently. Logout
+    // stays blocked for the whole operation.
+    val transfer = backupTransferState ?: remember { BackupTransferState() }
+    val pendingRestoreJson by transfer.pendingRestoreJson.collectAsState()
+    val exportInFlightLocal by transfer.exportInFlight.collectAsState()
+    val restoreReadInFlight by transfer.restoreReadInFlight.collectAsState()
+    val exportPickerPending by transfer.exportPickerPending.collectAsState()
     val logoutBlocked = uiState.isDeletingAccount ||
         uiState.isRestoringBackup || uiState.isExportingBackup ||
+        uiState.isSigningOut ||
         exportInFlightLocal || restoreReadInFlight
     val logoutBlockedSubtitle = when {
+        uiState.isSigningOut ->
+            "Signing out — please wait"
         uiState.isDeletingAccount ->
             "Account deletion in progress — please wait"
         uiState.isRestoringBackup || restoreReadInFlight ->
@@ -216,12 +238,20 @@ fun SettingsScreen(
         // an existing file truncates it immediately, so a
         // generation failure/cancel after the pick used to
         // destroy the previous backup. Only the write remains.
-        val bytes = pendingExportBytes
-        pendingExportBytes = null
-        if (uri == null || bytes == null) {
-            exportInFlightLocal = false
+        val bytes = transfer.takeExportBytes()
+        if (uri == null) {
+            // User cancelled the picker — no file was chosen.
+            transfer.exportInFlight.value = false
+        } else if (bytes == null) {
+            // Round 10 Area A P3-2: a file WAS chosen (and
+            // truncated by the picker) but the bytes are gone
+            // (process death while the picker was open). Say so —
+            // this used to leave an empty file with no error.
+            transfer.exportInFlight.value = false
+            localNotice =
+                "Backup export failed: the backup data was lost. Please export again."
         } else {
-            scope.launch {
+            settingsAppScope.launch {
                 try {
                     withContext(Dispatchers.IO) {
                         // Round 1 Area A: a null stream is a failure,
@@ -239,9 +269,20 @@ fun SettingsScreen(
                 } catch (e: Exception) {
                     localNotice = "Backup export failed: ${e.localizedMessage}"
                 } finally {
-                    exportInFlightLocal = false
+                    transfer.exportInFlight.value = false
                 }
             }
+        }
+    }
+
+    // Round 10 Area A P3-3: generation finished while Settings
+    // was not composed — launch the picker now that it is back.
+    LaunchedEffect(exportPickerPending) {
+        if (exportPickerPending && transfer.pendingExportBytes != null) {
+            transfer.exportPickerPending.value = false
+            exportLauncher.launch(
+                "1crore_backup_${uiState.currentDate}.json"
+            )
         }
     }
 
@@ -249,8 +290,8 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            restoreReadInFlight = true
-            scope.launch {
+            transfer.restoreReadInFlight.value = true
+            settingsAppScope.launch {
                 try {
                     // Round 2 Area A P2-8: read off Main, size-capped,
                     // and a null stream says so (it used to read as
@@ -263,7 +304,7 @@ fun SettingsScreen(
                         }
                     }
                     if (content.isNotBlank()) {
-                        pendingRestoreJson = content
+                        transfer.pendingRestoreJson.value = content
                     } else {
                         localNotice = "Selected file is empty."
                     }
@@ -272,7 +313,7 @@ fun SettingsScreen(
                 } catch (e: Exception) {
                     localNotice = "Could not read file: ${e.localizedMessage}"
                 } finally {
-                    restoreReadInFlight = false
+                    transfer.restoreReadInFlight.value = false
                 }
             }
         }
@@ -565,9 +606,16 @@ fun SettingsScreen(
                         WhiteBorderPillButton(
                             text = "Export Backup",
                             onClick = {
-                                if (exportInFlightLocal) return@WhiteBorderPillButton
-                                exportInFlightLocal = true
-                                scope.launch {
+                                if (exportInFlightLocal ||
+                                    uiState.isSigningOut
+                                ) return@WhiteBorderPillButton
+                                transfer.exportInFlight.value = true
+                                // P3-3: app scope — leaving Settings
+                                // must not cancel generation; the
+                                // picker launches via the
+                                // exportPickerPending effect when
+                                // Settings is composed.
+                                settingsAppScope.launch {
                                     try {
                                         // Generate + validate fully
                                         // BEFORE the picker: choosing
@@ -579,15 +627,12 @@ fun SettingsScreen(
                                         require(bytes.isNotEmpty()) {
                                             "Backup was empty."
                                         }
-                                        pendingExportBytes = bytes
-                                        exportLauncher.launch(
-                                            "1crore_backup_${uiState.currentDate}.json"
-                                        )
+                                        transfer.stashExportBytes(bytes)
                                     } catch (e: CancellationException) {
-                                        exportInFlightLocal = false
+                                        transfer.clearExport()
                                         throw e
                                     } catch (e: Exception) {
-                                        exportInFlightLocal = false
+                                        transfer.clearExport()
                                         localNotice =
                                             "Backup export failed: ${e.localizedMessage}"
                                     }
@@ -600,6 +645,9 @@ fun SettingsScreen(
                         WhiteBorderPillButton(
                             text = "Restore File",
                             onClick = {
+                                if (uiState.isSigningOut) {
+                                    return@WhiteBorderPillButton
+                                }
                                 restoreLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                             },
                             modifier = Modifier
@@ -646,8 +694,14 @@ fun SettingsScreen(
                 HorizontalDivider(color = palette.hairline)
                 SettingsActionRow(
                     title = "Delete Account",
-                    subtitle = "Permanently remove all cloud & phone data",
-                    onClick = { showDeleteDialog = true },
+                    subtitle = if (uiState.isSigningOut) {
+                        "Signing out — please wait"
+                    } else {
+                        "Permanently remove all cloud & phone data"
+                    },
+                    onClick = {
+                        if (!uiState.isSigningOut) showDeleteDialog = true
+                    },
                     testTag = "settings_delete_account_row"
                 )
             }
@@ -934,7 +988,7 @@ fun SettingsScreen(
 
     if (pendingRestoreJson != null) {
         AlertDialog(
-            onDismissRequest = { pendingRestoreJson = null },
+            onDismissRequest = { transfer.pendingRestoreJson.value = null },
             containerColor = palette.cardSurface,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Restore Backup?", color = palette.onCard) },
@@ -946,14 +1000,14 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { pendingRestoreJson = null }) {
+                    TextButton(onClick = { transfer.pendingRestoreJson.value = null }) {
                         Text("Cancel", color = palette.onCardSubtext)
                     }
                     BlackPillButton(
                         text = "Restore",
                         onClick = {
                             val json = pendingRestoreJson
-                            pendingRestoreJson = null
+                            transfer.pendingRestoreJson.value = null
                             if (json != null) onRestoreBackupJson(json)
                         }
                     )
@@ -1036,7 +1090,10 @@ fun SettingsScreen(
             },
             onConfirmDelete = {
                 showDeleteDialog = false
-                scope.launch {
+                // P3-3: app scope — leaving Settings during the
+                // credential clear used to cancel the confirmed
+                // delete silently before it ever reached the VM.
+                settingsAppScope.launch {
                     // Round 9 Area A P2: bounded — an unbounded
                     // clearCredentialState in the composition
                     // scope could hang the delete tap forever,
@@ -1059,8 +1116,13 @@ fun SettingsScreen(
                         localNotice =
                             "Could not clear saved sign-in state — continuing with account deletion."
                     }
-                    onDeleteAccount {
-                        signOutUser(context, credentialManager, scope)
+                    onDeleteAccount { onSignOutLanded ->
+                        // P2-1: the VM holds the delete guard
+                        // until this callback fires.
+                        signOutUser(
+                            context, credentialManager, scope,
+                            onSignOutComplete = onSignOutLanded
+                        )
                     }
                 }
             }
@@ -1086,7 +1148,6 @@ private fun ChangePasswordDialog(
     isGoogleOnly: Boolean = false,
 ) {
     val palette = AppThemeColors.palette
-    val scope = rememberCoroutineScope()
     var currentPassword by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var confirmNewPassword by remember { mutableStateOf("") }
@@ -1094,7 +1155,9 @@ private fun ChangePasswordDialog(
     var dialogError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        // P3-3: a confirmed password change cannot be dismissed
+        // away mid-flight (the work itself runs on the app scope).
+        onDismissRequest = { if (!isSaving) onDismiss() },
         containerColor = palette.cardSurface,
         shape = RoundedCornerShape(16.dp),
         title = {
@@ -1211,7 +1274,10 @@ private fun ChangePasswordDialog(
                         }
                         isSaving = true
                         dialogError = null
-                        scope.launch {
+                        // P3-3: app scope — leaving Settings /
+                        // dismissing used to cancel the re-auth +
+                        // update mid-way with no outcome shown.
+                        settingsAppScope.launch {
                             try {
                                 // Round 1 A-P2-3: bounded — every password
                                 // call here used to hang with no timeout.

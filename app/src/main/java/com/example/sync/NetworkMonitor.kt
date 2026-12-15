@@ -48,6 +48,25 @@ object NetworkMonitor {
         }
     }
 
+    /**
+     * Round 10 Area A P3-4: the event network's own state counts
+     * only when it IS the active/default network (or none is
+     * active yet — it is becoming the default); otherwise the
+     * active network's state is the answer, whatever happened to
+     * the event network. A null [eventOnline] (capabilities not
+     * yet readable) falls back to the active state.
+     */
+    internal fun resolveCallbackOnline(
+        eventIsActiveOrNoActive: Boolean,
+        eventOnline: Boolean?,
+        activeOnline: Boolean
+    ): Boolean =
+        if (eventIsActiveOrNoActive && eventOnline != null) {
+            eventOnline
+        } else {
+            activeOnline
+        }
+
     fun observeOnline(context: Context): Flow<Boolean> = callbackFlow {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (cm == null) {
@@ -59,23 +78,44 @@ object NetworkMonitor {
         trySend(isActiveNetworkOnline(cm))
 
         val callback = object : ConnectivityManager.NetworkCallback() {
+            // Round 10 Area A P3-4: only the active/default
+            // network drives the state, in every callback.
+            // onLost used to emit false unconditionally (losing a
+            // non-active network while Wi-Fi was up flipped the
+            // app offline), and onAvailable reported a non-active
+            // network's capability as the device state.
             override fun onAvailable(network: Network) {
-            val caps = cm.getNetworkCapabilities(network)
-            trySend(if (caps != null) hasInternet(caps) else isActiveNetworkOnline(cm))
+                val caps = cm.getNetworkCapabilities(network)
+                trySend(
+                    resolveCallbackOnline(
+                        eventIsActiveOrNoActive =
+                            cm.activeNetwork.let { it == null || it == network },
+                        eventOnline = caps?.let { hasInternet(it) },
+                        activeOnline = isActiveNetworkOnline(cm)
+                    )
+                )
             }
 
             override fun onLost(network: Network) {
-                trySend(false)
+                trySend(
+                    resolveCallbackOnline(
+                        eventIsActiveOrNoActive =
+                            cm.activeNetwork.let { it == null || it == network },
+                        eventOnline = false,
+                        activeOnline = isActiveNetworkOnline(cm)
+                    )
+                )
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                val active = cm.activeNetwork
-                val online = if (active == null || active == network) {
-                    hasInternet(networkCapabilities)
-                } else {
-                    isActiveNetworkOnline(cm)
-                }
-                trySend(online)
+                trySend(
+                    resolveCallbackOnline(
+                        eventIsActiveOrNoActive =
+                            cm.activeNetwork.let { it == null || it == network },
+                        eventOnline = hasInternet(networkCapabilities),
+                        activeOnline = isActiveNetworkOnline(cm)
+                    )
+                )
             }
         }
 

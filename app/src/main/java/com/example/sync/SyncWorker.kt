@@ -92,8 +92,21 @@ class SyncWorker(
         val syncError = syncResult.exceptionOrNull()
         val groupError = groupFlushResult.exceptionOrNull()
 
-        if (isPermanentFailure(syncError) || isPermanentFailure(groupError)) {
-            return Result.failure()
+        if (isNonRetryableFailure(syncError) ||
+            isNonRetryableFailure(groupError)
+        ) {
+            // Round 10 Area A P3-1: Result.failure() here killed
+            // the periodic series (re-enqueue happens only in
+            // onCreate with KEEP, which no-ops while the dead
+            // series is still registered) — a transient
+            // PERMISSION_DENIED / UNAUTHENTICATED (token refresh,
+            // rules deploy, account switch) permanently stopped
+            // background sync. These errors will not heal on a
+            // backoff retry either, so end this run as success:
+            // the periodic cadence (15 min) is the retry, with no
+            // hot loop, and a one-time run simply ends until the
+            // next trigger enqueues it again.
+            return Result.success()
         }
 
         // A-NEW-4 (Round 11): "Sync already in progress" is not a
@@ -112,26 +125,15 @@ class SyncWorker(
         }
     }
 
-    private fun isPermanentFailure(throwable: Throwable?): Boolean {
+    private fun isNonRetryableFailure(throwable: Throwable?): Boolean {
         if (throwable == null) return false
         val causes = generateSequence(throwable) { it.cause }
         for (cause in causes) {
-            if (cause is FirebaseFirestoreException) {
-                if (cause.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                    cause.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
-                ) {
-                    return true
-                }
-            }
-            if (cause is FirebaseAuthException) {
-                return true
-            }
-            // Fix 120 (Round 7 S-P3-1): the Fix 112 deleted-account failure
-            // is an IllegalStateException, not a Firestore/Auth exception —
-            // without this the worker retried a dead account forever, every
-            // 15 minutes. The account is gone; no retry can ever succeed.
-            if (cause is IllegalStateException &&
-                cause.message?.contains(DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) == true
+            if (isNonRetryableSyncFailure(
+                    firestoreCode = (cause as? FirebaseFirestoreException)?.code,
+                    isAuthException = cause is FirebaseAuthException,
+                    message = cause.message
+                )
             ) {
                 return true
             }
@@ -158,6 +160,28 @@ class SyncWorker(
     }
 
     companion object {
+        /**
+         * Round 10 Area A P3-1: failures a backoff retry cannot
+         * heal — permission/auth denials and the deleted-account
+         * refusal. The worker ends the run as success for these
+         * (see doWork) so the periodic series survives.
+         * Fix 120 (Round 7 S-P3-1): the deleted-account failure is
+         * an IllegalStateException, not a Firestore/Auth
+         * exception — without this the worker retried a dead
+         * account forever, every 15 minutes.
+         */
+        internal fun isNonRetryableSyncFailure(
+            firestoreCode: FirebaseFirestoreException.Code?,
+            isAuthException: Boolean,
+            message: String?
+        ): Boolean =
+            firestoreCode == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                firestoreCode == FirebaseFirestoreException.Code.UNAUTHENTICATED ||
+                isAuthException ||
+                message?.contains(
+                    DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                ) == true
+
         private const val UNIQUE_SYNC_WORK = "one_crore_background_sync"
         private const val UNIQUE_PERIODIC_SYNC_WORK = "one_crore_periodic_sync"
 

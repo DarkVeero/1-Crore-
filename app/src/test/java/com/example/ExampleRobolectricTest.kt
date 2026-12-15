@@ -2558,7 +2558,7 @@ class ExampleRobolectricTest {
         // 1. Signed-out observeGlobalStatsOnce must return null (never a no-op {}), so bootstrap recovery can re-attach
         val remover = repo.observeGlobalStatsOnce(
             context = context,
-            onStatsLoaded = {},
+            onStatsLoaded = { _, _ -> },
             onConfirmedMissing = {},
             onError = {}
         )
@@ -2669,7 +2669,7 @@ class ExampleRobolectricTest {
             // 2. Once non-null remover is returned, it is stored and stays attached across duplicate attach calls
             var removedCount = 0
             var capturedErrorCallback: ((Exception) -> Unit)? = null
-            var capturedStatsCallback: ((GlobalCounterStats) -> Unit)? = null
+            var capturedStatsCallback: ((GlobalCounterStats, Boolean) -> Unit)? = null
             assertTrue(
                 viewModel.attachGlobalStatsListenerIfNeeded { onLoaded, _, onError ->
                     capturedStatsCallback = onLoaded
@@ -2703,7 +2703,7 @@ class ExampleRobolectricTest {
                 userCount = 6L,
                 fetchedAtMillis = System.currentTimeMillis()
             )
-            capturedStatsCallback?.invoke(expectedStats)
+            capturedStatsCallback?.invoke(expectedStats, true)
 
             val deadline = System.currentTimeMillis() + 3_000L
             while (latestState?.globalStats != expectedStats && System.currentTimeMillis() < deadline) {

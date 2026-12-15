@@ -50,6 +50,15 @@ object GlobalStatsCache {
     // a far-future updatedAtMillis would pin the subtitle at
     // "just now" forever and hide a dead aggregate.
     internal const val MAX_SERVER_UPDATED_AHEAD_MILLIS = 24L * 60L * 60L * 1000L
+    // Round 10 Area A P3-6: a fetchedAt below this is not a fetch
+    // time. Cache-source snapshots with no prior cache used to be
+    // stamped fetchedAt=1 and SAVED — the poisoned timestamp then
+    // drove the subtitle age and the server-updated bound, and
+    // getCached happily returned it on every cold start.
+    internal const val MIN_PLAUSIBLE_FETCHED_AT_MILLIS = 946_684_800_000L
+
+    internal fun isPlausibleFetchedAt(millis: Long): Boolean =
+        millis >= MIN_PLAUSIBLE_FETCHED_AT_MILLIS
 
     internal fun boundedServerUpdatedAtMillis(
         rawMillis: Long,
@@ -130,14 +139,24 @@ object GlobalStatsCache {
         // Fix 160 (Round 10 L3-P2-4): the aggregate writes updatedAtMillis
         // on every hourly run; the app reads it so Home can show how old
         // the global total really is (see formatSubtitleLine).
+        // P3-6: never manufacture a fetch time. An implausible
+        // fetchedAt (cache snapshot, no prior cache) stays 0 =
+        // unknown, and the server-updated bound is judged against
+        // now instead of against the poison value.
+        val plausibleFetchedAt = fetchedAtMillis
+            .takeIf { isPlausibleFetchedAt(it) } ?: 0L
         val serverUpdatedAtMillis = boundedServerUpdatedAtMillis(
             parseNonNegativeLong(data["updatedAtMillis"]) ?: 0L,
-            fetchedAtMillis
+            if (plausibleFetchedAt > 0L) {
+                plausibleFetchedAt
+            } else {
+                System.currentTimeMillis()
+            }
         )
         return GlobalCounterStats(
             totalCount = totalCount,
             userCount = userCount,
-            fetchedAtMillis = fetchedAtMillis.coerceAtLeast(1L),
+            fetchedAtMillis = plausibleFetchedAt,
             sentMilestones = sentMilestones,
             serverUpdatedAtMillis = serverUpdatedAtMillis
         )
@@ -203,7 +222,8 @@ object GlobalStatsCache {
         val users = prefs.getLong(KEY_USER_COUNT, 0L)
         val fetchedAt = prefs.getLong(KEY_FETCHED_AT_MILLIS, 0L)
         if (total !in 0L..MAX_GLOBAL_TOTAL_COUNT ||
-            users !in 0L..MAX_GLOBAL_USER_COUNT || fetchedAt <= 0L
+            users !in 0L..MAX_GLOBAL_USER_COUNT ||
+            !isPlausibleFetchedAt(fetchedAt)
         ) return null
         val sentMilestones = prefs.getString(KEY_SENT_MILESTONES, null)
             ?.split(",")
@@ -234,7 +254,9 @@ object GlobalStatsCache {
 
     fun saveCached(context: Context, stats: GlobalCounterStats) {
         if (stats.totalCount !in 0L..MAX_GLOBAL_TOTAL_COUNT ||
-            stats.userCount !in 0L..MAX_GLOBAL_USER_COUNT
+            stats.userCount !in 0L..MAX_GLOBAL_USER_COUNT ||
+            // P3-6: never persist an implausible fetch time.
+            !isPlausibleFetchedAt(stats.fetchedAtMillis)
         ) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
