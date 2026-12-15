@@ -282,17 +282,48 @@ fun SettingsScreen(
         } else {
             settingsAppScope.launch {
                 try {
-                    withContext(Dispatchers.IO) {
-                        // Round 1 Area A: a null stream is a failure,
-                        // not a success.
-                        val out = context.contentResolver.openOutputStream(uri)
-                            ?: throw IllegalStateException("Could not open the selected file.")
-                        out.use { stream ->
-                            stream.write(bytes)
-                            stream.flush()
-                        }
+                    // Round 15 Area A P3-9: verified write
+                    // with previous-backup rollback. SAF
+                    // CreateDocument gives one uri and no
+                    // directory grant, so temp+rename is
+                    // impossible here; BackupFileWriter
+                    // holds the previous content, writes,
+                    // reads back byte-for-byte, and restores
+                    // the previous backup on failure.
+                    val outcome = withContext(Dispatchers.IO) {
+                        com.example.data.BackupFileWriter
+                            .writeVerified(
+                                bytes = bytes,
+                                openInput = {
+                                    context.contentResolver
+                                        .openInputStream(uri)
+                                },
+                                openOutput = {
+                                    context.contentResolver
+                                        .openOutputStream(uri)
+                                }
+                            )
                     }
-                    setLocalNotice("Backup saved successfully.")
+                    setLocalNotice(
+                        when (outcome) {
+                            is com.example.data.BackupFileWriter
+                                .Outcome.Written ->
+                                "Backup saved successfully."
+                            is com.example.data.BackupFileWriter
+                                .Outcome.FailedPreviousRestored ->
+                                "Backup export failed: " +
+                                    "${outcome.cause.localizedMessage} " +
+                                    "Your previous backup in " +
+                                    "that file was kept."
+                            is com.example.data.BackupFileWriter
+                                .Outcome.FailedPreviousLost ->
+                                "Backup export failed: " +
+                                    "${outcome.cause.localizedMessage} " +
+                                    "The file you chose may " +
+                                    "be damaged — please " +
+                                    "export again to a new file."
+                        }
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -310,8 +341,18 @@ fun SettingsScreen(
         if (exportPickerPending && transfer.pendingExportBytes != null) {
             transfer.exportPickerPending.value = false
             try {
+                // Round 15 Area A P3-9: time in the
+                // suggested name — a same-day re-export no
+                // longer defaults to replacing the earlier
+                // backup file.
+                val exportTime = java.time.LocalTime.now()
+                    .format(
+                        java.time.format.DateTimeFormatter
+                            .ofPattern("HHmmss")
+                    )
                 exportLauncher.launch(
-                    "1crore_backup_${uiState.currentDate}.json"
+                    "1crore_backup_${uiState.currentDate}" +
+                        "_$exportTime.json"
                 )
             } catch (e: Exception) {
                 // Round 12 Area A P3-10: no document provider

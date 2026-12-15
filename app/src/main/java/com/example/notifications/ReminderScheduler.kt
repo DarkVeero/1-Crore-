@@ -928,15 +928,14 @@ object ReminderScheduler {
             return false
         }
 
-        // C-P3-4: check the per-slot + max-2-per-day quota BEFORE notifying,
-        // but only CONSUME it after the notification actually shows. The old
-        // code spent the quota first, so a SecurityException from notify()
-        // (permission revoked in between) silently ate one of the 2 daily
-        // reminders even though nothing was shown.
-        if (!canSendSlotToday(appContext, todayKey, slot)) {
-            restoreDueMarkerIfBlocked()
-            return false
-        }
+        // Round 15 Area A P3-8: quota is CLAIMED atomically
+        // immediately before notify (below), not checked
+        // here and marked after. Mark-after swallowed a
+        // DataStore failure, so the shown reminder never
+        // spent quota and the next trigger duplicated it.
+        // Claim-first with rollback on a notify failure
+        // keeps the C-P3-4 property (a SecurityException
+        // does not eat the reminder) without the duplicate.
 
         val formatter = NumberFormat.getNumberInstance(Locale.US)
         val targetStr = formatter.format(dailyTarget)
@@ -976,6 +975,22 @@ object ReminderScheduler {
         ) {
             return false
         }
+        // Round 15 Area A P3-8: atomic claim BEFORE notify.
+        // A claim failure means no notification and a
+        // restored due marker, so a later trigger retries
+        // instead of duplicating a shown reminder.
+        val claimed = try {
+            claimSlotToday(appContext, todayKey, slot)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            restoreDueMarkerIfBlocked()
+            return false
+        }
+        if (!claimed) {
+            restoreDueMarkerIfBlocked()
+            return false
+        }
         return try {
             NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
             if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
@@ -985,20 +1000,27 @@ object ReminderScheduler {
                 runCatching {
                     NotificationManagerCompat.from(appContext).cancel(2000 + slot)
                 }
+                // Not delivered — give the claim back.
+                try {
+                    releaseSlotClaim(appContext, todayKey, slot)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Claim stands; no duplicate either way.
+                }
                 return false
-            }
-            // C-P3-4: spend the quota only now that the notification is shown.
-            // runCatching: if the DataStore write itself fails, the shown
-            // notification still counts — never crash the worker over the mark.
-            try {
-                markSlotSentToday(appContext, todayKey, slot)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Shown notification still counts; never crash over the mark.
             }
             true
         } catch (_: SecurityException) {
+            // C-P3-4 preserved: nothing was shown, so the
+            // claim is rolled back and the slot may retry.
+            try {
+                releaseSlotClaim(appContext, todayKey, slot)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Claim stands; no duplicate either way.
+            }
             restoreDueMarkerIfBlocked()
             false
         }
@@ -1027,11 +1049,13 @@ object ReminderScheduler {
     // and writes tomorrow's scheduled trigger into the marker, and the
     // same-day re-fire guard is markSlotSentToday's per-slot last-sent date
     // (checked by canSendSlotToday), not the due marker.
-    // C-P3-4: the old canSendSlotTodayAndIncrement checked AND consumed the
-    // quota in one step, before notify() ran. Split so the quota is only
-    // spent after the notification is actually shown. Duplicate triggers are
-    // still safe: evaluateAndSendReminder serialises on evalMutex, so no
-    // second evaluation can slip in between the check and the mark.
+    // C-P3-4 + Round 15 Area A P3-8: quota is claimed
+    // atomically before notify (claimSlotToday) and
+    // rolled back if notify fails (releaseSlotClaim) —
+    // neither eaten by a SecurityException nor left
+    // unmarked by a failed post-notify mark.
+    // canSendSlotToday/markSlotSentToday remain as the
+    // read/mark primitives tests and diagnostics use.
     suspend fun canSendSlotToday(
         context: Context,
         todayKey: String = LocalDate.now().toString(),
@@ -1065,6 +1089,75 @@ object ReminderScheduler {
             mutable[KEY_SENT_DATE] = todayKey
             mutable[KEY_SENT_COUNT] = currentCount + 1
             mutable[slotKey] = todayKey
+        }
+    }
+
+    /**
+     * Round 15 Area A P3-8: check + spend the slot quota
+     * in ONE DataStore edit, before notify. Returns
+     * false when the slot/day quota is already spent.
+     * Throws when the write itself fails — the caller
+     * then does not notify, so a shown reminder can
+     * never go unmarked and duplicate on the next
+     * trigger.
+     */
+    internal suspend fun claimSlotToday(
+        context: Context,
+        todayKey: String = LocalDate.now().toString(),
+        slot: Int
+    ): Boolean {
+        if (!isValidSlot(slot)) return false
+        val slotKey = if (slot == 1) {
+            KEY_LAST_SENT_SLOT_1_DATE
+        } else {
+            KEY_LAST_SENT_SLOT_2_DATE
+        }
+        var claimed = false
+        context.reminderPrefs.edit { mutable ->
+            val storedDate = mutable[KEY_SENT_DATE] ?: ""
+            val currentCount =
+                if (storedDate == todayKey) {
+                    mutable[KEY_SENT_COUNT] ?: 0
+                } else {
+                    0
+                }
+            claimed = mutable[slotKey] != todayKey &&
+                currentCount < MAX_NOTIFICATIONS_PER_DAY
+            if (claimed) {
+                mutable[KEY_SENT_DATE] = todayKey
+                mutable[KEY_SENT_COUNT] = currentCount + 1
+                mutable[slotKey] = todayKey
+            }
+        }
+        return claimed
+    }
+
+    /**
+     * Round 15 Area A P3-8: roll a claim back when the
+     * notification was not delivered (SecurityException,
+     * identity changed mid-notify). Only undoes a claim
+     * still recorded for [todayKey]/[slot].
+     */
+    internal suspend fun releaseSlotClaim(
+        context: Context,
+        todayKey: String = LocalDate.now().toString(),
+        slot: Int
+    ) {
+        if (!isValidSlot(slot)) return
+        val slotKey = if (slot == 1) {
+            KEY_LAST_SENT_SLOT_1_DATE
+        } else {
+            KEY_LAST_SENT_SLOT_2_DATE
+        }
+        context.reminderPrefs.edit { mutable ->
+            if (mutable[slotKey] == todayKey &&
+                mutable[KEY_SENT_DATE] == todayKey
+            ) {
+                mutable.remove(slotKey)
+                mutable[KEY_SENT_COUNT] =
+                    ((mutable[KEY_SENT_COUNT] ?: 0) - 1)
+                        .coerceAtLeast(0)
+            }
         }
     }
 

@@ -34,6 +34,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
@@ -1325,10 +1326,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         uid: String,
         salvaged: FirestoreDailyCount
     ): FirestoreDailyCount? {
-        val docRef = firestore.collection("users").document(uid)
+        val profileRef = firestore.collection("users").document(uid)
+        val docRef = profileRef
             .collection("daily_counts").document(salvaged.dateKey)
         var healedModel: FirestoreDailyCount? = null
+        var tombstoned = false
         firestore.runTransaction { tx ->
+            healedModel = null
+            // Round 15 Area A P2-1: profile tombstone read
+            // INSIDE the heal transaction, like every push
+            // tx. The day heal ran before the pre-push
+            // assertProfileNotTombstoned, and neither heal
+            // checked at all — a delete on another device
+            // landing mid-sync had its day/counter docs
+            // rewritten (resurrected) under the tombstone.
+            tombstoned = isTombstoneSnap(tx.get(profileRef))
+            if (tombstoned) return@runTransaction null
             val snap = tx.get(docRef)
             if (!snap.exists()) return@runTransaction null
             val fresh = salvageCloudDay(salvaged.dateKey, snap.data)
@@ -1345,6 +1358,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             healedModel = healedDayModel(uid, fresh)
             null
         }.await()
+        if (tombstoned) throw deletedAccountException()
         return healedModel
     }
 
@@ -1356,10 +1370,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // cloud doc is being removed, never healed back.
         val localCounter = customDao.getCounter(salvaged.id)
         if (localCounter?.isDeleted == true) return null
-        val docRef = firestore.collection("users").document(uid)
+        val profileRef = firestore.collection("users").document(uid)
+        val docRef = profileRef
             .collection("custom_counters").document(salvaged.id)
         var healedModel: FirestoreCustomCounter? = null
+        var tombstoned = false
         firestore.runTransaction { tx ->
+            healedModel = null
+            // Round 15 Area A P2-1: tombstone inside the tx
+            // (see healMalformedCloudDay).
+            tombstoned = isTombstoneSnap(tx.get(profileRef))
+            if (tombstoned) return@runTransaction null
             val snap = tx.get(docRef)
             if (!snap.exists()) return@runTransaction null
             // P2-2: fresh salvage of every field (see day twin).
@@ -1388,6 +1409,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
             null
         }.await()
+        if (tombstoned) throw deletedAccountException()
         return healedModel
     }
 
@@ -1417,12 +1439,56 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 TimeoutException("Sync already in progress — an earlier sync is still running")
             )
         }
+        // Round 15 Area A P2-2: the timeout used to CANCEL
+        // performSyncWithCloud and release syncMutex while
+        // its Firestore writes could still land afterwards
+        // (cancelling a Task await does not cancel the
+        // write). Delete/restore/export then took the mutex
+        // and ran against a sync whose writes landed mid-
+        // wipe / mid-restore, resurrecting data. Now the
+        // sync runs detached under a supervisor — neither
+        // the timeout nor caller cancellation cancels it —
+        // and the mutex is released only after the work
+        // has actually completed (every write acked). The
+        // caller still gets its timeout result on time; a
+        // background waiter owns the unlock, so delete /
+        // restore / export (withLock) wait for the real
+        // completion instead of racing late writes.
+        val syncScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+        )
+        val syncJob = syncScope.async { performSyncWithCloud() }
+        var unlockHandedOff = false
+        fun handOffUnlock() {
+            unlockHandedOff = true
+            syncScope.launch {
+                try {
+                    syncJob.await()
+                } catch (_: Exception) {
+                    // Result already reported as timeout /
+                    // cancellation to the caller; completion
+                    // is all the unlock waits for.
+                } finally {
+                    syncMutex.unlock()
+                }
+            }
+        }
         try {
             withTimeoutOrNull(timeoutMs) {
-                performSyncWithCloud()
-            } ?: Result.failure(TimeoutException("syncWithCloud timed out after ${timeoutMs}ms"))
+                syncJob.await()
+            } ?: run {
+                handOffUnlock()
+                Result.failure(
+                    TimeoutException(
+                        "syncWithCloud timed out after ${timeoutMs}ms"
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            if (!syncJob.isCompleted) handOffUnlock()
+            throw e
         } finally {
-            syncMutex.unlock()
+            if (!unlockHandedOff) syncMutex.unlock()
         }
     }
 
@@ -1484,6 +1550,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 handleFirestoreError(e, OperationType.GET, profileRef.path, auth)
                 throw e
             }
+            // Round 15 Area A P2-3: a first-ever lastSynced
+            // stamp is proof the cloud profile exists (the
+            // Fix 112 deleted-elsewhere guard reads it that
+            // way). Track confirmation — doc existed at
+            // fetch, or a create/heal below succeeded — and
+            // never stamp a never-synced profile without it.
+            var cloudProfileConfirmed =
+                cloudProfileSnap?.exists() == true
 
             // Round 10 Area A P3-7: a malformed cloud doc (field
             // type mismatch) made toObject throw and poisoned
@@ -1596,6 +1670,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     )
                     try {
                         createProfileGuarded(uid, createPayload)
+                        cloudProfileConfirmed = true
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -1637,7 +1712,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 val cloudTargetStamp = cloudStamp("dailyTargetUpdatedAtMillis")
                 val cloudRemindersStamp = cloudStamp("remindersUpdatedAtMillis")
                 val cloudThemeStamp = cloudStamp("themeUpdatedAtMillis")
-                val local = freshLocalProfile
+                // Round 15 Area A P3-1: merge against the
+                // bounded local copy (raw row remains the
+                // compare-and-upsert expectation below).
+                val local = freshLocalProfile?.let {
+                    sanitizedLocalProfileForMerge(it)
+                }
                 // Legacy whole-row win only when NEITHER side
                 // carries stamps and the local row is newer than
                 // the cloud doc — a stamped cloud field must not
@@ -1822,7 +1902,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // overwritten; it stays pending for the next sync
                 // and nothing pushes from the stale merge.
                 val landed = profileDao.upsertProfileIfUnchanged(
-                    expected = local, entity = mergedPending
+                    expected = freshLocalProfile, entity = mergedPending
                 )
                 if (landed) {
                     profileSnapshotBeforePush = mergedPending
@@ -2001,7 +2081,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     healMalformedCloudDay(uid, salvaged)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    // Round 15 Area A P2-1: a tombstone seen
+                    // by the heal tx is not a malformed doc —
+                    // abort the sync as deleted-elsewhere.
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) == true
+                    ) throw e
                     null
                 }
                 if (healedModel != null) {
@@ -2248,7 +2335,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     healMalformedCloudCounter(uid, salvaged)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    // Round 15 Area A P2-1: tombstone abort,
+                    // not a malformed doc (see day heal).
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) == true
+                    ) throw e
                     null
                 }
                 if (healedModel != null) {
@@ -2707,15 +2800,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         )
                         try {
                             createProfileGuarded(uid, createPayload)
+                            cloudProfileConfirmed = true
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            // A tombstone here is not best-effort:
-                            // the account was deleted elsewhere.
+                            // Round 15 Area A P2-3: NOT best-
+                            // effort. Swallowing this failure
+                            // let the end-of-sync stamp set
+                            // lastSyncedAtMillis on an account
+                            // whose cloud profile was never
+                            // created — the next sync then
+                            // misread the missing profile as
+                            // deleted-on-another-device
+                            // (Fix 112) and refused forever.
+                            // Propagate: sync reports failure,
+                            // nothing is stamped, and the
+                            // retry creates the profile.
                             if (e.message?.contains(
                                     ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) == true
-                            ) throw e
+                                ) != true
+                            ) {
+                                handleFirestoreError(
+                                    e, OperationType.CREATE,
+                                    profileRef.path, auth
+                                )
+                            }
+                            throw e
                         }
                     } else if (cloudProfileSnap != null && (!cloudDocHasSetup || cloudProfile?.setupCompleted != true)) {
                         // Round 14 Area A P2-1: same fresh-tx
@@ -2735,10 +2845,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
+                            // Round 15 Area A P2-3: propagate
+                            // like the create twin above — a
+                            // swallowed heal failure was
+                            // stamped as synced, and the
+                            // still-broken cloud profile was
+                            // never retried as a heal.
                             if (e.message?.contains(
                                     ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) == true
-                            ) throw e
+                                ) != true
+                            ) {
+                                handleFirestoreError(
+                                    e, OperationType.UPDATE,
+                                    profileRef.path, auth
+                                )
+                            }
+                            throw e
                         }
                     }
                 }
@@ -2757,7 +2879,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             val syncedAt = System.currentTimeMillis()
             val currentProfile = profileDao.getProfile(uid)
-            if (currentProfile != null) {
+            // Round 15 Area A P2-3: never stamp a first-ever
+            // lastSynced without a confirmed cloud profile
+            // (see cloudProfileConfirmed) — the stamp would
+            // make a later missing-profile read look like a
+            // deletion on another device.
+            if (currentProfile != null &&
+                (currentProfile.lastSyncedAtMillis > 0L ||
+                    cloudProfileConfirmed)
+            ) {
                 // Fix 124 (Round 8 S-P2-3) + Fix 120 (Round 7 S-P2-4):
                 // only clear pendingSync when the profile is unchanged
                 // since BEFORE the push step — i.e. no edit landed while
@@ -3303,7 +3433,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 // only as the guard that a delta is never
                                 // negative.
                                 val baseline = if (day.lastSyncedCount >= 0L) day.lastSyncedCount else cloudCount
-                                val delta = day.count - baseline
+                                val delta = saturatingDelta(day.count, baseline)
                                 if (delta > 0L) {
                                     // Round 12 Area A P3-5: cap
                                     // the final write — an
@@ -3593,7 +3723,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // first run (migration: -1). A non-positive delta
                         // means nothing new to send.
                         val baseline = if (counter.lastSyncedCount >= 0L) counter.lastSyncedCount else cloudCount
-                        val delta = counter.currentCount - baseline
+                        val delta = saturatingDelta(counter.currentCount, baseline)
                         if (delta > 0L) {
                             // Round 12 Area A P3-5: counter
                             // twin of the day cap — never
@@ -6123,9 +6253,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
          * them raw. Started keeps the earliest evidence.
          */
         internal fun mergeMalformedProfileHeal(
-            local: UserProfileEntity,
+            rawLocal: UserProfileEntity,
             cloud: SalvagedCloudProfile
         ): UserProfileEntity {
+            // Round 15 Area A P3-1: bounded local side,
+            // same as the normal merge.
+            val local = sanitizedLocalProfileForMerge(rawLocal)
             fun cloudWins(
                 cloudStamp: Long?,
                 localStamp: Long
@@ -6443,7 +6576,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             cloudCount: Long,
             delta: Long
         ): Long = (cloudCount.coerceIn(0L, MAX_COUNT) +
-            delta.coerceAtLeast(0L)).coerceAtMost(MAX_COUNT)
+            // Round 15 Area A P3-5: saturate the delta
+            // before adding — a poisoned Long.MAX delta
+            // overflowed the sum negative, and the
+            // coerceAtMost then returned a negative final
+            // count (and within-cap said true, so the
+            // increment itself blew past the rules cap).
+            delta.coerceIn(0L, MAX_COUNT)).coerceAtMost(MAX_COUNT)
 
         /** True when a delta push may use FieldValue.increment
          *  (final count stays within the cap). */
@@ -6451,7 +6590,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             cloudCount: Long,
             delta: Long
         ): Boolean = cloudCount.coerceIn(0L, MAX_COUNT) +
-            delta.coerceAtLeast(0L) <= MAX_COUNT
+            delta.coerceIn(0L, MAX_COUNT) <= MAX_COUNT
+
+        /**
+         * Round 15 Area A P3-5: count - baseline without
+         * overflow. A poisoned count/baseline pair
+         * (Long.MAX - Long.MIN) wrapped to a negative or
+         * huge positive delta; saturate to the count cap
+         * the push can actually carry.
+         */
+        internal fun saturatingDelta(
+            count: Long,
+            baseline: Long
+        ): Long {
+            val safeCount = count.coerceIn(0L, MAX_COUNT)
+            val safeBaseline = baseline.coerceIn(0L, MAX_COUNT)
+            return safeCount - safeBaseline
+        }
 
         /**
          * Round 11 Area A P3-2: how many NEW cloud counters may
@@ -6537,6 +6692,51 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (millis < 946_684_800_000L) return 0L
             return minOf(millis, nowMillis + 7L * 24L * 60L * 60L * 1000L)
         }
+
+        /**
+         * Round 15 Area A P3-1: the LOCAL row entering a
+         * profile merge, bounded like the cloud side. The
+         * normal merge coerced cloud reminders/stamps but
+         * took local reminder times, startedAt and field
+         * stamps raw — a poisoned local row (crafted
+         * restore, corrupt write) carried hour=99 into
+         * Room/cloud and a far-future stamp won every
+         * field merge forever. Merge decisions and the
+         * merged row use this copy; the raw row stays the
+         * compare-and-upsert expectation.
+         */
+        internal fun sanitizedLocalProfileForMerge(
+            local: UserProfileEntity,
+            nowMillis: Long = System.currentTimeMillis()
+        ): UserProfileEntity = local.copy(
+            dailyTarget = local.dailyTarget
+                .coerceIn(1, ONE_CRORE.toInt()),
+            reminder1Hour = local.reminder1Hour.coerceIn(0, 23),
+            reminder1Minute = local.reminder1Minute.coerceIn(0, 59),
+            reminder2Hour = local.reminder2Hour.coerceIn(0, 23),
+            reminder2Minute = local.reminder2Minute.coerceIn(0, 59),
+            startedAtMillis = boundedCloudMillis(
+                local.startedAtMillis, nowMillis
+            ),
+            lastSyncedAtMillis = boundedCloudMillis(
+                local.lastSyncedAtMillis, nowMillis
+            ),
+            updatedAtMillis = boundedCloudMillis(
+                local.updatedAtMillis, nowMillis
+            ),
+            displayNameUpdatedAtMillis = boundedCloudMillis(
+                local.displayNameUpdatedAtMillis, nowMillis
+            ),
+            dailyTargetUpdatedAtMillis = boundedCloudMillis(
+                local.dailyTargetUpdatedAtMillis, nowMillis
+            ),
+            remindersUpdatedAtMillis = boundedCloudMillis(
+                local.remindersUpdatedAtMillis, nowMillis
+            ),
+            themeUpdatedAtMillis = boundedCloudMillis(
+                local.themeUpdatedAtMillis, nowMillis
+            )
+        )
 
         /**
          * Round 14 Area A P3-8: profile-name cleaning in one

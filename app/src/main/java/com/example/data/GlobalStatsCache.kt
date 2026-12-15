@@ -222,23 +222,31 @@ object GlobalStatsCache {
      * used to regress the displayed total and overwrite
      * the cache with the older copy. An incoming copy is
      * accepted only when it is not older than the current
-     * one: fetchedAt must not go backwards, and at equal
-     * fetchedAt the server version must not go backwards
-     * either. An unknown fetchedAt (0, cache-source with
-     * no prior cache) never replaces a known one.
+     * one: fetchedAt must not go backwards, and the
+     * server version must not go backwards regardless of
+     * fetchedAt (Round 15 Area A P3-4). An unknown
+     * fetchedAt (0, cache-source with no prior cache)
+     * never replaces a known one.
      */
     internal fun shouldAcceptStats(
         current: GlobalCounterStats?,
         incoming: GlobalCounterStats
     ): Boolean {
         if (current == null) return true
-        if (incoming.fetchedAtMillis < current.fetchedAtMillis) {
-            return false
-        }
-        if (incoming.fetchedAtMillis == current.fetchedAtMillis &&
+        // Round 15 Area A P3-4: the SERVER version is
+        // monotonic regardless of fetchedAt. A fetch that
+        // completed later but read an older doc (cache /
+        // replica lag) used to regress the total because
+        // only equal-fetchedAt copies compared server
+        // versions. An unknown incoming version (0) never
+        // replaces a known one either.
+        if (current.serverUpdatedAtMillis > 0L &&
             incoming.serverUpdatedAtMillis <
                 current.serverUpdatedAtMillis
         ) {
+            return false
+        }
+        if (incoming.fetchedAtMillis < current.fetchedAtMillis) {
             return false
         }
         return true

@@ -80,7 +80,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
@@ -720,6 +719,8 @@ class MainViewModel(
     // count > 0, so one flow recovering does not clear
     // the error screen while another is still failing.
     private val databaseErrorFlowCount = AtomicLong(0L)
+    // Round 15 Area A P3-6: serialises count + flag updates.
+    private val databaseErrorLock = Any()
 
     /**
      * Round 14 Area A P3-2: retry, never die. The old
@@ -739,38 +740,68 @@ class MainViewModel(
         fallback: T,
         emitFallbackOnError: Boolean = true
     ): Flow<T> {
-        val failing = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun clearFailing() {
-            if (failing.compareAndSet(true, false)) {
-                databaseErrorFlow.value =
-                    databaseErrorFlowCount.decrementAndGet() > 0L
-            }
-        }
-        return onEach {
-            // A real emission means the database answered.
-            clearFailing()
-        }.retryWhen { e, attempt ->
-            // Round 3 Area A P3: cancellation is not a
-            // database error.
-            if (e is CancellationException) {
-                false
-            } else {
-                Log.e(
-                    "MainViewModel",
-                    "Local database read failed", e
-                )
-                if (failing.compareAndSet(false, true)) {
-                    databaseErrorFlowCount.incrementAndGet()
+        val upstream = this
+        // Round 15 Area A P3-6: the failing flag is
+        // PER-COLLECTOR. It used to live on the flow
+        // instance, shared by every collector: one
+        // collector recovering/completing cleared the
+        // shared contribution while another collector of
+        // the same flow was still in its retry loop (error
+        // screen dropped over a broken database), and a
+        // second collector's error never counted at all.
+        // The flow{} builder runs per collection, so each
+        // collector owns its contribution. Count + flag
+        // update under one lock so a concurrent
+        // increment/decrement cannot leave the flag
+        // disagreeing with the count.
+        return kotlinx.coroutines.flow.flow {
+            val failing =
+                java.util.concurrent.atomic.AtomicBoolean(false)
+            fun clearFailing() {
+                if (failing.compareAndSet(true, false)) {
+                    synchronized(databaseErrorLock) {
+                        databaseErrorFlow.value =
+                            databaseErrorFlowCount
+                                .decrementAndGet() > 0L
+                    }
                 }
-                databaseErrorFlow.value = true
-                if (emitFallbackOnError) emit(fallback)
-                delay(databaseRetryDelayMillis(attempt))
-                true
             }
-        }.onCompletion {
-            // Collector gone (cancelled / completed): this
-            // flow's error contribution must not stick.
-            clearFailing()
+            try {
+                upstream.onEach {
+                    // A real emission means the database
+                    // answered.
+                    clearFailing()
+                }.retryWhen { e, attempt ->
+                    // Round 3 Area A P3: cancellation is not
+                    // a database error.
+                    if (e is CancellationException) {
+                        false
+                    } else {
+                        Log.e(
+                            "MainViewModel",
+                            "Local database read failed", e
+                        )
+                        synchronized(databaseErrorLock) {
+                            if (failing.compareAndSet(
+                                    false, true
+                                )
+                            ) {
+                                databaseErrorFlowCount
+                                    .incrementAndGet()
+                            }
+                            databaseErrorFlow.value = true
+                        }
+                        if (emitFallbackOnError) emit(fallback)
+                        delay(databaseRetryDelayMillis(attempt))
+                        true
+                    }
+                }.collect { emit(it) }
+            } finally {
+                // Collector gone (cancelled / completed):
+                // this collector's error contribution must
+                // not stick.
+                clearFailing()
+            }
         }
     }
 
@@ -6864,6 +6895,19 @@ class MainViewModel(
         // Round 10 Area A P2-1: true once the delete succeeded and
         // the guard's release was handed to the sign-out callback.
         var awaitingSignOutAfterDelete = false
+        // Round 15 Area A P2-5: cancellation state, visible
+        // to the finally + invokeOnCompletion below. Once
+        // destructive steps start (group leaves, reminder
+        // cancel, repository wipe), a cancellation leaves
+        // the landing UNKNOWN — writes may still land —
+        // so the persisted guard must stand until expiry /
+        // retry, exactly like landing-unknown failure. The
+        // old finally/invokeOnCompletion released it
+        // unconditionally, and taps resumed under an
+        // account whose deletion may have landed.
+        var destructiveDeleteStarted = false
+        var deleteSucceeded = false
+        var knownDeleteFailureRestored = false
         fun releaseDeleteGuard() {
             if (!guardReleased.compareAndSet(false, true)) return
             if (!keepPersistedGuard) {
@@ -6934,7 +6978,6 @@ class MainViewModel(
                     }
                 }
             }
-            var deleteSucceeded = false
             // Round 7 Area A P3 (delete failure restore): one
             // restore path for every failure, tracking what
             // actually changed — the old paths each restored a
@@ -6965,6 +7008,11 @@ class MainViewModel(
                 }
                 // Release before restoring pill/reminders so
                 // their own deletion guards let them run.
+                // Round 15 Area A P2-5: this is a KNOWN
+                // failure — the account is alive, so a later
+                // cancellation during the restore below must
+                // not re-keep the persisted guard.
+                knownDeleteFailureRestored = true
                 releaseDeleteGuard()
                 if (pillStopped) restorePriorPill()
                 else runCatching {
@@ -7158,6 +7206,9 @@ class MainViewModel(
                 // baselines + pending/dirty + deleted markers), not just
                 // the registry — a failed delete must restore all of it.
                 groupsSnapshot = GroupRepository.snapshotGroupStore(appContext)
+                // Round 15 Area A P2-5: from here a
+                // cancellation is landing-unknown.
+                destructiveDeleteStarted = true
                 val currentGroups = GroupRepository.getGroupsForUser(
                     appContext, currentUserId
                 )
@@ -7250,6 +7301,17 @@ class MainViewModel(
                     }
                 }
             } catch (e: CancellationException) {
+                // Round 15 Area A P2-5: cancelled after
+                // destructive steps started = landing
+                // unknown; keep the persisted guard.
+                if (deleteCancelKeepsPersistedGuard(
+                        destructiveDeleteStarted,
+                        deleteSucceeded,
+                        knownDeleteFailureRestored
+                    )
+                ) {
+                    keepPersistedGuard = true
+                }
                 throw e
             } catch (e: Exception) {
                 // Round 6 Area A P2: an unexpected throw must not
@@ -7266,14 +7328,36 @@ class MainViewModel(
                 // Round 10 Area A P2-1: on success the guard stays
                 // held until sign-out lands (callback above).
                 if (!awaitingSignOutAfterDelete) {
+                    if (deleteCancelKeepsPersistedGuard(
+                            destructiveDeleteStarted,
+                            deleteSucceeded,
+                            knownDeleteFailureRestored
+                        )
+                    ) {
+                        keepPersistedGuard = true
+                    }
                     releaseDeleteGuard()
                 }
             }
         }
         // A delete cancelled before it starts must not wedge the
         // guard forever (finally above covers every other path).
+        // Round 15 Area A P2-5: but a cancellation after
+        // destructive steps started keeps the persisted
+        // guard (landing unknown) — only the VM flags
+        // release, so retry-delete stays possible.
         deleteJob.invokeOnCompletion { cause ->
-            if (cause is CancellationException) releaseDeleteGuard()
+            if (cause is CancellationException) {
+                if (deleteCancelKeepsPersistedGuard(
+                        destructiveDeleteStarted,
+                        deleteSucceeded,
+                        knownDeleteFailureRestored
+                    )
+                ) {
+                    keepPersistedGuard = true
+                }
+                releaseDeleteGuard()
+            }
         }
     }
 
@@ -7385,6 +7469,21 @@ class MainViewModel(
         internal fun databaseRetryDelayMillis(attempt: Long): Long =
             (1_000L shl attempt.coerceIn(0L, 5L).toInt())
                 .coerceAtMost(30_000L)
+
+        /**
+         * Round 15 Area A P2-5: a cancelled delete keeps
+         * the persisted guard only when destructive steps
+         * had started and the outcome is unknown — not
+         * before anything destructive, not after success
+         * (sign-out handoff owns it), and not after a
+         * known failure was restored (account alive).
+         */
+        internal fun deleteCancelKeepsPersistedGuard(
+            destructiveStarted: Boolean,
+            deleteSucceeded: Boolean,
+            knownFailureRestored: Boolean
+        ): Boolean = destructiveStarted && !deleteSucceeded &&
+            !knownFailureRestored
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
         // Round 6 Area A P2: delete bounds (well under the

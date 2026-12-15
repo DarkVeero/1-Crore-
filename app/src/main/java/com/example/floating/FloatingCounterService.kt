@@ -1028,6 +1028,24 @@ fun FloatingCounterBubbleComposable(
         val targetCenterX = stageWidthPx / 2f
         val targetCenterY = (stageHeightPx - bottomMarginPx - restingSizePx / 2f).coerceAtLeast(0f)
 
+        // Round 15 Area A P3-7: re-clamp on bubble resize
+        // / stage shrink, not only on drag — a widening
+        // group pill or a rotation left the bubble
+        // off-screen with no drag in progress to fix it.
+        LaunchedEffect(
+            stageWidthPx, stageHeightPx,
+            measuredBubbleW, measuredBubbleH
+        ) {
+            bubbleOffsetX = FloatingCounterManager
+                .clampBubbleOffsetPx(
+                    bubbleOffsetX, stageWidthPx, measuredBubbleW
+                )
+            bubbleOffsetY = FloatingCounterManager
+                .clampBubbleOffsetPx(
+                    bubbleOffsetY, stageHeightPx, measuredBubbleH
+                )
+        }
+
         val isGroupMode = state.mode == FloatingTargetMode.GROUP
         val bubbleShape = if (isGroupMode) CircleShape else RoundedCornerShape(15.dp)
         val sizeModifier = if (isGroupMode) {
@@ -1075,10 +1093,16 @@ fun FloatingCounterBubbleComposable(
                         },
                         onDrag = { change, dragAmount ->
                             change.consume()
-                            val maxBubbleX = (stageWidthPx - measuredBubbleW).coerceAtLeast(0f)
-                            val maxBubbleY = (stageHeightPx - measuredBubbleH).coerceAtLeast(0f)
-                            bubbleOffsetX = (bubbleOffsetX + dragAmount.x).coerceIn(0f, maxBubbleX)
-                            bubbleOffsetY = (bubbleOffsetY + dragAmount.y).coerceIn(0f, maxBubbleY)
+                            bubbleOffsetX = FloatingCounterManager
+                                .clampBubbleOffsetPx(
+                                    bubbleOffsetX + dragAmount.x,
+                                    stageWidthPx, measuredBubbleW
+                                )
+                            bubbleOffsetY = FloatingCounterManager
+                                .clampBubbleOffsetPx(
+                                    bubbleOffsetY + dragAmount.y,
+                                    stageHeightPx, measuredBubbleH
+                                )
 
                             val hoveringNow = FloatingCounterManager.isBubbleOverCloseTarget(
                                 bubbleCenterX = bubbleOffsetX + measuredBubbleW / 2f,

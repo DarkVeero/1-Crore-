@@ -969,6 +969,26 @@ object FloatingCounterManager {
         return false
     }
 
+    /**
+     * Round 15 Area A P3-7: clamp a bubble offset inside
+     * its stage for the bubble's CURRENT size. Dragging
+     * clamped, but a resize (group pill widening as the
+     * total grows, mode switch) or a stage shrink
+     * (rotation) left the offset past the edge — the
+     * bubble sat partly or wholly off-screen until the
+     * next drag. Non-finite input resolves to 0.
+     */
+    internal fun clampBubbleOffsetPx(
+        offsetPx: Float,
+        stagePx: Float,
+        bubblePx: Float
+    ): Float {
+        if (!offsetPx.isFinite()) return 0f
+        val maxOffset = (stagePx - bubblePx)
+            .takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
+        return offsetPx.coerceIn(0f, maxOffset)
+    }
+
     fun isBubbleOverCloseTarget(
         bubbleCenterX: Float,
         bubbleCenterY: Float,

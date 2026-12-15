@@ -367,7 +367,26 @@ object BackupCodec {
                 if (ledgerObj.length() > 0) put("groupDailyLedger", ledgerObj)
             }
         }
-        return root.toString(2)
+        // Round 15 Area A P3-2: export must refuse what
+        // restore would refuse. Entry caps alone let a
+        // backup pass 16 MB (verbatim group JSON, a full
+        // ledger) — export reported success and the file
+        // could never be restored (readBackupTextBounded
+        // cap). Compact encoding (pretty-print inflated
+        // size ~2x for no reader benefit) and a hard size
+        // check with a clear failure BEFORE any file is
+        // opened by the caller.
+        val encoded = root.toString()
+        require(
+            encoded.toByteArray(Charsets.UTF_8).size <=
+                MAX_BACKUP_BYTES
+        ) {
+            "Cannot export backup: the backup is larger " +
+                "than ${MAX_BACKUP_BYTES / (1024 * 1024)} MB " +
+                "and could not be restored. Delete old " +
+                "groups or counters and export again."
+        }
+        return encoded
     }
 
     /**
@@ -436,6 +455,15 @@ object BackupCodec {
             root, "exportedAtMillis", MIN_MILLIS..maxAllowedMillis()
         ) ?: 0L
         val profileObj = root.optJSONObject("profile")
+        // Round 15 Area A P3-3: a present-but-non-array
+        // section is dropped work, counted — optJSONArray
+        // silently turned {"dailyCounts": {...}} into an
+        // empty restore reported as plain success (the
+        // profile/ledger twins were counted in Round 14).
+        fun sectionDropped(key: String): Int =
+            if (root.has(key) && !root.isNull(key) &&
+                root.optJSONArray(key) == null
+            ) 1 else 0
         val arr = root.optJSONArray("dailyCounts") ?: JSONArray()
         val dayUpdatedAtMillisMap = mutableMapOf<String, Long>()
         val dayDailyTargetsMap = mutableMapOf<String, Int>()
@@ -453,7 +481,7 @@ object BackupCodec {
         val dayWinnerStampByKey = mutableMapOf<String, Long>()
         // Round 2 Area A P3-9: only INVALID entries count as dropped;
         // a valid duplicate collapsing into one row is not a skip.
-        var invalidDays = 0
+        var invalidDays = sectionDropped("dailyCounts")
         // Round 3 Area A P3: entries past the cap are dropped+counted,
         // never iterated into Room.
         if (arr.length() > MAX_BACKUP_DAYS) invalidDays += arr.length() - MAX_BACKUP_DAYS
@@ -511,7 +539,7 @@ object BackupCodec {
         // current count, and target/current are bounded to the app's
         // 100M cap (see MAX_COUNT).
         val countersById = linkedMapOf<String, BackupCustomCounter>()
-        var invalidCounters = 0
+        var invalidCounters = sectionDropped("customCounters")
         if (countersArr.length() > MAX_BACKUP_COUNTERS) {
             invalidCounters += countersArr.length() - MAX_BACKUP_COUNTERS
         }
@@ -561,7 +589,7 @@ object BackupCodec {
         // (object with a plausible id). GroupRepository decodes them into
         // GroupItems at restore time and drops anything it cannot parse.
         val groupsArr = root.optJSONArray("groups") ?: JSONArray()
-        var invalidGroups = 0
+        var invalidGroups = sectionDropped("groups")
         val seenGroupIds = mutableSetOf<String>()
         if (groupsArr.length() > MAX_BACKUP_GROUPS) {
             invalidGroups += groupsArr.length() - MAX_BACKUP_GROUPS

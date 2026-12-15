@@ -252,6 +252,15 @@ object WidgetAndFloatingBridge {
         identity: FirebaseIdentity,
         signedOut: Boolean
     ): String {
+        // Round 15 Area A P2-4: the signed-out marker wins
+        // even while Firebase still reports the uid — the
+        // sign-out credential-clear window (setActiveUserId
+        // (null) lands first, auth sign-out after). The
+        // marker was only honoured when auth was
+        // unavailable, so a widget tap in that window
+        // counted under the account being signed out.
+        // hasRealUserId already ordered it this way.
+        if (signedOut) return FALLBACK_USER_ID
         val cleanOverride = override?.trim()?.takeIf { it.isNotBlank() }
         if (identity.authAvailable) {
             val firebaseUid = identity.uid ?: return FALLBACK_USER_ID
