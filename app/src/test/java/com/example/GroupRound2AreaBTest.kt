@@ -125,12 +125,15 @@ class GroupRound2AreaBTest {
 
     @Test
     fun effectiveOwners_allDepartedFallsBackToCreatorThenEarliest() {
+        // Round 3 Area B P1-1 supersedes the creator preference:
+        // the ownerless heal installs ONLY the earliest member
+        // (rules formula), even when the creator is still a member.
         val creatorStillMember = group(
             members = listOf(member("a"), member("b")),
             creator = "b",
             owners = listOf("gone")
         )
-        assertEquals(listOf("b"), creatorStillMember.effectiveOwnerUserIds())
+        assertEquals(listOf("a"), creatorStillMember.effectiveOwnerUserIds())
 
         val creatorGone = group(
             members = listOf(member("a"), member("b")),

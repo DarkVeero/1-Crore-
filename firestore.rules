@@ -361,26 +361,63 @@ service cloud.firestore {
              data.members is list &&
              data.memberIds.size() == data.members.size() &&
              data.serverTotalCount is int && data.serverTotalCount >= 0 &&
+             // Round 3 Area B P2-11: rules cannot iterate members[]
+             // to sum lifetimes, so bound the total by the per-member
+             // cap (100M, same as targetCount) times the member
+             // count. The client recomputes the exact sum always
+             // (effectiveGroupTotal ignores this field), so an
+             // inflated stored total can never display or celebrate.
+             data.serverTotalCount <= 100000000 * data.memberIds.size() &&
              data.createdAtMillis is int && data.createdAtMillis >= 0 &&
              data.updatedAtMillis is int && data.updatedAtMillis >= 0;
     }
 
-    // Round 2 Area B P1-4 (DEPLOY PENDING): stats/join writes carry
-    // the HEALED owner list + creator (departed owners dropped).
-    // The heal may only SHRINK owners to current members — never
-    // add an owner — and may only replace a creator who is no
-    // longer a member.
-    function groupOwnerHealOnly() {
+    // Round 3 Area B P1-1/P1-2 (DEPLOY PENDING): heal arms.
+    // memberIds order is join order (create = [creator], self-join
+    // appends, self-leave removes in place — all enforced below),
+    // so memberIds[0] is the earliest member.
+    //
+    // Owners: a heal/leave/remove write may ONLY drop owners who
+    // are no longer members. It can never demote a still-member
+    // owner (the Round 2 subset check let any non-owner's stats
+    // write strip every owner but one), never add an owner, and
+    // when NO stored owner remains a member it installs ONLY the
+    // earliest remaining member as sole owner — never an
+    // accomplice chosen by the writer/leaver/joiner.
+    function groupOwnersHealOnly() {
       return incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             (incoming().ownerUserIds.toSet().difference(existing().ownerUserIds.toSet()).size() == 0 ||
-              // All stored owners departed: the heal installs ONE
-              // current member (the earliest) as sole owner.
-              (existing().ownerUserIds.toSet().intersection(existing().memberIds.toSet()).size() == 0 &&
-               incoming().ownerUserIds.size() == 1)) &&
+             ((existing().ownerUserIds.toSet().intersection(incoming().memberIds.toSet()).size() > 0 &&
+               incoming().ownerUserIds.toSet() ==
+                 existing().ownerUserIds.toSet().intersection(incoming().memberIds.toSet())) ||
+              (existing().ownerUserIds.toSet().intersection(incoming().memberIds.toSet()).size() == 0 &&
+               incoming().memberIds.size() >= 1 &&
+               incoming().ownerUserIds == [incoming().memberIds[0]]));
+    }
+
+    // Creator: unchanged while the creator remains a member;
+    // otherwise ONLY the earliest remaining member may take the
+    // slot (Round 2 allowed any member — a leaver/joiner could
+    // install an accomplice as creator, with invite rights).
+    function groupCreatorHealOnly() {
+      return incoming().memberIds.size() >= 1 &&
              incoming().creatorUserId in incoming().memberIds &&
-             (incoming().creatorUserId == existing().creatorUserId ||
-              !(existing().creatorUserId in existing().memberIds));
+             (existing().creatorUserId in incoming().memberIds ?
+                incoming().creatorUserId == existing().creatorUserId :
+                incoming().creatorUserId == incoming().memberIds[0]);
+    }
+
+    // Effective ownership for owner arms: a stored owner who is
+    // still a member, or — when every stored owner departed —
+    // the earliest member (the heal the client already applies
+    // locally; without this arm that member could never rename /
+    // remove / delete until a stats write landed the heal).
+    function isEffectiveGroupOwner() {
+      return request.auth.uid in existing().memberIds &&
+             (request.auth.uid in existing().ownerUserIds ||
+              (existing().ownerUserIds.toSet().intersection(existing().memberIds.toSet()).size() == 0 &&
+               existing().memberIds.size() >= 1 &&
+               request.auth.uid == existing().memberIds[0]));
     }
 
     function groupMemberStatsUpdate() {
@@ -388,19 +425,22 @@ service cloud.firestore {
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds == existing().memberIds &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             groupOwnerHealOnly() &&
+             groupOwnersHealOnly() &&
+             groupCreatorHealOnly() &&
              incoming().members.size() == existing().members.size() &&
              existing().members.toSet().difference(incoming().members.toSet()).size() <= 1 &&
              incoming().members.toSet().difference(existing().members.toSet()).size() <= 1;
     }
 
     function groupSelfJoin() {
-      // A non-member joins with ONLY their own uid + entry.
+      // A non-member joins with ONLY their own uid + entry, APPENDED
+      // (order preserved, so a joiner cannot make themself the
+      // "earliest member" for an ownerless/creator heal).
       return !(request.auth.uid in existing().memberIds) &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             groupOwnerHealOnly() &&
-             incoming().memberIds.toSet().difference(existing().memberIds.toSet()) == [request.auth.uid].toSet() &&
-             existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
+             groupOwnersHealOnly() &&
+             groupCreatorHealOnly() &&
+             incoming().memberIds == existing().memberIds + [request.auth.uid] &&
              (incoming().members.size() == existing().members.size() + 1 ||
               incoming().members.size() == existing().members.size()) &&
              existing().members.toSet().difference(incoming().members.toSet()).size() <= 1 &&
@@ -408,18 +448,21 @@ service cloud.firestore {
     }
 
     function groupSelfLeave() {
-      // A member leaves; only their own uid + entry go. Ownership may
-      // hand over when the leaver was the last owner.
+      // A member leaves; only their own uid + entry go, order
+      // preserved. P1-2: the leaver cannot strip the remaining
+      // owners or install an accomplice — owners/creator follow
+      // the heal formulas exactly (remaining owners stay; if the
+      // leaver was the last owner / the creator, the earliest
+      // remaining member takes over).
       return request.auth.uid in existing().memberIds &&
+             incoming().memberIds.size() >= 1 &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             existing().memberIds.toSet().difference(incoming().memberIds.toSet()) == [request.auth.uid].toSet() &&
-             incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
+             incoming().memberIds == existing().memberIds.removeAll([request.auth.uid]) &&
              incoming().members.size() == existing().members.size() - 1 &&
              incoming().members.toSet().difference(existing().members.toSet()).size() == 0 &&
              existing().members.toSet().difference(incoming().members.toSet()).size() == 1 &&
-             incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
-             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             incoming().creatorUserId in incoming().memberIds;
+             groupOwnersHealOnly() &&
+             groupCreatorHealOnly();
     }
 
     function groupOwnerRemoveMember() {
@@ -428,34 +471,45 @@ service cloud.firestore {
       // one member goes (never the requester — self-removal is
       // groupSelfLeave), their group data goes with them; ownership
       // hands over if the removed member held the creator slot.
-      return request.auth.uid in existing().ownerUserIds &&
+      // P1-2: same heal formulas as self-leave — a removal cannot
+      // strip other owners or install an accomplice, and the
+      // earliest remaining member stays earliest (no reorder to
+      // smuggle a chosen successor into memberIds[0]).
+      return isEffectiveGroupOwner() &&
+             incoming().memberIds.size() >= 1 &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 1 &&
              incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
              !(request.auth.uid in existing().memberIds.toSet().difference(incoming().memberIds.toSet())) &&
+             (incoming().memberIds[0] == existing().memberIds[0] ||
+              (existing().memberIds.size() >= 2 &&
+               !(existing().memberIds[0] in incoming().memberIds) &&
+               incoming().memberIds[0] == existing().memberIds[1])) &&
              incoming().members.size() == existing().members.size() - 1 &&
              incoming().members.toSet().difference(existing().members.toSet()).size() == 0 &&
              existing().members.toSet().difference(incoming().members.toSet()).size() == 1 &&
-             incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
-             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             incoming().creatorUserId in incoming().memberIds;
+             groupOwnersHealOnly() &&
+             groupCreatorHealOnly();
     }
 
     function groupOwnerUpdate() {
       // An owner renames / retargets / changes zikr / adds or removes owners.
       // Fix 314: an owner also sets / removes the weekly target.
       // P2-11: ... and its period (targetPeriodKind + custom range).
-      // P1-3: creatorUserId may change ONLY to heal a legacy doc whose
-      // creator is no longer a member (demoted creator left before the
-      // client transfer fix); the incoming creator must be a member.
-      // Normal owner ops keep the creator untouched.
-      return request.auth.uid in existing().ownerUserIds &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'updatedAtMillis']) &&
+      // Creator may change ONLY via the heal formula (departed
+      // creator -> earliest member). serverTotalCount may ride
+      // along (the client recomputes it from members[] on every
+      // full-set write, P2-11) but members/memberIds never change
+      // here. inviteCode may change ONLY here (owner authority) —
+      // the collision-regeneration path (P3-14) mints a fresh code
+      // when the stored code's invite doc belongs to another group.
+      return isEffectiveGroupOwner() &&
+             incoming().memberIds == existing().memberIds &&
+             incoming().members == existing().members &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             incoming().creatorUserId in incoming().memberIds &&
-             (incoming().creatorUserId == existing().creatorUserId ||
-              !(existing().creatorUserId in existing().memberIds));
+             groupCreatorHealOnly();
     }
 
     match /groups/{groupId} {
@@ -488,16 +542,23 @@ service cloud.firestore {
                        isValidGroup(incoming(), groupId) &&
                        incoming().id == existing().id &&
                        incoming().createdAtMillis == existing().createdAtMillis &&
-                       incoming().inviteCode == existing().inviteCode &&
+                       // inviteCode is immutable EXCEPT on the owner
+                       // arm (collision regeneration, P3-14).
+                       (incoming().inviteCode == existing().inviteCode || groupOwnerUpdate()) &&
                        (groupMemberStatsUpdate() || groupSelfJoin() || groupSelfLeave() || groupOwnerUpdate() || groupOwnerRemoveMember());
 
-      // P1-4: a sole remaining member may delete even when the
-      // stored owner list only names departed owners (the client
-      // checks effective ownership; the heal write may not have
-      // landed yet).
+      // P1-2: delete requires MEMBERSHIP + ownership. The old arm
+      // let a departed owner (still in ownerUserIds, no longer a
+      // member) delete the group. A sole remaining member may
+      // delete even when the stored owner list only names departed
+      // owners, and the earliest member may delete an ownerless
+      // group (effective ownership, heal not landed yet).
       allow delete: if isSignedIn() && isValidId(groupId) &&
+                       request.auth.uid in existing().memberIds &&
                        (request.auth.uid in existing().ownerUserIds ||
-                        existing().memberIds == [request.auth.uid]);
+                        existing().memberIds == [request.auth.uid] ||
+                        (existing().ownerUserIds.toSet().intersection(existing().memberIds.toSet()).size() == 0 &&
+                         request.auth.uid == existing().memberIds[0]));
     }
 
     // Fix 313 (6 Dec 2026): group member history — each member's Durood
@@ -523,6 +584,28 @@ service cloud.firestore {
       return request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.ownerUserIds;
     }
 
+    // Round 3 Area B P2-9: effective ownership on the parent group
+    // (stored owner + member, or earliest member of an ownerless
+    // group) and sole membership — a sole member deleting their
+    // group must be able to delete EVERY member_history doc in
+    // the same transaction, including departed members' docs the
+    // pending-delete member list still names. The old rule
+    // (own doc or stored owner, and a member) denied that whole
+    // transaction for a sole non-owner member.
+    function isEffectiveGroupOwnerOf(groupId) {
+      return request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds &&
+             (request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.ownerUserIds ||
+              (get(/databases/$(database)/documents/groups/$(groupId)).data.ownerUserIds.toSet()
+                 .intersection(get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds.toSet()).size() == 0 &&
+               get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds.size() >= 1 &&
+               request.auth.uid == get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds[0]));
+    }
+
+    function isSoleGroupMember(groupId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds ==
+             [request.auth.uid];
+    }
+
     function isValidMemberHistory(data, memberId) {
       return data.userId is string && data.userId == memberId &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -543,8 +626,19 @@ service cloud.firestore {
                        // an owner of the parent group (owner-remove) may
                        // delete the history doc — removal deletes the removed
                        // member's group data. Reads stay member-only above.
-                       (request.auth.uid == memberId || isGroupOwner(groupId)) &&
-                       isGroupMember(groupId);
+                       // Round 3 P2-9: only the member's OWN doc or an
+                       // (effective) owner's / sole member's group-wide
+                       // cleanup — and an ORPHANED own doc (parent group
+                       // already deleted; subcollections never cascade)
+                       // stays deletable by its owner so it can be
+                       // cleaned up instead of stranding forever.
+                       ((exists(/databases/$(database)/documents/groups/$(groupId)) &&
+                         isGroupMember(groupId) &&
+                         (request.auth.uid == memberId ||
+                          isEffectiveGroupOwnerOf(groupId) ||
+                          isSoleGroupMember(groupId))) ||
+                        (!exists(/databases/$(database)/documents/groups/$(groupId)) &&
+                         request.auth.uid == memberId));
     }
 
     // Invite-code lookup: code -> group id. The code IS the capability —
@@ -569,14 +663,18 @@ service cloud.firestore {
                        incoming().creatorUserId == request.auth.uid &&
                        incoming().groupId is string && incoming().groupId.size() >= 1 &&
                        get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.creatorUserId == request.auth.uid;
-      // P3-18: the invite creator, or the group's current creator
-      // (creator transfer), may delete. The group doc may already
-      // be gone (invite cleanup runs after the group delete), so
-      // the group-creator arm is exists()-guarded.
+      // Round 3 Area B P1-2: while the group LIVES, only its
+      // CURRENT creator may delete the invite — a stale creator
+      // (creator slot transferred away) is revoked; the old rule
+      // kept their delete right forever via resource.creatorUserId.
+      // Once the group doc is GONE the invite points at a dead
+      // group and grants nothing, so any signed-in cleanup may
+      // delete it (the member who deleted the group is often not
+      // the invite's recorded creator after a transfer, and the
+      // pending invite-delete retry must be able to land).
       allow delete: if isSignedIn() &&
-                       (resource.data.creatorUserId == request.auth.uid ||
-                        (exists(/databases/$(database)/documents/groups/$(resource.data.groupId)) &&
-                         get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid));
+                       (!exists(/databases/$(database)/documents/groups/$(resource.data.groupId)) ||
+                        get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid);
     }
   }
 }

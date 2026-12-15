@@ -143,16 +143,19 @@ data class GroupItem(
     // whose owner list never updated) used to stay "owner" forever:
     // isOwner() said yes, owner-only UI showed, and every tx write
     // carrying the stale list was denied by the rules (owners must
-    // be members). If every stored owner departed, the creator (when
-    // still a member) or the earliest member becomes sole owner.
+    // be members). Round 3 Area B P1-1: if every stored owner
+    // departed, ONLY the earliest member becomes sole owner — the
+    // rules heal arm installs memberIds[0] and nothing else, so a
+    // creator-preferring local fallback would write an owner list
+    // the rules deny (and let a demoted creator reclaim ownership
+    // by outliving the owners).
     fun effectiveOwnerUserIds(): List<String> {
         val memberIds = members.mapTo(mutableSetOf()) { it.userId }
         val stored = ownerUserIds
             .filter { it.isNotBlank() && it in memberIds }
             .distinct()
         if (stored.isNotEmpty()) return stored.take(MAX_GROUP_OWNERS)
-        val creator = creatorUserId.takeIf { it.isNotBlank() && it in memberIds }
-        val fallback = creator ?: members.firstOrNull()?.userId ?: ""
+        val fallback = members.firstOrNull()?.userId ?: ""
         return if (fallback.isNotBlank()) listOf(fallback) else emptyList()
     }
 
@@ -169,8 +172,15 @@ data class GroupItem(
     val summedMemberTotal: Long
         get() = members.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
 
+    // Round 3 Area B P2-11: ALWAYS recompute from members[]. The
+    // stored serverTotalCount is a client-written field the rules
+    // can only bound approximately (they cannot iterate members[]
+    // to sum lifetimes) — trusting it let one inflated write fake
+    // the group total, progress and milestone celebrations. The
+    // field still rides in the doc (recomputed on every write)
+    // for old clients, but nothing here reads it.
     val effectiveGroupTotal: Long
-        get() = (serverTotalCount ?: summedMemberTotal).coerceAtLeast(0L)
+        get() = summedMemberTotal
 
     val progressFraction: Float
         get() = if (targetCount <= 0L) {

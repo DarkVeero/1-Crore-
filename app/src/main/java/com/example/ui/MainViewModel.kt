@@ -1006,11 +1006,15 @@ class MainViewModel(
                         // live in refreshGroupsFromServer, which also
                         // flushes dirty groups first. Only when
                         // something is actually pending (quota).
-                        if (GroupRepository.hasPendingGroupOps(appContext)) {
+                        if (GroupRepository.hasPendingGroupOps(appContext, currentUserId)) {
                             runCatching {
                                 GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
                             }
-                            reloadUserGroupsAndCelebrations()
+                            // P3-15: server-confirmed look only when
+                            // the refresh read did not fail.
+                            reloadUserGroupsAndCelebrations(
+                                dataFresh = GroupRepository.lastGroupReadError == null
+                            )
                         } else {
                             GroupRepository.flushDirtyGroupsToCloud(appContext, currentUserId)
                         }
@@ -3742,7 +3746,14 @@ class MainViewModel(
     // merge); creation-guarded like every other doc read. A fetch
     // failure returns the ledger days alone (best-effort; the next
     // load retries) rather than showing a stale or partial view.
-    private suspend fun selfGroupDaysWithDocFallback(group: com.example.groups.GroupItem, groupId: String): Map<String, Long> {
+    // Round 3 Area B P3-15: second value = the self-doc fetch
+    // succeeded. A failed self fetch is NOT a clean load — the
+    // period-celebration judge must not treat ledger-only days as
+    // the complete self history.
+    private suspend fun selfGroupDaysWithDocFallback(
+        group: com.example.groups.GroupItem,
+        groupId: String
+    ): Pair<Map<String, Long>, Boolean> {
         // P2-10: days before this member JOINED never show either —
         // group history starts at joining, not at group creation.
         val selfJoinedAt = group.members.firstOrNull { it.userId == currentUserId }?.joinedAtMillis ?: 0L
@@ -3861,7 +3872,7 @@ class MainViewModel(
                 errorMessage = null
             )
             viewModelScope.launch {
-                val fallbackDays = selfGroupDaysWithDocFallback(group, groupId)
+                val fallbackDays = selfGroupDaysWithDocFallback(group, groupId).first
                 if (loadGeneration != memberHistoryLoadGeneration) return@launch
                 val days = fallbackDays.entries.map { (dateKey, count) ->
                     DailyCountEntity(
@@ -4012,6 +4023,9 @@ class MainViewModel(
             // the ledger, so history shows the counts added on the old
             // build right away (not only after the next mirror push).
             GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
+            val (selfDays, selfFetchOk) = selfGroupDaysWithDocFallback(group, groupId)
+            // P3-15: self-fetch failure = not clean (see above).
+            if (!selfFetchOk) failures++
             histories[currentUserId] = MemberHistoryDoc(
                 userId = currentUserId,
                 displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
@@ -4020,7 +4034,7 @@ class MainViewModel(
                 // Fix 324 Item 2: self-doc fallback — if the ledger is
                 // empty (fresh re-join), the doc's days fill the self
                 // view instead of showing nothing.
-                days = selfGroupDaysWithDocFallback(group, groupId),
+                days = selfDays,
                 updatedAtMillis = System.currentTimeMillis()
             )
             val fetched = group.members
@@ -4113,7 +4127,9 @@ class MainViewModel(
             // way the detail screen does (Fix 150), instead of showing
             // the saved copy as if it were fresh.
             GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
-            reloadUserGroupsAndCelebrations()
+            reloadUserGroupsAndCelebrations(
+                dataFresh = GroupRepository.lastGroupReadError == null
+            )
         }
     }
 
@@ -4195,7 +4211,9 @@ class MainViewModel(
                 // presenting stale data as fresh.
                 GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
             }
-            reloadUserGroupsAndCelebrations()
+            reloadUserGroupsAndCelebrations(
+                dataFresh = GroupRepository.lastGroupReadError == null
+            )
         } finally {
             isGroupRefreshingFlow.value = false
         }
@@ -4354,7 +4372,7 @@ class MainViewModel(
         return allPushed
     }
 
-    private fun reloadUserGroupsAndCelebrations() {
+    private fun reloadUserGroupsAndCelebrations(dataFresh: Boolean = false) {
         val groups = GroupRepository.getGroupsForUser(appContext, currentUserId)
         userGroupsFlow.value = groups
         userGroupsLoadedFlow.value = true
@@ -4364,7 +4382,10 @@ class MainViewModel(
             context = appContext,
             userId = currentUserId,
             groups = groups,
-            today = today
+            today = today,
+            // P3-15: only server-confirmed reloads stamp the
+            // week snapshot fresh (see GroupCelebrationStore).
+            dataFresh = dataFresh
         )
         pendingGroupCelebrationFlow.value = nextCelebration
     }

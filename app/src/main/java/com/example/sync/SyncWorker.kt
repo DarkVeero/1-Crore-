@@ -45,8 +45,13 @@ class SyncWorker(
         // join/create/delete) count as pending work too — the old
         // gate only saw dirty stats, so an offline leave/rename never
         // retried in the background, only on the next hub open.
+        // Round 3 Area B P3-13: current-user pending only — another
+        // account's pending group ops on this phone must not wake
+        // this user's worker into a full refresh.
         val hasPendingGroupOps =
-            com.example.groups.GroupRepository.hasPendingGroupOps(applicationContext)
+            com.example.groups.GroupRepository.hasPendingGroupOps(
+                applicationContext, currentUser.uid
+            )
         val hasPendingWork = runCatching {
             repository.observeHasPendingSync(currentUser.uid).first()
         }.getOrDefault(false) || hasPendingGroupOps

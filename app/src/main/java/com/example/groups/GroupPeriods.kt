@@ -234,7 +234,15 @@ fun mergeMemberHistoryDaysForPush(
     ledgerDays: Map<String, Long>,
     groupCreatedAtMillis: Long,
     member: GroupMemberProgress?,
-    today: LocalDate = LocalDate.now()
+    today: LocalDate = LocalDate.now(),
+    // Round 3 Area B P2-6: true only when the caller refreshed the
+    // member aggregates from the SERVER (not cache) and the doc
+    // still exceeds them — the excess is then proven leak, so the
+    // caps are the refreshed aggregates exactly (lifetime included)
+    // and the push self-cleans the doc. Without confirmation the
+    // Round 2 max(local, doc-implied) cap stands, so stale local
+    // aggregates can never trim legit doc days.
+    aggregatesConfirmed: Boolean = false
 ): Map<String, Long> {
     val startMillis = maxOf(groupCreatedAtMillis, member?.joinedAtMillis ?: 0L)
     val cleanDocDays = filterDaysFromGroupCreation(existingDocDays, startMillis)
@@ -259,16 +267,26 @@ fun mergeMemberHistoryDaysForPush(
     val docImpliedToday = cleanDocDays[today.toString()] ?: 0L
     val docImpliedWeekly = sumDaysInRange(cleanDocDays, weekStart, weekEnd)
     val docImpliedLifetime = cleanDocDays.values.sum()
-    val capMember = member.copy(
-        todayCount = maxOf(member.effectiveTodayCount(today.toString()), docImpliedToday),
-        todayDateKey = today.toString(),
-        weeklyCount = maxOf(
-            member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today)),
-            docImpliedWeekly
-        ),
-        weeklyDateKey = GroupLogic.currentIsoWeekKey(today),
-        lifetimeTotalCount = maxOf(member.lifetimeTotalCount, docImpliedLifetime)
-    )
+    val capMember = if (aggregatesConfirmed) {
+        member.copy(
+            todayCount = member.effectiveTodayCount(today.toString()),
+            todayDateKey = today.toString(),
+            weeklyCount = member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today)),
+            weeklyDateKey = GroupLogic.currentIsoWeekKey(today),
+            lifetimeTotalCount = member.lifetimeTotalCount.coerceAtLeast(0L)
+        )
+    } else {
+        member.copy(
+            todayCount = maxOf(member.effectiveTodayCount(today.toString()), docImpliedToday),
+            todayDateKey = today.toString(),
+            weeklyCount = maxOf(
+                member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today)),
+                docImpliedWeekly
+            ),
+            weeklyDateKey = GroupLogic.currentIsoWeekKey(today),
+            lifetimeTotalCount = maxOf(member.lifetimeTotalCount, docImpliedLifetime)
+        )
+    }
     return sanitizeGroupMemberDays(merged, capMember, today)
 }
 

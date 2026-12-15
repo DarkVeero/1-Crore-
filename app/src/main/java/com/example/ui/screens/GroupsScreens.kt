@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -1132,7 +1133,19 @@ fun GroupDetailScreen(
                 text = "Share invite",
                 onClick = {
                     shareScope.launch {
-                        GroupRepository.launchMergedWhatsAppInvite(context, group)
+                        // Round 3 Area B P3-12: warn when the invite
+                        // lookup could not be published — the shared
+                        // link may not resolve yet (it retries on
+                        // refresh). The share still goes out.
+                        val published = GroupRepository
+                            .launchMergedWhatsAppInvite(context, group)
+                        if (!published) {
+                            Toast.makeText(
+                                context,
+                                "Invite link may not work yet — it will sync automatically. Share again after reconnecting if it does not open.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 },
                 modifier = Modifier
