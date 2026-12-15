@@ -320,7 +320,14 @@ fun SetupScreen(
                         // 60 before Start (no silent truncation).
                         onValueChange = {
                             nameTouched = true
-                            if (it.trim().length <= 60 || it.length < nameInput.length) {
+                            // Round 35 Area A F6: raw-
+                            // length cap too (whitespace
+                            // paste); shortening always
+                            // allowed.
+                            if (acceptNameInput(
+                                    it, nameInput, 60
+                                )
+                            ) {
                                 nameInput = it
                             }
                         },
@@ -360,9 +367,13 @@ fun SetupScreen(
                             // normalize to ASCII first — the
                             // isDigit filter kept them and
                             // toDoubleOrNull then failed.
-                            val filtered = GroupLogic
-                                .normalizeDigitInput(raw)
-                                .filter { it.isDigit() || it == '.' }
+                            // Round 35 Area A F2/F6: the
+                            // shared Settings normalization
+                            // — a comma / Arabic decimal
+                            // separator folds to a dot
+                            // ("1,5" is 1.5 years, not 15)
+                            // and the input is length-capped.
+                            val filtered = normalizeYearsInput(raw)
                             if (filtered.count { it == '.' } <= 1) {
                                 yearsInput = filtered
                                 val yrs = filtered.toDoubleOrNull()

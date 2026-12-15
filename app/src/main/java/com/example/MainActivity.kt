@@ -62,6 +62,21 @@ internal fun widgetActionForUser(
 }
 
 /**
+ * Round 35 Area A F5: onNewIntent assigned the
+ * extracted verification code unconditionally, so a
+ * widget / announcement / invite intent (no code,
+ * extraction null) wiped a still-unconsumed code —
+ * unlike the widget, announcement and invite
+ * handlers, which only set when present. A new code
+ * replaces; no code keeps the pending one. Pure
+ * for tests.
+ */
+internal fun nextPendingVerificationCode(
+    current: String?,
+    extracted: String?
+): String? = extracted ?: current
+
+/**
  * Round 15 Area C (P3-3): an announcement tap is honoured only
  * on the fresh delivery that carried it (cold-start onCreate or
  * onNewIntent), and its extras are consumed either way. Reading
@@ -279,7 +294,13 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        pendingVerificationCode = extractVerificationOobCode(intent.data)
+        // Round 35 Area A F5: only a present code
+        // overwrites — a widget/announcement intent
+        // must not wipe an unconsumed one.
+        pendingVerificationCode = nextPendingVerificationCode(
+            pendingVerificationCode,
+            extractVerificationOobCode(intent.data)
+        )
         consumeWidgetAction(intent, isFreshCreate = true)
             .let { (action, actionUserId) ->
                 if (action != null) {

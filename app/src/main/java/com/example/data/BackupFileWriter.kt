@@ -187,18 +187,36 @@ internal object BackupFileWriter {
     }
 
     /** Reads up to [maxBytes] + 1 so over-cap is visible. */
-    private fun readBounded(
+    internal fun readBounded(
         input: InputStream,
         maxBytes: Int
     ): ByteArray {
         val buffer = ByteArray(64 * 1024)
         val out = java.io.ByteArrayOutputStream()
         var remaining = maxBytes + 1
+        // Round 35 Area A F3: a stream returning 0
+        // for a non-empty buffer looped here forever
+        // (BackupCodec already guards this). Bounded
+        // retries, then fail like BackupCodec — the
+        // insurance read reports UNREADABLE and the
+        // verify read fails the write honestly.
+        var zeroReads = 0
         while (remaining > 0) {
             val read = input.read(
                 buffer, 0, minOf(buffer.size, remaining)
             )
             if (read < 0) break
+            if (read == 0) {
+                if (++zeroReads >
+                    BackupCodec.MAX_ZERO_READS
+                ) {
+                    throw IllegalStateException(
+                        "Could not read the selected file."
+                    )
+                }
+                continue
+            }
+            zeroReads = 0
             out.write(buffer, 0, read)
             remaining -= read
         }

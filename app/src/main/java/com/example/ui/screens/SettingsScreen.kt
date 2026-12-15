@@ -2204,7 +2204,9 @@ private fun EditNameDialog(
                 // edit, even deleting a character, stayed over 60
                 // and was rejected. Shortening is always allowed.
                 onValueChange = {
-                    if (it.trim().length <= 60 || it.length < name.length) name = it
+                    // Round 35 Area A F6: raw-length
+                    // cap too (whitespace paste).
+                    if (acceptNameInput(it, name, 60)) name = it
                 },
                 label = { Text("Display Name") },
                 singleLine = true,
@@ -2292,7 +2294,17 @@ internal fun editPlanYearsInputInvalid(
  * separator (U+066B) folds to a dot instead of being
  * dropped, so "1,5" / "1\u066B5" means 1.5 years,
  * not 15. Pure for tests.
+ *
+ * Round 35 Area A F2/F6: shared by the Setup years
+ * field too (its isDigit/'.' twin dropped the comma
+ * and read "1,5" as 15 years), and length-capped —
+ * an uncapped 100k-digit paste lagged the field and
+ * parsed to Infinity behind a misleading range
+ * message. 12 chars is far past any real plan
+ * (27,397 years already implies under 1/day).
  */
+internal const val MAX_YEARS_INPUT_CHARS = 12
+
 internal fun normalizeYearsInput(raw: String): String =
     GroupLogic.normalizeDigitInput(raw)
         .map { ch ->
@@ -2300,6 +2312,31 @@ internal fun normalizeYearsInput(raw: String): String =
         }
         .filter { it.isDigit() || it == '.' }
         .joinToString("")
+        .take(MAX_YEARS_INPUT_CHARS)
+
+/**
+ * Round 35 Area A F6: name-field input guard, shared
+ * by Setup / Settings edit-name / Custom counter
+ * name. The fields checked TRIMMED length only, so
+ * an unbounded whitespace paste was accepted into
+ * state (lag + a giant single-line field). Growth
+ * is capped at [MAX_NAME_INPUT_CHARS] raw chars
+ * (trimmed limit + generous whitespace allowance);
+ * shortening is ALWAYS allowed so an over-limit
+ * stored name can still be edited down (Round 5/6
+ * anti-freeze). Pure for tests.
+ */
+internal const val MAX_NAME_INPUT_CHARS = 200
+
+internal fun acceptNameInput(
+    candidate: String,
+    current: String,
+    maxTrimmedLength: Int
+): Boolean =
+    candidate.length < current.length ||
+        (candidate.trim().length <= maxTrimmedLength &&
+            (candidate.length <= MAX_NAME_INPUT_CHARS ||
+                candidate.length <= current.length))
 
 /**
  * Round 22 Area A P3-1: Save gate for EditPlan. It must

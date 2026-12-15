@@ -787,7 +787,10 @@ private fun CreateOrEditCustomCounterDialog(
                     value = nameInput,
                     onValueChange = {
                         nameTouched = true
-                        if (it.trim().length <= 80 || it.length < nameInput.length) nameInput = it
+                        // Round 35 Area A F6: raw-length
+                        // cap too (whitespace paste);
+                        // shortening always allowed.
+                        if (acceptNameInput(it, nameInput, 80)) nameInput = it
                     },
                     label = { Text("Counter Name") },
                     // P3-7: blank name explains the

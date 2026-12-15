@@ -27,6 +27,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.R
+import com.example.data.BackupCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -221,6 +222,37 @@ class DriveVersionJsonUpdateSource(
         internal const val MAX_VERSION_JSON_BYTES =
             256 * 1024
 
+        // Round 35 Area A F1: the 256KB body cap
+        // still let a ~250KB changelog (or a huge
+        // versionName) through, and the update
+        // dialog rendered it all in its scroll
+        // column with Later / Update now buried
+        // far below — on a forced update the
+        // escape was effectively unreachable.
+        // Cap both display fields at parse so
+        // every consumer (dialog, cache,
+        // notification) is safe; real release
+        // names/notes are far under these.
+        internal const val MAX_VERSION_NAME_CHARS = 100
+        internal const val MAX_CHANGELOG_CHARS = 4_000
+
+        /** Truncate to [maxChars] with an ellipsis,
+         *  never splitting a surrogate pair. Pure
+         *  for tests. */
+        internal fun capUpdateText(
+            text: String,
+            maxChars: Int
+        ): String {
+            if (text.length <= maxChars) return text
+            var cut = text.take(maxChars - 1).trimEnd()
+            if (cut.isNotEmpty() &&
+                cut.last().isHighSurrogate()
+            ) {
+                cut = cut.dropLast(1).trimEnd()
+            }
+            return cut + "\u2026"
+        }
+
         /**
          * Read at most [maxBytes] of UTF-8 text;
          * null when the stream holds more (the
@@ -234,6 +266,12 @@ class DriveVersionJsonUpdateSource(
         ): String? {
             val buffer = ByteArray(8 * 1024)
             val out = java.io.ByteArrayOutputStream()
+            // Round 35 Area A F3: a stream returning
+            // 0 for a non-empty buffer looped here
+            // forever (BackupCodec already guards
+            // this). Bounded retries, then a fetch
+            // failure like the over-cap path.
+            var zeroReads = 0
             while (true) {
                 val remaining = maxBytes + 1 - out.size()
                 if (remaining <= 0) return null
@@ -241,6 +279,15 @@ class DriveVersionJsonUpdateSource(
                     buffer, 0, minOf(buffer.size, remaining)
                 )
                 if (read < 0) break
+                if (read == 0) {
+                    if (++zeroReads >
+                        BackupCodec.MAX_ZERO_READS
+                    ) {
+                        return null
+                    }
+                    continue
+                }
+                zeroReads = 0
                 out.write(buffer, 0, read)
                 if (out.size() > maxBytes) return null
             }
@@ -251,7 +298,12 @@ class DriveVersionJsonUpdateSource(
             return try {
                 val obj = JSONObject(jsonText)
                 val versionCode = (obj.opt("versionCode") as? Number)?.toInt() ?: obj.optString("versionCode").toIntOrNull() ?: -1
-                val versionName = obj.optString("versionName", "").trim()
+                // Round 35 Area A F1: capped display
+                // fields (see MAX_VERSION_NAME_CHARS).
+                val versionName = capUpdateText(
+                    obj.optString("versionName", "").trim(),
+                    MAX_VERSION_NAME_CHARS
+                )
                 val downloadUrl = (
                     obj.optString("apkUrl", "").ifBlank {
                         obj.optString("downloadUrl", "").ifBlank {
@@ -261,7 +313,10 @@ class DriveVersionJsonUpdateSource(
                         }
                     }
                 ).trim()
-                val changelog = obj.optString("changelog", "").trim()
+                val changelog = capUpdateText(
+                    obj.optString("changelog", "").trim(),
+                    MAX_CHANGELOG_CHARS
+                )
                 val isForced = obj.optBoolean("isForced", false) ||
                     obj.optBoolean("forced", false) ||
                     obj.optBoolean("critical", false) ||
@@ -1572,6 +1627,16 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
 
                 if (!hasRow) {
                     runCatching { if (destFile.exists()) destFile.delete() }
+                    // Round 35 Area A F4: the row is
+                    // gone, so the persisted id is
+                    // dead too — leaving it made the
+                    // next check chase a vanished
+                    // download. Snapshot-fenced
+                    // (Round 33 F3) so a newer
+                    // download's id is never cleared.
+                    clearPendingDownloadIdIfMatches(
+                        appContext, downloadId
+                    )
                     emit(ApkDownloadState.Failed("Download was cancelled."))
                     break
                 }
@@ -1605,6 +1670,15 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                     DownloadManager.STATUS_FAILED -> {
                         runCatching { dm.remove(downloadId) }
                         runCatching { if (destFile.exists()) destFile.delete() }
+                        // Round 35 Area A F4: row + file
+                        // removed but the persisted id
+                        // stayed, unlike the invalid-APK
+                        // path. Clear it snapshot-fenced
+                        // (Round 33 F3) so a newer
+                        // download's id survives.
+                        clearPendingDownloadIdIfMatches(
+                            appContext, downloadId
+                        )
                         emit(ApkDownloadState.Failed(mapFailureReason(reason)))
                         break
                     }
