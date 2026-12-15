@@ -359,10 +359,25 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // aggregates + notification), and the 5-minute pending-announcement
         // retry (fix 25) covers the rare case of the process dying mid-work.
         serviceScope.launch {
-            AnnouncementNotificationHelper.handleIncomingFcmAnnouncement(
-                context = applicationContext,
-                item = parsedItem
-            )
+            // Round 11 Area C (P3-4): guarded like the delete/
+            // pause branches — a throw in the handler (Room /
+            // store / notify) was the one unguarded launch and
+            // crashed the process on push receipt. Cancellation
+            // still propagates (service teardown).
+            try {
+                AnnouncementNotificationHelper.handleIncomingFcmAnnouncement(
+                    context = applicationContext,
+                    item = parsedItem
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(
+                    "AnnouncementMessagingService",
+                    "FCM announcement handling failed",
+                    e
+                )
+            }
         }
     }
 }

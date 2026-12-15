@@ -183,6 +183,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "|v${LocalDataSync.currentDataVersion()}"
 
     companion object {
+        // Round 11 Area C (P2-2): catalog audience values that
+        // mean both boys and girls (see matchesFilters).
+        internal val BOTH_AUDIENCES = setOf("students", "general")
+
         // Same stopwords as QaRepository, plus words that carry no meaning
         // for a book search — "pdf" / "book" / "kitab" describe the WANT,
         // not the book, so they are dropped before the query.
@@ -669,8 +673,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             if (!entry.title.contains(y) && !entry.keywords.any { it.contains(y) }) return false
         }
         filters.audience?.let { aud ->
-            if (entry.audience != null) {
-                if (entry.audience != aud) return false
+            // Round 11 Area C (P2-2): audience="students" (245
+            // books) and "general" mean BOTH boys and girls — the
+            // hard equality below excluded every one of them from
+            // a boys/girls search. Blank counts as unstated and
+            // falls through to the keyword fallback.
+            val entryAudience = entry.audience?.trim()?.lowercase()
+                ?.takeIf { it.isNotEmpty() }
+            if (entryAudience != null) {
+                if (entryAudience != aud &&
+                    entryAudience !in BOTH_AUDIENCES
+                ) return false
             } else {
                 val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
                 // Fix 298: the fallback must accept every audience word

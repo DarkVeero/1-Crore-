@@ -7,6 +7,7 @@ import com.example.data.local.buildTokenQuery
 import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Fix 247 (Ask Any Question, 2 Dec 2026): cloud Q&A search.
 // Fix 303 (local search, owner order 5 Dec 2026): knowledge lives on
@@ -415,7 +416,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // scope change, owner order 3 Dec 15:17 PKT — DI live search
         // OFF: the old live-DI fallback this comment pointed at is
         // removed.)
-        val fetched: List<QaEntry>? = runCatching {
+        val fetched: List<QaEntry>? = runCatchingCancellable {
             // Fix 322 Step 10: two-stage fetch — the OR + LIMIT 30 fetch
             // in file order crowded exact answers out ("wazu ka tareeqa":
             // 58 OR matches, the only 2-token match sits past position
@@ -431,7 +432,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val mainFetch = if (tokens.size <= 1 || stage1.size >= MAX_RESULTS) {
                 stage1
             } else {
-                val stage2 = runCatching {
+                val stage2 = runCatchingCancellable {
                     qaDao.searchByTokens(
                         buildTokenQuery(
                             "local_qa", "keywordsNormText", tokens,
@@ -451,7 +452,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // durood always reaches the scorer; the scorer and its
             // ranking are untouched, and a failure here never loses
             // the main fetch.
-            val duroodFetch = runCatching {
+            val duroodFetch = runCatchingCancellable {
                 val andFetch = qaDao.searchByTokens(
                     buildTokenQueryForCategory(
                         "local_qa", "keywordsNormText",
@@ -465,7 +466,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                     // a filler word ("wala" in "shifa wala durood")
                     // must not keep the durood out entirely. The
                     // scorer's floor still decides what is shown.
-                    val orFetch = runCatching {
+                    val orFetch = runCatchingCancellable {
                         qaDao.searchByTokens(
                             buildTokenQueryForCategory(
                                 "local_qa", "keywordsNormText",
@@ -543,7 +544,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     suspend fun getById(id: String): QaEntry? {
         if (id.isBlank()) return null
         // Fix 303 (local search): Room single-row fetch.
-        val entry = runCatching {
+        val entry = runCatchingCancellable {
             qaDao.getById(id)?.toQaEntry()
         }.getOrNull() ?: return null
         if (!entry.active || entry.duroodTextAr.isBlank()) return null
@@ -568,7 +569,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // Fix 303 (local search): Room equality fetch on bookName,
         // uncapped (see DAO). The topic filter below runs over the
         // whole book, not a truncated prefix.
-        val rows = runCatching {
+        val rows = runCatchingCancellable {
             qaDao.getByBookName(bookName)
         }.getOrNull() ?: return emptyList()
         // Fix 298: Room guarantees no order — sort the rows by their
@@ -625,7 +626,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     suspend fun getEntryById(id: String): QaEntry? {
         if (id.isBlank()) return null
         // Fix 303 (local search): Room single-row fetch.
-        val entry = runCatching {
+        val entry = runCatchingCancellable {
             qaDao.getById(id)?.toQaEntry()
         }.getOrNull() ?: return null
         if (!entry.active) return null
@@ -643,7 +644,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // function itself stays a pure reorder of the given entries.
     suspend fun rerankAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
         if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
+        val config = runCatchingCancellable { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         if (!config.aiEnabled) return entries
         val orderedIds = GeminiBookSuggest.rerankIds(
             question,
@@ -672,7 +673,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // the given entries unchanged; never throws.
     suspend fun aiFindAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
         if (!GeminiBookSuggest.isAvailable()) return entries
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
+        val config = runCatchingCancellable { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         if (!config.aiEnabled) return entries
         return try {
             val found = GeminiBookSuggest.understandQuery(
@@ -720,18 +721,26 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // fields). Only ever called once the download is complete — a
     // miss during the download is a "wait" state, not a miss.
     suspend fun logUnanswered(question: String, type: String = "question") {
-        runCatching {
+        // Round 11 Area C (P2-1): bounded — offline, Firestore's
+        // set().await can hang until reconnect, and this log must
+        // never freeze the search UI behind it. The write itself
+        // stays queued in Firestore's local cache on timeout.
+        // Round 11 Area C (P3-5): runCatchingCancellable — a
+        // cancelled caller stays cancelled.
+        runCatchingCancellable {
             val nowMillis = System.currentTimeMillis()
-            firestore.collection("qa_unanswered")
-                .document(unansweredLogId(nowMillis)).set(
-                    mapOf(
-                        "questionText" to question.take(500),
-                        "askedAtMillis" to nowMillis,
-                        // Bounded to the two values the rules
-                        // allow — anything else logs as a question.
-                        "type" to normalizedUnansweredType(type)
-                    )
-                ).await()
+            withTimeoutOrNull(UNANSWERED_LOG_TIMEOUT_MILLIS) {
+                firestore.collection("qa_unanswered")
+                    .document(unansweredLogId(nowMillis)).set(
+                        mapOf(
+                            "questionText" to question.take(500),
+                            "askedAtMillis" to nowMillis,
+                            // Bounded to the two values the rules
+                            // allow — anything else logs as a question.
+                            "type" to normalizedUnansweredType(type)
+                        )
+                    ).await()
+            }
         }
     }
 
@@ -749,5 +758,8 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
 
         internal fun normalizedUnansweredType(type: String): String =
             if (type == "book") "book" else "question"
+
+        // Round 11 Area C (P2-1): cap for the unanswered-log write.
+        internal const val UNANSWERED_LOG_TIMEOUT_MILLIS = 10_000L
     }
 }

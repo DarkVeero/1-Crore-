@@ -1151,6 +1151,29 @@ object LocalDataSync {
                 try {
                     when (val code = connection.responseCode) {
                         HttpURLConnection.HTTP_PARTIAL -> {
+                            // Round 11 Area C (P3-7): a 206 is only
+                            // the tail we asked for when its
+                            // Content-Range starts exactly at the
+                            // part size. Any other start (or a
+                            // missing/unparseable header) appended
+                            // the wrong bytes onto the part — the
+                            // SHA check caught it only after the
+                            // whole file landed, wasting the pass.
+                            // Clean restart instead: drop the part
+                            // and let the next attempt fetch from 0.
+                            val rangeStart = contentRangeStart(
+                                connection.getHeaderField("Content-Range")
+                            )
+                            if (rangeStart != downloaded) {
+                                Log.i(
+                                    TAG,
+                                    "File $key: 206 Content-Range start " +
+                                        "$rangeStart != part $downloaded, restarting"
+                                )
+                                partFile.delete()
+                                downloaded = 0
+                                continue
+                            }
                             // 206: the server honoured the Range —
                             // append the tail to the part file.
                         }
@@ -1254,6 +1277,22 @@ object LocalDataSync {
         }
         Log.w(TAG, "File $key still incomplete after $MAX_DOWNLOAD_ATTEMPTS_PER_PASS attempts ($downloaded/${file.bytes}) — will resume on the next trigger")
         return null
+    }
+
+    // Round 11 Area C (P3-7): the start offset of a 206
+    // Content-Range header ("bytes 123-456/789", end/total may
+    // be "*"), or null when the header is missing, malformed,
+    // or self-contradictory (end before start). The resumable
+    // download appends only when this equals the part size.
+    internal fun contentRangeStart(header: String?): Long? {
+        val match = header?.trim()?.let {
+            Regex("(?i)bytes\\s+(\\d+)-(\\d+|\\*)/(\\d+|\\*)")
+                .matchEntire(it)
+        } ?: return null
+        val start = match.groupValues[1].toLongOrNull() ?: return null
+        val end = match.groupValues[2].toLongOrNull()
+        if (end != null && end < start) return null
+        return start
     }
 
     private fun partFileFor(context: Context, key: String, file: ManifestFile): File {

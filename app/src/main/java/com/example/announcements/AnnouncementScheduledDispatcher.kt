@@ -197,6 +197,59 @@ object AnnouncementScheduledDispatcher {
         }
     }
 
+    // Round 11 Area C (P3-2): fresh tombstone read for one item.
+    // Identity unproven at boot falls back to the store-owner
+    // stamp for the tombstone key (the armFuture rule); with no
+    // uid at all there is no tombstone key to read and the
+    // fire-time dispatch decides, as before.
+    private fun tombstoneBlocksItem(
+        context: Context,
+        ownerUid: String?,
+        item: AnnouncementItem
+    ): Boolean {
+        val uid = ownerUid
+            ?: AnnouncementScheduleStore.storeOwnerUserId(context)
+            ?: return false
+        return AnnouncementHistoryStore.isTombstoneBlocking(
+            AnnouncementHistoryStore.getTombstonedIds(context, uid),
+            item.id, item.updatedAtMillis
+        )
+    }
+
+    // Round 11 Area C (P3-2): a tombstone-blocked item's stored
+    // copy is removed (alarm cancelled) only when the tombstone
+    // covers the stored version and the copy is not another
+    // account's preserved pending work — the FCM handler's rule.
+    private fun removeTombstonedStoredCopy(
+        context: Context,
+        ownerUid: String?,
+        item: AnnouncementItem
+    ) {
+        val uid = ownerUid
+            ?: AnnouncementScheduleStore.storeOwnerUserId(context)
+            ?: return
+        val tombstoneEntries =
+            AnnouncementHistoryStore.getTombstonedIds(context, uid)
+        val storedCopy = AnnouncementScheduleStore
+            .getAnnouncementById(context, item.id) ?: return
+        if (!AnnouncementHistoryStore.shouldRemoveStoredCopyForTombstone(
+                tombstoneEntries, item.id, storedCopy.updatedAtMillis
+            )
+        ) return
+        val pendingOwner = storedCopy.takeIf { it.isPendingWork }?.let {
+            AnnouncementScheduleStore.pendingOwnerOf(
+                it,
+                AnnouncementScheduleStore.pendingOwnerUserId(context)
+            )
+        }
+        if (pendingOwner == null || pendingOwner == uid) {
+            cancelAlarmOnly(context, item.id)
+            AnnouncementScheduleStore.removeAnnouncement(
+                context, item.id, item.updatedAtMillis
+            )
+        }
+    }
+
     /**
      * Returns true only when the stored copy was actually
      * armed (future alarm set) or handed to dispatch (due).
@@ -237,6 +290,18 @@ object AnnouncementScheduledDispatcher {
             // result is this call's result.
             return pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
         }
+        // Round 11 Area C (P3-2): tombstone re-check at save.
+        // This entry point had none — a stale future snapshot
+        // (cloud fetch / redelivery taken before the delete)
+        // saved + alarmed a deleted announcement back to life;
+        // only armFuture's pre-loop snapshot and the fire-time
+        // dispatch checked, and the snapshot itself raced a
+        // delete landing mid-loop.
+        val scheduleOwnerUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+        if (tombstoneBlocksItem(appContext, scheduleOwnerUid, item)) {
+            removeTombstonedStoredCopy(appContext, scheduleOwnerUid, item)
+            return false
+        }
         // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
         // local edit of the same announcement.
         AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
@@ -269,6 +334,14 @@ object AnnouncementScheduledDispatcher {
             return false
         }
         if (nowMillis > storedItem.endAtMillis) return false
+        // Round 11 Area C (P3-2): re-check at the alarm itself —
+        // a delete landing between the save above and here must
+        // not leave an armed alarm (or a dispatch launch) for a
+        // tombstoned item. Judged on the STORED copy's version.
+        if (tombstoneBlocksItem(appContext, scheduleOwnerUid, storedItem)) {
+            removeTombstonedStoredCopy(appContext, scheduleOwnerUid, storedItem)
+            return false
+        }
         // Arm for the stored copy's start (a preserved pending
         // edit may have moved it), not the incoming copy's.
         val triggerAt = storedItem.effectiveStartAtMillis
@@ -332,12 +405,18 @@ object AnnouncementScheduledDispatcher {
         // back to the store-owner stamp for the tombstone key.
         val tombstoneUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
             ?: AnnouncementScheduleStore.storeOwnerUserId(appContext)
-        val tombstoneEntries = tombstoneUid?.let {
-            AnnouncementHistoryStore.getTombstonedIds(appContext, it)
-        }.orEmpty()
         var armed = 0
         for (item in futureItems) {
             if (item.effectiveStartAtMillis <= nowMillis) continue
+            // Round 11 Area C (P3-2): re-read the tombstones PER
+            // ITEM — the pre-loop snapshot raced a delete landing
+            // mid-loop, and the stale snapshot armed the deleted
+            // item anyway. scheduleOrDispatchAnnouncement now
+            // re-checks at save/alarm too; this fresh read also
+            // covers the paused branch below.
+            val tombstoneEntries = tombstoneUid?.let {
+                AnnouncementHistoryStore.getTombstonedIds(appContext, it)
+            }.orEmpty()
             if (AnnouncementHistoryStore.isTombstoneBlocking(
                     tombstoneEntries, item.id, item.updatedAtMillis
                 )
@@ -850,7 +929,9 @@ object AnnouncementScheduledDispatcher {
                 // Fix 298: show-once state for the stale-tap refusal.
                 showOnce = item.showOnce,
                 startAtMillis = item.effectiveStartAtMillis,
-                updatedAtMillis = item.updatedAtMillis
+                updatedAtMillis = item.updatedAtMillis,
+                // Round 11 Area C (P3-1): tray re-check uid.
+                expectedUserId = userId
             )
             if (!posted) {
                 // Round 1 Area C: post failed (e.g. notifications

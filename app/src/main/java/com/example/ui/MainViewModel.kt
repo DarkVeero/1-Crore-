@@ -3038,6 +3038,7 @@ class MainViewModel(
             // filter below is the second line for a snapshot the
             // server itself served stale.
             var attempts = 0
+            var exhaustedByMutation = false
             while (attempts < 3) {
                 attempts++
                 val generationAtFetchStart = scheduledMutationGeneration.get()
@@ -3045,8 +3046,12 @@ class MainViewModel(
                     repository.fetchActiveAnnouncementsDetailed(nowMillis = System.currentTimeMillis())
                 }.getOrNull() ?: return@launchTracked
                 if (scheduledMutationGeneration.get() != generationAtFetchStart) {
+                    // Round 11 Area C (P3-3): remember WHY the
+                    // bound was hit (see the re-queue below).
+                    exhaustedByMutation = attempts >= 3
                     continue
                 }
+                exhaustedByMutation = false
                 if (!fetchResult.hadTransientError) {
                     // Round 10 Area C (P2-2): tombstoned docs in
                     // this batch purge the local copy + alarm —
@@ -3075,6 +3080,17 @@ class MainViewModel(
                     )
                 }
                 break
+            }
+            // Round 11 Area C (P3-3): all 3 attempts raced an
+            // owner mutation, so no snapshot was ever applied and
+            // the Scheduled list stayed stale until some unrelated
+            // trigger refreshed it. Re-queue ONE more refresh
+            // after a short pause (mutations have settled by
+            // then); it is itself bounded the same way, and a
+            // delete in flight still blocks it at entry.
+            if (exhaustedByMutation && !deleteInFlight) {
+                delay(500L)
+                if (!deleteInFlight) refreshScheduledAnnouncements()
             }
         }
     }

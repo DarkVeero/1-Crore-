@@ -1018,6 +1018,12 @@ fun AskQuestionDialog(
                     // complete, a genuine miss shows "Not available
                     // yet — please wait 40 minutes" AND is logged
                     // with type=book.
+                    // Round 11 Area C (P2-1): the book-miss log used
+                    // to await BEFORE isSearching cleared below, so
+                    // an offline Firestore set().await froze Book
+                    // Finder on its spinner. Decide here, log after
+                    // the spinner clears (question-branch shape).
+                    var logBookMiss = false
                     if (books.dataNotReady) {
                         downloadingNotice = if (isOnline) {
                             "Downloading, please wait."
@@ -1032,7 +1038,7 @@ fun AskQuestionDialog(
                     } else if (books.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
                     } else if (books.entries.isEmpty()) {
-                        qaRepository.logUnanswered(question, type = "book")
+                        logBookMiss = true
                     }
                     // Round 5 Area C (P2): re-check the token — a
                     // superseded search writes neither history nor
@@ -1040,6 +1046,12 @@ fun AskQuestionDialog(
                     if (token == searchToken) {
                         history = AskHistoryStore.save(context, askMode, question)
                         isSearching = false
+                    }
+                    // Round 11 Area C (P2-1): spinner already clear;
+                    // the log itself is time-bounded in the
+                    // repository, so it can never freeze the dialog.
+                    if (logBookMiss && token == searchToken) {
+                        qaRepository.logUnanswered(question, type = "book")
                     }
                     // Fix 301: Stage 2a for a weak result runs inside
                     // rerankBooks (AI terms → second keyword pass →
@@ -2614,9 +2626,12 @@ private fun BookCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (entry.coverUrl.isNotBlank()) {
+                // Round 11 Area C (P3-6): cover URLs come from the
+                // data file — strict HTTPS only (same allowlist as
+                // Ask links), never http/file/content/intent loads.
+                if (isAllowedAskLink(entry.coverUrl)) {
                     AsyncImage(
-                        model = entry.coverUrl,
+                        model = entry.coverUrl.trim(),
                         contentDescription = entry.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

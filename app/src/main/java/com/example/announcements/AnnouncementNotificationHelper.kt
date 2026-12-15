@@ -151,15 +151,24 @@ object AnnouncementNotificationHelper {
                     }
                 }
                 .addOnFailureListener {
-                    scheduleTopicSubscribeRetry(appContext, attempt)
+                    // Round 11 Area C (P2-3): force rides the retry
+                    // — a token-rotation resubscribe that failed
+                    // used to retry WITHOUT force and early-return
+                    // on the recorded flag, never repairing the
+                    // lost server-side subscription.
+                    scheduleTopicSubscribeRetry(appContext, attempt, force)
                 }
         } catch (_: Exception) {
             // Safe no-op in headless unit test environments without Play Services
-            scheduleTopicSubscribeRetry(appContext, attempt)
+            scheduleTopicSubscribeRetry(appContext, attempt, force)
         }
     }
 
-    private fun scheduleTopicSubscribeRetry(context: Context, failedAttempt: Int) {
+    private fun scheduleTopicSubscribeRetry(
+        context: Context,
+        failedAttempt: Int,
+        force: Boolean = false
+    ) {
         val nextAttempt = failedAttempt + 1
         if (nextAttempt > MAX_TOPIC_SUBSCRIBE_RETRIES) return
         val delayMillis = when (nextAttempt) {
@@ -169,7 +178,8 @@ object AnnouncementNotificationHelper {
         }
         topicRetryScope.launch {
             delay(delayMillis)
-            subscribeToAnnouncementsTopic(context, nextAttempt)
+            // Round 11 Area C (P2-3): preserve force (see above).
+            subscribeToAnnouncementsTopic(context, nextAttempt, force)
         }
     }
 
@@ -420,6 +430,33 @@ object AnnouncementNotificationHelper {
         )
     }
 
+    // Round 11 Area C (P3-1): pure tray-post gate for the
+    // notify()-time re-check. Signed out or deleting never
+    // posts. With an expected account, every identity signal
+    // present must agree with it — a Firebase uid or stored
+    // active uid naming someone else means the account switched
+    // during the banner download. No expected account (legacy
+    // direct call, nothing stored at entry) keeps the old
+    // signed-out-only behaviour.
+    internal fun shouldPostTrayNotification(
+        signedOut: Boolean,
+        deletionInProgress: Boolean,
+        expectedUserId: String?,
+        storedActiveUserId: String?,
+        firebaseUid: String?
+    ): Boolean {
+        if (signedOut || deletionInProgress) return false
+        val expected = expectedUserId?.takeIf { it.isNotBlank() }
+            ?: return true
+        val stored = storedActiveUserId?.takeIf { it.isNotBlank() }
+        val firebase = firebaseUid?.takeIf { it.isNotBlank() }
+        if (stored != null && stored != expected) return false
+        if (firebase != null && firebase != expected) return false
+        // Identity vanished entirely (signed out without the
+        // marker) — not this account's tray any more.
+        return stored != null || firebase != null
+    }
+
     fun showAnnouncementPushNotification(
         context: Context,
         title: String,
@@ -431,8 +468,18 @@ object AnnouncementNotificationHelper {
         // Fix 298: show-once state for the stale-tap refusal.
         showOnce: Boolean = false,
         startAtMillis: Long = 0L,
-        updatedAtMillis: Long = 0L
+        updatedAtMillis: Long = 0L,
+        // Round 11 Area C (P3-1): the account this post belongs
+        // to, re-checked at notify() (see shouldPostTrayNotification).
+        expectedUserId: String? = null
     ): Boolean {
+        // Snapshot the active account when the caller did not
+        // name one, so a switch during the banner download is
+        // still caught at notify().
+        val expectedUid = expectedUserId?.takeIf { it.isNotBlank() }
+            ?: WidgetAndFloatingBridge.getStoredActiveUserId(
+                context.applicationContext
+            )
         val cleanTitle = title.trim().ifBlank { context.getString(R.string.app_name) }
         val cleanBody = body.trim()
         if (cleanBody.isEmpty() && title.isBlank()) return false
@@ -485,7 +532,23 @@ object AnnouncementNotificationHelper {
         // download above can take seconds — a sign-out (or the
         // deletion marker) landing in that window still posted
         // the tray notification into the signed-out session.
-        if (WidgetAndFloatingBridge.isSignedOut(context.applicationContext)) {
+        // Round 11 Area C (P3-1): deletion and an account switch
+        // in that same window are re-checked too — the post
+        // belongs to expectedUid and must not land in another
+        // account's tray (or a deleting account's).
+        val appContext = context.applicationContext
+        if (!shouldPostTrayNotification(
+                signedOut = WidgetAndFloatingBridge.isSignedOut(appContext),
+                deletionInProgress =
+                    WidgetAndFloatingBridge.isDeletionInProgress(appContext),
+                expectedUserId = expectedUid,
+                storedActiveUserId =
+                    WidgetAndFloatingBridge.getStoredActiveUserId(appContext),
+                firebaseUid = runCatching {
+                    Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+            )
+        ) {
             return false
         }
         return try {
@@ -721,7 +784,9 @@ object AnnouncementNotificationHelper {
                     // Fix 298: show-once state for the stale-tap refusal.
                     showOnce = item.showOnce,
                     startAtMillis = item.effectiveStartAtMillis,
-                    updatedAtMillis = item.updatedAtMillis
+                    updatedAtMillis = item.updatedAtMillis,
+                    // Round 11 Area C (P3-1): tray re-check uid.
+                    expectedUserId = resolvedUserId
                 )
                 if (shown) {
                     // R3-P2-38: mark dispatched only once the push was actually
