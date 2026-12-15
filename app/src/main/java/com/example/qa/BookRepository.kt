@@ -186,6 +186,76 @@ fun isQuestionText(query: String): Boolean {
         QUESTION_WORDS.any { containsWordTrigger(query, it) }
 }
 
+// Round 44 Area C (F3): ONE type-synonym table for
+// the query side (requestedType) and the import
+// side (LocalDataSync.canonicalImportType). The
+// tables drifted: the query read sharah -> sharh
+// and حل -> guide, but a row imported with type
+// "sharah" / "حل" / "hal" stored non-canonical
+// and missed every DAO type equality whole.
+// Priority order is the query order (sharh, notes,
+// past_paper, guide); "book" is import-only — a
+// bare "book" query asks for no type filter.
+internal data class BookTypeSynonym(
+    val canonical: String,
+    val synonym: String,
+    val allowPlural: Boolean = false,
+    val queryTrigger: Boolean = true
+)
+
+internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
+    listOf(
+        BookTypeSynonym("sharh", "شرح"),
+        BookTypeSynonym("sharh", "شروح"),
+        BookTypeSynonym("sharh", "شروحات"),
+        BookTypeSynonym("sharh", "sharh", allowPlural = true),
+        BookTypeSynonym("sharh", "sharah", allowPlural = true),
+        BookTypeSynonym("sharh", "shurooh"),
+        BookTypeSynonym("sharh", "shuroo"),
+        BookTypeSynonym("notes", "نوٹس"),
+        BookTypeSynonym("notes", "نوتس"),
+        BookTypeSynonym("notes", "نوٹ"),
+        BookTypeSynonym("notes", "notes"),
+        BookTypeSynonym("notes", "note", allowPlural = true),
+        BookTypeSynonym("past_paper", "پیپر"),
+        BookTypeSynonym("past_paper", "پیپرز"),
+        BookTypeSynonym(
+            "past_paper", "paper", allowPlural = true
+        ),
+        BookTypeSynonym("past_paper", "past_paper"),
+        BookTypeSynonym("past_paper", "pastpaper"),
+        BookTypeSynonym("guide", "گائیڈ"),
+        BookTypeSynonym("guide", "حل"),
+        BookTypeSynonym("guide", "hal"),
+        BookTypeSynonym(
+            "guide", "solution", allowPlural = true
+        ),
+        BookTypeSynonym("guide", "guide", allowPlural = true),
+        BookTypeSynonym(
+            "book", "book", allowPlural = true,
+            queryTrigger = false
+        )
+    )
+
+// Import lookup over the shared table: the span is
+// separator-normalised by the caller (space/dash ->
+// underscore); Latin plurals of a plural-allowed
+// synonym canonicalise like the query trigger.
+internal fun canonicalBookType(raw: String): String? {
+    val folded = stripArabicDiacritics(raw.lowercase())
+    for (entry in BOOK_TYPE_SYNONYMS) {
+        val synonym = stripArabicDiacritics(
+            entry.synonym.lowercase()
+        )
+        if (folded == synonym) return entry.canonical
+        if (entry.allowPlural &&
+            (folded == synonym + "s" ||
+                folded == synonym + "es")
+        ) return entry.canonical
+    }
+    return null
+}
+
 class BookRepository(private val context: Context, private val localDb: AppDatabase) {
 
     // Fix 303: the only data source for search is Room now — no
@@ -334,14 +404,70 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                             ) {
                                 segStart--
                             }
+                            var segEnd = span.last + 1
+                            while (segEnd < folded.length &&
+                                folded[segEnd]
+                                    .isLetterOrDigit()
+                            ) {
+                                segEnd++
+                            }
                             val prefix = folded.substring(
                                 segStart, span.first
                             )
-                            prefix.isEmpty() || prefix in
-                                setOf(
-                                    "ال", "لل", "ل", "و",
-                                    "بال", "وال", "فال"
-                                )
+                            val suffix = folded.substring(
+                                span.last + 1, segEnd
+                            )
+                            // Round 44 Area C (F2): the
+                            // glued-prefix allowlist
+                            // missed real forms — the
+                            // shipped شرح
+                            // العربیۃالطالبین row
+                            // (prefix العربیۃال) never
+                            // reached the boys fallback,
+                            // and وللطالبات /
+                            // فللطالبات / کالطالبات
+                            // queries parsed no
+                            // audience. A glued prefix
+                            // now counts when it is an
+                            // Arabic-script segment
+                            // ending in the article ال
+                            // or the لل contraction, or
+                            // a short conjunction/
+                            // preposition cluster
+                            // (و/ف/ب/ک/ل) — مطالبہ
+                            // (prefix م) still never
+                            // counts. The suffix is
+                            // judged too: inflection
+                            // (طالبین/طالبون) and glued
+                            // postpositions count, a
+                            // different lexeme does not
+                            // (طالبان is not boys).
+                            val prefixOk =
+                                prefix.isEmpty() ||
+                                    prefix in setOf(
+                                        "ال", "لل", "ل",
+                                        "و", "بال", "وال",
+                                        "فال"
+                                    ) ||
+                                    (prefix.all {
+                                        it.code > 127 &&
+                                            it.isLetter()
+                                    } && (
+                                        prefix.endsWith("ال") ||
+                                            prefix.endsWith("لل")
+                                        )) ||
+                                    (prefix.length <= 3 &&
+                                        prefix.all {
+                                            it in "وفبکل"
+                                        })
+                            val suffixOk = suffix in setOf(
+                                "", "ین", "ون", "وں",
+                                "کی", "کے", "کا", "کو",
+                                "میں", "سے", "پر", "نے",
+                                "تک", "بھی", "والی",
+                                "والے", "والا"
+                            )
+                            prefixOk && suffixOk
                         }
                     }
                 }
@@ -763,14 +889,26 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Words that name a TYPE (not a book) — dropped from the
         // fetch tokens and from the named-book tokens when a hard
         // filter is present, so they cannot dilute the OR-fetch.
-        private val TYPE_WORDS = setOf(
-            "notes", "note", "sharh", "sharah", "paper", "papers",
-            "past", "guide", "نوٹس", "نوتس", "نوٹ", "شرح", "پیپر",
-            "پیپرز", "گائیڈ",
-            // Round 42 Area C (F25): type synonyms.
-            "shurooh", "shuroo", "solution", "solutions",
-            "hal", "حل", "شروح"
-        ).map { stripArabicDiacritics(it) }.toSet()
+        // Round 44 Area C (F3): derived from the
+        // shared BOOK_TYPE_SYNONYMS table (query
+        // triggers + their plurals), plus "past" —
+        // a type word the table carries only inside
+        // past_paper. Import-only "book" stays out.
+        private val TYPE_WORDS = (
+            BOOK_TYPE_SYNONYMS
+                .filter { it.queryTrigger }
+                .flatMap { entry ->
+                    if (entry.allowPlural) {
+                        listOf(
+                            entry.synonym,
+                            entry.synonym + "s",
+                            entry.synonym + "es"
+                        )
+                    } else {
+                        listOf(entry.synonym)
+                    }
+                } + "past"
+            ).map { stripArabicDiacritics(it) }.toSet()
         private val AUDIENCE_WORDS =
             (BOYS_AUDIENCE_WORDS + GIRLS_AUDIENCE_WORDS)
                 .map { stripArabicDiacritics(it) }.toSet()
@@ -780,7 +918,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "darja", "ula", "saniya", "salisa", "rabia", "khamisa",
             "sadisa", "sabia", "samina", "first", "second", "third",
             "fourth", "fifth", "sixth", "seventh", "eighth", "year",
+            // Round 44 Area C (F4): ninth/tenth ride
+            // like the rest of the ordinal family —
+            // left in, they gated bookTokens on a
+            // name match no title carries.
+            "ninth", "tenth",
             "1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th",
+            "9th", "10th",
             "سال", "اولیٰ", "ثانیہ", "ثالثہ", "رابعہ", "خامسہ",
             "سادسہ", "سابعہ", "ثامنہ", "عامہ", "خاصہ", "عالیہ",
             "عالمیہ", "اول", "دوم", "سوم", "aama", "khasa", "aaliya",
@@ -1068,24 +1212,25 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     private fun requestedType(query: String): String? {
-        return when {
-            containsWordTrigger(query, "شرح") ||
-                containsWordTrigger(query, "شروح") ||
-                containsWordTrigger(query, "sharh", allowPlural = true) ||
-                containsWordTrigger(query, "shurooh") ||
-                containsWordTrigger(query, "shuroo") ||
-                containsWordTrigger(query, "sharah", allowPlural = true) -> "sharh"
-            containsWordTrigger(query, "نوٹس") || containsWordTrigger(query, "نوتس") ||
-                containsWordTrigger(query, "notes") ||
-                containsWordTrigger(query, "note", allowPlural = true) -> "notes"
-            containsWordTrigger(query, "پیپر") ||
-                containsWordTrigger(query, "paper", allowPlural = true) -> "past_paper"
-            containsWordTrigger(query, "گائیڈ") ||
-                containsWordTrigger(query, "حل") ||
-                containsWordTrigger(query, "solution", allowPlural = true) ||
-                containsWordTrigger(query, "guide", allowPlural = true) -> "guide"
-            else -> null
+        // Round 44 Area C (F3): the shared
+        // BOOK_TYPE_SYNONYMS table, in its priority
+        // order — the same table import
+        // canonicalises with, so a type the query
+        // asks for is a type a row can store.
+        for (canonical in listOf(
+            "sharh", "notes", "past_paper", "guide"
+        )) {
+            val hit = BOOK_TYPE_SYNONYMS.any { entry ->
+                entry.canonical == canonical &&
+                    entry.queryTrigger &&
+                    containsWordTrigger(
+                        query, entry.synonym,
+                        allowPlural = entry.allowPlural
+                    )
+            }
+            if (hit) return canonical
         }
+        return null
     }
 
     // Fix 295 (smart filters): the hard filters a natural request
@@ -2362,9 +2507,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // ordinal list/range span, either order —
             // a triple/range/reversed tail stranded
             // in the base and never met its twin.
+            // Round 44 Area C (F4): strip the same
+            // separators the parse reads (wa/and/
+            // ta/to beside و/تا) — "part first and
+            // second" parsed {1,2} but stripped only
+            // "part first", stranding "and second"
+            // in the base so the dedup twin missed.
             val ordinalList =
                 "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                    "(?:\\s+(?:و|تا)\\s+" +
+                    "(?:\\s+(?:و|تا|wa|and|ta|to)\\s+" +
                     "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                     "|\\s+(?:$BOOK_VOLUME_ORDINAL_PATTERN))*"
             base = base.replace(

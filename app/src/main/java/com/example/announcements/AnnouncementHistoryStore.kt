@@ -295,56 +295,196 @@ object AnnouncementHistoryStore {
         // keys.take(200) in map order let unrelated
         // keys crowd out the history/tombstone
         // slots the sweep exists to read.
-        val relevantKeys = keys.filter { key ->
+        // Round 44 Area C (F7): deterministic is
+        // not priority — sorted().take(200) let
+        // early-alphabet slots crowd out a recent
+        // slot past them and the tray sweep missed
+        // its ids. Slots now rank by recency (a
+        // cheap bounded stamp scan of the raw,
+        // no JSON parse) within a wider examined
+        // bound, key as deterministic tiebreak;
+        // tombstone slots (no stamp) interleave
+        // with history slots so neither class
+        // crowds out the other, and the sweep
+        // stops at a total id cap.
+        val nowMillis = System.currentTimeMillis()
+        val examinedKeys = keys.filter { key ->
             CORRUPT_RAW_SUFFIX !in key &&
                 (key.startsWith("history_items_") ||
                     key.startsWith("history_tombstones_"))
-        }.sorted().take(200)
-        for (key in relevantKeys) {
+        }.sorted().take(2_000)
+        fun cheapSlotRecency(raw: String): Long {
+            var best = 0L
+            var from = 0
+            var scanned = 0
+            while (scanned < 5_000) {
+                val at = raw.indexOf(
+                    "\"recordedAtMillis\"", from
+                )
+                if (at < 0) break
+                scanned++
+                var i = at + 18
+                while (i < raw.length &&
+                    (raw[i] == ':' || raw[i].isWhitespace())
+                ) i++
+                var value = 0L
+                var digits = 0
+                while (i < raw.length &&
+                    raw[i].isDigit() && digits < 18
+                ) {
+                    value = value * 10 + (raw[i] - '0')
+                    i++
+                    digits++
+                }
+                if (digits > 0) {
+                    best = maxOf(
+                        best,
+                        boundedRecordedAtMillis(
+                            value, nowMillis
+                        )
+                    )
+                }
+                from = at + 18
+            }
+            return best
+        }
+        val historyKeys = examinedKeys
+            .filter { it.startsWith("history_items_") }
+            .map { key ->
+                val raw = runCatching {
+                    prefs.safeGetString(key, null)
+                }.getOrNull()
+                Triple(
+                    key, raw,
+                    if (raw == null ||
+                        raw.length > 4_000_000
+                    ) 0L else cheapSlotRecency(raw)
+                )
+            }
+            .sortedWith(
+                compareByDescending<
+                    Triple<String, String?, Long>
+                    > { it.third }.thenBy { it.first }
+            )
+        val tombstoneKeys = examinedKeys
+            .filter { it.startsWith("history_tombstones_") }
+        // Interleave the two classes, history first.
+        val slotOrder = mutableListOf<Pair<String, String?>>()
+        var h = 0
+        var t = 0
+        while (h < historyKeys.size ||
+            t < tombstoneKeys.size
+        ) {
+            if (h < historyKeys.size) {
+                slotOrder.add(
+                    historyKeys[h].first to
+                        historyKeys[h].second
+                )
+                h++
+            }
+            if (t < tombstoneKeys.size) {
+                slotOrder.add(tombstoneKeys[t] to null)
+                t++
+            }
+        }
+        for ((key, slotRaw) in slotOrder) {
+            if (ids.size >= 5_000) break
             // Round 37 Area C (F3): a preserved corrupt
-            // copy is never a source. The prefix scan
-            // matched history_items_<uid>#corrupt_raw
-            // (and its #2..#8 chunks): a non-array raw
-            // failed the parse and was preserved AGAIN
-            // under the preserved key, nesting one
-            // #corrupt_raw deeper on every sweep forever,
-            // and a preserved valid array read back as an
-            // extra history/tombstone source. Only exact
-            // user slots scan.
-            if (CORRUPT_RAW_SUFFIX in key) continue
+            // copy is never a source (see the filter
+            // above) — only exact user slots scan.
             when {
                 key.startsWith("history_items_") -> {
-                    val raw = runCatching {
-                        prefs.safeGetString(key, null)
-                    }.getOrNull() ?: continue
+                    val raw = slotRaw ?: continue
                     if (raw.length > 4_000_000) {
                         prefs.preserveCorruptRaw(key, raw)
                         continue
                     }
                     try {
                         val arr = JSONArray(raw)
-                        // Round 43 Area C: newest-first
-                        // candidate indices (bounded
-                        // stamp scan), never the head.
+                        // Round 44 Area C (F1): cheap
+                        // validity gate + bounded
+                        // stamps + dedupe before a
+                        // candidate slot, parse until
+                        // 500 VALID distinct ids — raw
+                        // Long.MAX/future stamps and
+                        // duplicate/invalid entries
+                        // filled the take(500) window
+                        // and the sweep missed the
+                        // valid ids behind them.
                         val examined = minOf(
                             arr.length(), 5_000
                         )
-                        val indices = (0 until examined)
-                            .sortedByDescending { i ->
-                                arr.optJSONObject(i)
-                                    ?.optLong(
+                        val copiesById = mutableMapOf<
+                            String,
+                            MutableList<Pair<Int, Long>>
+                            >()
+                        for (i in 0 until examined) {
+                            val obj = arr.optJSONObject(i)
+                                ?: continue
+                            val annObj = obj.optJSONObject(
+                                "announcement"
+                            ) ?: continue
+                            val id = OrderedIdListStore
+                                .cheapCandidateAnnouncementId(
+                                    annObj
+                                ) ?: continue
+                            val stamp =
+                                boundedRecordedAtMillis(
+                                    obj.optLong(
                                         "recordedAtMillis",
                                         0L
-                                    ) ?: 0L
+                                    ),
+                                    nowMillis
+                                )
+                            copiesById.getOrPut(id) {
+                                mutableListOf()
+                            }.add(i to stamp)
+                        }
+                        val primaries = copiesById.entries
+                            .map { (id, copies) ->
+                                id to copies.sortedWith(
+                                    compareByDescending<
+                                        Pair<Int, Long>
+                                        > { it.second }
+                                        .thenByDescending {
+                                            it.first
+                                        }
+                                )
                             }
-                            .take(500)
-                        for (i in indices) {
-                            val annObj = arr.optJSONObject(i)
-                                ?.optJSONObject("announcement")
-                                ?: continue
-                            AnnouncementItem.fromJsonObject(annObj)
-                                ?.id?.takeIf { it.isNotBlank() }
-                                ?.let { ids.add(it) }
+                            .sortedWith(
+                                compareByDescending<
+                                    Pair<
+                                        String,
+                                        List<Pair<Int, Long>>
+                                        >
+                                    > {
+                                    it.second.first().second
+                                }.thenBy { it.first }
+                            )
+                        var validInSlot = 0
+                        for ((_, copies) in primaries) {
+                            if (validInSlot >= 500 ||
+                                ids.size >= 5_000
+                            ) break
+                            for ((i, _) in copies) {
+                                val annObj = arr
+                                    .optJSONObject(i)
+                                    ?.optJSONObject(
+                                        "announcement"
+                                    ) ?: continue
+                                val parsedId =
+                                    AnnouncementItem
+                                        .fromJsonObject(annObj)
+                                        ?.id
+                                        ?.takeIf {
+                                            it.isNotBlank()
+                                        }
+                                if (parsedId != null) {
+                                    ids.add(parsedId)
+                                    validInSlot++
+                                    break
+                                }
+                            }
                         }
                     } catch (_: Exception) {
                         // Corrupted list: no ids to derive.
@@ -364,7 +504,11 @@ object AnnouncementHistoryStore {
                         .getOrDefault(emptyList())
                         .map { tombstoneEntryId(it) }
                         .filter { it.isNotBlank() }
-                        .forEach { ids.add(it) }
+                        .forEach {
+                            if (ids.size < 5_000) {
+                                ids.add(it)
+                            }
+                        }
             }
         }
         return ids
@@ -610,56 +754,76 @@ object AnnouncementHistoryStore {
             if (arr.length() > 500) {
                 prefs.preserveCorruptRaw(key, raw)
             }
+            // Round 44 Area C (F1): cheap validity
+            // gate before a candidate slot, dedupe
+            // by canonical id, parse until 500
+            // VALID entries within the examined
+            // bound — 500 newest invalid entries
+            // (unstorable id, blank title+body) hid
+            // every valid older entry behind them,
+            // and the next write persisted the loss.
+            // An older copy stands in when the
+            // newest copy refuses the full parse.
             val examined = minOf(arr.length(), 5_000)
-            val bestIndexById = mutableMapOf<String, Int>()
-            val bestStampById = mutableMapOf<String, Long>()
+            val copiesById =
+                mutableMapOf<String, MutableList<Pair<Int, Long>>>()
             for (i in 0 until examined) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optJSONObject("announcement")
-                    ?.opt("id") as? String ?: continue
-                if (id.isBlank()) continue
+                val annObj = obj.optJSONObject(
+                    "announcement"
+                ) ?: continue
+                val id = OrderedIdListStore
+                    .cheapCandidateAnnouncementId(annObj)
+                    ?: continue
                 val stamp = boundedRecordedAtMillis(
                     obj.optLong("recordedAtMillis", 0L),
                     nowMillis
                 )
-                if (stamp >= (bestStampById[id] ?: -1L)) {
-                    bestStampById[id] = stamp
-                    bestIndexById[id] = i
-                }
+                copiesById.getOrPut(id) { mutableListOf() }
+                    .add(i to stamp)
             }
-            val candidateIndices = bestIndexById.entries
-                .sortedByDescending { bestStampById[it.key] }
-                .take(500)
-                .map { it.value }
+            val primaries = copiesById.entries.map { (id, copies) ->
+                id to copies.sortedWith(
+                    compareByDescending<Pair<Int, Long>> {
+                        it.second
+                    }.thenByDescending { it.first }
+                )
+            }.sortedWith(
+                compareByDescending<
+                    Pair<String, List<Pair<Int, Long>>>
+                    > { it.second.first().second }
+                    .thenBy { it.first }
+            )
             buildList {
-                for (i in candidateIndices) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val annObj = obj.optJSONObject(
-                        "announcement"
-                    ) ?: continue
-                    val item = AnnouncementItem
-                        .fromJsonObject(annObj) ?: continue
-                    add(
-                        AnnouncementHistoryEntry(
-                            announcement = item,
-                            recordedAtMillis =
-                                boundedRecordedAtMillis(
-                                    obj.optLong(
-                                        "recordedAtMillis", 0L
-                                    ),
-                                    nowMillis
-                                ),
-                            status = boundedHistoryStatus(
-                                if (obj.has("status") &&
-                                    !obj.isNull("status")
-                                ) {
-                                    obj.opt("status") as? String
-                                } else {
-                                    STATUS_SHOWN
-                                }
+                for ((_, copies) in primaries) {
+                    if (size >= 500) break
+                    for ((i, stamp) in copies) {
+                        val obj = arr.optJSONObject(i)
+                            ?: continue
+                        val annObj = obj.optJSONObject(
+                            "announcement"
+                        ) ?: continue
+                        val item = AnnouncementItem
+                            .fromJsonObject(annObj)
+                            ?: continue
+                        add(
+                            AnnouncementHistoryEntry(
+                                announcement = item,
+                                recordedAtMillis = stamp,
+                                status = boundedHistoryStatus(
+                                    if (obj.has("status") &&
+                                        !obj.isNull("status")
+                                    ) {
+                                        obj.opt("status")
+                                            as? String
+                                    } else {
+                                        STATUS_SHOWN
+                                    }
+                                )
                             )
                         )
-                    )
+                        break
+                    }
                 }
             }
         } catch (_: Exception) {

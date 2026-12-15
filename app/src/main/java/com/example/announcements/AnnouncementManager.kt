@@ -117,6 +117,47 @@ internal object OrderedIdListStore {
     internal fun isStorableAnnouncementId(id: String): Boolean =
         id == id.trim() && isValidAnnouncementId(id)
 
+    // Round 44 Area C (F1): cheap validity gate for
+    // candidate scans. The priority scans picked
+    // their 500 candidates on cheap fields and only
+    // then full-parsed, so 500 pending entries with
+    // an invalid id (past 1500, "a/b", "__x__") or a
+    // blank title+body filled every slot, the valid
+    // pending entry at 501 never parsed, and the
+    // next read-modify-write persisted its loss.
+    // An entry the full parse would certainly
+    // refuse (unstorable canonical id, no title and
+    // no body) never takes a candidate slot; the
+    // scans then parse until 500 VALID entries
+    // within their examined bound. Returns the
+    // canonical id (the dedupe key), or null.
+    internal fun cheapCandidateAnnouncementId(
+        obj: JSONObject
+    ): String? {
+        val rawId = (obj.opt("id") as? String)
+            ?.trim() ?: return null
+        val id = MilestoneAnnouncementManager
+            .canonicalMilestoneId(rawId) ?: rawId
+        if (!isStorableAnnouncementId(id)) return null
+        val title = obj.opt("title") as? String
+        val body = obj.opt("body") as? String
+        if (title.isNullOrBlank() &&
+            body.isNullOrBlank()
+        ) return null
+        return id
+    }
+
+    // Round 44 Area C (F1): candidate stamps are
+    // bounded before they rank — a raw Long.MAX /
+    // far-future start or updated stamp sorted a
+    // corrupt entry ahead of every real one and
+    // crowded the candidate window. The parser
+    // clamps these fields to the same bound.
+    internal fun boundedCandidateStamp(raw: Long): Long =
+        raw.coerceIn(
+            0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
+        )
+
     // Round 40 Area C (NEW7): [plainAnnouncementIds]
     // lists hold bare announcement ids (pending
     // deletes), unlike tombstone/retry entries
@@ -920,6 +961,20 @@ internal fun isPublicIpv6Host(host: String): Boolean {
             full[7] shr 8, full[7] and 0xFF
         )
         return isPublicIpv4(mapped)
+    }
+    // Round 44 Area C (F5): global unicast only —
+    // 2000::/3. The special-purpose refusals above
+    // named individual blocks, so unallocated space
+    // outside the global range (4000::1, 200::1,
+    // e000::1) validated as a public host. The
+    // embedded-IPv4 forms judged above (NAT64,
+    // mapped, translated) are the standing
+    // exceptions and already returned. Inside the
+    // range, documentation 3fff::/20 is refused
+    // like 2001:db8::/32.
+    if (first and 0xE000 != 0x2000) return false
+    if (first == 0x3FFF && full[1] <= 0x0FFF) {
+        return false
     }
     if (embedded != null && !isPublicIpv4(embedded)) {
         return false
@@ -3542,6 +3597,16 @@ object AnnouncementScheduleStore {
             // first (malformed flags read pending,
             // like fromJsonObject), then newest
             // effective start; newest copy per id.
+            // Round 44 Area C (F1): the cheap
+            // validity gate runs BEFORE a candidate
+            // slot is taken and stamps rank bounded,
+            // so invalid/mega-stamped pending entries
+            // cannot crowd out the valid pending
+            // entry behind them; parsing then runs
+            // until 500 VALID distinct ids within
+            // the examined bound, falling back to an
+            // older copy when the newest copy of an
+            // id refuses the full parse.
             val examined = minOf(arr.length(), 5_000)
             data class Candidate(
                 val index: Int,
@@ -3549,12 +3614,13 @@ object AnnouncementScheduleStore {
                 val start: Long,
                 val updated: Long
             )
-            val bestById = mutableMapOf<String, Candidate>()
+            val copiesById =
+                mutableMapOf<String, MutableList<Candidate>>()
             for (i in 0 until examined) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.opt("id") as? String
+                val id = OrderedIdListStore
+                    .cheapCandidateAnnouncementId(obj)
                     ?: continue
-                if (id.isBlank()) continue
                 val cloudRaw = obj.opt("cloudPublished")
                 val pending =
                     (obj.has("cloudPublished") &&
@@ -3566,38 +3632,63 @@ object AnnouncementScheduleStore {
                             !obj.isNull("needsRepush") &&
                             obj.opt("needsRepush")
                                 !is Boolean)
-                val candidate = Candidate(
-                    index = i,
-                    pending = pending,
-                    start = maxOf(
-                        obj.optLong("startAtMillis", 0L),
-                        obj.optLong("scheduledAtMillis", 0L)
-                    ),
-                    updated = obj.optLong(
-                        "updatedAtMillis", 0L
+                copiesById.getOrPut(id) { mutableListOf() }
+                    .add(
+                        Candidate(
+                            index = i,
+                            pending = pending,
+                            start = OrderedIdListStore
+                                .boundedCandidateStamp(
+                                    maxOf(
+                                        obj.optLong(
+                                            "startAtMillis", 0L
+                                        ),
+                                        obj.optLong(
+                                            "scheduledAtMillis",
+                                            0L
+                                        )
+                                    )
+                                ),
+                            updated = OrderedIdListStore
+                                .boundedCandidateStamp(
+                                    obj.optLong(
+                                        "updatedAtMillis", 0L
+                                    )
+                                )
+                        )
                     )
-                )
-                val existing = bestById[id]
-                if (existing == null ||
-                    candidate.updated >= existing.updated
-                ) {
-                    bestById[id] = candidate
-                }
             }
-            val candidateIndices = bestById.values
-                .sortedWith(
+            // Newest copy per id is the primary
+            // (later index wins a tie, as before);
+            // primaries rank pending-first, then
+            // newest start, deterministic tiebreak.
+            val primaries = copiesById.values.map { copies ->
+                copies.sortedWith(
                     compareByDescending<Candidate> {
-                        it.pending
-                    }.thenByDescending { it.start }
-                        .thenByDescending { it.updated }
+                        it.updated
+                    }.thenByDescending { it.index }
                 )
-                .take(500)
-                .map { it.index }
+            }.sortedWith(
+                compareByDescending<List<Candidate>> {
+                    it.first().pending
+                }.thenByDescending { it.first().start }
+                    .thenByDescending { it.first().updated }
+                    .thenBy { it.first().index }
+            )
             buildList {
-                for (i in candidateIndices) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    AnnouncementItem.fromJsonObject(obj)
-                        ?.let { add(it) }
+                for (copies in primaries) {
+                    if (size >= 500) break
+                    for (candidate in copies) {
+                        val obj = arr.optJSONObject(
+                            candidate.index
+                        ) ?: continue
+                        val item = AnnouncementItem
+                            .fromJsonObject(obj)
+                        if (item != null) {
+                            add(item)
+                            break
+                        }
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -5775,6 +5866,12 @@ object AnnouncementFrequencyStore {
         fun staleness(key: String): Long {
             val raw = runCatching { prefs.all[key] }
                 .getOrNull() as? String ?: return 0L
+            // Round 44 Area C (F7): a legit record is
+            // small (50 stamps + flags); a mega raw is
+            // corrupt, ranks stalest, and is preserved
+            // before eviction — never JSON-parsed
+            // whole to learn that.
+            if (raw.length > 8_192) return 0L
             val obj = try {
                 JSONObject(raw)
             } catch (_: Exception) {
@@ -5819,36 +5916,26 @@ object AnnouncementFrequencyStore {
         val evicted = mutableSetOf<String>()
         fun evictPastCap(keys: List<String>, cap: Int) {
             if (keys.size <= cap) return
-            // Cap before scan (F24): a corrupt mega
-            // key set never JSON-parses whole.
-            // Round 43 Area C: deterministic order,
-            // never map order — a bounded parse
-            // window (sorted keys) evicts its
-            // stalest first; only excess past the
-            // window evicts unparsed (preserved if
-            // corrupt-typed), so the cap still lands
-            // in one pass and recent records inside
-            // the window are protected by staleness.
+            // Round 44 Area C (F7): priority is
+            // recency, not alphabet. The sorted
+            // 2,000-key window evicted its stalest
+            // while a just-shown record past the
+            // window evicted unparsed (or a staler
+            // record past it survived) — deterministic
+            // is not priority. Every key ranks by
+            // its bounded staleness (mega/corrupt
+            // raws rank stalest without a parse, see
+            // staleness), key as the deterministic
+            // tiebreak; the excess stalest evict.
             val excess = keys.size - cap
-            val victims = if (keys.size > 2_000) {
-                val sortedKeys = keys.sorted()
-                val window = sortedKeys.take(2_000)
-                val stalestFirst = window
-                    .sortedBy { staleness(it) }
-                val fromWindow = stalestFirst
-                    .take(minOf(excess, window.size))
-                if (fromWindow.size >= excess) {
-                    fromWindow
-                } else {
-                    val windowSet = window.toSet()
-                    fromWindow + sortedKeys
-                        .filter { it !in windowSet }
-                        .take(excess - fromWindow.size)
-                }
-            } else {
-                keys.sortedBy { staleness(it) }
-                    .take(excess)
-            }
+            val victims = keys
+                .map { it to staleness(it) }
+                .sortedWith(
+                    compareBy<Pair<String, Long>> { it.second }
+                        .thenBy { it.first }
+                )
+                .take(excess)
+                .map { it.first }
             victims
                 .forEach { key ->
                     preserveIfCorrupt(key)

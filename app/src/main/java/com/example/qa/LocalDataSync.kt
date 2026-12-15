@@ -221,21 +221,15 @@ object LocalDataSync {
         // imported non-canonical and missed the
         // DAO type equality (past_paper) whole.
         // Separators normalise like the query side.
+        // Round 44 Area C (F3): the shared
+        // BOOK_TYPE_SYNONYMS table — sharah, حل
+        // and hal imported non-canonical while
+        // the query side read them as sharh/guide.
         val normalized = span.replace('-', '_')
             .replace(' ', '_')
-        return when (normalized) {
-            "note", "notes", "نوٹس", "نوتس" -> "notes"
-            "book", "books" -> "book"
-            "shurooh", "shuroo", "sharh",
-            "شرح", "شروح", "شروحات" -> "sharh"
-            "solution", "solutions", "guide",
-            "گائیڈ" -> "guide"
-            "paper", "papers", "past_paper",
-            "pastpaper", "پیپر", "پیپرز" ->
-                "past_paper"
-            "" -> "book"
-            else -> normalized
-        }
+        if (normalized.isEmpty()) return "book"
+        return canonicalBookType(normalized)
+            ?: normalized
     }
 
     internal fun canonicalImportLanguage(
@@ -1330,6 +1324,52 @@ object LocalDataSync {
         return true
     }
 
+    // Round 44 Area C (F8): the hawala label and
+    // its value are span-judged separately. The
+    // cap+16 allowance meant "حوالہ:" plus more
+    // than 9 spaces before a max-length hawala
+    // dropped the whole durood row though the
+    // trimmed value was exactly at cap. The label
+    // (with any spacing around its colon) is
+    // recognised in place — no copy of a mega raw
+    // — and only the value span is judged against
+    // MAX_IMPORT_REFERENCE_CHARS. Null = value
+    // over cap (row rejects, never truncated).
+    internal fun boundedHawalaReference(
+        raw: String
+    ): String? {
+        var first = 0
+        while (first < raw.length &&
+            raw[first].isWhitespace()
+        ) first++
+        var valueStart = first
+        val label = "حوالہ"
+        if (raw.startsWith(label, first)) {
+            var i = first + label.length
+            while (i < raw.length &&
+                raw[i].isWhitespace()
+            ) i++
+            if (i < raw.length &&
+                (raw[i] == ':' || raw[i] == '：')
+            ) {
+                valueStart = i + 1
+            }
+        }
+        var valueFirst = valueStart
+        while (valueFirst < raw.length &&
+            raw[valueFirst].isWhitespace()
+        ) valueFirst++
+        if (valueFirst >= raw.length) return ""
+        var valueLast = raw.length - 1
+        while (valueLast > valueFirst &&
+            raw[valueLast].isWhitespace()
+        ) valueLast--
+        if (valueLast - valueFirst + 1 >
+            MAX_IMPORT_REFERENCE_CHARS
+        ) return null
+        return raw.substring(valueFirst, valueLast + 1)
+    }
+
     internal fun parseDuroodArray(array: JSONArray?): List<LocalQaEntity> {
         if (array == null) return emptyList()
         // Round 39 Area C (F9): absolute row cap at the
@@ -1394,18 +1434,14 @@ object LocalDataSync {
             val hawalaRaw = obj.strOr("hawalaUr", "")
             // Round 43 Area C: span-judged — a hawala
             // padded past cap+1024 dropped the whole
-            // durood row. Allowance covers the
-            // حوالہ: label stripped below; the final
-            // length check still judges the result.
-            val hawalaSpan = com.example.data.BackupCodec
-                .boundedTrimmedSpan(
-                    hawalaRaw,
-                    MAX_IMPORT_REFERENCE_CHARS + 16
-                ) ?: continue
-            val hawalaUr = hawalaSpan
-                .removePrefix("حوالہ:")
-                .removePrefix("حوالہ :")
-                .trim()
+            // durood row.
+            // Round 44 Area C (F8): label + value
+            // judged separately (see
+            // boundedHawalaReference) — label spacing
+            // no longer eats the value's allowance.
+            val hawalaUr = boundedHawalaReference(
+                hawalaRaw
+            ) ?: continue
             val answerParts = mutableListOf<String>()
             if (arabicText.isNotBlank()) answerParts.add(arabicText)
             if (fazilatUr.isNotBlank()) answerParts.add("**فضیلت:**\n$fazilatUr")

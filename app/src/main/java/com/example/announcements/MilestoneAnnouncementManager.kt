@@ -178,11 +178,15 @@ object MilestoneAnnouncementManager {
             prefs.all[legacyCompletedKey(userId)]
         }.getOrNull()
         val fromLegacy = legacyRawValue != null
+        // Round 44 Area C (F6): BOTH corrupt slots
+        // preserve — the early return below used to
+        // preserve only the current slot, so a
+        // corrupt legacy set was destroyed
+        // unpreserved by the next mark's overwrite
+        // (or the dirty write-back) whenever the
+        // current slot was corrupt too.
         if (rawValue != null && rawValue !is Set<*>) {
             prefs.preserveCorruptRaw(key, rawValue)
-            if (legacyRawValue !is Set<*>) {
-                return@withLock emptySet()
-            }
         }
         if (legacyRawValue != null &&
             legacyRawValue !is Set<*>
@@ -190,6 +194,11 @@ object MilestoneAnnouncementManager {
             prefs.preserveCorruptRaw(
                 legacyCompletedKey(userId), legacyRawValue
             )
+        }
+        if (rawValue != null && rawValue !is Set<*> &&
+            legacyRawValue !is Set<*>
+        ) {
+            return@withLock emptySet()
         }
         // No union copy: both sets scan in place,
         // bounded by the thresholds break below.
