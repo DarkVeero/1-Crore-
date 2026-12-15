@@ -494,11 +494,22 @@ object BackupCodec {
                 // Duplicate group ids collapse to the newest
                 // copy (not a skip, P3-9) — first-wins kept a
                 // stale registry entry over a newer one.
+                // Round 8 Area A P2 (group duplicate stamp):
+                // the stamp was compared RAW, unlike every
+                // other backup stamp — a duplicate carrying a
+                // far-future updatedAtMillis always won, and
+                // the raw value then rode into the registry
+                // restore, where it beat every later local
+                // edit forever. Bound it like the rest and
+                // normalize the surviving copy, so downstream
+                // never sees the poisoned stamp.
                 seenGroupIds.add(gid)
+                val boundedStamp = item.optLong("updatedAtMillis", 0L)
+                    .takeIf { isAllowedMillis(it) } ?: 0L
+                item.put("updatedAtMillis", boundedStamp)
                 val previous = groupsById[gid]
                 if (previous == null ||
-                    item.optLong("updatedAtMillis", 0L) >=
-                        previous.optLong("updatedAtMillis", 0L)
+                    boundedStamp >= previous.optLong("updatedAtMillis", 0L)
                 ) {
                     groupsById[gid] = item
                 }

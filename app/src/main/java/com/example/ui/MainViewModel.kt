@@ -1631,14 +1631,59 @@ class MainViewModel(
      */
     private fun launchTracked(
         dispatcher: kotlinx.coroutines.CoroutineDispatcher? = null,
+        onRejected: () -> Unit = {},
         block: suspend () -> Unit
-    ): Job = trackMutationJob(
-        if (dispatcher == null) {
-            viewModelScope.launch { block() }
-        } else {
-            viewModelScope.launch(dispatcher) { block() }
+    ): Job {
+        // Round 8 Area A P1 (launchTracked LAZY + delete
+        // check): this used to launch eagerly and track the
+        // returned job afterwards, with no delete check at
+        // all — the block could run (and write) before it was
+        // tracked, a launch during delete was never in the
+        // delete's cancel snapshot, and a launch racing the
+        // snapshot from another thread slipped between the
+        // snapshot and the tracking. Mirror launchSafe:
+        // refuse at entry during delete, track BEFORE start
+        // (LAZY), re-check at execution, and fire onRejected
+        // exactly once when the block never runs (callers
+        // holding a flag/callback must not wedge).
+        val rejected = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun rejectOnce() {
+            if (rejected.compareAndSet(false, true)) {
+                runCatching { onRejected() }
+            }
         }
-    )
+        if (blockedByDelete()) {
+            rejectOnce()
+            return Job().apply { complete() }
+        }
+        val executed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val job = if (dispatcher == null) {
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
+                if (blockedByDelete()) {
+                    rejectOnce()
+                    return@launch
+                }
+                executed.set(true)
+                block()
+            }
+        } else {
+            viewModelScope.launch(dispatcher, start = CoroutineStart.LAZY) {
+                if (blockedByDelete()) {
+                    rejectOnce()
+                    return@launch
+                }
+                executed.set(true)
+                block()
+            }
+        }
+        trackMutationJob(job) { cause ->
+            if (!executed.get() && cause is CancellationException) {
+                rejectOnce()
+            }
+        }
+        job.start()
+        return job
+    }
 
     private fun trackMutationJob(
         job: Job,
@@ -1896,7 +1941,17 @@ class MainViewModel(
                 "Another account operation is in progress — please wait and retry restore."
             return
         }
-        launchTracked {
+        launchTracked(
+            // Round 8 Area A P1: if the restore block never runs
+            // (delete refused it / cancelled before start), the
+            // account-operation flag claimed above must still
+            // release — it was only freed in the block's finally.
+            onRejected = {
+                accountOperationInFlight.set(false)
+                statusMessageFlow.value =
+                    "Restore could not start — please try again."
+            }
+        ) {
             // Fix 316 (BUG-10): a Room throw during a user-initiated backup
             // restore must never crash the app — guard the whole restore.
             // Round 3 Area A P3: but cancellation still rethrows (below).
@@ -2208,7 +2263,14 @@ class MainViewModel(
         item: AnnouncementItem,
         onComplete: ((Boolean, String) -> Unit)? = null
     ) {
-        launchTracked {
+        launchTracked(
+            onRejected = {
+                onComplete?.invoke(
+                    false,
+                    "Account deletion in progress — please wait."
+                )
+            }
+        ) {
             val now = System.currentTimeMillis()
             val result = repository.scheduleOrPublishAnnouncement(
                 context = appContext,
@@ -2315,7 +2377,14 @@ class MainViewModel(
             onComplete?.invoke(false, "Milestone announcements cannot be deleted.")
             return
         }
-        launchTracked {
+        launchTracked(
+            onRejected = {
+                onComplete?.invoke(
+                    false,
+                    "Account deletion in progress — please wait."
+                )
+            }
+        ) {
             val result = repository.deleteAnnouncement(item.id)
             result.fold(
                 onSuccess = {
@@ -5399,6 +5468,27 @@ class MainViewModel(
         // (stuck on the loading screen) — remember to restart it on
         // every failure path.
         val initialLoadWasPending = !initializedFlow.value
+        // Round 8 Area A P2 (delete failure restart): remember
+        // what the delete is about to cancel/detach so a
+        // failed delete can put it back — the old restore
+        // left the open-group listener detached forever (the
+        // detail screen went stale until reopened) and the
+        // cancelled announcement/global-stats/sync/flush jobs
+        // simply never ran again.
+        val openGroupIdAtDelete = openGroupIdFlow.value
+        val syncWasActive = syncJob?.isActive == true
+        val directAnnouncementWasActive =
+            directAnnouncementJob?.isActive == true
+        val announcementJobWasActive = directAnnouncementWasActive ||
+            announcementRefreshJob?.isActive == true ||
+            announcementRetryJob?.isActive == true
+        val globalStatsJobWasActive =
+            globalStatsRefreshJob?.isActive == true ||
+                globalStatsRetryJob?.isActive == true
+        val globalStatsListenerWasAttached =
+            globalStatsListenerRemover != null
+        val openGroupFlushWasActive =
+            openGroupFlushJob?.isActive == true
         val jobsToCancel = buildList {
             syncJob?.let { add(it) }
             addAll(mutationJobs)
@@ -5416,11 +5506,16 @@ class MainViewModel(
         }
         jobsToCancel.forEach { it.cancel() }
         // The open-group listener merges registry writes on
-        // every snapshot — detach it for the delete (a failed
-        // delete re-attaches via refreshOpenGroupDetailNow).
+        // every snapshot — detach it for the delete; a failed
+        // delete re-attaches it in restoreAfterDeleteFailure.
         runCatching { openGroupListenerRemover?.invoke() }
         openGroupListenerRemover = null
         openGroupListenerGroupId = null
+        // Same for the global-stats listener: it writes the
+        // stats cache and can trigger an announcement refresh
+        // mid-delete. Detached here, re-attached on failure
+        // via refreshGlobalStats.
+        runCatching { stopGlobalStatsBootstrapRecovery() }
         syncJob = null
         isSyncingFlow.value = false
         syncInFlight.set(false)
@@ -5524,6 +5619,66 @@ class MainViewModel(
                     WidgetAndFloatingBridge.refreshWidgetsFromDatabaseAsync(appContext)
                 }
                 reloadUserGroupsAndCelebrations()
+                // Failure message first: restarted jobs below
+                // may post their own status and must not bury it
+                // before it is ever shown (re-set at the end).
+                statusMessageFlow.value = message
+                // Round 8 Area A P2 (delete failure restart):
+                // re-attach the open-group listener and restart
+                // the jobs the delete cancelled. Runs only on
+                // the known-failure path (guard released above);
+                // landing-unknown returns earlier and restarts
+                // nothing under a possibly-deleted account.
+                val groupIdToRestore = openGroupIdAtDelete
+                    ?.takeIf { it == openGroupIdFlow.value }
+                if (groupIdToRestore != null) {
+                    val stillMember = GroupRepository
+                        .getGroupsForUser(appContext, currentUserId)
+                        .any { it.id == groupIdToRestore }
+                    if (stillMember) {
+                        attachOpenGroupSingleDocListener(groupIdToRestore)
+                        refreshOpenGroupDetailNow(groupIdToRestore)
+                        loadGroupPeriodHistories(groupIdToRestore)
+                    } else {
+                        // Leaves landed before the failure — the
+                        // open detail is for a group this user
+                        // no longer belongs to; close it instead
+                        // of re-attaching to it.
+                        openGroupIdFlow.value = null
+                        isGroupRefreshingFlow.value = false
+                    }
+                } else if (openGroupFlushWasActive) {
+                    // Debounced flush for a group whose detail
+                    // was already closed: push dirty groups.
+                    launchTracked {
+                        runCatching {
+                            GroupRepository.flushDirtyGroupsToCloud(
+                                appContext, currentUserId
+                            )
+                        }
+                        reloadUserGroupsAndCelebrations()
+                    }
+                }
+                if (announcementJobWasActive) {
+                    if (directAnnouncementWasActive) {
+                        // The direct-tap fetch died with the
+                        // delete; its unconfirmed popup must not
+                        // block the normal refresh forever.
+                        isDirectAnnouncementFlow.value = false
+                        isCurrentAnnouncementShownRecorded = false
+                    }
+                    lastAnnouncementRefreshMillis = 0L
+                    refreshAnnouncements()
+                }
+                if (globalStatsJobWasActive ||
+                    globalStatsListenerWasAttached
+                ) {
+                    lastGlobalStatsRefreshMillis = 0L
+                    refreshGlobalStats()
+                }
+                if (syncWasActive) {
+                    triggerSync(silent = true)
+                }
                 if (remindersCancelled) {
                     try {
                         val profile = repository.getProfileOnce(currentUserId)

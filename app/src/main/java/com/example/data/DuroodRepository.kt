@@ -508,6 +508,30 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val hasPersonalContent = payload.displayName != null ||
                 payload.dailyTarget != null || payload.startedAtMillis != null ||
                 payload.days.isNotEmpty() || payload.customCounters.isNotEmpty()
+            var staleBackupKeptLocal = false
+            // Restore atomicity: profile + all days + all counters land in ONE
+            // Room transaction. Before, a kill or a DAO failure mid-restore
+            // left the DB half-restored (profile merged, only some days).
+            // The counters/expected maps stay declared OUTSIDE the
+            // transaction so the outcome below can read them; the
+            // verification gate itself runs inside, before commit.
+            var restoredItems = 0
+            // Round 2 Area A P3-15: counters skipped at restore time
+            // (locally deleted / owned by another user) count as
+            // skipped in the outcome, like codec-dropped entries.
+            var restoreSkippedCounters = 0
+            var staleReductionsKept = 0
+            val expectedDayCounts = mutableMapOf<String, Long>()
+            val expectedCounters = mutableMapOf<String, Triple<String, Long, Long>>()
+            localDb.withTransaction {
+            // Round 8 Area A P2 (restore profile read): the
+            // existing profile (and earliest local day) were
+            // read BEFORE the transaction and the merged
+            // profile computed from that snapshot — a local
+            // profile edit landing between the read and the
+            // upsert was silently overwritten by the stale
+            // merge. Read + judge + merge now run inside the
+            // same transaction as the writes they feed.
             val existingProfile = profileDao.getProfile(userId)
             val now = System.currentTimeMillis()
             val backupStarted = payload.startedAtMillis?.takeIf { it > 0L }
@@ -538,7 +562,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // evidence on an already-setup profile, local wins.
             // A fresh / not-setup profile takes the backup as
             // before. Kept-back fields raise the outcome warning.
-            var staleBackupKeptLocal = false
             fun backupFieldApplies(
                 backupStamp: Long,
                 localStamp: Long,
@@ -707,21 +730,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     existingProfile?.themeUpdatedAtMillis ?: 0L, applyTheme
                 )
             )
-            // Restore atomicity: profile + all days + all counters land in ONE
-            // Room transaction. Before, a kill or a DAO failure mid-restore
-            // left the DB half-restored (profile merged, only some days).
-            // The verification gate below still runs after the commit, against
-            // what was actually persisted — so these two stay declared OUTSIDE
-            // the transaction, where the gate can read them.
-            var restoredItems = 0
-            // Round 2 Area A P3-15: counters skipped at restore time
-            // (locally deleted / owned by another user) count as
-            // skipped in the outcome, like codec-dropped entries.
-            var restoreSkippedCounters = 0
-            var staleReductionsKept = 0
-            val expectedDayCounts = mutableMapOf<String, Long>()
-            val expectedCounters = mutableMapOf<String, Triple<String, Long, Long>>()
-            localDb.withTransaction {
             profileDao.upsertProfile(mergedProfile)
             for ((dateKey, backupCount) in payload.days) {
                 val localExisting = dailyDao.getDay(userId, dateKey)
@@ -4515,9 +4523,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     // Fix R5-A-P3-2 (Round 5): the single tombstone write, shared by the
     // delete path and the retry loop's pending-delete replay.
-    private suspend fun writeAnnouncementTombstone(announcementId: String, timeoutMs: Long = 4_000L): Result<Unit> {
+    // Internal (not private) as a test seam for the timeout budget.
+    internal suspend fun writeAnnouncementTombstone(announcementId: String, timeoutMs: Long = 4_000L): Result<Unit> {
+        // Round 8 Area A P2 (tombstone timeout param): the
+        // caller's remaining delete budget was accepted and
+        // then ignored — the body hardcoded 4s, so a tombstone
+        // near the deadline ran past it (and past the guard
+        // expiry the budget protects). Honour the param; a
+        // non-positive budget fails at once without writing.
+        if (timeoutMs <= 0L) {
+            return Result.failure(TimeoutException("Announcement cloud delete timed out"))
+        }
         val cloudTombstone = runCatching {
-            withTimeoutOrNull(4_000L) {
+            withTimeoutOrNull(timeoutMs) {
                 firestore.collection("announcements")
                     .document(announcementId)
                     .set(
@@ -4532,6 +4550,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 Unit
             }
         }.onFailure { err ->
+            // Cancellation is not a tombstone failure.
+            if (err is CancellationException) throw err
             Log.i(
                 ANNOUNCEMENT_LOG_TAG,
                 "cloud tombstone failed: ${err.message}"

@@ -72,7 +72,22 @@ object WidgetAndFloatingBridge {
     // begin/end take it too; the suspend widget-tap write
     // runs under deletionWriteMutex, which begin waits for.
     internal val deletionGuardLock = Any()
-    private val deletionWriteMutex = Mutex()
+    // Internal (not private) as a test seam: a test holds it to
+    // prove the begin handoff below cannot be straddled.
+    internal val deletionWriteMutex = Mutex()
+
+    // Round 8 Area A P1 (guard lock handoff): begin used to
+    // wait out the tap-write mutex FIRST and only then write
+    // the persisted guard — between releasing the mutex and
+    // committing the guard, a fresh tap could take the mutex,
+    // check (no guard yet) and write under the deleting uid.
+    // The pending uid is published under the guard lock BEFORE
+    // the mutex wait and cleared only in the same lock
+    // section that commits the persisted guard, so a tap's
+    // check+write either lands wholly before the guard (and
+    // is wiped with the account) or sees pending/persisted
+    // and refuses. Guarded by deletionGuardLock.
+    private var pendingDeletionUserId: String? = null
 
     /** Run a synchronous check+write section atomically
      *  against begin/endAccountDeletion. */
@@ -80,22 +95,47 @@ object WidgetAndFloatingBridge {
         synchronized(deletionGuardLock, block)
 
     fun beginAccountDeletion(context: Context, userId: String) {
-        // Wait out an in-flight widget-tap write (a short Room
-        // increment on IO) so its check+write cannot straddle
-        // the guard. The holder never needs the main thread.
-        runBlocking { deletionWriteMutex.withLock { } }
         synchronized(deletionGuardLock) {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_DELETING_USER_ID, userId)
-                .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
-                .commit()
+            pendingDeletionUserId = userId
+        }
+        try {
+            // Wait out an in-flight widget-tap write (a short Room
+            // increment on IO) so its check+write cannot straddle
+            // the guard. The holder never needs the main thread.
+            // A tap starting during the wait sees the pending uid
+            // above and refuses instead of queueing a write.
+            runBlocking { deletionWriteMutex.withLock { } }
+            synchronized(deletionGuardLock) {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_DELETING_USER_ID, userId)
+                    .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
+                    .commit()
+                if (pendingDeletionUserId == userId) {
+                    pendingDeletionUserId = null
+                }
+            }
+        } catch (e: Throwable) {
+            // Never leave a pending uid wedging taps when the
+            // persisted guard was not committed.
+            synchronized(deletionGuardLock) {
+                val persisted = context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_DELETING_USER_ID, null)
+                if (pendingDeletionUserId == userId && persisted != userId) {
+                    pendingDeletionUserId = null
+                }
+            }
+            throw e
         }
     }
 
     fun endAccountDeletion(context: Context, userId: String) {
         synchronized(deletionGuardLock) {
+            if (pendingDeletionUserId == userId) {
+                pendingDeletionUserId = null
+            }
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return
@@ -112,6 +152,10 @@ object WidgetAndFloatingBridge {
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
     ): String? = synchronized(deletionGuardLock) {
+        // A begin still waiting out the tap-write mutex counts
+        // as deleting from the instant it was published.
+        pendingDeletionUserId?.takeIf { it.isNotBlank() }
+            ?.let { return@synchronized it }
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val uid = prefs.getString(KEY_DELETING_USER_ID, null)
@@ -530,10 +574,13 @@ object WidgetAndFloatingBridge {
     }
 
     fun resetForTest(context: Context) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .commit()
+        synchronized(deletionGuardLock) {
+            pendingDeletionUserId = null
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .commit()
+        }
     }
 }

@@ -516,23 +516,37 @@ object ReminderScheduler {
     suspend fun cancelAll(context: Context, alarmManager: AlarmManager? = null) {
         // Wipe the saved schedule config and the reminder quota (last-sent) state so
         // reminders cannot resurrect from stale persisted state after logout / delete account.
-        try {
-            context.applicationContext
-                .getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .clear()
-                .apply()
-        } catch (_: Exception) {
-        }
+        // Round 8 Area A P2 (cancelAll lock): scheduleReminders
+        // arms under the deletion guard lock, but cancelAll ran
+        // unlocked — a schedule landing between the prefs clear
+        // and the alarm/work cancel re-armed alarms + backup
+        // work after cancelAll, resurrecting reminders for the
+        // signed-out/deleted account. The DataStore quota clear
+        // suspends, so it runs first (outside the lock); the
+        // synchronous prefs/alarm/work teardown then runs in
+        // ONE guard-lock section, atomic against arming: a
+        // schedule before it is torn down here, a schedule
+        // after it is a fresh arm (and still refuses for the
+        // deleting uid via the guard check).
         try {
             context.applicationContext.reminderPrefs.edit { it.clear() }
         } catch (_: Exception) {
         }
-        val am = alarmManager ?: (context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)
-        if (am != null) {
-            cancelAlarmsOnly(context, am)
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .apply()
+            } catch (_: Exception) {
+            }
+            val am = alarmManager ?: (context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)
+            if (am != null) {
+                cancelAlarmsOnly(context, am)
+            }
+            cancelReminderWork(context)
         }
-        cancelReminderWork(context)
     }
 
     private fun cancelReminderWork(context: Context) {
