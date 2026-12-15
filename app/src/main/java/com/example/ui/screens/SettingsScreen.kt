@@ -1812,8 +1812,17 @@ private fun ChangePasswordDialog(
                     OutlinedTextField(
                         value = currentPassword,
                         onValueChange = {
-                            currentPassword = it
-                            dialogError = null
+                            // Round 36 Area A F2: growth-capped
+                            // (see MAX_PASSWORD_INPUT_CHARS);
+                            // refused whole, never truncated.
+                            if (acceptCappedInput(
+                                    it, currentPassword,
+                                    MAX_PASSWORD_INPUT_CHARS
+                                )
+                            ) {
+                                currentPassword = it
+                                dialogError = null
+                            }
                         },
                         label = { Text("Current Password") },
                         singleLine = true,
@@ -1829,8 +1838,17 @@ private fun ChangePasswordDialog(
                 OutlinedTextField(
                     value = newPassword,
                     onValueChange = {
-                        newPassword = it
-                        dialogError = null
+                        // Round 36 Area A F2: growth-capped
+                        // (see MAX_PASSWORD_INPUT_CHARS);
+                        // refused whole, never truncated.
+                        if (acceptCappedInput(
+                                it, newPassword,
+                                MAX_PASSWORD_INPUT_CHARS
+                            )
+                        ) {
+                            newPassword = it
+                            dialogError = null
+                        }
                     },
                     label = { Text("New Password") },
                     singleLine = true,
@@ -1844,8 +1862,17 @@ private fun ChangePasswordDialog(
                 OutlinedTextField(
                     value = confirmNewPassword,
                     onValueChange = {
-                        confirmNewPassword = it
-                        dialogError = null
+                        // Round 36 Area A F2: growth-capped
+                        // (see MAX_PASSWORD_INPUT_CHARS);
+                        // refused whole, never truncated.
+                        if (acceptCappedInput(
+                                it, confirmNewPassword,
+                                MAX_PASSWORD_INPUT_CHARS
+                            )
+                        ) {
+                            confirmNewPassword = it
+                            dialogError = null
+                        }
                     },
                     label = { Text("Confirm New Password") },
                     singleLine = true,
@@ -2339,6 +2366,41 @@ internal fun acceptNameInput(
                 candidate.length <= current.length))
 
 /**
+ * Round 36 Area A F1/F2: generic growth cap for
+ * fields whose value is held verbatim in state
+ * (Log-a-Date, Settings password dialogs). An
+ * unbounded paste was accepted whole — held in
+ * state, re-scanned/re-rendered every
+ * recomposition. Growth past [maxChars] is
+ * REFUSED whole, never truncated into a
+ * different value; shortening (or a same-length
+ * edit) is always allowed so an over-cap value
+ * can still be edited down (anti-freeze, as
+ * [acceptNameInput]). Judge the RAW candidate
+ * before any normalization so a mega-paste is
+ * refused without first copying it. Pure.
+ */
+internal fun acceptCappedInput(
+    candidate: String,
+    current: String,
+    maxChars: Int
+): Boolean =
+    candidate.length <= maxChars ||
+        candidate.length <= current.length
+
+/**
+ * Round 36 Area A F2: generous cap for the
+ * Settings password fields (change-password
+ * current/new/confirm, delete-account). Far
+ * past any real passphrase — and past any
+ * existing long password a user must re-enter
+ * to re-authenticate or delete — so the cap
+ * only stops a mega-paste freezing the dialog,
+ * never a legitimate credential.
+ */
+internal const val MAX_PASSWORD_INPUT_CHARS = 4_096
+
+/**
  * Round 22 Area A P3-1: Save gate for EditPlan. It must
  * NOT re-check the raw years text for out-of-range: the
  * years field often holds a COMPUTED, 2-decimal formatted
@@ -2668,8 +2730,17 @@ fun DeleteAccountConfirmDialog(
                     OutlinedTextField(
                         value = password,
                         onValueChange = {
-                            password = it
-                            passwordError = null
+                            // Round 36 Area A F2: growth-capped
+                            // (see MAX_PASSWORD_INPUT_CHARS);
+                            // refused whole, never truncated.
+                            if (acceptCappedInput(
+                                    it, password,
+                                    MAX_PASSWORD_INPUT_CHARS
+                                )
+                            ) {
+                                password = it
+                                passwordError = null
+                            }
                         },
                         label = { Text("Enter Password") },
                         singleLine = true,

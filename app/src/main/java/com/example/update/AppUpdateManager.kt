@@ -236,6 +236,38 @@ class DriveVersionJsonUpdateSource(
         internal const val MAX_VERSION_NAME_CHARS = 100
         internal const val MAX_CHANGELOG_CHARS = 4_000
 
+        // Round 36 Area A F3: the download URL was
+        // the one uncapped field — a ~250KB apkUrl
+        // inside the 256KB body cap parsed, was
+        // persisted twice (cached JSON + latest
+        // APK URL), then DownloadManager enqueue
+        // failed on it: a forced update the user
+        // could never actually download. Reject
+        // (never truncate into a different link)
+        // past 2048 chars, mirroring QaConfig's
+        // boundedConfigUrl / MAX_CONFIG_URL_LENGTH.
+        // Real Drive/GitHub APK links are far
+        // shorter. Rejection is the existing
+        // invalid-URL path: parse returns null,
+        // the fetch reads as FETCH_FAILED (never
+        // proven NO_UPDATE), and a legacy cached
+        // copy re-parses to null and is cleared.
+        internal const val MAX_DOWNLOAD_URL_CHARS =
+            2_048
+
+        /** Bounded https check for a download URL
+         *  read back from persistence/memory, where
+         *  a legacy over-cap value bypasses
+         *  [parseVersionJson]. Pure for tests. */
+        internal fun isUsableDownloadUrl(
+            url: String
+        ): Boolean {
+            val trimmed = url.trim()
+            return trimmed.length <=
+                MAX_DOWNLOAD_URL_CHARS &&
+                trimmed.startsWith("https://")
+        }
+
         /** Truncate to [maxChars] with an ellipsis,
          *  never splitting a surrogate pair. Pure
          *  for tests. */
@@ -336,7 +368,9 @@ class DriveVersionJsonUpdateSource(
                     else -> null
                 }?.takeIf { it > 0L }
 
-                if (versionCode <= 0 || versionName.isEmpty() || !downloadUrl.startsWith("https://")) {
+                if (versionCode <= 0 || versionName.isEmpty() ||
+                    !isUsableDownloadUrl(downloadUrl)
+                ) {
                     null
                 } else {
                     AppUpdateInfo(
@@ -591,9 +625,21 @@ object AppUpdateManager {
     }
 
     fun resolveEffectiveShareDownloadUrl(rawUrl: String? = null): String {
-        val candidate = rawUrl?.trim()?.takeIf { it.startsWith("https://") }
-            ?: shareTargetOverrideForTest?.downloadUrl?.trim()?.takeIf { it.startsWith("https://") }
-            ?: latestApkUrlMemory?.trim()?.takeIf { it.startsWith("https://") }
+        // Round 36 Area A F3: bounded like parse —
+        // a legacy over-cap URL falls through to
+        // the next candidate instead of being
+        // shared whole.
+        val candidate = rawUrl?.trim()?.takeIf {
+            DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(it)
+        } ?: shareTargetOverrideForTest?.downloadUrl
+            ?.trim()?.takeIf {
+                DriveVersionJsonUpdateSource
+                    .isUsableDownloadUrl(it)
+            } ?: latestApkUrlMemory?.trim()?.takeIf {
+                DriveVersionJsonUpdateSource
+                    .isUsableDownloadUrl(it)
+            }
         return candidate ?: ""
     }
 
@@ -697,7 +743,9 @@ object AppUpdateManager {
         // session stale; the live fetch below still runs when it is empty.
         val warmUrl = latestApkUrlMemory?.trim().orEmpty()
         val warmVersion = latestApkVersionNameMemory?.trim()?.takeIf { it.isNotEmpty() }
-        if (warmUrl.startsWith("https://")) {
+        if (DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(warmUrl)
+        ) {
             return@withContext ShareDownloadTarget(
                 downloadUrl = warmUrl,
                 versionName = warmVersion ?: BuildConfig.VERSION_NAME
@@ -717,7 +765,9 @@ object AppUpdateManager {
 
         val memUrl = latestApkUrlMemory?.trim().orEmpty()
         val memVersion = latestApkVersionNameMemory?.trim()?.takeIf { it.isNotEmpty() }
-        if (memUrl.startsWith("https://")) {
+        if (DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(memUrl)
+        ) {
             return@withContext ShareDownloadTarget(
                 downloadUrl = memUrl,
                 versionName = memVersion ?: BuildConfig.VERSION_NAME
@@ -733,7 +783,9 @@ object AppUpdateManager {
             )
             val savedUrl = prefs[KEY_LATEST_APK_URL]?.trim().orEmpty()
             val savedVersion = prefs[KEY_LATEST_APK_VERSION_NAME]?.trim()?.takeIf { it.isNotEmpty() }
-            if (savedUrl.startsWith("https://")) {
+            if (DriveVersionJsonUpdateSource
+                    .isUsableDownloadUrl(savedUrl)
+            ) {
                 latestApkUrlMemory = savedUrl
                 latestApkVersionNameMemory = savedVersion
                 return@withContext ShareDownloadTarget(
@@ -1495,7 +1547,12 @@ object AppUpdateManager {
             emit(ApkDownloadState.Failed("Download was cancelled."))
             return@flow
         }
-        if (!update.downloadUrl.startsWith("https://")) {
+        // Round 36 Area A F3: bounded too — an
+        // over-cap URL fails here with the same
+        // message instead of dying in enqueue.
+        if (!DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(update.downloadUrl)
+        ) {
             emit(ApkDownloadState.Failed("Invalid APK download link."))
             return@flow
         }

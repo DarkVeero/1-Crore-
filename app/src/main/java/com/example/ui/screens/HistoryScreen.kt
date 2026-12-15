@@ -71,6 +71,19 @@ internal fun isValidLogPastDate(
 ): Boolean = !date.isAfter(today) &&
     !date.isBefore(LocalDate.of(2000, 1, 1))
 
+/**
+ * Round 36 Area A F1: raw growth cap for the
+ * Log-a-Date field. YYYY-MM-DD is 10 chars; 32
+ * leaves generous room for stray spaces / a
+ * longer typed attempt to still reach the named
+ * date error, while a mega-paste is refused
+ * whole instead of being held in state and
+ * re-normalized/re-parsed by [logDateError] on
+ * every recomposition. Refuse, never truncate
+ * (the P3-9 no-silent-take(10) rule below).
+ */
+internal const val MAX_LOG_DATE_INPUT_CHARS = 32
+
 /** Round 20 Area A P3-9: why a typed log date cannot
  *  save, in words — the dialog used to just disable Save
  *  silently. Today IS allowed (the dialog is "Log a
@@ -652,10 +665,25 @@ private fun AddPastDateDialog(
                     // instead of quietly becoming a
                     // different valid date. Urdu digits
                     // normalize (P3-4).
+                    // Round 36 Area A F1: growth past
+                    // MAX_LOG_DATE_INPUT_CHARS raw chars
+                    // is refused whole (judged BEFORE
+                    // normalization, so a mega-paste is
+                    // never copied into state or
+                    // re-parsed per recomposition);
+                    // shortening always allowed. A
+                    // refused paste keeps the previous
+                    // value and its named error state.
                     onValueChange = {
                         dateTouched = true
-                        dateInput = GroupLogic
-                            .normalizeDigitInput(it)
+                        if (acceptCappedInput(
+                                it, dateInput,
+                                MAX_LOG_DATE_INPUT_CHARS
+                            )
+                        ) {
+                            dateInput = GroupLogic
+                                .normalizeDigitInput(it)
+                        }
                     },
                     label = { Text("Date (YYYY-MM-DD)") },
                     isError = showDateError,
