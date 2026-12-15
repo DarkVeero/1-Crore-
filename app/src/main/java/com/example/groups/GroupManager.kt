@@ -3920,9 +3920,17 @@ object GroupRepository {
         // the cloud checks, and after the push. A create
         // started for account A must not register/publish/
         // report success under account B after a switch
-        // during the (slow) cloud id/code checks. Signed-out
-        // is not a mismatch (offline local create stands).
-        fun createSwitched(): Boolean = authUidMismatch(creatorUserId)
+        // during the (slow) cloud id/code checks.
+        // Round 27 Area B F2: the fence is STRICT
+        // (!actorStillSignedIn). authUidMismatch let a
+        // sign-out during the cloud code-check register
+        // the group + pending-create signed-out (the push
+        // then failed and the VM masked the success).
+        // Offline signed-in is unaffected: the cached auth
+        // uid still passes, so the offline local create
+        // stands exactly as before.
+        fun createSwitched(): Boolean =
+            !actorStillSignedIn(creatorUserId)
         fun createSwitchedFailure(): Result<GroupItem> =
             Result.failure(
                 IllegalStateException(
@@ -4098,9 +4106,15 @@ object GroupRepository {
         val pushed = pushGroupToFirestoreBestEffort(context, group)
         if (createSwitched()) {
             // The group + pending-create flag are A's and stay
-            // owed; B's session clears/publishes nothing and
-            // hears no success. A's next refresh lands it
-            // (AlreadyInCloud merge if the push committed).
+            // owed; B's (or no) session clears/publishes
+            // nothing and hears no success. A's next refresh
+            // lands it (AlreadyInCloud merge if the push
+            // committed). Deleting the registry copy here
+            // would destroy A's only copy when the push did
+            // not land. (A sign-out BEFORE this point — e.g.
+            // during the cloud code-check — never reaches
+            // registration at all: the pre-registry recheck
+            // above aborts with no residue.)
             return createSwitchedFailure()
         }
         if (pushed) {
@@ -4193,14 +4207,27 @@ object GroupRepository {
         // local fallback, ledger clear) while B is signed
         // in. Transient, so the pending invite survives for
         // A's return; never permanent, never a local join.
-        if (authUidMismatch(userId)) {
-            return Result.failure(
-                GroupJoinException(
-                    GroupJoinFailureKind.TRANSIENT,
-                    "Couldn't join group right now. Check internet and try again."
-                )
+        // Round 27 Area B F1: the fence is STRICT
+        // (!actorStillSignedIn) at entry and at every
+        // recheck below. authUidMismatch let a sign-out
+        // during the lookup / max-5 fetch run the join
+        // signed-out: the tx returned null (auth gone),
+        // the local fallback appended the member, parked
+        // a pending-join and clearRejoinState wiped the
+        // ledger/baseline/dirty — and the already-member
+        // arm cleared the pending join signed-out.
+        // Offline signed-in is unaffected: the cached auth
+        // uid still passes, so the offline local-join
+        // fallback stands exactly as before.
+        fun joinAccountSwitched(): Boolean =
+            !actorStillSignedIn(userId)
+        fun joinSwitchedFailure(): Result<GroupItem> = Result.failure(
+            GroupJoinException(
+                GroupJoinFailureKind.TRANSIENT,
+                "Couldn't join group right now. Check internet and try again."
             )
-        }
+        )
+        if (joinAccountSwitched()) return joinSwitchedFailure()
         val code = GroupLogic.extractInviteCodeInput(rawInviteCode)
         // Round 6 Area B P2 (invalid code pending): codes are
         // exactly six alphanumeric characters (rules shape).
@@ -4252,6 +4279,11 @@ object GroupRepository {
             is InviteLookupOutcome.Error -> {
                 if (localUsable) {
                     targetGroup = localGroup
+                } else if (joinAccountSwitched()) {
+                    // Round 27 Area B F1: signed out / switched
+                    // during the lookup — never classify the
+                    // denial permanent for this account.
+                    return joinSwitchedFailure()
                 } else {
                     return Result.failure(
                         GroupJoinException(
@@ -4265,6 +4297,12 @@ object GroupRepository {
             InviteLookupOutcome.NotFound -> {
                 if (localUsable) {
                     targetGroup = localGroup
+                } else if (joinAccountSwitched()) {
+                    // Round 27 Area B F1: a definitive answer
+                    // gathered across a sign-out/switch must
+                    // not kill this account's pending invite;
+                    // the retry as this account re-judges it.
+                    return joinSwitchedFailure()
                 } else {
                     return Result.failure(
                         GroupJoinException(GroupJoinFailureKind.INVALID_CODE, "Invalid code")
@@ -4281,17 +4319,11 @@ object GroupRepository {
 
         // Round 13 Area B P3: recheck auth after the lookup,
         // before ANY already-member local merge/clear/success
-        // below. An account switch during the lookup must
-        // not merge the group, clear pending join/removal/
-        // baseline/dirty, or report success under the new
-        // session. Transient: the pending invite survives.
-        fun joinAccountSwitched(): Boolean = authUidMismatch(userId)
-        fun joinSwitchedFailure(): Result<GroupItem> = Result.failure(
-            GroupJoinException(
-                GroupJoinFailureKind.TRANSIENT,
-                "Couldn't join group right now. Check internet and try again."
-            )
-        )
+        // below. An account switch (or, Round 27 Area B F1,
+        // a sign-out) during the lookup must not merge the
+        // group, clear pending join/removal/baseline/dirty,
+        // or report success under the new/no session.
+        // Transient: the pending invite survives.
         if (joinAccountSwitched()) return joinSwitchedFailure()
         val alreadyMember = targetGroup.members.any { it.userId == userId }
         if (alreadyMember) {
@@ -4496,6 +4528,12 @@ object GroupRepository {
         // pending deletes/leaves and stale local copies; cloud
         // memberships (other devices) count where feasible.
         val cloudGroupIds = fetchCloudGroupIdsForUser(context, userId)
+        // Round 27 Area B F1: re-judge the actor before the
+        // max-5 verdict too — a sign-out/switch during the
+        // fetch is TRANSIENT (pending invite survives),
+        // never a GROUP_LIMIT classification for an account
+        // that is no longer signed in.
+        if (joinAccountSwitched()) return joinSwitchedFailure()
         if (groupIdsCountingTowardLimit(context, userId, targetGroup.id, cloudGroupIds).size >=
             GroupLogic.MAX_GROUPS_PER_USER
         ) {
@@ -4533,14 +4571,11 @@ object GroupRepository {
         // fallback). Transient: the pending invite survives
         // and a retry as this account takes the
         // already-member path if the cloud join landed.
-        if (authUidMismatch(userId)) {
-            return Result.failure(
-                GroupJoinException(
-                    GroupJoinFailureKind.TRANSIENT,
-                    "Couldn't join group right now. Check internet and try again."
-                )
-            )
-        }
+        // Round 27 Area B F1: strict — a sign-out mid-tx
+        // (tx auth-null -> null outcome) used to fall
+        // through to the local fallback + clearRejoinState
+        // ledger/baseline/dirty wipe below.
+        if (joinAccountSwitched()) return joinSwitchedFailure()
         if (cloudResult != null) {
             when (cloudResult) {
                 is CloudJoinOutcome.Success -> {
@@ -9341,6 +9376,34 @@ object GroupRepository {
     }
 
     /**
+     * Round 27 Area B F3 (share name at launch): the
+     * share text (message to subject) for one launch
+     * attempt, built from the FRESHEST local copy with
+     * the verdict's BOUND code forced in. The message
+     * used to be built once at publish time and the
+     * launch recheck judged membership + code only, so
+     * a rename landing between publish and launch
+     * shared the OLD group name with the live link.
+     * Rebuilding at each launch (after the recheck
+     * passes) carries the current name; forcing the
+     * bound code means a re-read code the verdict did
+     * not cover can never ride along (a rotated code
+     * still blocks in the recheck first). The full
+     * invite link contract is unchanged. Pure.
+     */
+    internal fun shareInviteTextForLaunch(
+        freshGroup: GroupItem,
+        boundCode: String
+    ): Pair<String, String> {
+        val boundGroup = freshGroup.copy(inviteCode = boundCode)
+        return GroupLogic.buildMergedWhatsAppInviteMessage(
+            group = boundGroup
+        ) to "Join ${
+            GroupLogic.sanitizeShareGroupName(boundGroup.name)
+        } on 1 Crore"
+    }
+
+    /**
      * Round 25 Area B P3: a share that never launched
      * is LaunchFailed, whatever the publish verdict
      * was — never Published (silent) or Unpublished
@@ -9840,8 +9903,8 @@ object GroupRepository {
                 val shareGroup = currentGroup!!.copy(
                     inviteCode = boundVerdict!!.boundCode
                 )
-                val message = GroupLogic.buildMergedWhatsAppInviteMessage(
-                    group = shareGroup
+                var shareText = shareInviteTextForLaunch(
+                    shareGroup, boundVerdict!!.boundCode
                 )
                 // Round 25 Area B P3: the launch is
                 // re-judged on Main at each startActivity
@@ -9851,6 +9914,17 @@ object GroupRepository {
                 // instead of silently swallowing the
                 // chooser failure under Published/
                 // Unpublished.
+                // Round 27 Area B F3: the NAME is re-judged
+                // too — after each passing recheck the text
+                // is rebuilt from the freshest local copy
+                // (bound code forced), so a rename between
+                // publish and launch shares the new name,
+                // never the stale one. Synchronous on Main
+                // between recheck and startActivity, the
+                // same window the code recheck already
+                // accepts. A missing fresh copy cannot pass
+                // the membership recheck, so keeping the
+                // previous text there is unreachable.
                 val launchOutcome = withContext(Dispatchers.Main) {
                     fun launchRecheck(): ShareInviteOutcome? =
                         shareLaunchRecheckDecision(
@@ -9862,10 +9936,20 @@ object GroupRepository {
                         )
                     val sendIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, message)
-                        putExtra(
-                            Intent.EXTRA_SUBJECT,
-                            "Join ${GroupLogic.sanitizeShareGroupName(shareGroup.name)} on 1 Crore"
+                        putExtra(Intent.EXTRA_TEXT, shareText.first)
+                        putExtra(Intent.EXTRA_SUBJECT, shareText.second)
+                    }
+                    fun refreshShareTextFromFreshState() {
+                        val fresh = getGroupById(appContext, group.id)
+                            ?: return
+                        shareText = shareInviteTextForLaunch(
+                            fresh, boundVerdict!!.boundCode
+                        )
+                        sendIntent.putExtra(
+                            Intent.EXTRA_TEXT, shareText.first
+                        )
+                        sendIntent.putExtra(
+                            Intent.EXTRA_SUBJECT, shareText.second
                         )
                     }
                     // P3-8: WhatsApp Business counts too —
@@ -9880,11 +9964,12 @@ object GroupRepository {
                     }
                     if (whatsappPackage != null) {
                         launchRecheck()?.let { return@withContext it }
+                        refreshShareTextFromFreshState()
                         val waIntent = Intent(sendIntent).apply {
                             `package` = whatsappPackage
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
-                        lastSharedInviteMessageForTest = message
+                        lastSharedInviteMessageForTest = shareText.first
                         val launchedWa = runCatching {
                             appContext.startActivity(waIntent)
                             true
@@ -9899,7 +9984,8 @@ object GroupRepository {
                     // removal/switch during the WhatsApp
                     // attempt must not fall through to it.
                     launchRecheck()?.let { return@withContext it }
-                    lastSharedInviteMessageForTest = message
+                    refreshShareTextFromFreshState()
+                    lastSharedInviteMessageForTest = shareText.first
                     val launchedChooser = runCatching {
                         val chooser = Intent.createChooser(
                             sendIntent, "Invite via WhatsApp"
@@ -9967,13 +10053,18 @@ object GroupRepository {
         // join for a specific account, a different signed-in
         // account is a TRANSIENT error — never NotFound /
         // permanent, which would kill that account's
-        // pending invite.
+        // pending invite. Round 27 Area B F1: signed-out
+        // is the same TRANSIENT (strict fence) — a denial
+        // gathered with no session says nothing about
+        // this account's invite.
         expectedUserId: String? = null
     ): InviteLookupOutcome {
         val unavailable = InviteLookupOutcome.Error(
             "Couldn't check invite code right now. Check internet and try again."
         )
-        if (expectedUserId != null && authUidMismatch(expectedUserId)) {
+        if (expectedUserId != null &&
+            !actorStillSignedIn(expectedUserId)
+        ) {
             return unavailable
         }
         val db = firestoreOrNull(context) ?: return unavailable
@@ -10056,7 +10147,13 @@ object GroupRepository {
         // P2-3: permanent only when genuine — an account
         // switch during the lookup makes any denial
         // transient for the account the invite belongs to.
-        if (expectedUserId != null && authUidMismatch(expectedUserId)) {
+        // Round 27 Area B F1: a sign-out during the lookup
+        // is transient too (authUidMismatch passed
+        // signed-out, so the rules' PERMISSION_DENIED for
+        // a session-less read classified PERMANENT).
+        if (expectedUserId != null &&
+            !actorStillSignedIn(expectedUserId)
+        ) {
             return unavailable
         }
         val fsCode = (error as? FirebaseFirestoreException)?.code
@@ -10156,9 +10253,12 @@ object GroupRepository {
                 // P2-3: permanent only when genuine — still
                 // signed in as the joining member. A switch
                 // mid-tx makes the denial transient.
+                // Round 27 Area B F1: a sign-out mid-tx is
+                // transient too — permanent requires the
+                // joining member STILL signed in (strict).
                 val permanent = (err as? FirebaseFirestoreException)?.code ==
                     FirebaseFirestoreException.Code.PERMISSION_DENIED &&
-                    !authUidMismatch(member.userId)
+                    actorStillSignedIn(member.userId)
                 CloudJoinOutcome.Error(
                     if (permanent) "This invite code cannot be used."
                     else "Couldn't join group right now. Check internet and try again.",
