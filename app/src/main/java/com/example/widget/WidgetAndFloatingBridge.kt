@@ -151,7 +151,8 @@ object WidgetAndFloatingBridge {
             )
             val identityKeys = listOf(
                 KEY_ACTIVE_USER_ID, KEY_SIGNED_OUT,
-                KEY_DELETING_USER_ID, KEY_DELETING_SINCE_MILLIS
+                KEY_DELETING_USER_ID, KEY_DELETING_SINCE_MILLIS,
+                KEY_CACHED_USER_ID
             )
             if (!identity.getBoolean(KEY_IDENTITY_MIGRATED, false)) {
                 val editor = identity.edit()
@@ -166,6 +167,9 @@ object WidgetAndFloatingBridge {
                 }
                 counts.getString(KEY_DELETING_USER_ID, null)?.let {
                     editor.putString(KEY_DELETING_USER_ID, it)
+                }
+                counts.getString(KEY_CACHED_USER_ID, null)?.let {
+                    editor.putString(KEY_CACHED_USER_ID, it)
                 }
                 if (counts.contains(KEY_DELETING_SINCE_MILLIS)) {
                     editor.putLong(
@@ -411,7 +415,7 @@ object WidgetAndFloatingBridge {
         if (userId.isNullOrBlank()) {
             identityEditor.remove(KEY_ACTIVE_USER_ID)
             identityEditor.putBoolean(KEY_SIGNED_OUT, true)
-            clearCachedCounts(prefs, editor)
+            clearCachedCounts(prefs, editor, identityEditor)
         } else {
             val trimmed = userId.trim()
             identityEditor.putString(KEY_ACTIVE_USER_ID, trimmed)
@@ -421,11 +425,11 @@ object WidgetAndFloatingBridge {
             // (sign-out cleared the active id in an older build, or
             // the cache outlived it) — getCachedCounts already hid
             // it, but it must not survive to be re-attributed.
-            val cachedOwner = prefs.getString(KEY_CACHED_USER_ID, null)
+            val cachedOwner = identity.getString(KEY_CACHED_USER_ID, null)
             if ((previousUserId != null && previousUserId != trimmed) ||
                 (cachedOwner != null && cachedOwner != trimmed)
             ) {
-                clearCachedCounts(prefs, editor)
+                clearCachedCounts(prefs, editor, identityEditor)
             }
         }
         identityEditor.commit()
@@ -434,12 +438,14 @@ object WidgetAndFloatingBridge {
 
     private fun clearCachedCounts(
         prefs: android.content.SharedPreferences,
-        editor: android.content.SharedPreferences.Editor
+        editor: android.content.SharedPreferences.Editor,
+        identityEditor: android.content.SharedPreferences.Editor
     ) {
         editor.remove(KEY_CACHED_TODAY_COUNT)
         editor.remove(KEY_CACHED_TOTAL_COUNT)
         editor.remove(KEY_CACHED_DATE_KEY)
-        editor.remove(KEY_CACHED_USER_ID)
+        // Cache owner is widget identity: excluded file.
+        identityEditor.remove(KEY_CACHED_USER_ID)
         editor.putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
         // P3-1: a new epoch — a sync snapshot from before
         // the account switch must not subtract from the
@@ -631,13 +637,17 @@ object WidgetAndFloatingBridge {
         // not the signed-in Firebase user.
         val identity = firebaseIdentity()
         if (identity.authAvailable && identity.uid != ownerId) return
+        // Counts in the backed-up file, cache owner in
+        // the backup-excluded identity file.
+        identityPrefs(context).edit()
+            .putString(KEY_CACHED_USER_ID, ownerId)
+            .apply()
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(KEY_CACHED_TODAY_COUNT, todayCount.coerceAtLeast(0L))
             .putLong(KEY_CACHED_TOTAL_COUNT, totalCount.coerceAtLeast(0L))
             .putString(KEY_CACHED_DATE_KEY, dateKey)
-            .putString(KEY_CACHED_USER_ID, ownerId)
             .apply()
     }
 
@@ -650,7 +660,8 @@ object WidgetAndFloatingBridge {
         // after sign-out or an account switch the previous user's
         // counts must not render, even before the async refresh lands.
         val activeUserId = getStoredActiveUserId(context)
-        val cachedUserId = prefs.getString(KEY_CACHED_USER_ID, null)
+        val cachedUserId = identityPrefs(context)
+            .getString(KEY_CACHED_USER_ID, null)
         if (activeUserId == null || cachedUserId != activeUserId) {
             return 0L to 0L
         }

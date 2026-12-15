@@ -526,6 +526,7 @@ class AreaARound16Test {
             .putLong("cached_today_count", 42L)
             .putLong("cached_total_count", 1_000L)
             .putLong("unsynced_tap_count", 7L)
+            .putString("cached_user_id", "uid_a")
             .commit()
 
         assertEquals(
@@ -542,6 +543,7 @@ class AreaARound16Test {
         assertFalse(countsPrefs.contains("active_user_id"))
         assertFalse(countsPrefs.contains("signed_out"))
         assertFalse(countsPrefs.contains("deleting_user_id"))
+        assertFalse(countsPrefs.contains("cached_user_id"))
         assertEquals(42L, countsPrefs.getLong("cached_today_count", 0L))
         assertEquals(
             1_000L, countsPrefs.getLong("cached_total_count", 0L)
