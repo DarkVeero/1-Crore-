@@ -164,19 +164,62 @@ internal object OrderedIdListStore {
     // value) ranked 0 under optLong, so a newer ISO
     // copy lost to an older millis copy in the
     // candidate scan and the stale copy persisted.
-    // Same bounded parser (string length, clamp),
-    // alias keys included, max across aliases for
-    // ranking priority.
+    // Round 46 Area C: PRECEDENCE, not max, and the
+    // full shared alias lists — max across aliases
+    // ranked a copy by a future later alias
+    // (updatedAtMillis) though the parser's
+    // first parseable alias (an old updatedAt)
+    // decides the parsed stamp, so the stale
+    // copy won the scan and persisted; here the
+    // first parseable alias in parser order
+    // decides, exactly parseTimestampAlias, and
+    // start_at / startsAt / beginAt / updated_at /
+    // modifiedAt copies ranked 0 in the scan while
+    // the parser read them. One alias table +
+    // one precedence: candidate == parser.
     internal fun candidateStampMillis(
         obj: JSONObject,
         vararg keys: String
-    ): Long = keys.maxOfOrNull { key ->
-        boundedCandidateStamp(
-            AnnouncementParser.parseTimestampMillis(
-                obj.opt(key), 0L
-            )
+    ): Long = boundedCandidateStamp(
+        AnnouncementParser.parseTimestampAlias(
+            keys.map { key ->
+                if (obj.has(key)) obj.opt(key) else null
+            },
+            defaultMillis = 0L
         )
-    } ?: 0L
+    )
+
+    internal fun candidateEffectiveStartMillis(
+        obj: JSONObject
+    ): Long {
+        val scheduled = candidateStampMillis(
+            obj,
+            *AnnouncementParser
+                .SCHEDULED_TIMESTAMP_ALIASES
+                .toTypedArray()
+        )
+        val start = candidateStampMillis(
+            obj,
+            *AnnouncementParser
+                .START_TIMESTAMP_ALIASES
+                .toTypedArray()
+        )
+        // Parser rule: start falls back to
+        // scheduled, effective is the later.
+        return maxOf(
+            if (start > 0L) start else scheduled,
+            scheduled
+        )
+    }
+
+    internal fun candidateUpdatedMillis(
+        obj: JSONObject
+    ): Long = candidateStampMillis(
+        obj,
+        *AnnouncementParser
+            .UPDATED_TIMESTAMP_ALIASES
+            .toTypedArray()
+    )
 
     // Round 45 Area C: structural bounded stamp scan
     // of a JSON raw — field-name tokens at exactly
@@ -189,18 +232,43 @@ internal object OrderedIdListStore {
     // numeric stamps coerced like optLong, scan
     // capped at [maxScanChars] so a mega raw is
     // never parsed whole to learn its recency.
-    // Returns the max stamp per field; an array
-    // value contributes its max numeric element.
+    // Round 46 Area C: LAST occurrence per parent
+    // object wins, like org.json — max across
+    // duplicates ranked a slot/record by a fake
+    // future first stamp the real parse discards
+    // for the stale last one. A non-scalar value
+    // (array/object/bool/null) for a scalar stamp
+    // field is 0, like optLong — an array
+    // [future] ranked fresh whole. Only a field
+    // named in [arrayStampFields] (the frequency
+    // timestamps list, a real array in the parse)
+    // contributes its last array's max direct
+    // numeric element. The result is the max over
+    // parent objects of each parent's last value
+    // (a history slot's newest entry), never a
+    // max over duplicates inside one object. A
+    // scan truncated at [maxScanChars] may miss
+    // the true last occurrence — callers rank
+    // that unknown, never stale/fresh (allKnown
+    // fair allowance, frequency mega tier).
     internal fun boundedJsonFieldStampMax(
         raw: String,
         fields: Set<String>,
         fieldDepth: Int,
-        maxScanChars: Int
+        maxScanChars: Int,
+        arrayStampFields: Set<String> = emptySet()
     ): Map<String, Long> {
         val limit = minOf(
             raw.length, maxScanChars.coerceAtLeast(0)
         )
-        val best = mutableMapOf<String, Long>()
+        val lastByParent =
+            mutableMapOf<String, MutableMap<Int, Long>>()
+        // Bracket stack: parent-object id for a '{'
+        // opening at fieldDepth-1, -1 otherwise.
+        val bracketStack = mutableListOf<Int>()
+        var parentSeq = 0
+        fun currentParent(): Int =
+            bracketStack.lastOrNull { it > 0 } ?: 0
         fun parseAsciiStamp(text: String): Long? {
             if (text.isEmpty() || text.length > 32) {
                 return null
@@ -226,66 +294,89 @@ internal object OrderedIdListStore {
         }
         // String token at [start] (a quote): decoded
         // content (null past 64 chars) to end index.
+        // Round 46 Area C: cheaper — scan to the
+        // closing quote first (no StringBuilder for
+        // the mega title/body strings a slot scan
+        // walks past); only a short escaped token
+        // pays the decode loop. The scan never
+        // passes [limit].
         fun stringToken(start: Int): Pair<String?, Int> {
             var i = start + 1
-            val sb = StringBuilder()
-            var tooLong = false
+            var hasEscape = false
             while (i < limit) {
                 val c = raw[i]
-                when {
-                    c == '\\' && i + 1 < limit -> {
-                        val e = raw[i + 1]
-                        if (sb.length < 64) {
-                            when (e) {
-                                'u' -> {
-                                    val code =
-                                        if (i + 5 < limit) {
-                                            raw.substring(
-                                                i + 2, i + 6
-                                            ).toIntOrNull(16)
-                                        } else {
-                                            null
-                                        }
-                                        if (code != null) {
-                                            sb.append(
-                                                code.toChar()
-                                            )
-                                        } else {
-                                            tooLong = true
-                                        }
+                if (c == '\\') {
+                    hasEscape = true
+                    i += 2
+                    continue
+                }
+                if (c == '"') break
+                i++
+            }
+            if (i >= limit) return null to limit
+            val end = i + 1
+            if (!hasEscape) {
+                return (
+                    if (i - start - 1 <= 64) {
+                        raw.substring(start + 1, i)
+                    } else {
+                        null
+                    }
+                    ) to end
+            }
+            val sb = StringBuilder()
+            var tooLong = false
+            var j = start + 1
+            while (j < i) {
+                val c = raw[j]
+                if (c == '\\' && j + 1 < i) {
+                    val e = raw[j + 1]
+                    if (sb.length < 64) {
+                        when (e) {
+                            'u' -> {
+                                val code =
+                                    if (j + 5 < i) {
+                                        raw.substring(
+                                            j + 2, j + 6
+                                        ).toIntOrNull(16)
+                                    } else {
+                                        null
+                                    }
+                                if (code != null) {
+                                    sb.append(code.toChar())
+                                } else {
+                                    tooLong = true
                                 }
-                                'n' -> sb.append('\n')
-                                't' -> sb.append('\t')
-                                'r' -> sb.append('\r')
-                                else -> sb.append(e)
                             }
-                        } else {
-                            tooLong = true
+                            'n' -> sb.append('\n')
+                            't' -> sb.append('\t')
+                            'r' -> sb.append('\r')
+                            else -> sb.append(e)
                         }
-                        i += if (e == 'u') 6 else 2
+                    } else {
+                        tooLong = true
                     }
-                    c == '"' -> return (
-                        if (tooLong) null
-                        else sb.toString()
-                        ) to i + 1
-                    else -> {
-                        if (sb.length < 64) {
-                            sb.append(c)
-                        } else {
-                            tooLong = true
-                        }
-                        i++
+                    j += if (e == 'u') 6 else 2
+                } else {
+                    if (sb.length < 64) {
+                        sb.append(c)
+                    } else {
+                        tooLong = true
                     }
+                    j++
                 }
             }
-            return null to limit
+            return (
+                if (tooLong) null else sb.toString()
+                ) to end
         }
         fun record(field: String, stamp: Long?) {
-            if (stamp != null) {
-                best[field] = maxOf(
-                    best[field] ?: Long.MIN_VALUE, stamp
-                )
-            }
+            // Last occurrence in this parent wins;
+            // a non-scalar / unparseable scalar is
+            // 0, exactly the optLong fallback.
+            lastByParent.getOrPut(field) {
+                mutableMapOf()
+            }[currentParent()] = stamp ?: 0L
         }
         var depth = 0
         var i = 0
@@ -314,57 +405,107 @@ internal object OrderedIdListStore {
                                             stringToken(j)
                                         record(
                                             token,
-                                            value?.trim()?.let {
-                                                parseAsciiStamp(it)
+                                            if (token in
+                                                arrayStampFields
+                                            ) {
+                                                null
+                                            } else {
+                                                value?.trim()
+                                                    ?.let {
+                                                        parseAsciiStamp(
+                                                            it
+                                                        )
+                                                    }
                                             }
                                         )
                                         i = vEnd
                                     }
-                                    raw[j] == '[' -> {
+                                    raw[j] == '[' &&
+                                        token in
+                                        arrayStampFields -> {
                                         var k = j + 1
                                         var arrayDepth = 1
+                                        var arrayBest: Long? =
+                                            null
                                         while (k < limit &&
                                             arrayDepth > 0
                                         ) {
                                             when {
-                                                raw[k] == '"' ->
-                                                    k = stringToken(k)
-                                                        .second
-                                                raw[k] == '[' -> {
+                                                raw[k] == '"' -> {
+                                                    val (v, vEnd) =
+                                                        stringToken(k)
+                                                    if (arrayDepth ==
+                                                        1
+                                                    ) {
+                                                        v?.trim()
+                                                            ?.let {
+                                                                parseAsciiStamp(
+                                                                    it
+                                                                )
+                                                            }
+                                                            ?.let {
+                                                                arrayBest =
+                                                                    maxOf(
+                                                                        arrayBest
+                                                                            ?: Long.MIN_VALUE,
+                                                                        it
+                                                                    )
+                                                            }
+                                                    }
+                                                    k = vEnd
+                                                }
+                                                raw[k] == '[' ||
+                                                    raw[k] ==
+                                                    '{' -> {
                                                     arrayDepth++
                                                     k++
                                                 }
-                                                raw[k] == ']' -> {
+                                                raw[k] == ']' ||
+                                                    raw[k] ==
+                                                    '}' -> {
                                                     arrayDepth--
                                                     k++
                                                 }
-                                                raw[k] in '0'..'9' ||
-                                                    raw[k] == '-' -> {
+                                                (raw[k] in
+                                                    '0'..'9' ||
+                                                    raw[k] ==
+                                                    '-') &&
+                                                    arrayDepth ==
+                                                    1 -> {
                                                     var e = k
-                                                    while (e < limit &&
-                                                        e - k < 32 &&
+                                                    while (e <
+                                                        limit &&
+                                                        e - k <
+                                                        32 &&
                                                         (raw[e] in
                                                             '0'..'9' ||
                                                             raw[e] in
                                                             "+-.eE")
                                                     ) e++
-                                                    record(
-                                                        token,
-                                                        parseAsciiStamp(
-                                                            raw.substring(
-                                                                k, e
-                                                            )
+                                                    parseAsciiStamp(
+                                                        raw.substring(
+                                                            k, e
                                                         )
-                                                    )
+                                                    )?.let {
+                                                        arrayBest =
+                                                            maxOf(
+                                                                arrayBest
+                                                                    ?: Long.MIN_VALUE,
+                                                                it
+                                                            )
+                                                    }
                                                     k = e
                                                 }
                                                 else -> k++
                                             }
                                         }
+                                        record(token, arrayBest)
                                         i = k
                                     }
-                                    raw[j] in '0'..'9' ||
-                                        raw[j] == '-' -> {
+                                    (raw[j] in '0'..'9' ||
+                                        raw[j] == '-') &&
+                                        token !in
+                                        arrayStampFields -> {
                                         var e = j
                                         while (e < limit &&
                                             e - j < 32 &&
@@ -379,23 +520,54 @@ internal object OrderedIdListStore {
                                         )
                                         i = e
                                     }
+                                    else -> {
+                                        // Array/object/
+                                        // bool/null for a
+                                        // scalar field (or
+                                        // a scalar for an
+                                        // array field):
+                                        // 0, and the main
+                                        // loop consumes
+                                        // the structure so
+                                        // depth/parent
+                                        // tracking stays
+                                        // exact.
+                                        record(token, null)
+                                        i = j
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 c == '{' || c == '[' -> {
+                    bracketStack.add(
+                        if (c == '{' &&
+                            depth == fieldDepth - 1
+                        ) {
+                            ++parentSeq
+                        } else {
+                            -1
+                        }
+                    )
                     depth++
                     i++
                 }
                 c == '}' || c == ']' -> {
+                    if (bracketStack.isNotEmpty()) {
+                        bracketStack.removeAt(
+                            bracketStack.lastIndex
+                        )
+                    }
                     depth--
                     i++
                 }
                 else -> i++
             }
         }
-        return best
+        return lastByParent.mapValues { (_, byParent) ->
+            byParent.values.maxOrNull() ?: 0L
+        }
     }
 
     // Round 40 Area C (NEW7): [plainAnnouncementIds]
@@ -1088,34 +1260,37 @@ internal fun hasValidHttpsHostLabels(host: String?): Boolean {
 internal fun isPublicIpv4(octets: List<Int>): Boolean {
     if (octets.size != 4) return false
     val a = octets[0]; val b = octets[1]; val c = octets[2]
-    // IANA IPv4 special-purpose registry audit
-    // (Round 45 Area C): 0/8, 10/8, 100.64/10,
-    // 127/8, 169.254/16, 172.16/12, 192.0.0/24 +
-    // 192.0.2/24 (b == 0 covers both), AS112-v4
-    // 192.31.196/24, AMT 192.52.193/24, deprecated
-    // 6to4 relay 192.88.99/24 (b == 88 covers it),
+    // IANA IPv4 special-purpose registry, exact
+    // prefixes (Round 45 audit, Round 46 exact):
+    // 0/8, 10/8, 100.64/10, 127/8, 169.254/16,
+    // 172.16/12, 192.0.0/24 (IETF protocol
+    // assignments incl. the /29 + anycast /32s)
+    // + 192.0.2/24 TEST-NET-1, AS112-v4
+    // 192.31.196/24, AMT 192.52.193/24,
+    // deprecated 6to4 relay 192.88.99/24,
     // 192.168/16, direct-delegation AS112
     // 192.175.48/24, benchmarking 198.18/15,
-    // TEST-NET-2 198.51.100/24 (b == 51 covers it),
-    // TEST-NET-3 203.0.113/24 (b == 0 covers it),
-    // multicast/reserved/broadcast 224/4+. The
-    // AS112/AMT anycast blocks passed before, so a
-    // NAT64/mapped/translated/6to4 host embedding
-    // one validated as a public announcement host.
+    // TEST-NET-2 198.51.100/24, TEST-NET-3
+    // 203.0.113/24, multicast/reserved/
+    // broadcast 224/4+. The Round 45 /16
+    // shortcuts refused public 192.0.1.1,
+    // 192.88.1.1, 198.51.1.1 and 203.0.1.1
+    // whole — only the named /24s are special.
     return when {
         a == 0 || a == 10 || a == 127 -> false
         a == 100 && b in 64..127 -> false
         a == 169 && b == 254 -> false
         a == 172 && b in 16..31 -> false
-        a == 192 && b == 0 -> false
+        a == 192 && b == 0 && (c == 0 || c == 2) ->
+            false
         a == 192 && b == 31 && c == 196 -> false
         a == 192 && b == 52 && c == 193 -> false
-        a == 192 && b == 88 -> false
+        a == 192 && b == 88 && c == 99 -> false
         a == 192 && b == 168 -> false
         a == 192 && b == 175 && c == 48 -> false
         a == 198 && b in 18..19 -> false
-        a == 198 && b == 51 -> false
-        a == 203 && b == 0 -> false
+        a == 198 && b == 51 && c == 100 -> false
+        a == 203 && b == 0 && c == 113 -> false
         a >= 224 -> false
         else -> true
     }
@@ -1124,7 +1299,8 @@ internal fun isPublicIpv4(octets: List<Int>): Boolean {
 internal fun isPublicIpv6Host(host: String): Boolean {
     val clean = host.substringBefore('%')
     if (clean.isEmpty() || clean.length > 45) return false
-    // Embedded dotted-quad tail judges as IPv4.
+    // Embedded dotted-quad tail: parsed for
+    // syntax + the translation prefixes below.
     var body = clean
     var embedded: List<Int>? = null
     if ('.' in clean) {
@@ -1251,9 +1427,15 @@ internal fun isPublicIpv6Host(host: String): Boolean {
     if (first == 0x3FFF && full[1] <= 0x0FFF) {
         return false
     }
-    if (embedded != null && !isPublicIpv4(embedded)) {
-        return false
-    }
+    // Round 46 Area C, deliberate: a GENERIC
+    // global IPv6 tail is just address bits, in
+    // dotted or hex form alike — only the known
+    // translation prefixes above (NAT64, 6to4,
+    // translated, mapped) carry IPv4 semantics
+    // and judge their embedded quad. Refusing
+    // 2606:4700::192.168.0.1 while accepting its
+    // hex twin 2606:4700::c0a8:1 judged the
+    // SPELLING, not the address.
     return true
 }
 
@@ -2005,7 +2187,8 @@ data class AnnouncementItem(
             "is_deleted", "isDeleted", "status",
             "state", "dailyCap", "weeklyCap",
             "maxPerDay", "maxPerWeek", "once",
-            "modifiedAt", "lastModified"
+            "modifiedAt", "lastModified",
+            "updated_at_millis"
         )
         if (stampUpdatedAt) aliasFields += "updated_at"
         aliasFields.forEach { alias ->
@@ -2247,6 +2430,43 @@ data class AnnouncementItem(
                 "updatedAtMillis" to obj.opt("updatedAtMillis"),
                 "authorEmail" to str("authorEmail")
             )
+            // Round 46 Area C: alias-only stored
+            // copies parse like cloud docs — only
+            // canonical startAtMillis /
+            // scheduledAtMillis / updatedAtMillis /
+            // endAtMillis fed the parser, so a copy
+            // carrying start_at / startsAt / beginAt
+            // / updated_at / modifiedAt (or an end
+            // alias) reloaded with stamp 0 / open-
+            // ended while the candidate scan ranked
+            // it by the alias. The shared alias
+            // lists feed every present key; parser
+            // precedence decides. A present null
+            // end alias is malformed-expired, like
+            // the canonical null above.
+            for (key in AnnouncementParser
+                .START_TIMESTAMP_ALIASES +
+                AnnouncementParser
+                    .SCHEDULED_TIMESTAMP_ALIASES +
+                AnnouncementParser
+                    .UPDATED_TIMESTAMP_ALIASES
+            ) {
+                if (obj.has(key)) {
+                    dataMap[key] = obj.opt(key)
+                }
+            }
+            for (key in AnnouncementParser
+                .END_TIMESTAMP_ALIASES
+            ) {
+                if (obj.has(key)) {
+                    dataMap[key] =
+                        if (obj.isNull(key)) {
+                            0L
+                        } else {
+                            obj.opt(key)
+                        }
+                }
+            }
             val item = AnnouncementParser.parseAnnouncementDocument(
                 id = id,
                 data = dataMap,
@@ -2300,6 +2520,35 @@ internal fun cappedPastDayActivityMillis(
 }
 
 object AnnouncementParser {
+
+    // Round 46 Area C: ONE timestamp alias table
+    // per field, in parser precedence order —
+    // the document parser, the stored-copy
+    // reload (fromJsonObject) and the candidate
+    // scan all read these lists, so an alias one
+    // side reads can never rank/parse 0 on
+    // another.
+    internal val SCHEDULED_TIMESTAMP_ALIASES = listOf(
+        "scheduledAt", "scheduledAtMillis",
+        "scheduled_at", "sendAt", "send_at",
+        "scheduleAt", "scheduled_at_millis",
+        "sendAtMillis", "publishAt", "publish_at"
+    )
+    internal val START_TIMESTAMP_ALIASES = listOf(
+        "startAt", "startAtMillis", "start_at",
+        "startsAt", "starts_at", "start_at_millis",
+        "beginAt"
+    )
+    internal val END_TIMESTAMP_ALIASES = listOf(
+        "endAt", "endAtMillis", "end_at", "endsAt",
+        "ends_at", "end_at_millis", "expireAt",
+        "expiresAt", "expires_at"
+    )
+    internal val UPDATED_TIMESTAMP_ALIASES = listOf(
+        "updatedAt", "updatedAtMillis",
+        "updated_at", "updated_at_millis",
+        "modifiedAt", "lastModified"
+    )
 
     // Fix 71: central tombstone check — a doc the owner deleted.
     // Round 14 Area C (P3-3): fail CLOSED on a malformed flag —
@@ -2576,36 +2825,18 @@ object AnnouncementParser {
         }
 
         val scheduledAtMillis = parseTimestampAlias(
-            listOf(
-                data["scheduledAt"], data["scheduledAtMillis"],
-                data["scheduled_at"], data["sendAt"],
-                data["send_at"], data["scheduleAt"],
-                data["scheduled_at_millis"],
-                data["sendAtMillis"], data["publishAt"],
-                data["publish_at"]
-            ),
+            SCHEDULED_TIMESTAMP_ALIASES.map { data[it] },
             defaultMillis = 0L
         )
         val rawStartAtMillis = parseTimestampAlias(
-            listOf(
-                data["startAt"], data["startAtMillis"],
-                data["start_at"], data["startsAt"],
-                data["starts_at"], data["start_at_millis"],
-                data["beginAt"]
-            ),
+            START_TIMESTAMP_ALIASES.map { data[it] },
             defaultMillis = 0L
         )
         val startAtMillis = if (rawStartAtMillis > 0L) rawStartAtMillis else scheduledAtMillis
         val effectiveStartMillis = maxOf(startAtMillis, scheduledAtMillis)
 
         val endAtMillis = parseTimestampAlias(
-            listOf(
-                data["endAt"], data["endAtMillis"],
-                data["end_at"], data["endsAt"],
-                data["ends_at"], data["end_at_millis"],
-                data["expireAt"], data["expiresAt"],
-                data["expires_at"]
-            ),
+            END_TIMESTAMP_ALIASES.map { data[it] },
             defaultMillis = Long.MAX_VALUE,
             // Round 14 Area C (P3-1): ONLY the end keeps the
             // open-ended Long.MAX_VALUE sentinel.
@@ -2701,11 +2932,7 @@ object AnnouncementParser {
         // poller's FCM data as updatedAtMillis. parseTimestampMillis
         // handles Timestamp, millis, seconds and numeric strings.
         val updatedAtMillis = parseTimestampAlias(
-            listOf(
-                data["updatedAt"], data["updatedAtMillis"],
-                data["updated_at"], data["updated_at_millis"],
-                data["modifiedAt"], data["lastModified"]
-            ),
+            UPDATED_TIMESTAMP_ALIASES.map { data[it] },
             defaultMillis = 0L
         )
 
@@ -3921,26 +4148,19 @@ object AnnouncementScheduleStore {
                         Candidate(
                             index = i,
                             pending = pending,
-                            // Round 45 Area C: ISO /
-                            // alias stamps rank like
-                            // the parser reads them.
-                            start = maxOf(
-                                OrderedIdListStore
-                                    .candidateStampMillis(
-                                        obj, "startAt",
-                                        "startAtMillis"
-                                    ),
-                                OrderedIdListStore
-                                    .candidateStampMillis(
-                                        obj, "scheduledAt",
-                                        "scheduledAtMillis"
-                                    )
-                            ),
+                            // Round 45/46 Area C:
+                            // ISO / alias stamps
+                            // rank exactly as the
+                            // parser reads them
+                            // (shared alias lists,
+                            // precedence, effective
+                            // start rule).
+                            start = OrderedIdListStore
+                                .candidateEffectiveStartMillis(
+                                    obj
+                                ),
                             updated = OrderedIdListStore
-                                .candidateStampMillis(
-                                    obj, "updatedAt",
-                                    "updatedAtMillis"
-                                )
+                                .candidateUpdatedMillis(obj)
                         )
                     )
             }
@@ -6157,8 +6377,35 @@ object AnnouncementFrequencyStore {
             allStateKeys.size <= MAX_GLOBAL_FREQUENCY_RECORDS
         ) return
         val nowMillis = System.currentTimeMillis()
-        fun staleness(rawValue: Any?): Long {
-            val raw = rawValue as? String ?: return 0L
+        // Round 46 Area C: eviction rank is a
+        // TIER + stamp. Known-stale (stamp at or
+        // before the weekly-cap horizon) evicts
+        // first, oldest first; UNKNOWN (a mega
+        // raw past the 1M structural scan bound —
+        // its true last stamp was never read)
+        // next; known-fresh last, least fresh
+        // first. Ranking an unscanned mega stale
+        // evicted a fresh record past 1M chars
+        // and preserve-aside never restored its
+        // eligibility (caps/acted/show-once
+        // forgotten, announcement re-shown);
+        // ranking it fresh would let corrupt mega
+        // records crowd out real recent ones.
+        // Unknown between stale and fresh is the
+        // honest bounded judge.
+        fun rankOf(stamp: Long): Pair<Int, Long> =
+            (if (stamp <= nowMillis -
+                    7L * 24L * 60L * 60L * 1000L
+                ) {
+                    0
+                } else {
+                    2
+                }) to stamp
+        fun staleness(
+            rawValue: Any?
+        ): Pair<Int, Long> {
+            val raw = rawValue as? String
+                ?: return 0 to 0L
             // Round 44 Area C (F7): a legit record is
             // small (50 stamps + flags); a mega raw
             // ranks stalest without a whole parse.
@@ -6172,11 +6419,18 @@ object AnnouncementFrequencyStore {
             // raw now ranks by a bounded structural
             // stamp scan (depth-1 fields only, ASCII
             // digits, string stamps coerced — see
-            // boundedJsonFieldStampMax); a stamp past
-            // the scan bound ranks stale but the
-            // eviction preserves the raw aside first
-            // (below), never a silent loss.
+            // boundedJsonFieldStampMax, last-
+            // occurrence/scalar semantics like the
+            // parse — a duplicate or array-wrapped
+            // fake-fresh stamp no longer ranks).
+            // Past the 1M scan bound the record is
+            // UNKNOWN tier (above), never stale;
+            // if it still evicts, preserve-aside
+            // runs first (below).
             if (raw.length > 8_192) {
+                if (raw.length > 1_000_000) {
+                    return 1 to 0L
+                }
                 val stamps = OrderedIdListStore
                     .boundedJsonFieldStampMax(
                         raw,
@@ -6188,16 +6442,21 @@ object AnnouncementFrequencyStore {
                             "timestamps"
                         ),
                         fieldDepth = 1,
-                        maxScanChars = 1_000_000
+                        maxScanChars = 1_000_000,
+                        arrayStampFields = setOf(
+                            "timestamps"
+                        )
                     )
-                return stamps.values.maxOfOrNull {
-                    it.coerceIn(0L, nowMillis)
-                } ?: 0L
+                return rankOf(
+                    stamps.values.maxOfOrNull {
+                        it.coerceIn(0L, nowMillis)
+                    } ?: 0L
+                )
             }
             val obj = try {
                 JSONObject(raw)
             } catch (_: Exception) {
-                return 0L
+                return 0 to 0L
             }
             // Round 4 Area C (P3): a show-once/acted-on record
             // written before the show stamp existed may carry
@@ -6216,9 +6475,11 @@ object AnnouncementFrequencyStore {
                     until arr.length())
                     .map { arr.optLong(it, 0L) }
             } ?: emptyList())
-            return stamps.maxOfOrNull {
-                it.coerceIn(0L, nowMillis)
-            } ?: 0L
+            return rankOf(
+                stamps.maxOfOrNull {
+                    it.coerceIn(0L, nowMillis)
+                } ?: 0L
+            )
         }
         // Preserve before eviction, honestly: a
         // corrupt small raw, any mega raw (valid or
@@ -6253,7 +6514,9 @@ object AnnouncementFrequencyStore {
         val ranked = allStateKeys
             .map { it to staleness(snapshot[it]) }
             .sortedWith(
-                compareBy<Pair<String, Long>> { it.second }
+                compareBy<Pair<String, Pair<Int, Long>>> {
+                    it.second.first
+                }.thenBy { it.second.second }
                     .thenBy { it.first }
             )
             .map { it.first }

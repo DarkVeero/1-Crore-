@@ -184,8 +184,36 @@ fun buildAudienceDarjaQuery(
     return SimpleSQLiteQuery(
         "SELECT * FROM local_books WHERE " +
             "TRIM(darja, $trimChars) = ?" + typeClause +
+            // Round 46 Area C: stored both-forms
+            // (all/everyone/both/student and
+            // separator compounds general/girls,
+            // all/boys...) reach this stage too —
+            // matchesFilters judges them both-
+            // audiences; exact IN missed them.
             " AND (LOWER(TRIM(audience, $trimChars)) " +
-            "IN (?, 'students', 'general') OR " +
+            "IN (?, 'students', 'general', 'all', " +
+            "'everyone', 'everybody', 'both', " +
+            "'student') OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE 'general/%' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE '%/general' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE 'all/%' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE '%/all' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE 'both/%' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE '%/both' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE 'everyone/%' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE '%/everyone' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE 'students/%' OR " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "LIKE '%/students' OR " +
             // Round 43 Area C: import stores a blank
             // audience as NULL, and TRIM(NULL) = ''
             // is never true in SQLite — blank rows

@@ -7,6 +7,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import java.util.Locale
 import kotlinx.coroutines.withTimeoutOrNull
 
 // Fix 253 (Ask backend config, 2 Dec 2026): behaviour that used to need
@@ -177,15 +178,18 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
     return true
 }
 
-/** Round 42 Area C (F5): language alias table. */
+/** Round 42 Area C (F5): language alias table.
+ * Round 46 Area C: Locale.ROOT — a Turkish
+ * default locale lowercased ENGLISH/ARABIC to
+ * englısh/arabıc and the language dropped. */
 internal fun canonicalConfigLanguage(raw: String): String? =
-    when (raw.trim().lowercase()
+    when (raw.trim().lowercase(Locale.ROOT)
         .replace('_', '-')) {
         "ur", "urd", "urdu", "ur-pk" -> "ur"
         "en", "eng", "english", "en-us", "en-gb" -> "en"
         "ar", "ara", "arabic", "ar-sa", "ar-eg" -> "ar"
         else -> {
-            val base = raw.trim().lowercase()
+            val base = raw.trim().lowercase(Locale.ROOT)
                 .replace('_', '-').substringBefore('-')
             when (base) {
                 "ur", "en", "ar" -> base

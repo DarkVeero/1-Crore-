@@ -168,8 +168,8 @@ internal fun containsWordTrigger(
     // misrouted; a vocalised stored trigger (اولیٰ) likewise
     // never met a bare query. Display text is untouched —
     // this is matching only.
-    val lower = stripArabicDiacritics(text.lowercase())
-    val needle = stripArabicDiacritics(trigger.lowercase())
+    val lower = stripArabicDiacritics(text.lowercase(Locale.ROOT))
+    val needle = stripArabicDiacritics(trigger.lowercase(Locale.ROOT))
     if (needle.isEmpty()) return false
     if (needle.any { it.code > 127 }) return lower.contains(needle)
     val pattern = needle.split(" ").joinToString("\\s+") { Regex.escape(it) }
@@ -230,12 +230,16 @@ internal fun containsArabicSegmentTrigger(
                     prefix.endsWith("لل"))) ||
             prefix.endsWith("ہال") ||
             prefix.endsWith("ہلل")
+        // Round 46 Area C: حلی (suffix ی on حل) is
+        // its own adjective, never a guide request
+        // — the generic ی inflection suffix read
+        // it guide and hard-filtered the query.
         val suffixOk = suffix in setOf(
-            "", "یں", "وں", "ات", "ز", "س", "ی",
+            "", "یں", "وں", "ات", "ز", "س",
             "کی", "کے", "کا", "کو", "میں", "سے",
             "پر", "نے", "تک", "بھی", "والی",
             "والے", "والا"
-        )
+        ) || (suffix == "ی" && needle != "حل")
         if (prefixOk && suffixOk) return true
         from = at + 1
     }
@@ -246,7 +250,7 @@ fun isBookRequest(query: String): Boolean {
 }
 
 fun isQuestionText(query: String): Boolean {
-    val lower = query.lowercase()
+    val lower = query.lowercase(Locale.ROOT)
     return lower.contains("?") || lower.contains("؟") ||
         QUESTION_WORDS.any { containsWordTrigger(query, it) }
 }
@@ -287,7 +291,10 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
         BookTypeSynonym(
             "past_paper", "paper", allowPlural = true
         ),
-        BookTypeSynonym("past_paper", "past_paper"),
+        BookTypeSynonym(
+            "past_paper", "past_paper",
+            allowPlural = true
+        ),
         BookTypeSynonym("past_paper", "pastpaper"),
         BookTypeSynonym("guide", "گائیڈ"),
         BookTypeSynonym("guide", "حل"),
@@ -351,13 +358,66 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     private fun cacheKey(query: String): String =
         // Fix 303: the local-data version is part of the key — a fresh
         // file never serves a result cached from the old file.
-        query.trim().lowercase().replace(Regex("\\s+"), " ") +
+        query.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ") +
             "|v${LocalDataSync.currentDataVersion()}"
 
     companion object {
         // Round 11 Area C (P2-2): catalog audience values that
         // mean both boys and girls (see matchesFilters).
         internal val BOTH_AUDIENCES = setOf("students", "general")
+
+        // Round 46 Area C: ONE stored-audience
+        // canonicalisation for import and
+        // matchesFilters. A both-audiences form
+        // beside a gender (general/girls,
+        // all/girls, students/girls, both/boys,
+        // everyone/girls) is BOTH audiences —
+        // gender-only matching stored/filtered it
+        // girls-only and boys searches lost the
+        // row. Bare all/everyone/everybody/both/
+        // student(s) canonicalise to "students";
+        // bare "general" stays "general" (the two
+        // shipped both-forms keep their names).
+        // Null = no recognised audience word; the
+        // caller keeps its raw/span fallback.
+        internal fun canonicalAudienceValue(
+            raw: String
+        ): String? {
+            val folded = stripArabicDiacritics(
+                raw.trim().lowercase(Locale.ROOT)
+            )
+            if (folded.isEmpty()) return null
+            val tokens = folded
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.isNotEmpty() }
+            val bothWords = setOf(
+                "all", "everyone", "everybody",
+                "both", "student", "students",
+                "general"
+            )
+            val hasBoth = tokens.any { it in bothWords }
+            val boys = audienceWordsMatch(
+                raw, BOYS_AUDIENCE_WORDS
+            )
+            val girls = audienceWordsMatch(
+                raw, GIRLS_AUDIENCE_WORDS
+            )
+            return when {
+                hasBoth && (boys || girls) ->
+                    "students"
+                boys && girls -> "students"
+                boys -> "boys"
+                girls -> "girls"
+                tokens.isNotEmpty() &&
+                    tokens.all { it in bothWords } ->
+                    if (tokens.all { it == "general" }) {
+                        "general"
+                    } else {
+                        "students"
+                    }
+                else -> null
+            }
+        }
 
         // Round 42 Area C (F7/F8): ONE quantifier
         // table and ONE volume-noun table for
@@ -431,13 +491,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             words: List<String>
         ): Boolean {
             val folded = stripArabicDiacritics(
-                text.lowercase()
+                text.lowercase(Locale.ROOT)
             )
             val allWords = (
                 BOYS_AUDIENCE_WORDS +
                     GIRLS_AUDIENCE_WORDS
                 ).map {
-                    stripArabicDiacritics(it.lowercase())
+                    stripArabicDiacritics(it.lowercase(Locale.ROOT))
                 }.filter { w -> w.any { it.code > 127 } }
             fun occurrences(
                 needle: String
@@ -457,7 +517,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
             return words.any { rawWord ->
                 val word = stripArabicDiacritics(
-                    rawWord.lowercase()
+                    rawWord.lowercase(Locale.ROOT)
                 )
                 if (word.all { it.code <= 127 }) {
                     containsWordTrigger(text, rawWord)
@@ -1173,7 +1233,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // the year token and the type word both reach the
         // filters/fetch as themselves.
         val rawTokens = stripArabicDiacritics(
-            normalizeUrduDigits(query.lowercase())
+            normalizeUrduDigits(query.lowercase(Locale.ROOT))
         ).split(Regex("[^\\p{L}\\p{N}]+"))
             .flatMap { splitGluedCalendarYear(it) }
             .filter {
@@ -1392,7 +1452,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // or null when the query names no darja. Urdu/Arabic digits are
     // normalised first, so "درجہ ۳" parses like "darja 3".
     internal fun parseDarja(query: String): String? {
-        val normalized = normalizeDigits(query).lowercase()
+        val normalized = normalizeDigits(query).lowercase(Locale.ROOT)
         // Round 40 Area C (NEW1): exact shipped
         // synonym phrases decide before everything.
         for ((label, triggers) in DARJA_SYNONYM_TRIGGERS) {
@@ -1545,7 +1605,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
 
     internal fun parseCalendarYear(query: String): Int? {
         val normalized = stripArabicDiacritics(
-            normalizeDigits(query).lowercase()
+            normalizeDigits(query).lowercase(Locale.ROOT)
         )
         return normalized
             .split(Regex("[^\\p{L}\\p{N}]+"))
@@ -1653,7 +1713,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
         }
         darjaLabelForYear(entry.year)?.let { return it == label }
-        val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
+        val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase(Locale.ROOT)
         val urduWords = label.split(" ")
         if (urduWords.all { containsWordTrigger(haystack, it) }) return true
         val roman = DARJA_ROMAN_WORDS[label]
@@ -1667,7 +1727,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     internal fun darjaLabelForYear(year: String?): String? =
-        ENGLISH_YEAR_TO_LABEL[year?.trim()?.lowercase()]
+        ENGLISH_YEAR_TO_LABEL[year?.trim()?.lowercase(Locale.ROOT)]
 
     // Fix 295: the fetch tokens for a parsed darja — the DISTINCTIVE
     // stage word only, both scripts ("خاصہ", "khasa"). The ordinal
@@ -1748,32 +1808,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // exact-table only: it missed every
             // audience equality and this filter
             // excluded the row whole.
-            val entryAudience = entry.audience?.trim()
-                ?.lowercase(Locale.ROOT)
-                ?.takeIf { it.isNotEmpty() }
+            val entryAudience = entry.audience
+                ?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { raw ->
-                    val boys = audienceWordsMatch(
-                        raw, BOYS_AUDIENCE_WORDS
-                    )
-                    val girls = audienceWordsMatch(
-                        raw, GIRLS_AUDIENCE_WORDS
-                    )
-                    when {
-                        raw in BOTH_AUDIENCES -> raw
-                        raw == "student" ||
-                            raw == "both" -> "students"
-                        boys && girls -> "students"
-                        boys -> "boys"
-                        girls -> "girls"
-                        else -> raw
-                    }
+                    canonicalAudienceValue(raw)
+                        ?: raw.lowercase(Locale.ROOT)
                 }
             if (entryAudience != null) {
                 if (entryAudience != aud &&
                     entryAudience !in BOTH_AUDIENCES
                 ) return false
             } else {
-                val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
+                val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase(Locale.ROOT)
                 // Fix 298: the fallback must accept every audience word
                 // parseAudience accepts — a book whose keywords say
                 // "لڑکوں" (not "بوائز") used to fail the boys filter
@@ -1797,7 +1843,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         if (filters.requestedType != null && filters.bookTokens.isNotEmpty() && !filters.skipBookGate) {
             val haystack = stripArabicDiacritics(
                 (entry.bookName + " " + entry.title + " " +
-                    entry.keywords.joinToString(" ")).lowercase()
+                    entry.keywords.joinToString(" ")).lowercase(Locale.ROOT)
             ).split(Regex("[^\\p{L}\\p{N}]+"))
                 .flatMap { splitGluedCalendarYear(it) }
                 .filter { it.isNotEmpty() }
@@ -2002,7 +2048,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val bookPass = keywordPass(
             query, tokens, SmartFilters(), null, setRequest, firstN, maxResults
         )
-        bookPass.entries.firstOrNull()?.topic?.trim()?.lowercase()?.let { topic ->
+        bookPass.entries.firstOrNull()?.topic?.trim()?.lowercase(Locale.ROOT)?.let { topic ->
             // Round 24 Area C (P2): topic judged folded too
             // (a stored عقيدة meets the عقیدہ key).
             TOPIC_TO_SUBJECT[stripArabicDiacritics(topic)]?.let { return it }
@@ -2224,7 +2270,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                                     }
                                 ).map {
                                     stripArabicDiacritics(
-                                        it.lowercase()
+                                        it.lowercase(Locale.ROOT)
                                     )
                                 }.distinct()
                                 bookDao.searchAudienceDarja(
@@ -2556,7 +2602,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // map was fullwidth-blind, so "Bahar Jild ２"
         // never stripped its volume and dedup missed.
         val digitsNormalised =
-            normalizeUrduDigits(entry.title.lowercase())
+            normalizeUrduDigits(entry.title.lowercase(Locale.ROOT))
         // Round 33 Area C (P4-1): the base folds through
         // the shared normalization (airaab/hamza variants
         // are one title — رسائل folds the same on the
@@ -2636,29 +2682,40 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // "part: first and second" parsed {1,2}
             // but stripped only "part first",
             // stranding the tail in the dedup base.
+            // Round 46 Area C: '.' and '۔' are
+            // ordinal separators like ',' — "part
+            // first. second" / حصہ اول۔ دوم parsed
+            // {1,2} but stripped only the first.
             val ordinalSep =
-                "(?:\\s*(?:[,،&/+\\-–—:;]\\s*)+" +
+                "(?:\\s*(?:[,،.&/+\\-–—:;۔]\\s*)+" +
                     "(?:(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])" +
-                    "[\\s,،&/+\\-–—:;]*)?" +
+                    "[\\s,،.&/+\\-–—:;۔]*)?" +
                     "|\\s+(?:(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])" +
-                    "[\\s,،&/+\\-–—:;]*)?" +
+                    "[\\s,،.&/+\\-–—:;۔]*)?" +
                     "|\\s*(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])\\s*)"
             val ordinalList =
                 "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                     "(?:$ordinalSep" +
                     "(?:$BOOK_VOLUME_ORDINAL_PATTERN))*"
+            // Round 46 Area C: a parenthesised
+            // ordinal list strips whole too —
+            // "part (first and second)" /
+            // "(first and second) part" stranded
+            // the tail in the dedup base.
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "[\\s\\-_:,،]*$ordinalList"
+                        "[\\s\\-_:,،.۔]*\\(?\\s*" +
+                        "$ordinalList\\s*\\)?"
                 ),
                 ""
             ).replace(
                 Regex(
-                    "(?i)$ordinalList[\\s\\-_:,،]+" +
+                    "(?i)\\(?\\s*$ordinalList" +
+                        "\\s*\\)?[\\s\\-_:,،.۔]+" +
                         "($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
@@ -2950,7 +3007,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "jild", "جلد", "volume", "vol", "hissa", "حصہ", "part",
             "المجلد", "مجلد", "الجز", "جز"
         )
-        val words = stripArabicDiacritics(normalizedQuery.lowercase())
+        val words = stripArabicDiacritics(normalizedQuery.lowercase(Locale.ROOT))
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.isNotEmpty() }
         for (i in 0 until words.size - 1) {
@@ -2966,7 +3023,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // query. Returns a match whose group 1 is the digits, the
     // same shape requestedVolume already reads.
     private fun bareTrailingVolumeMatch(normalizedQuery: String): MatchResult? {
-        val lower = normalizedQuery.lowercase()
+        val lower = normalizedQuery.lowercase(Locale.ROOT)
         val darjaOrYearWords = listOf(
             "saal", "year", "darja", "class", "سال", "درجہ", "جماعت"
         )
@@ -3027,7 +3084,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // کلاس name no set).
     private fun foldedQueryTokens(query: String): List<String> =
         stripArabicDiacritics(
-            normalizeUrduDigits(query.lowercase())
+            normalizeUrduDigits(query.lowercase(Locale.ROOT))
         ).split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.isNotEmpty() }
 
@@ -3539,7 +3596,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // single letters (e/و) drop; other single
         // letters are real title words.
         fun countOf(name: String): Int =
-            stripArabicDiacritics(name.lowercase())
+            stripArabicDiacritics(name.lowercase(Locale.ROOT))
                 .split(Regex("[^\\p{L}\\p{N}]+"))
                 .filter { it.isNotEmpty() &&
                     it !in TYPE_WORDS &&
@@ -3565,7 +3622,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         )
         val bookName = entry.bookName.trim()
         val fromBookName = if (
-            stripArabicDiacritics(bookName.lowercase())
+            stripArabicDiacritics(bookName.lowercase(Locale.ROOT))
                 in generic
         ) 0 else countOf(bookName)
         val count = if (fromBookName > 0) {

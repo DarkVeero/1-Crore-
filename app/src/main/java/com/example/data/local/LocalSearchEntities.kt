@@ -5,6 +5,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.qa.BookEntry
 import com.example.qa.QaEntry
+import java.util.Locale
 import org.json.JSONArray
 
 // Fix 303 (local search, owner order 5 Dec 2026): Book Finder + Ask
@@ -99,7 +100,7 @@ internal fun normalizeKeywords(
         // a stored "دُرُود" must meet the query "درود" in the
         // fetch text exactly as in the scorer.
         stripArabicDiacritics(
-            normalizeUrduDigits(raw.trim().lowercase())
+            normalizeUrduDigits(raw.trim().lowercase(Locale.ROOT))
         // Round 29 Area C (P3): trim again after the fold —
         // ornate parentheses / stop marks at a keyword's
         // edges fold to spaces.
@@ -228,6 +229,18 @@ internal fun stripArabicDiacritics(text: String): String =
     buildString(text.length) {
         for (ch in text) {
             when {
+                // Round 46 Area C: the FULL Unicode
+                // format-control class (Cf) drops —
+                // U+200B zero-width space and kin
+                // (200B-200F, 202A-202E, 2060-206F,
+                // FEFF, 00AD, 061C, 180E) split a
+                // segment exactly like ZWNJ did
+                // (م\u200Bحل read guide, م\u200Bطالبہ
+                // girls, طالب\u200Bان boys).
+                Character.getType(ch) ==
+                    Character.FORMAT.toInt() ||
+                    ch.code == 0x180E ||
+                    ch.code == 0x034F ||
                 ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
                     ch.code == 0x0670 || // superscript alef
                     ch.code == 0x0640 || // tatweel (kashida)
@@ -355,7 +368,7 @@ internal fun normalizeSearchToken(token: String): String {
     // vocalised (a direct caller, a stored phrase) meets
     // its bare form.
     val lower = stripArabicDiacritics(
-        normalizeUrduDigits(token.lowercase())
+        normalizeUrduDigits(token.lowercase(Locale.ROOT))
     )
     SEARCH_NUMBER_WORDS[lower]?.let { return it }
     if (!lower.matches(Regex("^[a-z0-9\\- ]+$"))) return lower
@@ -474,7 +487,7 @@ private fun normSingles(texts: List<String>): List<String> =
     // scorer's singles meet the split query tokens (پیپر /
     // 2023) instead of one glued token nothing equals.
     texts.flatMap {
-        stripArabicDiacritics(normalizeUrduDigits(it.lowercase()))
+        stripArabicDiacritics(normalizeUrduDigits(it.lowercase(Locale.ROOT)))
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .flatMap { word -> splitGluedCalendarYearToken(word) }
     }
@@ -841,7 +854,7 @@ private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
     "fourth" to 4, "fifth" to 5, "sixth" to 6,
     "seventh" to 7, "eighth" to 8, "ninth" to 9,
     "tenth" to 10
-).mapKeys { stripArabicDiacritics(it.key.lowercase()) }
+).mapKeys { stripArabicDiacritics(it.key.lowercase(Locale.ROOT)) }
 
 // Round 35 Area C (F3): Arabic volume words too,
 // folded like the ordinal keys (الجزء -> الجز,
@@ -849,7 +862,7 @@ private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
 private val BOOK_VOLUME_WORDS = setOf(
     "jild", "جلد", "vol", "volume", "hissa", "حصہ", "part",
     "المجلد", "مجلد", "الجزء", "جزء"
-).map { stripArabicDiacritics(it.lowercase()) }.toSet()
+).map { stripArabicDiacritics(it.lowercase(Locale.ROOT)) }.toSet()
 
 // Round 34 Area C (F1): the darja stage words whose
 // following ordinal completes the STAGE phrase
@@ -858,7 +871,7 @@ private val BOOK_VOLUME_WORDS = setOf(
 private val DARJA_STAGE_WORDS = setOf(
     "عامہ", "خاصہ", "عالیہ", "عالمیہ",
     "aama", "khasa", "aaliya", "aalmiya"
-).map { stripArabicDiacritics(it.lowercase()) }.toSet()
+).map { stripArabicDiacritics(it.lowercase(Locale.ROOT)) }.toSet()
 
 // Round 37 Area C (F8): the folded ordinal words as
 // a set, for nameWordCount — bare ثاني/ثالث, the
@@ -895,7 +908,7 @@ internal val BOOK_VOLUME_ORDINAL_PATTERN: String =
 internal fun ordinalBookVolumeNumber(raw: String?): Int? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
     val words = stripArabicDiacritics(
-        normalizeUrduDigits(clean.lowercase())
+        normalizeUrduDigits(clean.lowercase(Locale.ROOT))
     ).split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
     // Volume word first ("جلد دوم") — unambiguous.
@@ -947,16 +960,38 @@ internal fun ordinalPairBookVolumeNumbers(
     // حصہ اول تا سوم {1,2,3}. The volume word must
     // name it (darja pairs stay no volume); an
     // all-equal list is that single volume (empty).
+    // Round 46 Area C: a hyphen/dash between
+    // ordinals is a RANGE like تا/to and the
+    // digit form 1-3 — "part first-third" read
+    // {1,3} while "first to third" read {1,2,3}.
+    // Slash/comma/and stay list separators
+    // ({1,3}), exactly the digit combined rule.
     val clean = cleanNullTextOrNull(raw)?.trim()
         ?: return emptySet()
-    val words = stripArabicDiacritics(
-        normalizeUrduDigits(clean.lowercase())
-    ).split(Regex("[^\\p{L}\\p{N}]+"))
-        .filter { it.isNotEmpty() }
+    val folded = stripArabicDiacritics(
+        normalizeUrduDigits(
+            clean.lowercase(Locale.ROOT)
+        )
+    )
+    // Words with their spans, so the separator
+    // between two ordinals is judged, not lost
+    // in the split.
+    val wordRegex = Regex("[\\p{L}\\p{N}]+")
+    val matches = wordRegex.findAll(folded).toList()
+    val words = matches.map { it.value }
+    fun separatorBetween(a: Int, b: Int): String {
+        val lo = minOf(a, b)
+        val hi = maxOf(a, b)
+        return folded.substring(
+            matches[lo].range.last + 1,
+            matches[hi].range.first
+        )
+    }
     fun collect(from: Int, step: Int): Set<Int>? {
         val values = mutableListOf<Int>()
         var i = from
         var rangePending = false
+        var previousOrdinalIndex = -1
         while (i in words.indices) {
             val word = words[i]
             val ordinal = BOOK_VOLUME_ORDINAL_WORDS[word]
@@ -971,7 +1006,15 @@ internal fun ordinalPairBookVolumeNumbers(
                     words[i - 1] in DARJA_STAGE_WORDS ->
                     break
                 ordinal != null -> {
-                    if (rangePending &&
+                    val hyphenRange =
+                        previousOrdinalIndex >= 0 &&
+                            separatorBetween(
+                                previousOrdinalIndex, i
+                            ).any {
+                                it == '-' || it == '–' ||
+                                    it == '—' || it == '~'
+                            }
+                    if ((rangePending || hyphenRange) &&
                         values.isNotEmpty()
                     ) {
                         val lo = minOf(values.last(), ordinal)
@@ -982,6 +1025,7 @@ internal fun ordinalPairBookVolumeNumbers(
                         values.add(ordinal)
                     }
                     rangePending = false
+                    previousOrdinalIndex = i
                     i += step
                 }
                 // Round 43 Area C: Roman/English
@@ -1036,7 +1080,7 @@ internal fun normalizeUrduDigits(raw: String): String =
 // word ("دوم" / "doum" / "الأول") — that volume. Two
 // words ("عامہ اول") are a darja phrase, never this.
 private fun bareOrdinalVolumeField(clean: String): Int? {
-    val words = stripArabicDiacritics(clean.lowercase())
+    val words = stripArabicDiacritics(clean.lowercase(Locale.ROOT))
         .split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
     return if (words.size == 1) {
@@ -1439,8 +1483,8 @@ data class LocalBookEntity(
         // (source link rule, type rank/filter, language chip)
         // missed them. The entry the scorer sees is always
         // canonical, whatever the stored row carries.
-        val cleanType = cleanNullText(type).trim().lowercase().ifBlank { "book" }
-        val cleanSource = cleanNullText(source).trim().lowercase().ifBlank { "drive" }
+        val cleanType = cleanNullText(type).trim().lowercase(Locale.ROOT).ifBlank { "book" }
+        val cleanSource = cleanNullText(source).trim().lowercase(Locale.ROOT).ifBlank { "drive" }
         // Round 36 Area C (C5): stored URLs bounded on
         // read too (see boundedStoredUrl).
         val cleanDriveUrl = boundedStoredUrl(driveUrl)
@@ -1480,7 +1524,7 @@ data class LocalBookEntity(
                 ?.takeIf { it.isNotEmpty() },
             audience = cleanNullTextOrNull(audience)?.trim()
                 ?.takeIf { it.isNotEmpty() },
-            language = cleanNullText(language).trim().lowercase().ifBlank { "ur" },
+            language = cleanNullText(language).trim().lowercase(Locale.ROOT).ifBlank { "ur" },
             sizeBytes = clampBookSizeBytes(sizeBytes),
             sizeMB = clampBookSizeMB(sizeMB),
             keywords = keywordsFromJson(keywordsJson),
@@ -1497,8 +1541,8 @@ data class LocalBookEntity(
                 // Round 13 Area C (P3-1): canonical on write as
                 // well, so a re-stored row never reintroduces
                 // the unnormalized form the read side cleans.
-                type = entry.type.trim().lowercase().ifBlank { "book" },
-                source = entry.source.trim().lowercase().ifBlank { "drive" },
+                type = entry.type.trim().lowercase(Locale.ROOT).ifBlank { "book" },
+                source = entry.source.trim().lowercase(Locale.ROOT).ifBlank { "drive" },
                 driveUrl = entry.driveUrl,
                 // Stored as-is; toBookEntry() rebuilds the Drive
                 // download link from driveUrl, exactly like scoreEntries.
@@ -1511,7 +1555,7 @@ data class LocalBookEntity(
                 year = entry.year,
                 yearUr = entry.yearUr,
                 audience = entry.audience,
-                language = entry.language.trim().lowercase().ifBlank { "ur" },
+                language = entry.language.trim().lowercase(Locale.ROOT).ifBlank { "ur" },
                 sizeBytes = clampBookSizeBytes(entry.sizeBytes),
                 sizeMB = clampBookSizeMB(entry.sizeMB),
                 keywordsJson = keywordsToJson(keywords),

@@ -293,6 +293,87 @@ object AnnouncementHistoryStore {
         return boundedRecordedAtMillis(stamp, nowMillis)
     }
 
+    // Round 46 Area C: fair per-slot scan
+    // allowances under a total budget
+    // (water-filling): every slot gets an equal
+    // share, slots shorter than their share hand
+    // the leftover to longer slots. Length-first
+    // whole-slot scanning let 4_100 small stale
+    // slots exhaust the 16M budget before a
+    // larger recent slot was ever scanned.
+    internal fun fairScanAllowances(
+        lengths: List<Int>,
+        budget: Int
+    ): List<Int> {
+        val allowances = IntArray(lengths.size)
+        var remainingBudget = budget.coerceAtLeast(0)
+        var pending = lengths.indices
+            .filter { lengths[it] > 0 }
+        while (pending.isNotEmpty() &&
+            remainingBudget > 0
+        ) {
+            val share = remainingBudget / pending.size
+            if (share <= 0) break
+            val short = pending.filter {
+                lengths[it] <= share
+            }
+            if (short.isEmpty()) {
+                pending.forEach {
+                    allowances[it] = share
+                }
+                break
+            }
+            short.forEach {
+                allowances[it] = lengths[it]
+                remainingBudget -= lengths[it]
+            }
+            pending = pending - short.toSet()
+        }
+        return allowances.toList()
+    }
+
+    // Round 46 Area C: slot priority — known
+    // recent history first (newest first), then
+    // PARTIAL-recent (allowance truncated the
+    // scan but a real stamp was found inside it:
+    // the larger recent slot behind thousands of
+    // small stale ones), then UNKNOWN history
+    // (truncated, no stamp found: it may still
+    // be recent) interleaved 1:1 with
+    // tombstones, then known-stale history.
+    // Unknown whole before tombstones would let
+    // stale mega slots fill the id cap and lose
+    // every tombstone; tombstones whole before
+    // unknown (the Round 45 order) lost the
+    // unscanned recent slot. Interleave bounds
+    // both losses. A partial stamp ranks below
+    // every complete-scan recent slot: a later
+    // duplicate past the allowance could still
+    // lower it, so it never outranks proof.
+    internal fun allKnownSlotOrder(
+        knownRecent: List<String>,
+        partialRecent: List<String>,
+        unknown: List<String>,
+        tombstones: List<String>,
+        knownStale: List<String>
+    ): List<String> {
+        val out = mutableListOf<String>()
+        out += knownRecent
+        out += partialRecent
+        var i = 0
+        while (i < unknown.size ||
+            i < tombstones.size
+        ) {
+            if (i < unknown.size) out += unknown[i]
+            if (i < tombstones.size) {
+                out += tombstones[i]
+            }
+            i++
+        }
+        out += knownStale
+        return out
+    }
+
     /**
      * Round 30 Area C (P3): every announcement id this
      * phone still knows from history — entries and
@@ -321,12 +402,9 @@ object AnnouncementHistoryStore {
         // 2_000 history_items_a#### slots, so the
         // tray sweep missed its ids whole. Every
         // relevant slot is examined; priority is
-        // recency, judged length-first under a
-        // total stamp-scan budget (small slots
-        // scan first, so a small recent slot is
-        // never crowded out by mega slots; a slot
-        // past the 4M raw cap or past the budget
-        // ranks unknown-stale, never retained —
+        // recency under a total stamp-scan budget
+        // (Round 46: fair per-slot allowance,
+        // partial-recent and unknown tiers below —
         // the ranked list holds key + recency
         // only, raws are re-read from the snapshot
         // when their slot is processed).
@@ -338,59 +416,73 @@ object AnnouncementHistoryStore {
                 (key.startsWith("history_items_") ||
                     key.startsWith("history_tombstones_"))
         }
-        var scanBudget = 16_000_000
-        val rankedHistory = relevantKeys
+        // Round 46 Area C: fair per-slot scan
+        // allowance under the same 16M total
+        // budget (see fairScanAllowances) — small
+        // stale slots can no longer exhaust it
+        // before a larger recent slot scans. A
+        // slot whose allowance truncates its scan
+        // (or past the 4M raw cap) is never
+        // known-stale: with a stamp found inside
+        // the allowance it is partial-recent,
+        // without one UNKNOWN (see slot order).
+        val historyKeys = relevantKeys
             .filter { it.startsWith("history_items_") }
-            .map { key ->
-                key to ((snapshot[key] as? String)
-                    ?.length ?: Int.MAX_VALUE)
-            }
-            .sortedWith(
-                compareBy<Pair<String, Int>> { it.second }
-                    .thenBy { it.first }
-            )
-            .map { (key, length) ->
-                val recency = if (length > 4_000_000 ||
-                    scanBudget <= 0
+            .sorted()
+        val allowances = fairScanAllowances(
+            historyKeys.map { key ->
+                (snapshot[key] as? String)?.length ?: 0
+            },
+            budget = 16_000_000
+        )
+        // key to (recency, scanComplete)
+        val rankedHistory = historyKeys
+            .mapIndexed { index, key ->
+                val raw = snapshot[key] as? String
+                if (raw == null ||
+                    raw.length > 4_000_000
                 ) {
-                    0L
+                    Triple(key, 0L, false)
                 } else {
-                    val raw = snapshot[key] as? String
-                    if (raw == null) {
-                        0L
-                    } else {
-                        val scan = minOf(
-                            raw.length, scanBudget
-                        )
-                        scanBudget -= scan
+                    Triple(
+                        key,
                         cheapHistorySlotRecency(
-                            raw, nowMillis, scan
-                        )
-                    }
+                            raw, nowMillis,
+                            allowances[index]
+                        ),
+                        allowances[index] >= raw.length
+                    )
                 }
-                key to recency
             }
+        val knownRecent = rankedHistory
+            .filter { it.third && it.second > 0L }
             .sortedWith(
-                compareByDescending<Pair<String, Long>> {
-                    it.second
-                }.thenBy { it.first }
+                compareByDescending<
+                    Triple<String, Long, Boolean>
+                    > { it.second }.thenBy { it.first }
             )
+            .map { it.first }
+        val partialRecent = rankedHistory
+            .filter { !it.third && it.second > 0L }
+            .sortedWith(
+                compareByDescending<
+                    Triple<String, Long, Boolean>
+                    > { it.second }.thenBy { it.first }
+            )
+            .map { it.first }
+        val unknown = rankedHistory
+            .filter { !it.third && it.second <= 0L }
+            .map { it.first }
+        val knownStale = rankedHistory
+            .filter { it.third && it.second <= 0L }
+            .map { it.first }
         val tombstoneKeys = relevantKeys
             .filter { it.startsWith("history_tombstones_") }
             .sorted()
-        // Recent history before tombstones: the old
-        // 1:1 interleave let tombstone slots fill
-        // the 5_000-id cap ahead of recent history
-        // ids. History with a real stamp ranks
-        // first (newest slot first), then
-        // tombstones (no stamp to rank by), then
-        // unknown-stale history.
-        val slotOrder =
-            rankedHistory.filter { it.second > 0L }
-                .map { it.first } +
-                tombstoneKeys +
-                rankedHistory.filter { it.second <= 0L }
-                    .map { it.first }
+        val slotOrder = allKnownSlotOrder(
+            knownRecent, partialRecent, unknown,
+            tombstoneKeys, knownStale
+        )
         for (key in slotOrder) {
             if (ids.size >= 5_000) break
             // Round 37 Area C (F3): a preserved corrupt

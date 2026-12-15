@@ -233,7 +233,15 @@ object LocalDataSync {
         // BOOK_TYPE_SYNONYMS table — sharah, حل
         // and hal imported non-canonical while
         // the query side read them as sharh/guide.
-        val normalized = span
+        // Round 46 Area C: strip airaab/format
+        // controls BEFORE the separator replace —
+        // the marks are Mn/Cf, so شَرْح stored
+        // ش_رح and حَلّ stored ح_ل, non-canonical
+        // and missing every DAO type equality.
+        // "past papers" -> past_papers then
+        // canonicalises via the shared plural
+        // synonym (past_paper + s).
+        val normalized = stripArabicDiacritics(span)
             .replace(Regex("[^\\p{L}\\p{N}]+"), "_")
             .trim('_')
         if (normalized.isEmpty()) return "book"
@@ -247,7 +255,7 @@ object LocalDataSync {
         val span = com.example.data.BackupCodec
             .boundedTrimmedSpan(
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
-            )?.lowercase() ?: return "ur"
+            )?.lowercase(Locale.ROOT) ?: return "ur"
         return when (span) {
             "urdu", "urd", "ur-pk", "ur_pk" -> "ur"
             "english", "eng", "en-us", "en-gb" -> "en"
@@ -268,37 +276,17 @@ object LocalDataSync {
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
             )?.lowercase(Locale.ROOT) ?: return null
         if (span.isEmpty()) return null
-        // Round 43 Area C: the import table is the
-        // query table (BOYS/GIRLS_AUDIENCE_WORDS).
-        // Round 45 Area C: exact-table matching
-        // still drifted from the query parse —
-        // طَالِبَات (airaab), وللطالبات (glued),
-        // طالبین (inflected), boys/girls and both
-        // imported non-canonical, missed the DAO
-        // audience equality, and matchesFilters
-        // excluded the rows. Import now judges by
-        // the query parse itself (diacritic fold,
-        // glued prefix, suffix, synonyms); a
-        // both-genders value canonicalises to
-        // "students" (a BOTH_AUDIENCES value).
-        val folded = stripArabicDiacritics(span).trim()
-        when (folded) {
-            "student", "students", "both" ->
-                return "students"
-            "general" -> return "general"
-        }
-        val boys = BookRepository.audienceWordsMatch(
-            span, BookRepository.BOYS_AUDIENCE_WORDS
-        )
-        val girls = BookRepository.audienceWordsMatch(
-            span, BookRepository.GIRLS_AUDIENCE_WORDS
-        )
-        return when {
-            boys && girls -> "students"
-            boys -> "boys"
-            girls -> "girls"
-            else -> span
-        }
+        // Round 45/46 Area C: import judges by
+        // the ONE shared stored-audience
+        // canonicalisation (query parse +
+        // both-forms: all/everyone/both/
+        // students -> students, general ->
+        // general, general/girls -> students),
+        // the same judge matchesFilters applies
+        // to stored rows, so import and filter
+        // can never drift.
+        return BookRepository
+            .canonicalAudienceValue(span) ?: span
     }
 
     internal fun canonicalImportDarja(
@@ -399,7 +387,7 @@ object LocalDataSync {
         com.example.data.BackupCodec
             .boundedTrimmedSpan(
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
-            )?.lowercase()
+            )?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotEmpty() } ?: default
 
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
@@ -460,7 +448,7 @@ object LocalDataSync {
     internal fun rememberSha256(context: Context, key: String, sha256: String) {
         if (sha256.isBlank()) return
         context.applicationContext.getSharedPreferences(SHA_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putString(key, sha256.lowercase()).apply()
+            .edit().putString(key, sha256.lowercase(Locale.ROOT)).apply()
     }
 
     private val started = AtomicBoolean(false)
@@ -996,7 +984,7 @@ object LocalDataSync {
                     rememberSha256(context, key, file.sha256)
                     return true
                 }
-                if (storedSha == file.sha256.lowercase()) return true
+                if (storedSha == file.sha256.lowercase(Locale.ROOT)) return true
                 // Round 33 Area C (P3-2): a corrupt stored
                 // SHA lands here too — fall through to the
                 // download + byte-level SHA verify below
@@ -1009,7 +997,7 @@ object LocalDataSync {
                 Log.w(TAG, "File $key size mismatch: ${gzBytes.size} != ${file.bytes}")
                 return false
             }
-            if (sha256Hex(gzBytes) != file.sha256.lowercase()) {
+            if (sha256Hex(gzBytes) != file.sha256.lowercase(Locale.ROOT)) {
                 Log.w(TAG, "File $key SHA-256 mismatch")
                 return false
             }
@@ -1360,22 +1348,29 @@ object LocalDataSync {
         // Round 45 Area C: label variants — a
         // vocalised حَوَالَہ:, a colon-less
         // "حوالہ <value>", and NBSP/ZWNJ spacing
-        // around the colon were unrecognised, so
-        // the label was kept (duplicated beside
-        // the card's Source line) or ate the value
-        // allowance and rejected a max-length
-        // hawala whole. The label is recognised in
-        // place, bounded: its letters with any
-        // diacritics/format controls between them,
-        // then spacing (incl. NBSP/ZWNJ/BOM/soft
-        // hyphen/word joiner) and an optional
-        // colon; a glued letter after the label
-        // (حوالہجات) is content, never a label.
+        // around the colon were unrecognised.
+        // Round 46 Area C: precise label grammar,
+        // bounded per label (256 chars of letters/
+        // marks/format controls — the old 32-char
+        // scan rejected a max-length hawala whose
+        // label carried >32 marks, and a U+200B
+        // inside the label broke it whole):
+        //   [ ( ] حوالہ [ جات ] separator value [ ) ]
+        // separator = : ： ﹕ ۔ . - – — or spacing
+        // (colon-less). حوالہ جات: strips whole
+        // (the old strip stranded "جات: value");
+        // (حوالہ: value), حوالہ۔ value and
+        // حوالہ - value strip; a repeated label
+        // (حوالہ: حوالہ: value) strips both,
+        // at most 3. Content is never eaten:
+        // حوالہ کی کتاب (possessive phrase) and
+        // حوالہ جات کی کتاب keep whole, a glued
+        // حوالہجات with no separator is content.
         fun isSpacing(c: Char): Boolean =
             c.isWhitespace() || c.code == 0x00A0 ||
-                c.code == 0x200C || c.code == 0x200D ||
-                c.code == 0x2060 || c.code == 0xFEFF ||
-                c.code == 0x00AD || c.code == 0x061C
+                Character.getType(c) ==
+                Character.FORMAT.toInt() ||
+                c.code == 0x180E
         fun isLabelMark(c: Char): Boolean =
             c.code in 0x064B..0x065F ||
                 c.code == 0x0670 || c.code == 0x0640 ||
@@ -1384,48 +1379,118 @@ object LocalDataSync {
                 c.code in 0x06E7..0x06E8 ||
                 c.code in 0x06EA..0x06ED ||
                 isSpacing(c)
+        // Match [word] at [from], letters with any
+        // marks/format controls between them,
+        // bounded. Returns end index or -1. The
+        // final ہ of حوالہ accepts ه/ة/ۃ.
+        fun matchWord(from: Int, word: String): Int {
+            var i = from
+            var matched = 0
+            while (matched < word.length &&
+                i < raw.length && i - from <= 256
+            ) {
+                val c = raw[i]
+                when {
+                    isLabelMark(c) -> i++
+                    c == word[matched] ||
+                        (matched == word.lastIndex &&
+                            word == "حوالہ" &&
+                            (c == 'ه' || c == 'ة' ||
+                                c == 'ۃ')) -> {
+                        matched++
+                        i++
+                    }
+                    else -> return -1
+                }
+            }
+            return if (matched == word.length) i else -1
+        }
+        fun skipMarks(from: Int): Int {
+            var j = from
+            while (j < raw.length &&
+                j - from <= 256 &&
+                isLabelMark(raw[j])
+            ) j++
+            return j
+        }
+        fun isSeparator(c: Char): Boolean =
+            c == ':' || c == '：' || c == '﹕' ||
+                c == '۔' || c == '.' || c == '-' ||
+                c == '–' || c == '—'
         var first = 0
         while (first < raw.length &&
             isSpacing(raw[first])
         ) first++
         var valueStart = first
-        val label = "حوالہ"
-        var i = first
-        var matched = 0
-        // Bounded label scan: the vocalised label
-        // is a handful of chars; never walk a mega
-        // raw looking for it.
-        while (matched < label.length &&
-            i < raw.length && i - first <= 32
-        ) {
-            val c = raw[i]
+        var openedParen = false
+        var labelsStripped = 0
+        while (labelsStripped < 3) {
+            var i = valueStart
+            while (i < raw.length &&
+                isSpacing(raw[i])
+            ) i++
+            var parenHere = false
+            if (i < raw.length && raw[i] == '(') {
+                parenHere = true
+                i++
+                while (i < raw.length &&
+                    isSpacing(raw[i])
+                ) i++
+            }
+            val labelEnd = matchWord(i, "حوالہ")
+            if (labelEnd < 0) break
+            var j = skipMarks(labelEnd)
+            // Optional جات (spaced or glued): a
+            // label only when a separator or the
+            // end follows it.
+            val jaatEnd = matchWord(j, "جات")
+            var hasJaat = false
+            if (jaatEnd > 0) {
+                val afterJaat = skipMarks(jaatEnd)
+                if (afterJaat >= raw.length ||
+                    isSeparator(raw[afterJaat]) ||
+                    (parenHere &&
+                        raw[afterJaat] == ')')
+                ) {
+                    hasJaat = true
+                    j = afterJaat
+                }
+            }
             when {
-                isLabelMark(c) -> i++
-                c == label[matched] ||
-                    // Final ہ variants: ه / ة / ۃ.
-                    (matched == label.lastIndex &&
-                        (c == 'ه' || c == 'ة' ||
-                            c == 'ۃ')) -> {
-                    matched++
-                    i++
+                j < raw.length && isSeparator(raw[j]) -> {
+                    valueStart = j + 1
+                    openedParen = openedParen || parenHere
+                    labelsStripped++
+                }
+                parenHere && j < raw.length &&
+                    raw[j] == ')' -> {
+                    // "(حوالہ) value"
+                    valueStart = j + 1
+                    labelsStripped++
+                }
+                j >= raw.length -> {
+                    valueStart = j
+                    labelsStripped++
+                }
+                !hasJaat && j > labelEnd -> {
+                    // Colon-less label: spacing after
+                    // it separates label from value —
+                    // unless the next word is a
+                    // possessive (حوالہ کی کتاب is
+                    // content, never a label), or a
+                    // جات phrase with no separator
+                    // (حوالہ جات کی کتاب likewise).
+                    val possessive =
+                        matchWord(j, "کی") > 0 ||
+                            matchWord(j, "کا") > 0 ||
+                            matchWord(j, "کے") > 0 ||
+                            jaatEnd > 0
+                    if (possessive) break
+                    valueStart = j
+                    openedParen = openedParen || parenHere
+                    labelsStripped++
                 }
                 else -> break
-            }
-        }
-        if (matched == label.length) {
-            var j = i
-            while (j < raw.length &&
-                isLabelMark(raw[j])
-            ) j++
-            val hasColon = j < raw.length &&
-                (raw[j] == ':' || raw[j] == '：' ||
-                    raw[j] == '﹕')
-            if (hasColon) {
-                valueStart = j + 1
-            } else if (j > i || j >= raw.length) {
-                // Colon-less label: spacing (or end)
-                // after it separates label from value.
-                valueStart = j
             }
         }
         var valueFirst = valueStart
@@ -1437,6 +1502,16 @@ object LocalDataSync {
         while (valueLast > valueFirst &&
             isSpacing(raw[valueLast])
         ) valueLast--
+        // "(حوالہ: value)" — the closing paren is
+        // the label's wrapping, not the value's.
+        if (openedParen && valueLast > valueFirst &&
+            raw[valueLast] == ')'
+        ) {
+            valueLast--
+            while (valueLast > valueFirst &&
+                isSpacing(raw[valueLast])
+            ) valueLast--
+        }
         if (valueLast - valueFirst + 1 >
             MAX_IMPORT_REFERENCE_CHARS
         ) return null
@@ -1829,7 +1904,7 @@ object LocalDataSync {
         // the complete file, restarting the whole download.
         if (downloaded == file.bytes.toLong() && downloaded > 0L) {
             val bytes = runCatching { partFile.readBytes() }.getOrNull()
-            if (bytes != null && sha256Hex(bytes) == file.sha256.lowercase()) {
+            if (bytes != null && sha256Hex(bytes) == file.sha256.lowercase(Locale.ROOT)) {
                 partFile.delete()
                 return bytes
             }
@@ -1950,7 +2025,7 @@ object LocalDataSync {
                             ) {
                                 val bytes = runCatching { partFile.readBytes() }.getOrNull()
                                 if (bytes != null &&
-                                    sha256Hex(bytes) == file.sha256.lowercase()
+                                    sha256Hex(bytes) == file.sha256.lowercase(Locale.ROOT)
                                 ) {
                                     partFile.delete()
                                     return bytes
@@ -2005,7 +2080,7 @@ object LocalDataSync {
                 }
                 if (downloaded == file.bytes.toLong()) {
                     val bytes = partFile.readBytes()
-                    if (sha256Hex(bytes) == file.sha256.lowercase()) {
+                    if (sha256Hex(bytes) == file.sha256.lowercase(Locale.ROOT)) {
                         partFile.delete()
                         return bytes
                     }
@@ -2469,7 +2544,7 @@ object LocalDataSync {
                 is Boolean -> raw
                 is Number -> raw.toDouble() == 1.0
                 is String -> when (
-                    raw.trim().lowercase()
+                    raw.trim().lowercase(Locale.ROOT)
                 ) {
                     "true", "1", "yes", "on",
                     "active", "enabled" -> true
@@ -2489,7 +2564,7 @@ object LocalDataSync {
             val raw = obj.opt(key) as? String
                 ?: continue
             if (raw.length > 64) return false
-            when (raw.trim().lowercase()
+            when (raw.trim().lowercase(Locale.ROOT)
                 .replace('-', '_').replace(' ', '_')) {
                 "active", "live", "published",
                 "enabled" -> Unit
