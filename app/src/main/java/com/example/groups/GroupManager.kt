@@ -1763,6 +1763,78 @@ object GroupRepository {
         }
     }
 
+    /**
+     * Round 15 Area B P2-3: pending invite-publish entries
+     * for [groupId] keyed to anyone but the CURRENT creator
+     * (a previous creator after a transfer, or a legacy bare
+     * entry). Publication is owed by the current creator
+     * alone; a superseded entry stranded forever — the new
+     * creator's refresh filtered it out (entriesForUser) so
+     * the publish never retried, and hasPendingGroupOps
+     * woke SyncWorker for an entry nobody would ever land.
+     */
+    internal fun supersededPendingInvitePublishEntries(
+        entries: Set<String>,
+        groupId: String,
+        keepUserId: String
+    ): Set<String> = entries.filter { entry ->
+        val (entryGroupId, owner) = parsePendingEntry(entry)
+        entryGroupId == groupId && owner != keepUserId
+    }.toSet()
+
+    /** Drop superseded entries (+ their denied backoffs). */
+    private fun clearSupersededPendingInvitePublish(
+        context: Context,
+        groupId: String,
+        keepUserId: String
+    ) {
+        if (groupId.isBlank() || keepUserId.isBlank()) return
+        updateStringSet(context, KEY_PENDING_INVITE_PUBLISH_IDS) { set ->
+            val superseded = supersededPendingInvitePublishEntries(
+                set, groupId, keepUserId
+            )
+            if (superseded.isEmpty()) {
+                false
+            } else {
+                set.removeAll(superseded)
+                true
+            }
+        }
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val backoffPrefix =
+            "${KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX}invite|$groupId|"
+        val keepKey = backoffPrefix + keepUserId
+        val staleKeys = prefs.all.keys.filter {
+            it.startsWith(backoffPrefix) && it != keepKey
+        }
+        if (staleKeys.isNotEmpty()) {
+            val editor = prefs.edit()
+            staleKeys.forEach { editor.remove(it) }
+            editor.apply()
+        }
+    }
+
+    /**
+     * Round 15 P2-3: mark the publish owed by the proven
+     * current [creatorUserId], clearing every superseded
+     * owner's entry in the same step — the obligation
+     * transfers with the creator slot instead of stranding
+     * under the previous creator.
+     */
+    private fun markPendingInvitePublishForCreator(
+        context: Context,
+        groupId: String,
+        creatorUserId: String
+    ) {
+        clearSupersededPendingInvitePublish(
+            context, groupId, creatorUserId
+        )
+        markPendingInvitePublishSync(
+            context, groupId, pending = true, userId = creatorUserId
+        )
+    }
+
     private fun markPendingOwnerSync(
         context: Context,
         groupId: String,
@@ -3573,13 +3645,30 @@ object GroupRepository {
             when (fetchGroupByCodeFromFirestore(context, inviteCode)) {
                 is InviteLookupOutcome.NotFound -> cloudVerified = true
                 is InviteLookupOutcome.Found -> {
-                    inviteCode = GroupLogic.generateInviteCode()
-                    while (inviteCode in existingCodes) {
+                    // Round 15 Area B P3-6: on the LAST attempt
+                    // do not mint a replacement nobody checks —
+                    // the old loop exited with that unchecked
+                    // code and created the group on it, exactly
+                    // the collision this check exists to stop.
+                    if (cloudAttempts < 10) {
                         inviteCode = GroupLogic.generateInviteCode()
+                        while (inviteCode in existingCodes) {
+                            inviteCode = GroupLogic.generateInviteCode()
+                        }
                     }
                 }
                 is InviteLookupOutcome.Error -> cloudVerified = true
             }
+        }
+        if (!cloudVerified) {
+            // Ten proven collisions in a row: fail honestly
+            // instead of creating on an unchecked code. No
+            // group was registered yet, nothing to roll back.
+            return Result.failure(
+                IllegalStateException(
+                    "Could not find a free invite code — please try creating the group again."
+                )
+            )
         }
 
         val cleanMemberName = creatorDisplayName.trim().ifBlank { "Friend" }.take(80)
@@ -5101,10 +5190,13 @@ object GroupRepository {
         // still an owner) and by the merge guard that keeps a
         // pending-removed member out of merges, and the flag clears
         // on the next SYNCED flush of the remover's own member snapshot.
-        // Fix 188: the member is gone from the cloud copy after this
-        // removal — drop their delta baseline so a later rejoin starts clean
-        // instead of pushing a stale delta.
-        clearLastSyncedMember(context, groupId, targetUserId)
+        // Fix 188 + Round 15 Area B P3-5: their delta baseline
+        // drops only once the removal LANDS (Removed arm
+        // below / the refresh retry), so a later rejoin starts
+        // clean. Clearing it here destroyed the baseline a
+        // NotOwnerInCloud rollback needed — the restored
+        // member's next push diffed against nothing and
+        // re-sent their whole lifetime as a delta.
         markPendingOwnerRemoveSync(context, groupId, targetUserId, pending = true, actorUserId = ownerUserId)
         // R12-A-P2-1 (Round 13): surface a failed cloud removal
         // instead of reporting success (Fix 141's honest-failure
@@ -5119,6 +5211,8 @@ object GroupRepository {
         )) {
             MemberRemoveOutcome.Removed -> {
                 // P1-2: landed — clear the pending flag at once.
+                // Round 15 P3-5: and only now the baseline.
+                clearLastSyncedMember(context, groupId, targetUserId)
                 markPendingOwnerRemoveSync(context, groupId, targetUserId, pending = false)
                 Result.success(updatedGroup)
             }
@@ -5544,9 +5638,15 @@ object GroupRepository {
             updatedAtMillis = maxOf(
                 outcome.updatedAtMillis, local?.updatedAtMillis ?: 0L
             ),
-            // Round 14 P3-6: preserved local fields keep
-            // their stamp; adopted outcome fields stamp at
-            // the outcome version (see mergeRemoteAndLocalGroup).
+            // Round 14 P3-6 + Round 15 Area B P3-7: a stamp
+            // describes the value actually kept. Preserved
+            // local fields keep their own stamp; adopted
+            // outcome fields stamp at the outcome's stamp /
+            // version ONLY — the old max() let an adopted
+            // cloud value inherit a FUTURE local stamp (an
+            // optimistic edit this outcome superseded), so a
+            // later legit cloud edit stamped earlier than
+            // that future mark lost the field merge forever.
             fieldUpdatedAtMillis = GroupFieldStamps.ALL.associateWith { field ->
                 val preserved = when (field) {
                     GroupFieldStamps.NAME -> preserveName
@@ -5557,10 +5657,11 @@ object GroupRepository {
                 }
                 val localStamp = local?.fieldStamp(field) ?: 0L
                 if (preserved && local != null) {
-                    maxOf(localStamp, outcome.fieldStamp(field))
+                    if (localStamp > 0L) localStamp
+                    else outcome.updatedAtMillis
                 } else {
                     maxOf(
-                        localStamp, outcome.fieldStamp(field),
+                        outcome.fieldStamp(field),
                         outcome.updatedAtMillis
                     )
                 }
@@ -7498,8 +7599,14 @@ object GroupRepository {
                 context, pendingGroupId, pendingTargetUid,
                 System.currentTimeMillis(), actorUserId = userId
             )) {
-                MemberRemoveOutcome.Removed ->
+                MemberRemoveOutcome.Removed -> {
+                    // Round 15 P3-5: baseline drops on landing,
+                    // never before (rollback keeps it intact).
+                    clearLastSyncedMember(
+                        context, pendingGroupId, pendingTargetUid
+                    )
                     markPendingOwnerRemoveSync(context, pendingGroupId, pendingTargetUid, pending = false)
+                }
                 is MemberRemoveOutcome.NotOwnerInCloud -> {
                     rollbackLocalRemoval(context, pendingGroupId, outcome.cloudGroup)
                     markPendingOwnerRemoveSync(context, pendingGroupId, pendingTargetUid, pending = false)
@@ -7953,13 +8060,40 @@ object GroupRepository {
         }
 
         // P2-5: retry invite-code publication that has not landed.
-        for ((pendingId, entryOwner) in entriesForUser(KEY_PENDING_INVITE_PUBLISH_IDS)) {
+        // Round 15 Area B P2-3: iterate EVERY entry, not only
+        // this user's — an entry keyed to a superseded creator
+        // (creator transfer) was filtered out of the new
+        // creator's refresh forever, stranding the publish.
+        // One attempt per group; the write itself re-keys the
+        // obligation to the proven cloud creator and clears
+        // superseded owners, or clears all when the group
+        // proves gone.
+        val invitePublishGroupIds = readStringSet(
+            context, KEY_PENDING_INVITE_PUBLISH_IDS
+        ).map { parsePendingEntry(it).first }.distinct()
+        for (pendingId in invitePublishGroupIds) {
             if (actorGone()) return false
             if (hasPendingForGroup(readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS), pendingId)) {
                 continue // the create retry publishes after pushing
             }
-            if (!isPendingOpDue(context, "invite|$pendingId|$userId")) continue
+            // Owners incl. null for legacy bare entries
+            // (mapNotNull would silently drop the bare form).
+            val entryOwners: List<String?> = readStringSet(
+                context, KEY_PENDING_INVITE_PUBLISH_IDS
+            ).map { parsePendingEntry(it) }
+                .filter { it.first == pendingId }
+                .map { it.second }
             val localGroup = readAllGroups(context)[pendingId]
+            // Another account's entry for a group this user
+            // neither created (locally) nor owns an entry for
+            // is not this refresh's to land or clear — unless
+            // the local copy proves this user is the current
+            // creator (the transfer case).
+            val mineToRetry = entryOwners.any {
+                it == null || it == userId
+            } || localGroup?.creatorUserId == userId
+            if (!mineToRetry) continue
+            if (!isPendingOpDue(context, "invite|$pendingId|$userId")) continue
             val group = localGroup ?: when (val fetch = fetchCloudGroup(context, pendingId)) {
                 is CloudGroupFetch.Found -> fetch.group
                 CloudGroupFetch.Missing -> {
@@ -7970,7 +8104,25 @@ object GroupRepository {
                 }
                 CloudGroupFetch.Failed -> continue
             }
-            if (entryOwner == null && group.creatorUserId != userId) continue
+            // A legacy bare entry for a group whose creator
+            // is someone else, with no keyed entry of ours:
+            // re-key it to that creator instead of attempting
+            // a publish the rules will deny — their refresh
+            // (or a later transfer back) lands it, and the
+            // bare entry stops waking this account's worker.
+            // A keyed entry of OURS still attempts: the
+            // transaction reads the cloud creator and either
+            // publishes, heals, or transfers the obligation.
+            if (entryOwners.isNotEmpty() &&
+                entryOwners.all { it == null } &&
+                group.creatorUserId != userId &&
+                group.creatorUserId.isNotBlank()
+            ) {
+                markPendingInvitePublishForCreator(
+                    context, pendingId, group.creatorUserId
+                )
+                continue
+            }
             // writeGroupInviteBestEffort marks/clears the pending
             // flag itself (creator-gated) and records denied backoff.
             writeGroupInviteBestEffort(context, group)
@@ -8403,8 +8555,14 @@ object GroupRepository {
                     Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
                     ShareInviteOutcome.Unpublished
                 }
+                // Round 15 P2-2: BlockedNotMember here means
+                // the publish transaction PROVED the sharer
+                // is no longer a cloud member, or the group
+                // is gone — the local membership recheck
+                // below cannot see either, so block now.
                 if (outcome == ShareInviteOutcome.BlockedCollision ||
-                    outcome == ShareInviteOutcome.BlockedInvalidCode
+                    outcome == ShareInviteOutcome.BlockedInvalidCode ||
+                    outcome == ShareInviteOutcome.BlockedNotMember
                 ) {
                     return@async outcome
                 }
@@ -8801,26 +8959,38 @@ object GroupRepository {
                     // never publish pointing at nothing);
                     // cloud code != this code = Collision (the
                     // regeneration path adopts the cloud code);
-                    // actor not a cloud member = NotCreator.
+                    // actor not a cloud member = NotMember
+                    // (Round 15 P2-2: proven removal blocks the
+                    // share — the old NotCreator conflated it
+                    // with a non-creator member and shared).
                     val groupSnap = tx.get(groupRef)
                     if (!groupSnap.exists()) {
-                        return@runTransaction InvitePublishResult.Unproven
+                        return@runTransaction
+                            invitePublishMissingGroupResult(
+                                hasPendingForGroup(
+                                    readStringSet(
+                                        context,
+                                        KEY_PENDING_CREATE_SYNC_IDS
+                                    ),
+                                    group.id
+                                )
+                            )
                     }
                     val cloudGroup = parseFirestoreGroupDoc(
                         groupSnap.id, groupSnap.data
                     ) ?: return@runTransaction InvitePublishResult.Unproven
                     cloudCreatorId.set(cloudGroup.creatorUserId)
+                    if (cloudGroup.members.none {
+                            it.userId == actorUserId
+                        }
+                    ) {
+                        return@runTransaction InvitePublishResult.NotMember
+                    }
                     if (GroupLogic.normalizeInviteCode(
                             cloudGroup.inviteCode
                         ) != code
                     ) {
                         return@runTransaction InvitePublishResult.Collision
-                    }
-                    if (cloudGroup.members.none {
-                            it.userId == actorUserId
-                        }
-                    ) {
-                        return@runTransaction InvitePublishResult.NotCreator
                     }
                     val existing = tx.get(docRef)
                     val existingGroupId =
@@ -8864,8 +9034,10 @@ object GroupRepository {
                             // Rules let only the creator create
                             // the lookup doc; the pending flag
                             // is keyed to the creator so their
-                            // next refresh publishes it.
-                            InvitePublishResult.NotCreator
+                            // next refresh publishes it. The
+                            // actor IS a member (checked above),
+                            // so the share itself may proceed.
+                            InvitePublishResult.NotCreatorMember
                         else -> {
                             tx.set(
                                 docRef,
@@ -8904,12 +9076,16 @@ object GroupRepository {
                         if (collisionAttempts < 3 &&
                             authUid == (cloudCreatorId.get() ?: group.creatorUserId)) {
                             regenerateInviteCodeAfterCollision(
-                                context, group, collisionAttempts
+                                context, group, collisionAttempts,
+                                creatorUserId = cloudCreatorId.get()
+                                    ?: group.creatorUserId
                             )
                         } else {
-                            markPendingInvitePublishSync(
-                                context, group.id, pending = true,
-                                userId = cloudCreatorId.get() ?: group.creatorUserId
+                            // Round 15 P2-3: owed by the proven
+                            // creator; superseded entries go.
+                            markPendingInvitePublishForCreator(
+                                context, group.id,
+                                cloudCreatorId.get() ?: group.creatorUserId
                             )
                             // Known collision, no fresh code:
                             // the local code is another
@@ -8917,20 +9093,65 @@ object GroupRepository {
                             ShareInviteOutcome.BlockedCollision
                         }
                     }
-                    InvitePublishResult.NotCreator, InvitePublishResult.Unproven -> {
-                        markPendingInvitePublishSync(context, group.id, pending = true, userId = cloudCreatorId.get() ?: group.creatorUserId)
-                        ShareInviteOutcome.Unpublished
+                    InvitePublishResult.NotCreatorMember,
+                    InvitePublishResult.NotMember,
+                    InvitePublishResult.Unproven -> {
+                        // Round 15 P2-3: keyed to the proven
+                        // cloud creator when the transaction
+                        // read one (superseded owners cleared);
+                        // Unproven without a cloud read keeps
+                        // the local creator key and clears
+                        // nothing it cannot prove superseded.
+                        val provenCreator = cloudCreatorId.get()
+                        if (provenCreator != null) {
+                            markPendingInvitePublishForCreator(
+                                context, group.id, provenCreator
+                            )
+                        } else {
+                            markPendingInvitePublishSync(
+                                context, group.id, pending = true,
+                                userId = group.creatorUserId
+                            )
+                        }
+                        shareOutcomeForInvitePublishResult(publish)
+                    }
+                    InvitePublishResult.GroupGone -> {
+                        // Proven deleted: the publish is moot
+                        // for every creator, and the share is
+                        // blocked (P2-2).
+                        clearAllPendingInvitePublish(context, group.id)
+                        ShareInviteOutcome.BlockedNotMember
                     }
                     null -> {
                         // Timeout: unknown whether it landed.
-                        markPendingInvitePublishSync(context, group.id, pending = true, userId = cloudCreatorId.get() ?: group.creatorUserId)
+                        val provenCreator = cloudCreatorId.get()
+                        if (provenCreator != null) {
+                            markPendingInvitePublishForCreator(
+                                context, group.id, provenCreator
+                            )
+                        } else {
+                            markPendingInvitePublishSync(
+                                context, group.id, pending = true,
+                                userId = group.creatorUserId
+                            )
+                        }
                         ShareInviteOutcome.Unpublished
                     }
                 }
             },
             onFailure = { err ->
                 Log.i(LOG_TAG, "Group ${group.id} invite lookup deferred (${err.message})")
-                markPendingInvitePublishSync(context, group.id, pending = true, userId = cloudCreatorId.get() ?: group.creatorUserId)
+                val provenCreator = cloudCreatorId.get()
+                if (provenCreator != null) {
+                    markPendingInvitePublishForCreator(
+                        context, group.id, provenCreator
+                    )
+                } else {
+                    markPendingInvitePublishSync(
+                        context, group.id, pending = true,
+                        userId = group.creatorUserId
+                    )
+                }
                 if ((err as? FirebaseFirestoreException)?.code ==
                     FirebaseFirestoreException.Code.PERMISSION_DENIED
                 ) {
@@ -8956,7 +9177,13 @@ object GroupRepository {
     private suspend fun regenerateInviteCodeAfterCollision(
         context: Context,
         group: GroupItem,
-        collisionAttempts: Int
+        collisionAttempts: Int,
+        // Round 15 P2-3: the PROVEN cloud creator. The local
+        // copy's creatorUserId can be a superseded creator
+        // after a transfer; keying the owed publish to them
+        // stranded it (their refresh filters it out / the
+        // rules deny their create).
+        creatorUserId: String = group.creatorUserId
     ): ShareInviteOutcome {
         val existingCodes = readAllGroups(context).values
             .map { GroupLogic.normalizeInviteCode(it.inviteCode) }.toSet()
@@ -8972,24 +9199,24 @@ object GroupRepository {
                 InviteLookupOutcome.NotFound -> checked = true
                 is InviteLookupOutcome.Found -> freshCode = GroupLogic.generateInviteCode()
                 is InviteLookupOutcome.Error -> {
-                    markPendingInvitePublishSync(
-                        context, group.id, pending = true, userId = group.creatorUserId
+                    markPendingInvitePublishForCreator(
+                        context, group.id, creatorUserId
                     )
                     return ShareInviteOutcome.BlockedCollision
                 }
             }
         }
         if (!checked) {
-            markPendingInvitePublishSync(
-                context, group.id, pending = true, userId = group.creatorUserId
+            markPendingInvitePublishForCreator(
+                context, group.id, creatorUserId
             )
             return ShareInviteOutcome.BlockedCollision
         }
         val updated = updateGroupInviteCodeInFirestore(
             context, group.id, group.inviteCode, freshCode
         ) ?: run {
-            markPendingInvitePublishSync(
-                context, group.id, pending = true, userId = group.creatorUserId
+            markPendingInvitePublishForCreator(
+                context, group.id, creatorUserId
             )
             return ShareInviteOutcome.BlockedCollision
         }
@@ -9070,7 +9297,65 @@ object GroupRepository {
         }.getOrNull()
     }
 
-    private enum class InvitePublishResult { Published, Collision, NotCreator, Unproven }
+    // Round 15 Area B P2-2: NotCreator split — a proven
+    // NON-MEMBER (removed/left in the cloud) must not share,
+    // while a non-creator MEMBER may (their code is the
+    // group's own; the creator's refresh publishes it).
+    // GroupGone = the cloud doc is missing with no pending
+    // create to explain it: proven deleted, share blocked.
+    internal enum class InvitePublishResult {
+        Published, Collision, NotCreatorMember, NotMember,
+        GroupGone, Unproven
+    }
+
+    /** Share verdict for a publish result (pure, for tests). */
+    internal fun shareOutcomeForInvitePublishResult(
+        result: InvitePublishResult
+    ): ShareInviteOutcome = when (result) {
+        InvitePublishResult.Published -> ShareInviteOutcome.Published
+        InvitePublishResult.Collision ->
+            ShareInviteOutcome.BlockedCollision
+        InvitePublishResult.NotMember,
+        InvitePublishResult.GroupGone ->
+            ShareInviteOutcome.BlockedNotMember
+        InvitePublishResult.NotCreatorMember,
+        InvitePublishResult.Unproven ->
+            ShareInviteOutcome.Unpublished
+    }
+
+    /**
+     * Round 15 P2-2: a missing cloud group is only proof of
+     * deletion when no pending create explains the absence
+     * (an offline-created group legitimately has no cloud
+     * doc yet, and its code is its own to share).
+     */
+    internal fun invitePublishMissingGroupResult(
+        hasPendingCreate: Boolean
+    ): InvitePublishResult =
+        if (hasPendingCreate) {
+            InvitePublishResult.Unproven
+        } else {
+            InvitePublishResult.GroupGone
+        }
+
+    /** Round 15 Area B P3-1: invite-delete verdict (pure). */
+    internal enum class InviteDeleteDecision { Delete, DoneVoid }
+
+    internal fun inviteDeleteDecision(
+        exists: Boolean,
+        existingGroupId: String,
+        groupId: String
+    ): InviteDeleteDecision = when {
+        // Already gone: nothing owed.
+        !exists -> InviteDeleteDecision.DoneVoid
+        // Points at another group (recycled code): void,
+        // never delete another group's working invite.
+        existingGroupId.isNotBlank() && existingGroupId != groupId ->
+            InviteDeleteDecision.DoneVoid
+        // Points here, or malformed (points nowhere and
+        // squats the code): delete as cleanup.
+        else -> InviteDeleteDecision.Delete
+    }
 
     // P3-18: delete only when the invite doc still points at THIS
     // group — a recycled/colliding code must never kill another
@@ -9108,35 +9393,41 @@ object GroupRepository {
         val result = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 val docRef = db.collection("group_invites").document(code)
-                val existing = docRef.get().await()
-                if (actorUserId.isNotBlank() &&
-                    !actorStillSignedIn(actorUserId)
-                ) {
-                    return@withTimeoutOrNull false
-                }
-                // Round 5 Area B P2: cache hit OR miss proves
-                // nothing — a stale cache hit pointing at
-                // another group voided the owed delete while
-                // the server doc still pointed here. Stay owed.
-                if (existing.metadata.isFromCache) {
-                    return@withTimeoutOrNull false
-                }
-                if (!existing.exists()) {
-                    return@withTimeoutOrNull true
-                }
-                val existingGroupId = inviteGroupIdFromDoc(existing.data).orEmpty()
-                // Round 6 P2: a malformed doc (no valid
-                // groupId) points nowhere — fall through and
-                // delete it as cleanup instead of voiding the
-                // owed delete while it squats the code.
-                if (existingGroupId.isNotBlank() && existingGroupId != groupId) {
-                    // Void: the code now belongs to another group —
-                    // never delete it, and nothing is owed.
-                    Log.w(LOG_TAG, "Invite $code points at group $existingGroupId, not $groupId — not deleting")
-                    return@withTimeoutOrNull true
-                }
-                docRef.delete().await()
-                true
+                // Round 15 Area B P3-1: ONE transaction. The
+                // old get()-then-delete() raced a republication
+                // between the two calls: the doc could be
+                // re-pointed at a live (recycled-code) group
+                // after the check and the blind delete then
+                // killed THAT group's working invite. The
+                // transaction read is server-backed (the old
+                // cache-hit guard, Round 5 P2, is subsumed)
+                // and the actor is re-fenced per retry.
+                db.runTransaction { tx ->
+                    if (actorUserId.isNotBlank() &&
+                        !actorStillSignedIn(actorUserId)
+                    ) {
+                        return@runTransaction false
+                    }
+                    val existing = tx.get(docRef)
+                    val existingGroupId =
+                        inviteGroupIdFromDoc(existing.data).orEmpty()
+                    when (
+                        inviteDeleteDecision(
+                            existing.exists(), existingGroupId, groupId
+                        )
+                    ) {
+                        InviteDeleteDecision.DoneVoid -> {
+                            if (existing.exists()) {
+                                Log.w(LOG_TAG, "Invite $code points at group $existingGroupId, not $groupId — not deleting")
+                            }
+                            true
+                        }
+                        InviteDeleteDecision.Delete -> {
+                            tx.delete(docRef)
+                            true
+                        }
+                    }
+                }.await()
             } ?: false
         }.onFailure { err ->
             Log.i(LOG_TAG, "Group invite $code delete deferred (${err.message})")
@@ -10916,11 +11207,18 @@ object GroupRepository {
                 GroupFieldStamps.OWNERS -> ownersLocal
                 else -> inviteLocal
             }
+            // Round 15 P3-7: stamp = the kept value's own
+            // stamp (see mergeOutcomeGroup) — an adopted
+            // cloud value never inherits a future local one.
             if (localWon) {
-                maxOf(local.fieldStamp(field), remote.fieldStamp(field))
+                if (local.fieldStamp(field) > 0L) {
+                    local.fieldStamp(field)
+                } else {
+                    remote.updatedAtMillis
+                }
             } else {
                 maxOf(
-                    local.fieldStamp(field), remote.fieldStamp(field),
+                    remote.fieldStamp(field),
                     remote.updatedAtMillis
                 )
             }
@@ -11341,7 +11639,15 @@ object GroupRepository {
         val id = obj.optString("id", "").trim()
         val name = obj.optString("name", "").trim().take(80)
         val inviteCode = GroupLogic.normalizeInviteCode(obj.optString("inviteCode", ""))
-        if (id.isEmpty() || id.length > 128 || name.isEmpty() ||
+        // Round 15 Area B P3-2: ID SHAPE, not just length.
+        // A backup/local id carrying '|' / '/' / whitespace
+        // corrupted every keyed store it entered (pending
+        // entries "group|user", prefs baselines, Firestore
+        // doc paths) and could alias another group's keys.
+        // Same shape the rules accept (isValidId); a bad
+        // group id refuses the entry (the registry preserves
+        // it verbatim, a backup entry is dropped).
+        if (!isValidFirestoreId(id) || name.isEmpty() ||
             inviteCode.length !in 4..10
         ) {
             return null
@@ -11351,7 +11657,8 @@ object GroupRepository {
             for (i in 0 until minOf(membersArr.length(), 10_000)) {
                 val m = membersArr.optJSONObject(i) ?: continue
                 val uid = m.optString("userId", "").trim()
-                if (uid.isEmpty() || uid.length > 128) continue
+                // Round 15 P3-2: member ids same shape check.
+                if (!isValidFirestoreId(uid)) continue
                 add(
                     GroupMemberProgress(
                         userId = uid,
@@ -11394,7 +11701,7 @@ object GroupRepository {
         val ownerUserIds = buildList {
             for (i in 0 until minOf(ownersArr.length(), 1_000)) {
                 val uid = ownersArr.optString(i, "").trim()
-                if (uid.isNotEmpty() && uid.length <= 128) add(uid)
+                if (isValidFirestoreId(uid)) add(uid)
             }
         }
         return GroupItem(
@@ -11405,7 +11712,12 @@ object GroupRepository {
             zikrName = zikrRaw,
             targetCount = obj.optLong("targetCount", DuroodRepository.ONE_CRORE)
                 .coerceIn(1L, 100_000_000L),
-            creatorUserId = obj.optString("creatorUserId", "").trim().take(128),
+            // Round 15 P3-2: never TRUNCATE a creator id
+            // into a different (aliasing) one — an invalid
+            // shape blanks it and healedCreatorUserId
+            // installs the earliest member instead.
+            creatorUserId = obj.optString("creatorUserId", "").trim()
+                .takeIf { isValidFirestoreId(it) }.orEmpty(),
             // Round 6 P2: owners filtered to decoded members
             // BEFORE distinct/cap (ghost owners cannot crowd
             // out the real owner).
@@ -11509,12 +11821,24 @@ object GroupRepository {
         fun localFieldWins(field: String): Boolean =
             local != null &&
                 local.fieldStamp(field) > backup.updatedAtMillis
+        // Round 15 P3-7: stamp = the kept value's own stamp.
+        // Owners always stay local when a local copy exists,
+        // so their stamp is the local one; an adopted backup
+        // value never inherits a future local stamp.
         val stamps = GroupFieldStamps.ALL.associateWith { field ->
-            maxOf(
-                local?.fieldStamp(field) ?: 0L,
-                backup.fieldStamp(field),
-                if (localFieldWins(field)) 0L else backup.updatedAtMillis
-            )
+            val localKept = local != null &&
+                (localFieldWins(field) ||
+                    field == GroupFieldStamps.OWNERS)
+            if (localKept) {
+                val localStamp = local?.fieldStamp(field) ?: 0L
+                if (localStamp > 0L) localStamp
+                else backup.updatedAtMillis
+            } else {
+                maxOf(
+                    backup.fieldStamp(field),
+                    backup.updatedAtMillis
+                )
+            }
         }.filterValues { it > 0L }
         val owners = (local?.effectiveOwnerUserIds()
             ?: backup.effectiveOwnerUserIds())

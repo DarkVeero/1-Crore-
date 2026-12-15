@@ -232,3 +232,384 @@ test("Signed-in users can get and list announcements, unauthenticated users cann
 });
 
 
+
+// ---------------------------------------------------------------------------
+// Round 15 Area B P3-9: groups / group_invites / member_history rules.
+// These paths had NO emulator coverage — every group rule change shipped
+// on trace review alone. Fixtures mirror toFirestoreMap's exact shape.
+// ---------------------------------------------------------------------------
+
+const GROUP_ID = "grp_test15";
+const INVITE_CODE = "ABC234";
+const CAROL_UID = "carol_uid_789";
+
+function memberRow(userId, lifetime = 0) {
+  return {
+    userId,
+    displayName: userId,
+    todayCount: 0,
+    todayDateKey: "2026-12-15",
+    lifetimeTotalCount: lifetime,
+    weeklyCount: 0,
+    weeklyDateKey: "2026-W51",
+    updatedAtMillis: 1000,
+    joinedAtMillis: 1000,
+  };
+}
+
+function validGroup(overrides = {}) {
+  return {
+    id: GROUP_ID,
+    name: "Halqa",
+    inviteCode: INVITE_CODE,
+    type: "main_durood",
+    zikrName: "",
+    targetCount: 10000000,
+    weeklyTargetCount: 115000,
+    targetPeriodKind: "weekly",
+    targetPeriodStartDateKey: "",
+    targetPeriodEndDateKey: "",
+    creatorUserId: ALICE_UID,
+    ownerUserIds: [ALICE_UID],
+    memberIds: [ALICE_UID],
+    members: [memberRow(ALICE_UID)],
+    serverTotalCount: 0,
+    createdAtMillis: 1000,
+    updatedAtMillis: 1000,
+    ...overrides,
+  };
+}
+
+function twoMemberGroup(overrides = {}) {
+  return validGroup({
+    memberIds: [ALICE_UID, BOB_UID],
+    members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+    ...overrides,
+  });
+}
+
+async function seedGroup(data = validGroup()) {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("groups").doc(GROUP_ID).set(data);
+  });
+}
+
+function validHistory(memberId) {
+  return {
+    userId: memberId,
+    displayName: memberId,
+    dailyTarget: 2600,
+    days: { "2026-12-14": 100 },
+    updatedAtMillis: 1000,
+  };
+}
+
+test("Groups: unauthenticated cannot get/create; creator creates own single-member group only", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("groups").doc(GROUP_ID).get());
+  await assertFails(unauthDb.collection("groups").doc(GROUP_ID).set(validGroup()));
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertSucceeds(aliceDb.collection("groups").doc(GROUP_ID).set(validGroup()));
+  await assertSucceeds(aliceDb.collection("groups").doc(GROUP_ID).get());
+
+  // Create arm is creator-only, exactly one member (the creator).
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertFails(bobDb.collection("groups").doc("grp_other1").set(validGroup({ id: "grp_other1" })));
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_other2").set(
+      validGroup({
+        id: "grp_other2",
+        memberIds: [ALICE_UID, BOB_UID],
+        members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      })
+    )
+  );
+  // Ghost field / malformed invite code / id mismatch are rejected.
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_other3").set(validGroup({ id: "grp_other3", isAdmin: true }))
+  );
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_other4").set(validGroup({ id: "grp_other4", inviteCode: "abc23" }))
+  );
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_other5").set(validGroup({ id: "grp_other6" }))
+  );
+});
+
+test("Groups: member-only list; signed-in get by id; non-member cannot update or delete", async () => {
+  await seedGroup(twoMemberGroup());
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+
+  // The refresh query (memberIds array-contains own uid) works for a member.
+  await assertSucceeds(
+    aliceDb.collection("groups").where("memberIds", "array-contains", ALICE_UID).get()
+  );
+  // No open list for anyone.
+  await assertFails(aliceDb.collection("groups").get());
+  await assertFails(carolDb.collection("groups").get());
+  // Get by (unguessable) id is the invite-capability design.
+  await assertSucceeds(carolDb.collection("groups").doc(GROUP_ID).get());
+  // But a non-member can neither write stats nor delete.
+  await assertFails(
+    carolDb.collection("groups").doc(GROUP_ID).update({ serverTotalCount: 999, updatedAtMillis: 2000 })
+  );
+  await assertFails(carolDb.collection("groups").doc(GROUP_ID).delete());
+});
+
+test("Groups: self-join appends only self; cannot self-promote or rename while joining", async () => {
+  await seedGroup();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ref = bobDb.collection("groups").doc(GROUP_ID);
+
+  await assertFails(
+    ref.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      ownerUserIds: [ALICE_UID, BOB_UID],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertFails(
+    ref.update({
+      memberIds: [BOB_UID, ALICE_UID],
+      members: [memberRow(BOB_UID), memberRow(ALICE_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertFails(
+    ref.update({
+      name: "Hijacked",
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    ref.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+});
+
+test("Groups: member stats update; owner rename/add-owner; non-owner cannot; creator cannot be transferred by write", async () => {
+  await seedGroup(twoMemberGroup());
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const aliceRef = aliceDb.collection("groups").doc(GROUP_ID);
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+
+  // Bob's own stats row update lands.
+  await assertSucceeds(
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+  // Non-owner rename / owner-add / invite-code change are denied.
+  await assertFails(bobRef.update({ name: "Bob's group", updatedAtMillis: 3000 }));
+  await assertFails(
+    bobRef.update({ ownerUserIds: [ALICE_UID, BOB_UID], updatedAtMillis: 3000 })
+  );
+  await assertFails(bobRef.update({ inviteCode: "XYZ789", updatedAtMillis: 3000 }));
+  // Owner rename + add-owner + code regeneration land.
+  await assertSucceeds(aliceRef.update({ name: "New name", updatedAtMillis: 3000 }));
+  await assertSucceeds(
+    aliceRef.update({ ownerUserIds: [ALICE_UID, BOB_UID], updatedAtMillis: 4000 })
+  );
+  await assertSucceeds(aliceRef.update({ inviteCode: "XYZ789", updatedAtMillis: 5000 }));
+  // Creator slot only moves via the heal formula (departed creator ->
+  // earliest member); a direct transfer write is denied even for the owner.
+  await assertFails(aliceRef.update({ creatorUserId: BOB_UID, updatedAtMillis: 6000 }));
+});
+
+test("Groups: self-leave removes only self; owner-remove removes one other; non-owner remove denied", async () => {
+  await seedGroup(twoMemberGroup());
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  // Leaving while also removing Alice is denied.
+  await assertFails(
+    bobRef.update({ memberIds: [BOB_UID], members: [memberRow(BOB_UID)], updatedAtMillis: 2000 })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  await seedGroup(twoMemberGroup());
+  // Bob (non-owner) cannot remove Alice.
+  await assertFails(
+    bobRef.update({
+      memberIds: [BOB_UID],
+      members: [memberRow(BOB_UID)],
+      ownerUserIds: [BOB_UID],
+      creatorUserId: BOB_UID,
+      updatedAtMillis: 3000,
+    })
+  );
+  // Alice (owner) removes Bob.
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertSucceeds(
+    aliceDb.collection("groups").doc(GROUP_ID).update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      updatedAtMillis: 3000,
+    })
+  );
+});
+
+test("Groups: delete needs membership + ownership; departed owner cannot delete", async () => {
+  await seedGroup(twoMemberGroup());
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertFails(bobDb.collection("groups").doc(GROUP_ID).delete());
+
+  // Alice is a stored owner but no longer a member: denied.
+  await seedGroup(
+    validGroup({
+      creatorUserId: BOB_UID,
+      ownerUserIds: [ALICE_UID],
+      memberIds: [BOB_UID],
+      members: [memberRow(BOB_UID)],
+    })
+  );
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertFails(aliceDb.collection("groups").doc(GROUP_ID).delete());
+  // Sole remaining member may delete.
+  await assertSucceeds(bobDb.collection("groups").doc(GROUP_ID).delete());
+});
+
+test("Group invites: creator publishes own code only; no squatting; get is capability, list denied", async () => {
+  await seedGroup();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  await assertFails(
+    unauthDb.collection("group_invites").doc(INVITE_CODE).get()
+  );
+  // Non-creator cannot create; creator cannot squat another code.
+  await assertFails(
+    bobDb.collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: BOB_UID,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("group_invites").doc("ZZZ999").set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    })
+  );
+  // Anyone signed in holding the code may resolve it; nobody lists.
+  await assertSucceeds(bobDb.collection("group_invites").doc(INVITE_CODE).get());
+  await assertFails(bobDb.collection("group_invites").get());
+  await assertFails(bobDb.collection("group_invites").doc("bad!").get());
+});
+
+test("Group invites: creator-transfer heal update; delete rights follow current creator / dead group", async () => {
+  // Group creator is now Bob; invite still records Alice.
+  await seedGroup(
+    twoMemberGroup({ creatorUserId: BOB_UID, ownerUserIds: [BOB_UID] })
+  );
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    });
+  });
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const aliceInvite = aliceDb.collection("group_invites").doc(INVITE_CODE);
+  const bobInvite = bobDb.collection("group_invites").doc(INVITE_CODE);
+
+  // Stale creator can neither heal nor delete while the group lives.
+  await assertFails(aliceInvite.update({ creatorUserId: ALICE_UID }));
+  await assertFails(aliceInvite.delete());
+  // Current creator heals the recorded creator.
+  await assertSucceeds(bobInvite.update({ creatorUserId: BOB_UID }));
+  // GroupId can never be re-pointed by update.
+  await assertFails(bobInvite.update({ groupId: "grp_other9", creatorUserId: BOB_UID }));
+  await assertSucceeds(bobInvite.delete());
+
+  // Dead group's invite: any signed-in cleanup may delete it.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("groups").doc(GROUP_ID).delete();
+    await db.collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    });
+  });
+  await assertSucceeds(aliceInvite.delete());
+});
+
+test("Member history: members read, only self writes, no list, shape enforced", async () => {
+  await seedGroup(twoMemberGroup());
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const aliceHistory = (db) =>
+    db.collection("groups").doc(GROUP_ID).collection("member_history").doc(ALICE_UID);
+
+  await assertSucceeds(aliceHistory(aliceDb).set(validHistory(ALICE_UID)));
+  // Another member may read it; a non-member may not.
+  await assertSucceeds(aliceHistory(bobDb).get());
+  await assertFails(aliceHistory(carolDb).get());
+  await assertFails(
+    aliceDb.collection("groups").doc(GROUP_ID).collection("member_history").get()
+  );
+  // Only the member themself writes their doc.
+  await assertFails(aliceHistory(bobDb).set(validHistory(ALICE_UID)));
+  await assertFails(aliceHistory(carolDb).set(validHistory(ALICE_UID)));
+  // Shape: userId mismatch and ghost fields are denied.
+  await assertFails(aliceHistory(aliceDb).set(validHistory(BOB_UID)));
+  await assertFails(
+    aliceHistory(aliceDb).set({ ...validHistory(ALICE_UID), isAdmin: true })
+  );
+});
+
+test("Member history delete: owner cleanup, own orphan cleanup, others denied", async () => {
+  await seedGroup(twoMemberGroup());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const col = ctx.firestore()
+      .collection("groups").doc(GROUP_ID).collection("member_history");
+    await col.doc(BOB_UID).set(validHistory(BOB_UID));
+  });
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const bobHistory = (db) =>
+    db.collection("groups").doc(GROUP_ID).collection("member_history").doc(BOB_UID);
+
+  await assertFails(bobHistory(carolDb).delete());
+  // Owner deletes a member's history (owner-remove cleanup).
+  await assertSucceeds(bobHistory(aliceDb).delete());
+
+  // Removed member's own orphan doc stays deletable by its owner,
+  // but nobody else's does.
+  await seedGroup(validGroup()); // Alice only now
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const col = ctx.firestore()
+      .collection("groups").doc(GROUP_ID).collection("member_history");
+    await col.doc(BOB_UID).set(validHistory(BOB_UID));
+    await col.doc(ALICE_UID).set(validHistory(ALICE_UID));
+  });
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertFails(
+    bobDb.collection("groups").doc(GROUP_ID)
+      .collection("member_history").doc(ALICE_UID).delete()
+  );
+  await assertSucceeds(bobHistory(bobDb).delete());
+});

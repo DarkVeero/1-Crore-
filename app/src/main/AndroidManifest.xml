@@ -63,23 +63,56 @@
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
                     android:pathPrefix="/__/auth/action" />
                 <!-- Group invite link: tap -> app opens -> joins group.
-                     Round 11 Area B P3-1: pathPrefix is
+                     Round 11 Area B P3-1: paths are
                      case-sensitive, so /JOIN/CODE and /Join/CODE
                      need their own entries (the in-app parser
                      and landing page already accept any case;
-                     other mixed cases still land in the browser). -->
+                     other mixed cases still land in the browser).
+                     Round 15 Area B P3-3: exact path / glob
+                     instead of pathPrefix — the prefix also
+                     claimed malformed /joinXYZ and
+                     /join/CODE/extra. Each case variant gets
+                     the three shapes the parser accepts:
+                     /join (?code=), /join/ (?code=) and
+                     /join/...... (exactly six code chars;
+                     glob cannot restrict to alphanumerics,
+                     the parser still rejects non-codes). -->
                 <data
                     android:scheme="https"
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
-                    android:pathPrefix="/join" />
+                    android:path="/join" />
                 <data
                     android:scheme="https"
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
-                    android:pathPrefix="/JOIN" />
+                    android:path="/join/" />
                 <data
                     android:scheme="https"
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
-                    android:pathPrefix="/Join" />
+                    android:pathPattern="/join/......" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:path="/JOIN" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:path="/JOIN/" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:pathPattern="/JOIN/......" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:path="/Join" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:path="/Join/" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:pathPattern="/Join/......" />
             </intent-filter>
 
             <!-- Custom-scheme fallback used by the invite landing page
@@ -90,9 +123,20 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
 
+                <!-- Round 15 P3-3: the shapes the landing page
+                     generates (/CODE, plus /?code=); the bare
+                     scheme+host claimed every path. No
+                     empty-path entry: android:path must start
+                     with "/", and nothing generates the bare
+                     onecrore://join?code= form. -->
                 <data
                     android:scheme="onecrore"
-                    android:host="join" />
+                    android:host="join"
+                    android:path="/" />
+                <data
+                    android:scheme="onecrore"
+                    android:host="join"
+                    android:pathPattern="/......" />
             </intent-filter>
         </activity>
 

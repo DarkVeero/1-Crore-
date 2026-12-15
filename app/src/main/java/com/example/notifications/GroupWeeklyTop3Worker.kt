@@ -109,6 +109,47 @@ fun rankClosedWeekTopThreeByMember(
         .take(3)
 
 /**
+ * Round 15 Area B P3-4: re-rank a closed week against the
+ * FRESH member rows at post time. The fetch above is slow;
+ * ranking the stale snapshot posted removed members, stale
+ * names and sanitize caps from superseded aggregates.
+ * Removed members drop out, names/caps come from the fresh
+ * rows, and the raw (unsanitized) days are re-sanitized
+ * against them. Returns null when the fresh roster holds
+ * a member whose days were never fetched (joined mid-run)
+ * or a join date moved (the fetch-time join filter may
+ * have cut days the fresh date allows) — the caller
+ * retries for a fresh fetch instead of posting a ranking
+ * it cannot prove. Pure for tests.
+ */
+fun top3FreshRanking(
+    freshMembers: List<com.example.groups.GroupMemberProgress>,
+    fetchedDays: Map<String, Pair<Long, Map<String, Long>>>,
+    groupCreatedAtMillis: Long,
+    weekStart: LocalDate,
+    weekEnd: LocalDate
+): List<Triple<String, String, Long>>? {
+    val totals = mutableListOf<Triple<String, String, Long>>()
+    for (member in freshMembers.distinctBy { it.userId }) {
+        val (fetchedJoinedAt, rawDays) = fetchedDays[member.userId]
+            ?: return null
+        if (fetchedJoinedAt != member.joinedAtMillis) return null
+        val days = sanitizeGroupMemberDays(
+            filterDaysFromGroupAndJoin(
+                rawDays, groupCreatedAtMillis, member.joinedAtMillis
+            ),
+            member
+        )
+        totals += Triple(
+            member.userId,
+            member.displayName,
+            sumDaysInRange(days, weekStart, weekEnd)
+        )
+    }
+    return rankClosedWeekTopThreeByMember(totals)
+}
+
+/**
  * Exact owner-approved wording (proper English; only non-English is
  * مَاشَاءَ اللّٰهُ with airaab). Ranked entries are "1. Name (count)"
  * joined by spaces; counts are raw (no comma formatting).
@@ -305,7 +346,7 @@ class GroupWeeklyTop3Worker(
         unfiredWeeks: List<Pair<String, Pair<LocalDate, LocalDate>>>,
         currentUserId: String
     ) {
-        // (userId, displayName, sanitized days) per member.
+        // userId -> (joinedAtMillis, raw filtered days).
         // Round 14 Area B P3-5: dedupe + bound parallelism
         // (was one sequential read per member; unbounded
         // parallel would burst quota on a large group).
@@ -321,7 +362,7 @@ class GroupWeeklyTop3Worker(
                             // second device the local ledger is empty
                             // and the member's own days live only in
                             // their member_history doc — merge both
-                            // (ledger wins) like the group screens do.
+                            // (max per day) like the group screens do.
                             // P2-16: a failed self-doc fetch RETRIES
                             // the whole run (getOrThrow, like other
                             // members) — ranking on the ledger alone
@@ -341,7 +382,18 @@ class GroupWeeklyTop3Worker(
                                 )
                                 .getOrThrow().days
                             filterDaysFromGroupAndJoin(
-                                mergeSelfGroupDays(ledgerDays, docDays),
+                                // Round 15 P2-4: max per day
+                                // (stale ledger undercounted
+                                // the ranking); explicit-reduce
+                                // markers excepted.
+                                mergeSelfGroupDays(
+                                    ledgerDays, docDays,
+                                    GroupRepository
+                                        .readPendingHistoryReduceDays(
+                                            context, group.id,
+                                            currentUserId
+                                        )
+                                ),
                                 group.createdAtMillis,
                                 member.joinedAtMillis
                             )
@@ -360,11 +412,11 @@ class GroupWeeklyTop3Worker(
                                 member.joinedAtMillis
                             )
                         }
-                        Triple(
-                            member.userId,
-                            member.displayName,
-                            sanitizeGroupMemberDays(days, member)
-                        )
+                        // Round 15 P3-4: RAW days + the join
+                        // date they were filtered by; the
+                        // ranking re-sanitizes against the
+                        // fresh rows at post time.
+                        member.userId to (member.joinedAtMillis to days)
                     }
                 }
             }.awaitAll()
@@ -377,14 +429,6 @@ class GroupWeeklyTop3Worker(
             val firedKey =
                 "group_top3_notified_${currentUserId}_${group.id}_$closedWeekKey"
             if (isFired(context, firedKey)) continue
-            val totals = memberDays.map { (uid, name, days) ->
-                Triple(uid, name, sumDaysInRange(days, weekStart, weekEnd))
-            }
-            val topThree = rankClosedWeekTopThreeByMember(totals)
-            if (topThree.isEmpty()) {
-                // Nobody read (yet): skip silently, unmarked.
-                continue
-            }
             // Round 3 Area C: mark fired BEFORE posting, idempotently
             // (same key, same notification id per group). Marking
             // after left a crash window — post landed, process died
@@ -413,6 +457,23 @@ class GroupWeeklyTop3Worker(
             ) {
                 return
             }
+            // Round 15 P3-4: ranking revalidated against the
+            // fresh roster/rows (see top3FreshRanking). A
+            // roster the fetch cannot prove throws for a
+            // retry with fresh data; nobody-read stays
+            // unmarked, as before.
+            val topThree = top3FreshRanking(
+                freshMembers = freshGroup.members,
+                fetchedDays = memberDays.toMap(),
+                groupCreatedAtMillis = freshGroup.createdAtMillis,
+                weekStart = weekStart,
+                weekEnd = weekEnd
+            ) ?: throw IllegalStateException(
+                "Top 3 roster changed during fetch for ${group.id}"
+            )
+            if (topThree.isEmpty()) {
+                continue
+            }
             // Round 14 P3-9: a failed mark commit must not
             // post — the next run would post the same Top 3
             // again. Throwing retries the run transiently.
@@ -421,12 +482,24 @@ class GroupWeeklyTop3Worker(
                     "Top 3 fired-mark commit failed for ${group.id}"
                 )
             }
-            val posted = postNotification(
-                context, group, closedWeekKey, currentUserId,
-                formatTopThreeMessage(
-                    topThree.map { (_, name, count) -> name to count }
+            // Round 15 P3-4: ANY exception between mark and
+            // post unmarks and rethrows for retry. The old
+            // code caught only SecurityException inside
+            // postNotification — a builder/PendingIntent/id
+            // failure propagated with the week already marked
+            // fired, so the Top 3 was lost forever despite
+            // the retry.
+            val posted = try {
+                postNotification(
+                    context, freshGroup, closedWeekKey, currentUserId,
+                    formatTopThreeMessage(
+                        topThree.map { (_, name, count) -> name to count }
+                    )
                 )
-            )
+            } catch (err: Exception) {
+                unmarkFired(context, firedKey)
+                throw err
+            }
             if (!posted) unmarkFired(context, firedKey)
         }
     }

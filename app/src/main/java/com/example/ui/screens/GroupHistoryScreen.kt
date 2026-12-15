@@ -122,6 +122,101 @@ fun buildCombinedGroupDays(
 fun groupHistoryWeekFloorExcess(weekFloor: Long, isoWeekDaySum: Long): Long =
     (weekFloor - isoWeekDaySum).coerceAtLeast(0L)
 
+/**
+ * Round 15 Area B P2-5: apply the week-floor [excess] to
+ * the built list, CREATING today's month / week-of-month
+ * headers when the day rows do not contain them. The old
+ * lift-only map had nothing to lift when every weekly
+ * count lived only in members[] (empty/stale history docs,
+ * todayFloor 0): the screen read "No counts yet" under a
+ * weekly total that was plainly non-zero. A created header
+ * carries dayCount 0 (no day rows are invented) and the
+ * excess as its total. A present-but-collapsed month only
+ * lifts — no week header is inserted under a collapsed
+ * month. Pure for tests.
+ */
+fun applyGroupHistoryWeekFloor(
+    built: List<HistoryListItem>,
+    excess: Long,
+    currentYearMonth: YearMonth,
+    currentWeek: Int,
+    monthExpanded: Boolean,
+    weekExpanded: Boolean
+): List<HistoryListItem> {
+    if (excess <= 0L) return built
+    val monthIndex = built.indexOfFirst {
+        it is HistoryListItem.MonthHeader &&
+            it.yearMonth == currentYearMonth
+    }
+    val weekIndex = built.indexOfFirst {
+        it is HistoryListItem.WeekHeader &&
+            it.yearMonth == currentYearMonth &&
+            it.week == currentWeek
+    }
+    val lifted = built.map { item ->
+        when (item) {
+            is HistoryListItem.MonthHeader ->
+                if (item.yearMonth == currentYearMonth) {
+                    item.copy(total = item.total + excess)
+                } else {
+                    item
+                }
+            is HistoryListItem.WeekHeader ->
+                if (item.yearMonth == currentYearMonth &&
+                    item.week == currentWeek
+                ) {
+                    item.copy(total = item.total + excess)
+                } else {
+                    item
+                }
+            else -> item
+        }
+    }
+    if (monthIndex >= 0 && weekIndex >= 0) return lifted
+    val result = lifted.toMutableList()
+    if (monthIndex < 0) {
+        // Current month is the newest partition: it leads.
+        result.add(
+            0,
+            HistoryListItem.MonthHeader(
+                yearMonth = currentYearMonth,
+                total = excess,
+                dayCount = 0,
+                expanded = monthExpanded
+            )
+        )
+        if (monthExpanded) {
+            result.add(
+                1,
+                HistoryListItem.WeekHeader(
+                    yearMonth = currentYearMonth,
+                    week = currentWeek,
+                    total = excess,
+                    dayCount = 0,
+                    expanded = weekExpanded
+                )
+            )
+        }
+    } else {
+        val month = lifted[monthIndex] as HistoryListItem.MonthHeader
+        if (month.expanded) {
+            // Today's week chunk is the newest chunk of the
+            // month, directly under its header.
+            result.add(
+                monthIndex + 1,
+                HistoryListItem.WeekHeader(
+                    yearMonth = currentYearMonth,
+                    week = currentWeek,
+                    total = excess,
+                    dayCount = 0,
+                    expanded = weekExpanded
+                )
+            )
+        }
+    }
+    return result
+}
+
 // Fix 324 Item 6 (G2): history tabs — This week / This month /
 // Custom filter the already-loaded days (no new reads). Tab state is
 // local remember and resets to This week on re-entry.
@@ -231,17 +326,19 @@ fun GroupHistoryScreen(
             }
         }
         val excess = groupHistoryWeekFloorExcess(weekFloor, isoWeekDaySum)
-        if (excess <= 0L) return@remember built
-        val currentWeek = weekOfMonth(currentDate)
-        built.map { item ->
-            when (item) {
-                is HistoryListItem.MonthHeader ->
-                    if (item.yearMonth == currentYearMonth) item.copy(total = item.total + excess) else item
-                is HistoryListItem.WeekHeader ->
-                    if (item.yearMonth == currentYearMonth && item.week == currentWeek) item.copy(total = item.total + excess) else item
-                else -> item
-            }
-        }
+        // Round 15 P2-5: create today's headers when the
+        // day rows lack them (weekly counts only in
+        // members[]) instead of lifting nothing.
+        applyGroupHistoryWeekFloor(
+            built = built,
+            excess = excess,
+            currentYearMonth = currentYearMonth,
+            currentWeek = weekOfMonth(currentDate),
+            monthExpanded = currentYearMonth in expandedMonths,
+            weekExpanded = HistoryWeekKey(
+                currentYearMonth, weekOfMonth(currentDate)
+            ) in expandedWeeks
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -402,7 +499,10 @@ fun GroupHistoryScreen(
                     onClick = onRetry,
                     modifier = Modifier.testTag("group_history_retry_button")
                 )
-            } else if (visibleDays.isEmpty()) {
+            } else if (listItems.isEmpty()) {
+                // Round 15 P2-5: judged on the rendered list,
+                // not the day rows — a week-floor header with
+                // no day rows is still counts to show.
                 Surface(
                     color = palette.cardSurface,
                     shape = RoundedCornerShape(16.dp),

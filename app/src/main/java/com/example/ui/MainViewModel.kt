@@ -5173,8 +5173,9 @@ class MainViewModel(
     // Fix 326 F1: MERGE the two sources instead of picking one —
     // the all-or-nothing fallback hid the viewer's legit pre-cutover
     // days from Group history the moment the ledger went non-empty
-    // (Yesterday read 12 instead of 21). Ledger wins on key
-    // conflicts. One extra doc read per self load (the price of the
+    // (Yesterday read 12 instead of 21). Max per day
+    // (Round 15 P2-4), explicit-reduce markers excepted.
+    // One extra doc read per self load (the price of the
     // merge); creation-guarded like every other doc read. A fetch
     // failure returns the ledger days alone (best-effort; the next
     // load retries) rather than showing a stale or partial view.
@@ -5196,7 +5197,14 @@ class MainViewModel(
         val docResult = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId)
         val docDays = docResult.getOrNull()
             ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, selfJoinedAt) } ?: emptyMap()
-        val merged = mergeSelfGroupDays(ledgerDays, docDays)
+        // Round 15 P2-4: max per day; an explicit-reduce
+        // marker is the only day allowed below the max.
+        val merged = mergeSelfGroupDays(
+            ledgerDays, docDays,
+            GroupRepository.readPendingHistoryReduceDays(
+                appContext, groupId, currentUserId
+            )
+        )
         val selfMember = group.members.firstOrNull { it.userId == currentUserId }
         // P3-15: future days drop even with no member row
         // to sanitize against.
@@ -5278,8 +5286,8 @@ class MainViewModel(
                 )
                 // Fix 326 F1: the ledger holds only post-migration
                 // days — the doc may still hold legit pre-cutover
-                // days. Fetch and merge in the background (ledger
-                // wins on conflicts); the state updates only if the
+                // days. Fetch and merge in the background (max
+                // per day, Round 15 P2-4); the state updates only if the
                 // merge adds anything, and only while this history
                 // is still open — the instant ledger render above
                 // stays the first paint. The ledger is re-read here
@@ -5299,7 +5307,15 @@ class MainViewModel(
                     // group/member equality alone let the stale
                     // merge overwrite the fresh screen.
                     if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
-                    val merged = sanitizeGroupMemberDays(mergeSelfGroupDays(freshLedgerDays, docDays), member)
+                    val merged = sanitizeGroupMemberDays(
+                        mergeSelfGroupDays(
+                            freshLedgerDays, docDays,
+                            GroupRepository.readPendingHistoryReduceDays(
+                                appContext, groupId, currentUserId
+                            )
+                        ),
+                        member
+                    )
                     if (merged != freshLedgerDays) {
                         val current = memberHistoryStateFlow.value
                         if (current != null && current.groupId == groupId && current.memberId == memberId) {
@@ -5973,7 +5989,7 @@ class MainViewModel(
     // instead of hiding it behind the personal sync's "Synced" message.
     // True when nothing was dirty or every push landed.
     private suspend fun pushDirtyGroupStatsDuringBatchSync(): Boolean {
-        val actorUserId = actorUserId
+        val actorUserId = currentUserId
         if (!groupActorStillCurrent(actorUserId)) return false
         val groupIds = (dirtyGroupSyncIds + GroupRepository.getDirtyGroupSyncIds(appContext, actorUserId)).distinct()
         var allPushed = true

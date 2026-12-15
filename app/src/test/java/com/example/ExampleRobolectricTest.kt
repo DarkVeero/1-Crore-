@@ -10024,7 +10024,7 @@ class ExampleRobolectricTest {
         )
         assertEquals(mapOf("2026-12-09" to 9L, "2026-12-10" to 6L), merged)
 
-        // Ledger wins on a key conflict (it is the live source).
+        // Max wins on a key conflict (Round 15 P2-4).
         assertEquals(
             mapOf("2026-12-10" to 7L),
             com.example.groups.mergeSelfGroupDays(

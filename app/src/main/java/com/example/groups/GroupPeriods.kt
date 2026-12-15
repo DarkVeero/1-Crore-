@@ -193,9 +193,36 @@ fun sanitizeGroupMemberDays(
     }
     val result = dropFutureGroupDays(days, today)
         .toMutableMap()
+    // Round 15 Area B P3-8: excess is trimmed from the
+    // least-attributable days first. Days BEFORE the member
+    // joined cannot be this membership's group reading at
+    // all (leaked personal / previous membership), and the
+    // join day itself is mixed attribution (personal counts
+    // from earlier that day vs group taps after joining are
+    // indistinguishable in a day total) — both go before
+    // plain post-join days. Within a tier, oldest first, so
+    // recent real counts survive. What the data cannot tell
+    // us: a leak on an ordinary post-join day vs legit old
+    // history — there the oldest-first order stands and a
+    // recent leak can still eat old legit days (documented
+    // limit; the aggregates caps keep every total honest).
+    // Unknown join date (0, legacy rows) = no tiering.
+    val joinedDate = member.joinedAtMillis.takeIf { it > 0L }?.let {
+        Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+    }
+    fun trimTier(key: String): Int {
+        if (joinedDate == null) return 2
+        val date = runCatching { LocalDate.parse(key) }.getOrNull()
+            ?: return 0
+        return when {
+            date.isBefore(joinedDate) -> 0
+            date == joinedDate -> 1
+            else -> 2
+        }
+    }
     fun trimOldestFirst(excess: Long, keys: Collection<String>) {
         var remaining = excess
-        for (key in keys.sorted()) {
+        for (key in keys.sortedWith(compareBy({ trimTier(it) }, { it }))) {
             if (remaining <= 0L) break
             val current = result[key] ?: continue
             val cut = minOf(current, remaining)
@@ -228,16 +255,41 @@ fun sanitizeGroupMemberDays(
  * sources that can hold them. The 144 migration dropped the legacy
  * (shared) ledger, so pre-cutover days live ONLY in the
  * member_history doc; the per-user ledger holds the fresh days.
- * Union of both, ledger wins on key conflicts (the ledger is the
- * live source of truth post-320; the doc is its mirror). Never pick
+ * Union of both, max per day (Round 15 P2-4: a stale
+ * ledger must not undercount a newer doc day). Never pick
  * one source over the other — the all-or-nothing fallback hid the
  * viewer's legit pre-cutover days from Group history (Yesterday
  * read 12 instead of 21) the moment the ledger went non-empty.
  */
-fun mergeSelfGroupDays(ledgerDays: Map<String, Long>, docDays: Map<String, Long>): Map<String, Long> {
-    if (ledgerDays.isEmpty()) return docDays
-    if (docDays.isEmpty()) return ledgerDays
-    return docDays + ledgerDays
+fun mergeSelfGroupDays(
+    ledgerDays: Map<String, Long>,
+    docDays: Map<String, Long>,
+    // Round 15 Area B P2-4: dateKey -> the exact value an
+    // EXPLICIT reduction on this phone set that day to.
+    // Only these days may go below the max (see below).
+    explicitReduceDays: Map<String, Long> = emptyMap()
+): Map<String, Long> {
+    // Round 15 Area B P2-4: MAX per day, never ledger-wins.
+    // The ledger can be STALE for a day the cloud doc holds
+    // newer (same account tapped on another device, or this
+    // phone's ledger predates a restore) — ledger-wins
+    // undercounted the self history and the Top 3 ranking
+    // (ledger 100 vs doc 150 showed 100). The one exception
+    // is an explicit-reduce day: its recorded target wins
+    // exactly (0 removes the day), so a deliberate reduction
+    // still shows at once instead of being maxed back up by
+    // the not-yet-mirrored doc. Same contract as
+    // mergeMemberHistoryDaysForPush (Round 13).
+    val merged = (ledgerDays.keys + docDays.keys)
+        .associateWith { dateKey ->
+            maxOf(ledgerDays[dateKey] ?: 0L, docDays[dateKey] ?: 0L)
+        }
+        .toMutableMap()
+    for ((dateKey, target) in explicitReduceDays) {
+        if (target > 0L) merged[dateKey] = target else merged.remove(dateKey)
+    }
+    merged.entries.removeIf { it.value <= 0L }
+    return merged
 }
 
 /**
@@ -247,8 +299,8 @@ fun mergeSelfGroupDays(ledgerDays: Map<String, Long>, docDays: Map<String, Long>
  * ledger alone — after sign-out (ledger cleared) or on a second
  * device (empty ledger, old cutover) that full-set() wiped the
  * member's real group days from the cloud doc. Now the existing doc
- * days are ALWAYS preserved (ledger wins per-day, so reductions made
- * on this phone still land), and both sources are filtered to the
+ * days are ALWAYS preserved (max per day, explicit-reduce
+ * markers excepted, so reductions made on this phone still land), and both sources are filtered to the
  * group-creation / member-join date and capped to the members[]
  * aggregates — so a polluted doc (leaked personal days) still cleans
  * itself on the next push, without ever wiping legit days just
