@@ -310,8 +310,17 @@ internal fun CustomAmountDialog(
                 OutlinedTextField(
                     value = input,
                     onValueChange = { raw ->
-                        refused = false
-                        input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                        // Round 37 Area A F2: refuse
+                        // growth past the raw cap whole,
+                        // before normalizing the paste.
+                        if (acceptCappedInput(
+                                raw, input,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            refused = false
+                            input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                        }
                     },
                     label = { Text("Enter Amount") },
                     // Round 29 Area A F7: the range hint

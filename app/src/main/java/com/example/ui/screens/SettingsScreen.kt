@@ -77,6 +77,7 @@ import androidx.core.content.ContextCompat
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.capErrorDetailTextOrNull
 import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementOwnerConfig
@@ -132,10 +133,18 @@ private val settingsAppScope =
  * fallback — localizedMessage is null for many IO /
  * provider exceptions, and the notices read
  * "Backup export failed: null".
+ *
+ * Round 37 Area A F1: capped at this choke point — a
+ * SAF/provider message, or a BackupCodec
+ * require-message embedding a corrupt row's name /
+ * dateKey whole, was rendered entire in the sticky
+ * Settings banner and spoken entire by TalkBack.
+ * The codec messages themselves are unchanged; only
+ * the rendered detail is bounded (ellipsis-marked).
  */
 internal fun settingsErrorDetail(error: Throwable?): String =
-    error?.localizedMessage?.takeIf { it.isNotBlank() }
-        ?: error?.message?.takeIf { it.isNotBlank() }
+    capErrorDetailTextOrNull(error?.localizedMessage)
+        ?: capErrorDetailTextOrNull(error?.message)
         ?: "unknown error"
 
 /**
@@ -2332,14 +2341,43 @@ internal fun editPlanYearsInputInvalid(
  */
 internal const val MAX_YEARS_INPUT_CHARS = 12
 
-internal fun normalizeYearsInput(raw: String): String =
-    GroupLogic.normalizeDigitInput(raw)
-        .map { ch ->
-            if (ch == ',' || ch == '\u066B') '.' else ch
+internal fun normalizeYearsInput(raw: String): String {
+    // Round 37 Area A F2: collect-then-stop instead
+    // of map/filter/join over the WHOLE raw paste
+    // before take(12) — the output only ever depends
+    // on the first MAX_YEARS_INPUT_CHARS surviving
+    // chars, so scanning past them was pure waste
+    // (and copied the mega-paste several times).
+    // Output is byte-identical for every input.
+    // Callers additionally raw-cap growth at
+    // MAX_NUMERIC_INPUT_RAW_CHARS before calling, so
+    // a paste of pure non-survivors is refused whole
+    // instead of scanned.
+    // Survivor test on the RAW char is exact: digit
+    // normalization maps digit->digit and leaves the
+    // rest, and ',' / U+066B fold to '.', so the
+    // surviving set is digits + '.' + ',' + U+066B
+    // either way. Only the <=12 survivors are then
+    // normalized/folded, never the whole paste.
+    val survivors = StringBuilder(MAX_YEARS_INPUT_CHARS)
+    for (ch in raw) {
+        if (ch.isDigit() || ch == '.' ||
+            ch == ',' || ch == '\u066B'
+        ) {
+            survivors.append(ch)
+            if (survivors.length >=
+                MAX_YEARS_INPUT_CHARS
+            ) {
+                break
+            }
         }
-        .filter { it.isDigit() || it == '.' }
-        .joinToString("")
-        .take(MAX_YEARS_INPUT_CHARS)
+    }
+    return GroupLogic.normalizeDigitInput(
+        survivors.toString()
+    ).map { ch ->
+        if (ch == ',' || ch == '\u066B') '.' else ch
+    }.joinToString("")
+}
 
 /**
  * Round 35 Area A F6: name-field input guard, shared
@@ -2359,11 +2397,25 @@ internal fun acceptNameInput(
     candidate: String,
     current: String,
     maxTrimmedLength: Int
-): Boolean =
-    candidate.length < current.length ||
-        (candidate.trim().length <= maxTrimmedLength &&
-            (candidate.length <= MAX_NAME_INPUT_CHARS ||
-                candidate.length <= current.length))
+): Boolean {
+    // Shortening is always allowed (anti-freeze).
+    if (candidate.length < current.length) return true
+    // Round 37 Area A F2: judge the RAW length
+    // BEFORE trim() — growth past the raw cap is
+    // refused on length alone, without scanning /
+    // copying an unbounded whitespace paste just to
+    // learn its trimmed length is tiny. The trim
+    // below only ever runs on a candidate at/under
+    // the raw cap, or a same-length edit of a value
+    // already held in state. Accept/refuse outcomes
+    // are unchanged for every input.
+    if (candidate.length > MAX_NAME_INPUT_CHARS &&
+        candidate.length > current.length
+    ) {
+        return false
+    }
+    return candidate.trim().length <= maxTrimmedLength
+}
 
 /**
  * Round 36 Area A F1/F2: generic growth cap for
@@ -2387,6 +2439,24 @@ internal fun acceptCappedInput(
 ): Boolean =
     candidate.length <= maxChars ||
         candidate.length <= current.length
+
+/**
+ * Round 37 Area A F2: raw-growth cap for the numeric
+ * fields (add-amount, custom target/current, edit-day
+ * / log-a-day count, daily target, years). They ran
+ * normalizeDigitInput(raw).filter{isDigit}.take(9|12)
+ * — copying/scanning the WHOLE raw paste before the
+ * take — so a mega-paste froze the dialog even though
+ * only 9-12 chars could ever land. Growth past 32 raw
+ * chars is now refused whole via [acceptCappedInput]
+ * BEFORE any normalization (32 is generous: the
+ * longest legitimate entry is 12 digits, plus room
+ * for separators/spaces in a pasted formatted number);
+ * in-cap input keeps the exact existing
+ * normalize+take truncation and over-max error
+ * wording, and shortening is always allowed.
+ */
+internal const val MAX_NUMERIC_INPUT_RAW_CHARS = 32
 
 /**
  * Round 36 Area A F2: generous cap for the
@@ -2479,6 +2549,18 @@ private fun EditPlanDialog(
                     enabled = !targetComplete,
                     onValueChange = { raw ->
                         if (targetComplete) return@OutlinedTextField
+                        // Round 37 Area A F2: raw cap
+                        // before normalization; a refused
+                        // mega-paste changes nothing (the
+                        // standing yearsEditInvalid and
+                        // daily stay exactly as shown).
+                        if (!acceptCappedInput(
+                                raw, yearsInput,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            return@OutlinedTextField
+                        }
                         val filtered = normalizeYearsInput(raw)
                         if (filtered.count { it == '.' } <= 1) {
                             yearsInput = filtered
@@ -2541,6 +2623,17 @@ private fun EditPlanDialog(
                 OutlinedTextField(
                     value = dailyInput,
                     onValueChange = { raw ->
+                        // Round 37 Area A F2: raw cap
+                        // before normalization; a refused
+                        // mega-paste must not clear a
+                        // standing invalid-years block.
+                        if (!acceptCappedInput(
+                                raw, dailyInput,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            return@OutlinedTextField
+                        }
                         // Round 4 Area A P3: no silent truncation —
                         // take(8) turned a typed 100000000 into
                         // 10000000 (the max) with no warning. Keep

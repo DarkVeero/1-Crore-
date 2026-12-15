@@ -811,8 +811,17 @@ private fun CreateOrEditCustomCounterDialog(
                 OutlinedTextField(
                     value = targetInput,
                     onValueChange = { raw ->
-                        targetTouched = true
-                        targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                        // Round 37 Area A F2: raw cap
+                        // before normalization (see
+                        // MAX_NUMERIC_INPUT_RAW_CHARS).
+                        if (acceptCappedInput(
+                                raw, targetInput,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            targetTouched = true
+                            targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                        }
                     },
                     label = { Text("Target Count") },
                     isError = showTargetError,
@@ -842,8 +851,14 @@ private fun CreateOrEditCustomCounterDialog(
                     OutlinedTextField(
                         value = countInput,
                         onValueChange = { raw ->
-                            countTouched = true
-                            countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                            if (acceptCappedInput(
+                                    raw, countInput,
+                                    MAX_NUMERIC_INPUT_RAW_CHARS
+                                )
+                            ) {
+                                countTouched = true
+                                countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                            }
                         },
                         label = { Text("Current Count") },
                         isError = showCountError,
@@ -966,8 +981,14 @@ private fun CustomCounterAmountDialog(
                 OutlinedTextField(
                     value = input,
                     onValueChange = { raw ->
-                        refused = false
-                        input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                        if (acceptCappedInput(
+                                raw, input,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            refused = false
+                            input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                        }
                     },
                     label = { Text("Enter Amount") },
                     // Round 29 Area A F7: the range hint

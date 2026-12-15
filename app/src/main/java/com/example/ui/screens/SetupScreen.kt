@@ -373,6 +373,17 @@ fun SetupScreen(
                             // separator folds to a dot
                             // ("1,5" is 1.5 years, not 15)
                             // and the input is length-capped.
+                            // Round 37 Area A F2: raw cap
+                            // before normalization; a
+                            // refused mega-paste changes
+                            // nothing shown.
+                            if (!acceptCappedInput(
+                                    raw, yearsInput,
+                                    MAX_NUMERIC_INPUT_RAW_CHARS
+                                )
+                            ) {
+                                return@OutlinedTextField
+                            }
                             val filtered = normalizeYearsInput(raw)
                             if (filtered.count { it == '.' } <= 1) {
                                 yearsInput = filtered
@@ -427,6 +438,18 @@ fun SetupScreen(
                     OutlinedTextField(
                         value = dailyInput,
                         onValueChange = { raw ->
+                            // Round 37 Area A F2: raw cap
+                            // before normalization; a
+                            // refused mega-paste must not
+                            // clear a standing invalid-
+                            // years block or mark touched.
+                            if (!acceptCappedInput(
+                                    raw, dailyInput,
+                                    MAX_NUMERIC_INPUT_RAW_CHARS
+                                )
+                            ) {
+                                return@OutlinedTextField
+                            }
                             // P3-7: no silent truncation —
                             // take(8) turned a typed
                             // 100000000 into 10000000 (the

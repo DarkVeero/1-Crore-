@@ -9,6 +9,7 @@ import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
 import com.example.R
+import com.example.capErrorDetailTextOrNull
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
 import com.example.announcements.MilestoneAnnouncementManager
@@ -551,16 +552,27 @@ class DuroodRepository(
         val prefs = appContext?.getSharedPreferences(
             SYNC_WARNING_PREFS_NAME, Context.MODE_PRIVATE
         ) ?: return
-        if (warning.isNullOrBlank()) {
+        // Round 37 Area A F1: cap on write too, so a
+        // joined multi-warning string cannot persist
+        // unbounded; peek caps again for legacy values
+        // written before this bound existed.
+        val capped = capErrorDetailTextOrNull(warning)
+        if (capped == null) {
             prefs.edit().remove(userId).apply()
         } else {
-            prefs.edit().putString(userId, warning).apply()
+            prefs.edit().putString(userId, capped).apply()
         }
     }
 
-    fun peekSyncWarning(userId: String): String? = appContext
-        ?.getSharedPreferences(SYNC_WARNING_PREFS_NAME, Context.MODE_PRIVATE)
-        ?.safeGetString(userId, null)?.takeIf { it.isNotBlank() }
+    fun peekSyncWarning(userId: String): String? =
+        capErrorDetailTextOrNull(
+            appContext
+                ?.getSharedPreferences(
+                    SYNC_WARNING_PREFS_NAME,
+                    Context.MODE_PRIVATE
+                )
+                ?.safeGetString(userId, null)
+        )
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid

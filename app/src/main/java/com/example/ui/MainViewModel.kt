@@ -1,6 +1,7 @@
 package com.example.ui
 
 import com.example.safeGetString
+import com.example.capErrorDetailTextOrNull
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -699,8 +700,15 @@ internal class StatusMessageHolder {
         get() = state.value.text
         set(newValue) {
             synchronized(lock) {
+                // Round 37 Area A F1: cap at the setter
+                // choke point — callers feed raw
+                // e.message / localizedMessage, and the
+                // banner + snackbar rendered (and
+                // TalkBack spoke) the whole string.
+                // Blank reads as no message (the
+                // Settings banner showed an empty box).
                 state.value = StatusMessageState(
-                    newValue,
+                    capErrorDetailTextOrNull(newValue),
                     state.value.generation + 1L
                 )
             }
@@ -763,7 +771,12 @@ class BackupTransferState {
     fun setNotice(message: String?) {
         synchronized(noticeLock) {
             noticeGeneration.value += 1L
-            notice.value = message
+            // Round 37 Area A F1: same banner, same
+            // cap as StatusMessageHolder — a local
+            // notice is never rendered whole past
+            // the bound, whatever composed it.
+            notice.value =
+                capErrorDetailTextOrNull(message)
         }
     }
 
@@ -1807,10 +1820,22 @@ class MainViewModel(
         appContext
             .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
             .edit().remove(KEY_LAST_SYNC_ERROR).apply()
+        // Round 37 Area A F1: the persisted sync
+        // error is capped on read (peekSyncWarning
+        // caps its own value) — a legacy/corrupt
+        // prefs string was rendered whole in the
+        // Cloud Sync card, banner and snackbar.
         lastSyncErrorFlow.value = repository.peekSyncWarning(currentUserId)
-            ?: appContext
-                .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                .safeGetString(lastSyncErrorKey(currentUserId), null)
+            ?: capErrorDetailTextOrNull(
+                appContext
+                    .getSharedPreferences(
+                        SYNC_ERROR_PREFS_NAME,
+                        Context.MODE_PRIVATE
+                    )
+                    .safeGetString(
+                        lastSyncErrorKey(currentUserId), null
+                    )
+            )
         loadInitialStores()
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)

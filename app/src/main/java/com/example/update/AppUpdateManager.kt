@@ -27,6 +27,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.R
+import com.example.capErrorDetailTextOrNull
 import com.example.data.BackupCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1622,7 +1623,18 @@ object AppUpdateManager {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                emit(ApkDownloadState.Failed(e.localizedMessage ?: "Could not start APK download."))
+                // Round 37 Area A F1: capped at emission
+                // — the raw provider message was rendered
+                // whole (assertive live region) above the
+                // update dialog's buttons. Blank/absent
+                // keeps the plain fallback wording.
+                emit(
+                    ApkDownloadState.Failed(
+                        capErrorDetailTextOrNull(
+                            e.localizedMessage
+                        ) ?: "Could not start APK download."
+                    )
+                )
                 return@flow
             }
             if (resumedId < 0L) {

@@ -549,9 +549,17 @@ private fun EditDayCountDialog(
                 OutlinedTextField(
                     value = input,
                     onValueChange = { raw ->
-                        saveRefused = false
-                        input = GroupLogic.normalizeDigitInput(raw)
-                            .filter { it.isDigit() }.take(12)
+                        // Round 37 Area A F2: raw cap
+                        // before normalization.
+                        if (acceptCappedInput(
+                                raw, input,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            saveRefused = false
+                            input = GroupLogic.normalizeDigitInput(raw)
+                                .filter { it.isDigit() }.take(12)
+                        }
                     },
                     label = { Text("Durood Count") },
                     isError = overMax || input.isBlank(),
@@ -701,8 +709,14 @@ private fun AddPastDateDialog(
                 OutlinedTextField(
                     value = countInput,
                     onValueChange = { raw ->
-                        countTouched = true
-                        countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                        if (acceptCappedInput(
+                                raw, countInput,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            countTouched = true
+                            countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                        }
                     },
                     isError = showCountError,
                     supportingText = when {
