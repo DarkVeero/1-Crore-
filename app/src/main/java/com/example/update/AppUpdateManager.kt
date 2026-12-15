@@ -286,7 +286,22 @@ object AppUpdateManager {
     @Volatile
     private var latestApkVersionNameMemory: String? = null
 
-    private val source: UpdateSource = DriveVersionJsonUpdateSource()
+    private val defaultSource: UpdateSource = DriveVersionJsonUpdateSource()
+
+    // Round 28 Area C (P3): test seam, same pattern as
+    // shareTargetOverrideForTest — the UPDATE-announcement
+    // tap feedback (latest vs could-not-check) is only
+    // testable if the version.json fetch can be faked
+    // without network.
+    @Volatile
+    private var updateSourceOverrideForTest: UpdateSource? = null
+
+    private val source: UpdateSource
+        get() = updateSourceOverrideForTest ?: defaultSource
+
+    fun setUpdateSourceOverrideForTest(override: UpdateSource?) {
+        updateSourceOverrideForTest = override
+    }
 
     data class ShareDownloadTarget(
         val downloadUrl: String?,

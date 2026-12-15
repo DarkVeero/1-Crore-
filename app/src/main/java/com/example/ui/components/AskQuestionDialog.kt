@@ -2640,12 +2640,19 @@ private fun DuroodTextDialog(
 // Round 14 Area C (P3-5): bounded display — a stored
 // Infinity/mega size or a -5 / 999999999999 volume (rows
 // imported before the import clamp) never renders raw.
+// Round 28 Area C (P3): a sub-1 MB sizeMB (0.5 MB with no
+// sizeBytes) rendered BLANK, and a tiny sizeBytes (500)
+// rendered "0 KB" — both read as "no size / empty book".
+// A positive sizeMB now shows as KB below 1 MB (the
+// existing integer-KB style), and any positive byte count
+// shows at least "1 KB".
 internal fun bookSizeText(entry: BookEntry): String {
     val sizeMB = clampBookSizeMB(entry.sizeMB)
     val sizeBytes = clampBookSizeBytes(entry.sizeBytes)
     return when {
         sizeMB >= 1.0 -> "%.1f MB".format(sizeMB)
-        sizeBytes > 0 -> "${sizeBytes / 1024} KB"
+        sizeMB > 0.0 -> "${(sizeMB * 1024).toInt().coerceAtLeast(1)} KB"
+        sizeBytes > 0 -> "${(sizeBytes / 1024).coerceAtLeast(1)} KB"
         else -> ""
     }
 }

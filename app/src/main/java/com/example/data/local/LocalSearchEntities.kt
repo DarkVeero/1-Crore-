@@ -70,6 +70,24 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
  * text, scorer, book triggers) routes through here, so the
  * two sides can never drift; stored/display strings keep
  * their original letters untouched.
+ *
+ * Round 28 Area C (P3): three more convergences, judged
+ * against the starter data's actual spellings (both forms
+ * occur: مسئلہ x143 / مسألة x91, مومن x123 / مؤمن x140).
+ * ٱ (U+0671, Quranic alef wasla) folds to ا, so a
+ * ٱللَّه query meets the stored الله. ؤ folds to و
+ * (مؤمن/مومن both -> مومن). ئ folds to ا — NOT ی: the
+ * Arabic مسألة folds أ->ا, ة->ہ giving مسالہ, so the
+ * Urdu مسئلہ only meets it if ئ also lands on ا
+ * (رئيس/رئیس likewise both -> رایس). Same function on
+ * both sides is the safety: distinct words stay distinct
+ * (سائل -> ساال, never سال; قائم -> قاام, never قام).
+ * ZWNJ (U+200C) is removed outright: it is category Cf,
+ * so every [^\p{L}\p{N}]+ tokenizer shattered a
+ * ZWNJ-joined keyword/query into pieces that never met
+ * the plain joined form; removing it BEFORE the split
+ * (every caller folds first) makes ZWNJ and plain
+ * spellings one token on both sides.
  */
 internal fun stripArabicDiacritics(text: String): String =
     text.mapNotNull { ch ->
@@ -80,14 +98,17 @@ internal fun stripArabicDiacritics(text: String): String =
                 ch.code in 0x06D6..0x06DC || // Quranic marks
                 ch.code in 0x06DF..0x06E4 ||
                 ch.code in 0x06E7..0x06E8 ||
-                ch.code in 0x06EA..0x06ED -> null
+                ch.code in 0x06EA..0x06ED ||
+                ch.code == 0x200C -> null // ZWNJ (Round 28)
             // Round 24 Area C (P2): variant folds (see above).
             ch == '\u0643' -> '\u06A9' // ك -> ک
             ch == '\u064A' || ch == '\u0649' -> '\u06CC' // ي / ى -> ی
             ch == '\u0647' || ch == '\u0629' ||
                 ch == '\u06C3' -> '\u06C1' // ه / ة / ۃ -> ہ
             ch == '\u0622' || ch == '\u0623' ||
-                ch == '\u0625' -> '\u0627' // آ / أ / إ -> ا
+                ch == '\u0625' || ch == '\u0671' ||
+                ch == '\u0626' -> '\u0627' // آ/أ/إ/ٱ/ئ -> ا (ئ: Round 28)
+            ch == '\u0624' -> '\u0648' // ؤ -> و (Round 28)
             else -> ch
         }
     }.joinToString("")
@@ -398,7 +419,15 @@ internal fun clampBookSizeMB(value: Double): Double =
 internal fun clampBookCreatedAtMillis(value: Long): Long =
     if (value in MIN_BOOK_CREATED_AT_MILLIS..MAX_BOOK_CREATED_AT_MILLIS) value else 0L
 
-private val BOOK_VOLUME_PREFIX = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+)")
+// Round 28 Area C (P3): the prefixed form captures an
+// optional decimal too — "Jild 2.5" used to capture just
+// the integer 2 and silently display/sort as Jild 2, while
+// a bare "2.5" was rejected. A decimal volume is now
+// judged whole on both forms: integral (2.0, the JSON
+// numeric shape) is that volume, fractional (2.5) is no
+// volume at all — never truncated.
+private val BOOK_VOLUME_PREFIX =
+    Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
 
 /**
  * Round 16 Area C (P3-2/P3-4): Urdu (۰-۹) and Arabic-Indic
@@ -427,7 +456,16 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
         ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
         ?.toLong()
     val number = normalized.toLongOrNull() ?: decimal
-        ?: BOOK_VOLUME_PREFIX.find(normalized)?.groupValues?.getOrNull(2)?.toLongOrNull()
+        ?: BOOK_VOLUME_PREFIX.find(normalized)?.groupValues?.getOrNull(2)
+            ?.let { prefixed ->
+                // Round 28 Area C (P3): judge the prefixed
+                // decimal whole, like the bare form above —
+                // "Jild 2.0" is volume 2, "Jild 2.5" is no
+                // volume (never silently Jild 2).
+                prefixed.toLongOrNull() ?: prefixed.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
+                    ?.toLong()
+            }
         ?: return null
     return number.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
 }

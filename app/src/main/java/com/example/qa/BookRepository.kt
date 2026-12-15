@@ -1609,8 +1609,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 else -> ch
             }
         }.joinToString("")
-        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+)").find(normalized)
-        return match?.groupValues?.getOrNull(2)?.toLongOrNull()
+        // Round 28 Area C (P3): a title "… Jild 2.5" must not
+        // sort as Jild 2 either — capture the decimal whole
+        // and accept only an integral volume, exactly like
+        // boundedBookVolumeNumber judges the volume field.
+        val match = Regex(
+            "(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)"
+        ).find(normalized)
+        val prefixed = match?.groupValues?.getOrNull(2)
+        val number = prefixed?.toLongOrNull() ?: prefixed?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
+            ?.toLong()
+        return number
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }
 

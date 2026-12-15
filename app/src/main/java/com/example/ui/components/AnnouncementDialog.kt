@@ -84,8 +84,16 @@ import com.example.ui.theme.PureBlack
 // the match the same way, and …—–• stayed in the opened
 // URL as a wrong path. None of these is valid unencoded
 // in a URL, so the match stops before all of them.
+// Round 28 Area C (P3): invisible/format characters
+// (ZWNJ/ZWJ, soft hyphen, Arabic letter mark, LRM/RLM,
+// word joiner, combining grapheme joiner) and fullwidth
+// punctuation/brackets (，。？！；：）］｝｜＼＾、) also
+// rode inside the opened URL — a link pasted next to CJK
+// text or carrying a bidi mark opened a wrong path.
+// They stop the match too; real non-ASCII path letters
+// (IDN-style paths) are NOT banned and stay in the match.
 private val URL_REGEX = Regex(
-    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022]+""",
+    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060\u034F\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\uFF09\uFF3D\uFF5D\uFF5C\uFF3C\uFF3E\u3001]+""",
     RegexOption.IGNORE_CASE
 )
 

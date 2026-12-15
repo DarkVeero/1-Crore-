@@ -237,6 +237,15 @@ internal const val MAX_ANNOUNCEMENT_URL_LENGTH = 2_048
  * refused outright. Every announcement URL surface (parser
  * button/image, owner form, tray intent, milestone, LINK
  * execution, body linkify) routes through here.
+ *
+ * Round 28 Area C (P3): the same two gaps the Ask-link
+ * validator (isAllowedAskLink) already closes — an EMPTY
+ * userinfo ("https://@example.com/x", userInfo == "") slipped
+ * the isNullOrEmpty check, and the port was unbounded
+ * (":99999" / ":0" passed, dead or wrong-destination taps).
+ * Any userinfo at all is refused, and a present port must
+ * be 1..65535. A stored link with a bad port/empty userinfo
+ * simply becomes non-openable (no dead button), like http.
  */
 internal fun isValidHttpUrlWithHost(url: String): Boolean {
     val clean = url.trim()
@@ -244,7 +253,8 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
     if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
     if (!clean.startsWith("https://", ignoreCase = true)) return false
     val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return false
-    if (!uri.userInfo.isNullOrEmpty()) return false
+    if (uri.userInfo != null) return false
+    if (uri.port != -1 && uri.port !in 1..65535) return false
     return !uri.host.isNullOrBlank()
 }
 
@@ -258,7 +268,13 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
  * parser used to drop it, so preservation did not survive a
  * local/cloud round-trip and the next edit silently deleted
  * the link. Other schemes (javascript:, data:, userinfo
- * tricks) are still dropped outright.
+ * tricks) are still dropped outright. Round 28 Area C:
+ * this storage-preservation check deliberately keeps the
+ * looser userinfo/port rule — a preserved http link is
+ * never opened (every surface gates on the strict check
+ * above), and tightening here would silently DELETE the
+ * owner's stored link on a round-trip instead of merely
+ * keeping it non-openable.
  */
 internal fun isPreservableHttpUrl(url: String): Boolean {
     val clean = url.trim()

@@ -5191,14 +5191,45 @@ class MainViewModel(
                         // (DataStore failure) — an unguarded call here
                         // crashed the app when an UPDATE announcement
                         // was tapped with no update cached.
-                        val latest = runCatching { AppUpdateManager.checkForUpdate(appContext) }.getOrNull()
-                        if (latest != null) {
-                            updateStateFlow.value = updateStateFlow.value.copy(
-                                availableUpdate = latest,
-                                showDialog = true,
-                                isCheckSettled = true,
-                                errorMessage = null
+                        // Round 28 Area C (P3): the tap was a silent
+                        // no-op whenever no update was found — popup
+                        // closed, marked acted-on, nothing said. The
+                        // raw fetch tells "checked, already latest"
+                        // (remote answered, not newer) apart from
+                        // "could not check" (fetch failed / threw,
+                        // no cached update either); both now say so
+                        // in plain English via the status banner.
+                        val outcome = runCatching {
+                            val remote =
+                                AppUpdateManager.fetchLatestReleaseInfo()
+                            val latest = AppUpdateManager.applyFetchedRelease(
+                                appContext,
+                                remote = remote
                             )
+                            remote to latest
+                        }
+                        outcome.exceptionOrNull()?.let { error ->
+                            if (error is CancellationException) throw error
+                        }
+                        val (remote, latest) = outcome.getOrNull()
+                            ?: (null to null)
+                        when {
+                            latest != null -> {
+                                updateStateFlow.value = updateStateFlow.value.copy(
+                                    availableUpdate = latest,
+                                    showDialog = true,
+                                    isCheckSettled = true,
+                                    errorMessage = null
+                                )
+                            }
+                            outcome.isFailure || remote == null -> {
+                                statusMessageFlow.value =
+                                    "Could not check for updates. Please try again."
+                            }
+                            else -> {
+                                statusMessageFlow.value =
+                                    "You are already on the latest version."
+                            }
                         }
                     }
                 }

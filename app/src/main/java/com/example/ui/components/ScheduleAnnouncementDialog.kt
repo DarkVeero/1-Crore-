@@ -353,7 +353,7 @@ fun ScheduleAnnouncementDialog(
                             inactiveDaysInput = raw.filter { it.isDigit() }.take(3)
                             validationError = null
                         },
-                        label = { Text("Inactive Days Threshold (default 3)") },
+                        label = { Text("Inactive Days Threshold (default 3, max 365)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = appOutlinedTextFieldColors(),
@@ -700,7 +700,7 @@ fun ScheduleAnnouncementDialog(
                         durationDaysInput = raw.filter { it.isDigit() }.take(3)
                         validationError = null
                     },
-                    label = { Text("Duration in days (default 7)") },
+                    label = { Text("Duration in days (default 7, max 365)") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = appOutlinedTextFieldColors(),
@@ -776,13 +776,19 @@ fun ScheduleAnnouncementDialog(
                                 return@BlackPillButton
                             }
 
+                            // Round 28 Area C (P3): >365 used to
+                            // clamp silently in the builder — the
+                            // save now blocks with the reason.
                             val inactiveDays = if (existingItem == null &&
                                 selectedAudience == AnnouncementAudience.INACTIVE_DAYS
                             ) {
-                                inactiveDaysInput.toIntOrNull()?.takeIf { it >= 1 } ?: run {
-                                    validationError = "Inactive days must be at least 1."
+                                val inactiveError =
+                                    announcementInactiveDaysFieldError(inactiveDaysInput)
+                                if (inactiveError != null) {
+                                    validationError = inactiveError
                                     return@BlackPillButton
                                 }
+                                inactiveDaysInput.trim().toInt()
                             } else {
                                 AnnouncementItem.DEFAULT_INACTIVE_DAYS_THRESHOLD
                             }
@@ -802,7 +808,24 @@ fun ScheduleAnnouncementDialog(
                                 0L
                             }
 
-                            val durationDays = durationDaysInput.toIntOrNull()?.coerceAtLeast(1) ?: 7
+                            // Round 28 Area C (P3): 0 used to become
+                            // 1 and 999 became 365, silently. On
+                            // create (the only mode showing the
+                            // field) an out-of-range value blocks
+                            // the save; on edit the field is hidden
+                            // and the preserved window wins in the
+                            // builder, so nothing here can block a
+                            // message-only edit (Round 16 rule).
+                            if (existingItem == null) {
+                                val durationError =
+                                    announcementDurationDaysFieldError(durationDaysInput)
+                                if (durationError != null) {
+                                    validationError = durationError
+                                    return@BlackPillButton
+                                }
+                            }
+                            val durationDays = durationDaysInput.trim()
+                                .toIntOrNull()?.coerceAtLeast(1) ?: 7
 
                             val item = buildAnnouncementItemFromForm(
                                 title = cleanTitle,
@@ -1021,6 +1044,39 @@ internal fun isValidHttpUrl(url: String): Boolean =
     // Round 13 Area C (P3-11): scheme alone is not a link —
     // a real host is required ("https://" passed before).
     isValidHttpUrlWithHost(url)
+
+/**
+ * Round 28 Area C (P3): the day-count fields accept three
+ * digits (999) but the builder silently clamped duration
+ * and inactive-days to 365 (and duration 0 to 1) — the
+ * owner saved one number and the announcement ran with
+ * another, no label, no message. Honest validation now:
+ * the labels state the maximum and an out-of-range value
+ * blocks the save with a plain error, exactly like the
+ * URL fields above. The builder clamp stays as a backstop
+ * for direct callers / preserved edit values only.
+ * Blank duration is still the documented default (7).
+ */
+internal fun announcementInactiveDaysFieldError(input: String): String? {
+    val days = input.trim().toIntOrNull()
+    return when {
+        days == null || days < 1 -> "Inactive days must be at least 1."
+        days > AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD ->
+            "Inactive days must be ${AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD} or less."
+        else -> null
+    }
+}
+
+internal fun announcementDurationDaysFieldError(input: String): String? {
+    val clean = input.trim()
+    if (clean.isEmpty()) return null // blank = default 7
+    val days = clean.toIntOrNull()
+    return when {
+        days == null || days < 1 -> "Duration must be at least 1 day."
+        days > 365 -> "Duration must be 365 days or less."
+        else -> null
+    }
+}
 
 internal fun buildAnnouncementItemFromForm(
     title: String,
