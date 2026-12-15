@@ -75,8 +75,17 @@ import com.example.ui.theme.PureBlack
 // so those are only trimmed when trailing (below). This
 // builder is shared by the dialog, Messages history and
 // Scheduled announcements, so all three surfaces agree.
+// Round 27 Area C (P3-1/P3-2): \s is ASCII-only, so a link
+// followed by Unicode whitespace (NBSP, U+2028, U+3000...)
+// swallowed that char + the next word and the validator
+// (Kotlin isWhitespace) rejected the whole match — dead
+// plain text. ZWSP/BOM passed the validator and rode
+// inside the opened URL. []{}|\^ made java.net.URI reject
+// the match the same way, and …—–• stayed in the opened
+// URL as a wrong path. None of these is valid unencoded
+// in a URL, so the match stops before all of them.
 private val URL_REGEX = Regex(
-    """https://[^\s<>()"`\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB]+""",
+    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022]+""",
     RegexOption.IGNORE_CASE
 )
 
