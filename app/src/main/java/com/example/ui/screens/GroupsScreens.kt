@@ -95,6 +95,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.boundedIdForTag
+import com.example.boundedNameForDisplay
 import com.example.floating.FloatingCounterManager
 import com.example.floating.SmallOneCroreLogoGlyph
 import com.example.groups.GroupCelebrationNotice
@@ -652,6 +654,12 @@ private fun GroupSummaryCard(
     onClick: () -> Unit
 ) {
     val palette = AppThemeColors.palette
+    // Round 40 Area B: bounded display/a11y name
+    // (80 + ellipsis) and bounded id testTags — a
+    // corrupt mega name/id never renders, speaks or
+    // rides a semantics tag whole. Raw group
+    // name/id (identity, actions) untouched.
+    val displayGroupName = boundedNameForDisplay(group.name, "Group")
     Surface(
         color = palette.cardSurface,
         shape = RoundedCornerShape(16.dp),
@@ -660,7 +668,7 @@ private fun GroupSummaryCard(
             .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
             .clip(RoundedCornerShape(16.dp))
             .clickable(role = Role.Button, onClick = onClick)
-            .testTag("group_card_${group.id}")
+            .testTag("group_card_${boundedIdForTag(group.id)}")
     ) {
         Column(
             modifier = Modifier
@@ -684,18 +692,20 @@ private fun GroupSummaryCard(
                         )
                     ) {
                         Text(
-                            text = group.effectiveZikrName,
+                            text = boundedNameForDisplay(
+                                group.effectiveZikrName, "Durood"
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = if (group.type == GroupType.MAIN_DUROOD) palette.onAccent else palette.onCard,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
-                                .testTag("group_card_zikr_pill_${group.id}")
+                                .testTag("group_card_zikr_pill_${boundedIdForTag(group.id)}")
                         )
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = group.name,
+                        text = displayGroupName,
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.onCard,
                         fontWeight = FontWeight.SemiBold,
@@ -705,7 +715,7 @@ private fun GroupSummaryCard(
                 }
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = "Open ${group.name}",
+                    contentDescription = "Open $displayGroupName",
                     tint = palette.onCard
                 )
             }
@@ -947,6 +957,14 @@ fun GroupDetailScreen(
 
         val todayKey = currentDate.toString()
         val isOwner = group.isOwner(currentUserId)
+        // Round 40 Area B: one bounded display name
+        // (80 + ellipsis) for the header and every
+        // dialog below — a corrupt mega name never
+        // renders/speaks whole. Raw group.name stays
+        // the identity for actions; the rename seed
+        // is bounded separately so saving heals it.
+        val displayGroupName =
+            boundedNameForDisplay(group.name, "Group")
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
         // Round 38 Area B F5: capped compose — the
         // detail column eagerly composed every ranked
@@ -1044,7 +1062,7 @@ fun GroupDetailScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = group.name,
+                        text = displayGroupName,
                         style = MaterialTheme.typography.headlineSmall,
                         color = palette.onCanvas,
                         fontWeight = FontWeight.Bold,
@@ -1052,7 +1070,9 @@ fun GroupDetailScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = group.effectiveZikrName,
+                        text = boundedNameForDisplay(
+                            group.effectiveZikrName, "Durood"
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext,
                         modifier = Modifier.testTag("group_detail_zikr_label")
@@ -1061,7 +1081,13 @@ fun GroupDetailScreen(
                 if (isOwner) {
                     IconButton(
                         onClick = {
-                            renameInput = group.name
+                            // Bounded seed (Area A edit
+                            // pattern): a corrupt mega
+                            // name edits/saves bounded,
+                            // healing the row on save.
+                            renameInput = boundedNameForDisplay(
+                                group.name, ""
+                            )
                             showRenameDialog = true
                         },
                         modifier = Modifier
@@ -1692,7 +1718,7 @@ fun GroupDetailScreen(
                                                         displayName = member.displayName
                                                     )
                                                 }
-                                                .testTag("group_remove_member_${member.userId}")
+                                                .testTag("group_remove_member_${boundedIdForTag(member.userId)}")
                                         )
                                     }
                                     if (showOwnerAction) {
@@ -1849,7 +1875,7 @@ fun GroupDetailScreen(
                 .testTag("group_leave_confirm_dialog"),
             title = {
                 Text(
-                    text = "Leave ${group.name}?",
+                    text = "Leave $displayGroupName?",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold,
@@ -1923,7 +1949,7 @@ fun GroupDetailScreen(
                 .testTag("group_owner_confirm_dialog"),
             title = {
                 Text(
-                    text = if (action.isRemove) "Remove ${action.displayName} as owner?" else "Make ${action.displayName} an owner?",
+                    text = if (action.isRemove) "Remove ${boundedNameForDisplay(action.displayName, "Friend")} as owner?" else "Make ${boundedNameForDisplay(action.displayName, "Friend")} an owner?",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold,
@@ -1932,7 +1958,7 @@ fun GroupDetailScreen(
             },
             text = {
                 Text(
-                    if (action.isRemove) "${action.displayName} will stay a member of ${group.name} but will no longer be able to manage owners." else "${action.displayName} will be able to manage owners of ${group.name} (up to $MAX_GROUP_OWNERS owners).",
+                    if (action.isRemove) "${boundedNameForDisplay(action.displayName, "Friend")} will stay a member of $displayGroupName but will no longer be able to manage owners." else "${boundedNameForDisplay(action.displayName, "Friend")} will be able to manage owners of $displayGroupName (up to $MAX_GROUP_OWNERS owners).",
                     color = palette.onCardSubtext
                 )
             },
@@ -1976,7 +2002,7 @@ fun GroupDetailScreen(
                 .testTag("group_remove_member_dialog"),
             title = {
                 Text(
-                    text = "Remove ${removal.displayName} from ${group.name}?",
+                    text = "Remove ${boundedNameForDisplay(removal.displayName, "Friend")} from $displayGroupName?",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold,
@@ -1985,7 +2011,7 @@ fun GroupDetailScreen(
             },
             text = {
                 Text(
-                    "${removal.displayName} will leave the group and all their group data will be deleted from the cloud. This cannot be undone.",
+                    "${boundedNameForDisplay(removal.displayName, "Friend")} will leave the group and all their group data will be deleted from the cloud. This cannot be undone.",
                     color = palette.onCardSubtext
                 )
             },
@@ -2023,7 +2049,7 @@ fun GroupDetailScreen(
                 .testTag("group_main_custom_dialog"),
             title = {
                 Text(
-                    text = if (mainCustomIsReduce) "Reduce Group Count" else "Add to ${group.name}",
+                    text = if (mainCustomIsReduce) "Reduce Group Count" else "Add to $displayGroupName",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold,
@@ -2349,7 +2375,7 @@ fun GroupDetailScreen(
                 .testTag("group_delete_confirm_dialog"),
             title = {
                 Text(
-                    text = "Delete ${group.name}?",
+                    text = "Delete $displayGroupName?",
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold,
@@ -2407,7 +2433,7 @@ internal fun GroupFloatingButtonToggleRow(
             .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
             .clickable(role = Role.Switch, onClick = onToggle)
             .semantics {
-                contentDescription = "Floating button for $groupName"
+                contentDescription = "Floating button for ${boundedNameForDisplay(groupName, "Group")}"
                 stateDescription = if (isEnabled) "On" else "Off"
             }
             .testTag("group_floating_button_row")
@@ -2513,7 +2539,7 @@ private fun GroupMemberLeaderboardRow(
             .semantics(mergeDescendants = true) {}
             .then(if (onHistoryClick != null) Modifier.clickable { onHistoryClick() } else Modifier)
             .padding(horizontal = 16.dp, vertical = 14.dp)
-            .testTag("group_member_row_${member.userId}"),
+            .testTag("group_member_row_${boundedIdForTag(member.userId)}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -2534,7 +2560,7 @@ private fun GroupMemberLeaderboardRow(
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (isSelf) "${member.displayName} (You)" else member.displayName,
+                text = boundedNameForDisplay(member.displayName, "Friend") + if (isSelf) " (You)" else "",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.onCard,
                 fontWeight = FontWeight.SemiBold,
@@ -2586,7 +2612,7 @@ private fun GroupMemberLeaderboardRow(
                 imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = "View history",
                 tint = palette.onCardSubtext,
-                modifier = Modifier.testTag("group_member_history_${member.userId}")
+                modifier = Modifier.testTag("group_member_history_${boundedIdForTag(member.userId)}")
             )
         }
     }
@@ -3156,7 +3182,12 @@ fun GroupCelebrationPopupDialog(
                             shape = RoundedCornerShape(999.dp)
                         ) {
                             Text(
-                                text = notice.groupName.uppercase(),
+                                // Bounded BEFORE uppercase —
+                                // uppercasing a corrupt mega
+                                // name is unbounded work.
+                                text = boundedNameForDisplay(
+                                    notice.groupName, "Group"
+                                ).uppercase(),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.onAccent,
                                 fontWeight = FontWeight.Bold,

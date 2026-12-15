@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.boundedNameForDisplay
 import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
@@ -440,6 +441,27 @@ fun applyGroupHistoryWeekFloorShares(
 // local remember and resets to This week on re-entry.
 private enum class GroupHistoryTab { WEEK, MONTH, CUSTOM }
 
+/**
+ * Round 40 Area B F1: the honest-partial note for
+ * members deferred past the bounded period-history
+ * fetch cap — same wording as the group detail
+ * screen's note. The history route never received
+ * the deferred count, so past-cap members' days were
+ * silently missing from these totals and the screen
+ * read as complete (errorMessage stays null for a
+ * deferred-only partial load). Null = nothing
+ * deferred, no note. Pure for tests.
+ */
+internal fun groupHistoryDeferredNote(
+    deferredMemberCount: Int
+): String? = if (deferredMemberCount > 0) {
+    "Period counts are shown for the top members; " +
+        "$deferredMemberCount more members are not " +
+        "loaded yet."
+} else {
+    null
+}
+
 @Composable
 fun GroupHistoryScreen(
     group: GroupItem?,
@@ -447,6 +469,11 @@ fun GroupHistoryScreen(
     histories: Map<String, MemberHistoryDoc>,
     isLoading: Boolean,
     errorMessage: String?,
+    // Round 40 Area B F1: members deferred past the
+    // bounded fetch cap (see groupHistoryDeferredNote)
+    // — the totals below are partial while this is
+    // non-zero, and the screen must say so.
+    deferredMemberCount: Int = 0,
     // Fix 325 (10 Dec 2026, owner order): the history tabs are
     // owner-only — a non-owner must not see the option at all.
     // Same isOwner source as the detail screen
@@ -649,8 +676,12 @@ fun GroupHistoryScreen(
                     Text(
                         // Round 24: no group name for a
                         // viewer off the fresh roster.
+                        // Round 40 Area B: bounded display
+                        // (80 + ellipsis) — a corrupt mega
+                        // name never renders/speaks whole;
+                        // the raw name is untouched.
                         text = if (viewerIsMember) {
-                            group?.name.orEmpty()
+                            boundedNameForDisplay(group?.name, "")
                         } else {
                             ""
                         },
@@ -733,6 +764,29 @@ fun GroupHistoryScreen(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            // Round 40 Area B F1: partial totals say so
+            // in EVERY branch below (days shown, "No
+            // counts yet", error) — a deferred-only load
+            // has no error, so this note is the only
+            // signal the totals are understated. Never
+            // for a viewer off the fresh roster.
+            val deferredNote = if (viewerIsMember) {
+                groupHistoryDeferredNote(deferredMemberCount)
+            } else {
+                null
+            }
+            if (deferredNote != null) {
+                Text(
+                    text = deferredNote,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCanvasSubtext,
+                    modifier = Modifier.testTag(
+                        "group_history_deferred_note"
+                    )
+                )
                 Spacer(modifier = Modifier.height(12.dp))
             }
 

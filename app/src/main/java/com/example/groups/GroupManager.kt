@@ -16974,6 +16974,68 @@ object GroupRepository {
     }
 
     /**
+     * Round 40 Area B F2: one duplicate-row merge step —
+     * [existing] is the merged-so-far row for the uid,
+     * [row] the next duplicate. Extracted verbatim from
+     * [reconcileMemberRows] so the local/backup decode
+     * can merge DURING its bounded scan (best row per
+     * uid, cloud-parse mirror) with identical winner /
+     * joinedAt / name / stamps semantics instead of
+     * keeping the first 4 rows and crowding a newer
+     * 5th duplicate out.
+     */
+    internal fun mergeDuplicateMemberRows(
+        existing: GroupMemberProgress,
+        row: GroupMemberProgress
+    ): GroupMemberProgress {
+        val winner = when {
+            row.updatedAtMillis > existing.updatedAtMillis -> row
+            row.updatedAtMillis == existing.updatedAtMillis &&
+                row.lifetimeTotalCount > existing.lifetimeTotalCount -> row
+            else -> existing
+        }
+        val joinedAt = listOf(row.joinedAtMillis, existing.joinedAtMillis)
+            .filter { it > 0L }.minOrNull() ?: 0L
+        // Round 20 Area B P2/P3: a winner carrying its
+        // verbatim cloud row stays EXACTLY as parsed —
+        // merging the loser's joinedAt/stamps/name into
+        // it would drift the row from its raw form and
+        // brick other members' writes via the changed-
+        // row guard (the loser rides verbatim as an
+        // extra row instead). Local/backup rows (no raw)
+        // keep the merge preservation, name included.
+        return if (winner.rawFirestoreRow != null) {
+            winner
+        } else {
+            winner.copy(
+                displayName = if (
+                    (winner.displayName.isBlank() ||
+                        winner.displayName == "Friend") &&
+                    listOf(row, existing).any {
+                        it.displayName.isNotBlank() &&
+                            it.displayName != "Friend"
+                    }
+                ) {
+                    listOf(row, existing)
+                        .first {
+                            it.displayName.isNotBlank() &&
+                                it.displayName != "Friend"
+                        }.displayName
+                } else {
+                    winner.displayName
+                },
+                joinedAtMillis = joinedAt,
+                // Round 13 P1: stamps from either
+                // duplicate row prove their pushes
+                // landed.
+                statsPushStamps = boundedStatsPushStamps(
+                    existing.statsPushStamps + row.statsPushStamps
+                )
+            )
+        }
+    }
+
+    /**
      * Round 4 Area B P1: reconcile stats rows against the
      * authoritative [memberIds] (see parseFirestoreGroupDoc).
      * Round 5 Area B P3: duplicate rows for one uid keep the
@@ -16994,55 +17056,22 @@ object GroupRepository {
         for (row in rows) {
             if (row.userId.isBlank()) continue
             val existing = bestRowByUid[row.userId]
-            val winner = when {
-                existing == null -> row
-                row.updatedAtMillis > existing.updatedAtMillis -> row
-                row.updatedAtMillis == existing.updatedAtMillis &&
-                    row.lifetimeTotalCount > existing.lifetimeTotalCount -> row
-                else -> existing
-            }
-            val joinedAt = listOf(row.joinedAtMillis, existing?.joinedAtMillis ?: 0L)
-                .filter { it > 0L }.minOrNull() ?: 0L
-            // Round 20 Area B P2/P3: a winner carrying its
-            // verbatim cloud row stays EXACTLY as parsed —
-            // merging the loser's joinedAt/stamps/name into
-            // it would drift the row from its raw form and
-            // brick other members' writes via the changed-
-            // row guard (the loser rides verbatim as an
-            // extra row instead). Local/backup rows (no raw)
-            // keep the merge preservation, name included.
-            bestRowByUid[row.userId] =
-                if (winner.rawFirestoreRow != null) {
-                    winner
+            bestRowByUid[row.userId] = if (existing == null) {
+                // First row: same normalization the old
+                // inline merge applied (stamps bounded;
+                // a verbatim cloud row stays exact).
+                if (row.rawFirestoreRow != null) {
+                    row
                 } else {
-                    winner.copy(
-                        displayName = if (
-                            (winner.displayName.isBlank() ||
-                                winner.displayName == "Friend") &&
-                            listOf(row, existing).any {
-                                it != null &&
-                                    it.displayName.isNotBlank() &&
-                                    it.displayName != "Friend"
-                            }
-                        ) {
-                            listOfNotNull(row, existing)
-                                .first {
-                                    it.displayName.isNotBlank() &&
-                                        it.displayName != "Friend"
-                                }.displayName
-                        } else {
-                            winner.displayName
-                        },
-                        joinedAtMillis = joinedAt,
-                        // Round 13 P1: stamps from either
-                        // duplicate row prove their pushes
-                        // landed.
+                    row.copy(
                         statsPushStamps = boundedStatsPushStamps(
-                            (existing?.statsPushStamps ?: emptyList()) +
-                                row.statsPushStamps
+                            row.statsPushStamps
                         )
                     )
                 }
+            } else {
+                mergeDuplicateMemberRows(existing, row)
+            }
         }
         if (memberIds.isEmpty()) return bestRowByUid.values.toList()
         return memberIds.distinct().map { uid ->
@@ -17490,11 +17519,21 @@ object GroupRepository {
         }
         val membersArr = obj.optJSONArray("members") ?: JSONArray()
         // Round 39 Area B N1 sibling: scan far past the
-        // 10,000 distinct-member keep bound; garbage/
-        // duplicate rows never count toward it (per-uid
-        // duplicate rows capped, reconcile merges them).
-        val members = buildList {
-            val rowsPerUid = HashMap<String, Int>()
+        // 10,000 distinct-member keep bound; garbage rows
+        // never count toward it. Round 40 Area B F2:
+        // duplicate rows merge DURING the scan (best row
+        // per uid, cloud-parse mirror) — the old
+        // first-4-rows-per-uid cap crowded a NEWER 5th
+        // duplicate out before reconcile ever saw it, so
+        // a sole creator's stale offline row survived and
+        // the newest write was lost on reload. Every
+        // duplicate inside the scan bound now merges
+        // with reconcile's exact winner/joinedAt/name/
+        // stamps semantics; only DISTINCT uids count
+        // toward the 10,000 keep bound.
+        val bestRowByUid =
+            LinkedHashMap<String, GroupMemberProgress>()
+        run {
             for (i in 0 until minOf(
                 membersArr.length(), MAX_ID_LIST_SCAN
             )) {
@@ -17502,66 +17541,70 @@ object GroupRepository {
                 val uid = m.strictString("userId")?.trim().orEmpty()
                 // Round 15 P3-2: member ids same shape check.
                 if (!isValidFirestoreId(uid)) continue
-                val uidRows = rowsPerUid[uid] ?: 0
-                if (uidRows >= 4) continue
-                if (uidRows == 0 && rowsPerUid.size >= 10_000) {
+                if (uid !in bestRowByUid &&
+                    bestRowByUid.size >= 10_000
+                ) {
                     continue
                 }
-                rowsPerUid[uid] = uidRows + 1
-                add(
-                    GroupMemberProgress(
-                        userId = uid,
-                        displayName = canonicalGroupName(
-                            m.strictString("displayName"),
-                            "Friend"
-                        ),
-                        // Round 5 Area B P1 + Round 6 P2: clamp
-                        // local/backup rows the same way as
-                        // cloud rows (bounds, date keys, future
-                        // timestamps). Round 38 F1: integral
-                        // numbers only — a fractional/string
-                        // count reads absent (0), never
-                        // truncated/coerced into existence.
-                        todayCount = (m.strictLong("todayCount") ?: 0L)
-                            .coerceIn(0L, 100_000_000L),
-                        todayDateKey = boundedDateKey(
-                            m.strictString("todayDateKey")
-                        ),
-                        lifetimeTotalCount = (
-                            m.strictLong("lifetimeTotalCount") ?: 0L
-                            ).coerceIn(0L, 1_000_000_000_000L),
-                        weeklyCount = (m.strictLong("weeklyCount") ?: 0L)
-                            .coerceIn(0L, 100_000_000L),
-                        weeklyDateKey = boundedWeeklyKey(
-                            m.strictString("weeklyDateKey")
-                        ),
-                        updatedAtMillis = boundedTimestamp(
-                            m.strictLong("updatedAtMillis") ?: 0L
-                        ),
-                        joinedAtMillis = boundedTimestamp(
-                            m.strictLong("joinedAtMillis") ?: 0L
-                        ),
-                        // Boolean-only: "true" / 1 never
-                        // synthesize the flag.
-                        statsRowSynthesized =
-                            m.opt("statsRowSynthesized") as? Boolean
-                                ?: false,
-                        statsPushStamps = boundedStatsPushStamps(
-                            m.optJSONArray("statsPushStamps")?.let { arr ->
-                                // Round 39 N1: garbage stamps
-                                // must not crowd valid ones
-                                // past a 64-entry pre-cap.
-                                (0 until minOf(
-                                    arr.length(), MAX_ID_LIST_SCAN
-                                )).map {
-                                    arr.opt(it)
-                                }
+                val parsedRow = GroupMemberProgress(
+                    userId = uid,
+                    displayName = canonicalGroupName(
+                        m.strictString("displayName"),
+                        "Friend"
+                    ),
+                    // Round 5 Area B P1 + Round 6 P2: clamp
+                    // local/backup rows the same way as
+                    // cloud rows (bounds, date keys, future
+                    // timestamps). Round 38 F1: integral
+                    // numbers only — a fractional/string
+                    // count reads absent (0), never
+                    // truncated/coerced into existence.
+                    todayCount = (m.strictLong("todayCount") ?: 0L)
+                        .coerceIn(0L, 100_000_000L),
+                    todayDateKey = boundedDateKey(
+                        m.strictString("todayDateKey")
+                    ),
+                    lifetimeTotalCount = (
+                        m.strictLong("lifetimeTotalCount") ?: 0L
+                        ).coerceIn(0L, 1_000_000_000_000L),
+                    weeklyCount = (m.strictLong("weeklyCount") ?: 0L)
+                        .coerceIn(0L, 100_000_000L),
+                    weeklyDateKey = boundedWeeklyKey(
+                        m.strictString("weeklyDateKey")
+                    ),
+                    updatedAtMillis = boundedTimestamp(
+                        m.strictLong("updatedAtMillis") ?: 0L
+                    ),
+                    joinedAtMillis = boundedTimestamp(
+                        m.strictLong("joinedAtMillis") ?: 0L
+                    ),
+                    // Boolean-only: "true" / 1 never
+                    // synthesize the flag.
+                    statsRowSynthesized =
+                        m.opt("statsRowSynthesized") as? Boolean
+                            ?: false,
+                    statsPushStamps = boundedStatsPushStamps(
+                        m.optJSONArray("statsPushStamps")?.let { arr ->
+                            // Round 39 N1: garbage stamps
+                            // must not crowd valid ones
+                            // past a 64-entry pre-cap.
+                            (0 until minOf(
+                                arr.length(), MAX_ID_LIST_SCAN
+                            )).map {
+                                arr.opt(it)
                             }
-                        )
+                        }
                     )
                 )
+                val existingRow = bestRowByUid[uid]
+                bestRowByUid[uid] = if (existingRow == null) {
+                    parsedRow
+                } else {
+                    mergeDuplicateMemberRows(existingRow, parsedRow)
+                }
             }
         }
+        val members = bestRowByUid.values.toList()
         val memberIdSet = members.mapTo(mutableSetOf()) { it.userId }
         val zikrRaw = canonicalGroupName(obj.strictString("zikrName"), "")
             .takeIf { it.isNotEmpty() }

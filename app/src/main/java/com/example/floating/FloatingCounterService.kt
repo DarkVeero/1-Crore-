@@ -100,6 +100,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.boundedNameForDisplay
 import com.example.data.local.AppDatabase
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.BlackAndWhiteAppPalette
@@ -832,7 +833,16 @@ internal class OneCroreFloatingBubbleView(context: Context) : View(context) {
     fun updateFromState(state: FloatingBubbleUiState) {
         val modeChanged = currentMode != state.mode
         currentMode = state.mode
-        activeGroupName = state.activeGroupName.orEmpty()
+        // Round 40 Area B (Area A flag): bounded
+        // display name (80 + ellipsis) stored once —
+        // canvas ellipsize, measureText and the spoken
+        // contentDescription below all read this, so a
+        // corrupt mega group name never renders,
+        // measures or speaks whole. The raw name in
+        // state / identity is untouched.
+        activeGroupName = boundedNameForDisplay(
+            state.activeGroupName, ""
+        )
         activeGroupTotal = state.activeGroupTotal.coerceAtLeast(0L)
         if (currentMode == FloatingTargetMode.GROUP) {
             fadeAnimator?.cancel()
@@ -865,7 +875,12 @@ internal class OneCroreFloatingBubbleView(context: Context) : View(context) {
             return squarePx to squarePx
         }
         val totalText = formatNumber(state.activeGroupTotal.coerceAtLeast(0L))
-        val nameText = state.activeGroupName.orEmpty().trim()
+        // Round 40 Area B: measure the bounded name
+        // only — measureText on a corrupt mega name
+        // was unbounded work per resize.
+        val nameText = boundedNameForDisplay(
+            state.activeGroupName, ""
+        ).trim()
         val maxContentW = (116f * density)
         val totalW = pillTotalPaint.measureText(totalText)
         val nameW = if (nameText.isNotEmpty()) {
@@ -1182,6 +1197,15 @@ fun FloatingCounterBubbleComposable(
         }
 
         val isGroupMode = state.mode == FloatingTargetMode.GROUP
+        // Round 40 Area B (Area A flag): bounded
+        // display name (80 + ellipsis) for the pill
+        // label and every spoken string below — a
+        // corrupt mega group name never renders or
+        // speaks whole. Raw state name untouched.
+        val displayGroupName = boundedNameForDisplay(
+            state.activeGroupName, ""
+        ).trim()
+        val spokenGroupName = displayGroupName.ifBlank { "Group" }
         // Round 27 Area A F1: one tap action shared by the
         // pointer gesture below and the semantics onClick —
         // touch fires only the gesture, TalkBack activation
@@ -1299,14 +1323,13 @@ fun FloatingCounterBubbleComposable(
                     // gesture fires (see onBubbleTap).
                     role = Role.Button
                     contentDescription = if (isGroupMode) {
-                        val name = state.activeGroupName ?: "Group"
-                        "$name floating button total ${formatNumber(state.activeGroupTotal)}"
+                        "$spokenGroupName floating button total ${formatNumber(state.activeGroupTotal)}"
                     } else {
                         "1 Crore floating button"
                     }
                     onClick(
                         label = if (isGroupMode) {
-                            "Tap to add 1 to ${state.activeGroupName ?: "Group"}"
+                            "Tap to add 1 to $spokenGroupName"
                         } else {
                             "Tap to add 1 Durood Pak"
                         }
@@ -1325,7 +1348,7 @@ fun FloatingCounterBubbleComposable(
                         .padding(horizontal = 14.dp, vertical = 4.dp)
                         .testTag("group_floating_pill")
                 ) {
-                    val groupLabel = state.activeGroupName.orEmpty().trim()
+                    val groupLabel = displayGroupName
                     if (groupLabel.isNotEmpty()) {
                         Text(
                             text = groupLabel,

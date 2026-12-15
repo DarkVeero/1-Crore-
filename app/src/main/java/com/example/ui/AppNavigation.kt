@@ -1812,6 +1812,11 @@ internal fun MainTabScaffold(
                             histories = visibleHistories.orEmpty(),
                             isLoading = periodHistoriesState.groupId != groupId || periodHistoriesState.isLoading,
                             errorMessage = if (visibleHistories != null) periodHistoriesState.errorMessage else null,
+                            // Round 40 Area B F1: same deferred
+                            // count the detail route passes —
+                            // history totals past the fetch cap
+                            // are partial and must say so.
+                            deferredMemberCount = if (visibleHistories != null) periodHistoriesState.deferredMemberCount else 0,
                             // Fix 325: history tabs are owner-only.
                             // selectedGroup comes from the live
                             // userGroups flow, so a rollback that

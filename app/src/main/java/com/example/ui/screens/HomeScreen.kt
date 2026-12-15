@@ -1625,7 +1625,14 @@ fun FloatingButtonHomeToggleRow(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = if (activeGroupName != null) "Group: $activeGroupName — ON" else "Count Durood over WhatsApp or any app",
+                        // Round 40 Area B: bounded display
+                        // name (80 + ellipsis), raw state
+                        // name untouched.
+                        text = if (activeGroupName != null) {
+                            "Group: ${boundedNameForDisplay(activeGroupName, "Group")} — ON"
+                        } else {
+                            "Count Durood over WhatsApp or any app"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCardSubtext
                     )
