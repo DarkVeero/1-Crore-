@@ -121,7 +121,7 @@ fun buildTokenQueryForCategory(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE TRIM(category) = ? AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE LOWER(TRIM(category)) = LOWER(TRIM(?)) AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -226,10 +226,23 @@ interface LocalQaDao {
     // reads them back before its replaceAll so a starter update
     // never wipes them; the durood import deletes + re-inserts only
     // its own category, so it never touches the Q&As.
-    @Query("SELECT * FROM local_qa WHERE TRIM(category) = :category")
+    // Round 34 Area C (F5): LOWER(TRIM()) on BOTH sides
+    // of every category match (here and the raw
+    // category fetch above) — TRIM alone left legacy
+    // "durood"/"DUROOD" rows invisible to preserve/
+    // count and undeleted by deleteByCategory, so a
+    // re-import duplicated them; the code elsewhere
+    // already compares category ignoreCase.
+    @Query(
+        "SELECT * FROM local_qa " +
+            "WHERE LOWER(TRIM(category)) = LOWER(TRIM(:category))"
+    )
     suspend fun getByCategory(category: String): List<LocalQaEntity>
 
-    @Query("DELETE FROM local_qa WHERE TRIM(category) = :category")
+    @Query(
+        "DELETE FROM local_qa " +
+            "WHERE LOWER(TRIM(category)) = LOWER(TRIM(:category))"
+    )
     suspend fun deleteByCategory(category: String)
 
     @RawQuery
@@ -238,12 +251,18 @@ interface LocalQaDao {
     @Query("SELECT COUNT(*) FROM local_qa")
     suspend fun count(): Int
 
-    @Query("SELECT COUNT(*) FROM local_qa WHERE TRIM(category) = :category")
+    @Query(
+        "SELECT COUNT(*) FROM local_qa " +
+            "WHERE LOWER(TRIM(category)) = LOWER(TRIM(:category))"
+    )
     suspend fun countByCategory(category: String): Int
 
     // Round 2 Area C: starter Q&As excluding the durood rows that
     // share this table — durood alone must not read as starter-ready.
-    @Query("SELECT COUNT(*) FROM local_qa WHERE TRIM(category) != :category")
+    @Query(
+        "SELECT COUNT(*) FROM local_qa " +
+            "WHERE LOWER(TRIM(category)) != LOWER(TRIM(:category))"
+    )
     suspend fun countExcludingCategory(category: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

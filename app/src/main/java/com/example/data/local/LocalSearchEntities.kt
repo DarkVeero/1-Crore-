@@ -643,6 +643,15 @@ private val BOOK_VOLUME_WORDS = setOf(
     "jild", "جلد", "vol", "volume", "hissa", "حصہ", "part"
 )
 
+// Round 34 Area C (F1): the darja stage words whose
+// following ordinal completes the STAGE phrase
+// (عامہ اول = first year), never a volume. Folded
+// like the ordinal keys above.
+private val DARJA_STAGE_WORDS = setOf(
+    "عامہ", "خاصہ", "عالیہ", "عالمیہ",
+    "aama", "khasa", "aaliya", "aalmiya"
+).map { stripArabicDiacritics(it.lowercase()) }.toSet()
+
 // Round 33 Area C (P4-1): the folded ordinal words as
 // one alternation, for the dedup-key strip — "جلد اول"
 // and "جلد 1" are one volume and must share a key.
@@ -660,6 +669,12 @@ internal val BOOK_VOLUME_ORDINAL_PATTERN: String =
  * by the stored side (boundedBookVolumeNumber, title
  * fallback) and the query side (requestedVolume) so
  * the two can never drift.
+ * Round 34 Area C (F1): volume-word-first pairs win
+ * over ordinal-first ones, and an ordinal completing
+ * a darja phrase never counts — "عامہ اول جلد دوم"
+ * (darja 1, volume 2) read volume 1 because the
+ * left-to-right scan met اول+جلد before جلد+دوم;
+ * "aama awwal jild doum" likewise.
  */
 internal fun ordinalBookVolumeNumber(raw: String?): Int? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
@@ -667,12 +682,20 @@ internal fun ordinalBookVolumeNumber(raw: String?): Int? {
         normalizeUrduDigits(clean.lowercase())
     ).split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
+    // Volume word first ("جلد دوم") — unambiguous.
     for (i in 0 until words.size - 1) {
         if (words[i] in BOOK_VOLUME_WORDS) {
             BOOK_VOLUME_ORDINAL_WORDS[words[i + 1]]
                 ?.let { return it }
         }
-        if (words[i + 1] in BOOK_VOLUME_WORDS) {
+    }
+    // Ordinal first ("دوم جلد"), unless the ordinal
+    // completes a darja phrase ("عامہ اول جلد" names
+    // the stage, and the جلد after it is unnumbered).
+    for (i in 0 until words.size - 1) {
+        if (words[i + 1] in BOOK_VOLUME_WORDS &&
+            (i == 0 || words[i - 1] !in DARJA_STAGE_WORDS)
+        ) {
             BOOK_VOLUME_ORDINAL_WORDS[words[i]]
                 ?.let { return it }
         }
@@ -702,6 +725,20 @@ internal fun normalizeUrduDigits(raw: String): String =
         }
     }.joinToString("")
 
+// Round 34 Area C (F3): the whole field is one ordinal
+// word ("دوم" / "doum" / "الأول") — that volume. Two
+// words ("عامہ اول") are a darja phrase, never this.
+private fun bareOrdinalVolumeField(clean: String): Int? {
+    val words = stripArabicDiacritics(clean.lowercase())
+        .split(Regex("[^\\p{L}\\p{N}]+"))
+        .filter { it.isNotEmpty() }
+    return if (words.size == 1) {
+        BOOK_VOLUME_ORDINAL_WORDS[words[0]]
+    } else {
+        null
+    }
+}
+
 /** The bounded volume number in [raw] (bare or jild/vol-prefixed,
  * Latin or Urdu digits), or null when absent/out of range. */
 internal fun boundedBookVolumeNumber(raw: String?): Int? {
@@ -726,6 +763,15 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
         // word beside the volume word ("جلد اول") is
         // that volume, exactly as "جلد 1" is.
         ?: ordinalBookVolumeNumber(clean)?.toLong()
+        // Round 34 Area C (F3): a BARE ordinal in the
+        // volume FIELD ("دوم" / "doum") is that volume
+        // too — this function only ever judges the
+        // field, where the word is unambiguous, yet it
+        // read null and the row sorted unnumbered with
+        // the raw label shown. Titles/queries keep the
+        // bare-ordinal darja guard (ordinalBookVolume-
+        // Number above still needs the volume word).
+        ?: bareOrdinalVolumeField(clean)?.toLong()
         ?: return null
     return number.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
 }

@@ -250,9 +250,16 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // while صلوٰة/صلوۃ/صلاۃ were in. All four join;
         // the set folds each entry, so صلوات is stored in
         // its folded form like its sisters.
+        // Round 34 Area C (F4): fazilaat/durod were the
+        // same hole again — skeletons fzlt/drd already
+        // generic, raw forms missing, so the exact-title
+        // floor refused "durood fazilaat" against
+        // "Durood Pak ki fazilat" (genericity mismatch
+        // on fzlt). fazeelat was already in.
         private val GENERIC_MATCH_RAW_TOKENS = listOf(
             "durood", "darood", "dorood", "durud", "darud",
-            "dorud", "drood", "fazilat", "fazeelat",
+            "dorud", "drood", "durod", "fazilat", "fazeelat",
+            "fazilaat",
             "fazail", "fazaail", "sharif", "shareef", "pak",
             "paak", "salat",
             "salaat", "salawat", "salam", "salaam", "virtue",

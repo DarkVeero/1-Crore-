@@ -238,7 +238,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // describe the WANT like jild does — "tamam
             // hissay" kept hissay as a name token and the
             // set never formed.
+            // Round 34 Area C (F2): the Roman oblique
+            // plurals too — "tamam hisse" / "tamam
+            // jildon" kept hisse/jildon as name tokens
+            // (jldn fetched nothing) and no set formed.
             "hissa", "hissay", "hissain", "part", "parts",
+            "hisse", "jildon", "jildoun", "hisson", "hissoun",
             "تمام", "ساری", "پہلی", "جلد", "جلدیں", "حصہ", "حصے", "حصوں"
         // Round 24 Area C (P2): folded form, like the tokens
         // judged against this set (كتاب -> کتاب is dropped).
@@ -1507,12 +1512,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // strips like its digits — "رسائل رضویہ جلد اول"
         // and "رسائل رضویہ جلد 1" share one dedup key
         // (the key already carries the parsed volume).
+        // Round 34 Area C (F1): volume-word-first strips
+        // FIRST, like the parse — one alternation let
+        // "عامہ اول جلد دوم" match اول+جلد and leave
+        // "عامہ دوم", while its digit spelling
+        // "عامہ اول جلد 2" left "عامہ اول", so the pair
+        // never deduped. After جلد دوم is gone the
+        // darja ordinal is no longer beside a volume
+        // word and survives, exactly as in the digits.
         if (ordinalBookVolumeNumber(entry.title) != null) {
             base = base.replace(
                 Regex(
                     "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)" +
-                        "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                        "|(?:$BOOK_VOLUME_ORDINAL_PATTERN)\\s+" +
+                        "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)"
+                ),
+                ""
+            ).replace(
+                Regex(
+                    "(?i)(?:$BOOK_VOLUME_ORDINAL_PATTERN)\\s+" +
                         "(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)"
                 ),
                 ""
@@ -1693,9 +1710,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // "first 3 parts" / "pehli 3 hissay" formed no
         // set (top-10 unordered, no dedup/cap) while the
         // بہار شریعت حصہ rows are exactly that set.
+        // Round 34 Area C (F2): Roman oblique plurals
+        // (hisse/jildon/jildoun/hisson/hissoun) name
+        // the set's volumes like jilden/hissay do.
         val hasVolumeWord = containsWordTrigger(query, "jild") ||
             containsWordTrigger(query, "jilden") ||
             containsWordTrigger(query, "jildain") ||
+            containsWordTrigger(query, "jildon") ||
+            containsWordTrigger(query, "jildoun") ||
+            containsWordTrigger(query, "hisse") ||
+            containsWordTrigger(query, "hisson") ||
+            containsWordTrigger(query, "hissoun") ||
             containsWordTrigger(query, "جلد") ||
             containsWordTrigger(query, "volume", allowPlural = true) ||
             containsWordTrigger(query, "hissa") ||
@@ -1731,7 +1756,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 33 Area C (P3-3): the reversed count
             // reads hissa/part forms too ("3 hissay" /
             // "3 parts" / ۳ حصے), like jild.
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|jilden|جلد|جلدیں|volume|volumes|hissa|hissay|hissain|حصہ|حصے|حصوں|part|parts)").find(normalized)
+            // Round 34 Area C (F2): oblique plurals in
+            // the reversed count too ("3 hisse" /
+            // "3 jildon"), like hissay/jilden.
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jildon|jildoun|jild|jilden|جلد|جلدیں|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts)").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -2005,7 +2033,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "jild", "جلد", "vol", "volume",
                     // Round 33 Area C (P3-3): hissa/part
                     // are volume words, not name words.
+                    // Round 34 Area C (F2): oblique
+                    // plurals likewise.
                     "hissa", "hissay", "hissain", "part", "parts",
+                    "hisse", "jildon", "jildoun",
+                    "hisson", "hissoun",
                     "حصہ", "حصے", "حصوں"
                 ) &&
                 it.none { ch -> ch.isDigit() }
