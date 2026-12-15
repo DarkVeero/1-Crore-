@@ -323,10 +323,14 @@ interface DailyCountDao {
             "isManualEdit = 0, lastSyncedCount = :finalCount " +
             "WHERE userId = :userId AND dateKey = :dateKey AND isManualEdit = 0"
     )
+    // Round 19 Area A P3-3: rows updated, so reconcile
+    // knows whether the rebase actually landed (a manual
+    // edit landing after the reconcile read makes the
+    // isManualEdit = 0 guard no-op it).
     suspend fun rebaseDayAfterPush(
         userId: String, dateKey: String, snapshotCount: Long, finalCount: Long,
         snapshotUpdatedAtMillis: Long = -1L, snapshotDailyTarget: Int = -1
-    )
+    ): Int
 
     // Fix 135 (Round 9 B1): atomic compare-and-clear — the clear only
     // lands if the row still holds exactly the count + timestamp just
@@ -565,11 +569,12 @@ interface CustomCounterDao {
             "isManualEdit = 0, lastSyncedCount = :finalCount " +
             "WHERE id = :id AND isManualEdit = 0"
     )
+    // Round 19 Area A P3-3: rows updated (see day twin).
     suspend fun rebaseCounterAfterPush(
         id: String, snapshotCount: Long, finalCount: Long,
         snapshotUpdatedAtMillis: Long = -1L, snapshotName: String = "",
         snapshotTargetCount: Long = -1L
-    )
+    ): Int
 
     // Fix 135 (Round 9 B1): same atomic compare-and-clear as
     // markDaySyncedIfUnchanged, for the custom-counter ensure loop.

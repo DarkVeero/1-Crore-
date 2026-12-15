@@ -63,6 +63,11 @@ object WidgetAndFloatingBridge {
     internal const val IDENTITY_PREFS_NAME =
         "one_crore_widget_identity_prefs"
     private const val KEY_IDENTITY_MIGRATED = "identity_migrated_v1"
+    // P3-4: changed on every migration attempt so a retry
+    // commit is never a no-change commit (which Android
+    // may report as success without writing the map a
+    // previous failed commit left unwritten).
+    private const val KEY_IDENTITY_MIGRATED_AT = "identity_migrated_at"
     private const val KEY_ACTIVE_USER_ID = "active_user_id"
     private const val KEY_CACHED_TODAY_COUNT = "cached_today_count"
     private const val KEY_CACHED_TOTAL_COUNT = "cached_total_count"
@@ -138,6 +143,30 @@ object WidgetAndFloatingBridge {
      * stale keys remain (e.g. a restore of a pre-split
      * backup), never re-copying after migration.
      */
+    // Round 19 Area A P3-4: false once an identity
+    // migration commit has FAILED in this process.
+    // commit() updates memory even when the disk write
+    // fails, so the migrated flag reads true afterwards
+    // while nothing is durable — the old code ignored
+    // both commit results and scrubbed the counts file
+    // anyway, deleting the only durable copy of the
+    // identity keys (active uid / signed-out / deletion
+    // guard). While this is false the scrub is held and
+    // the identity commit is retried on every access;
+    // process death before a success simply re-runs the
+    // migration from the unscrubbed counts file.
+    @Volatile
+    private var identityMigrationDurable: Boolean? = null
+
+    /** Scrub the counts file only once the identity copy
+     *  is durable: already migrated in an earlier process
+     *  (no commit attempted, none known failed), or this
+     *  access's identity commit succeeded. */
+    internal fun identityScrubAllowed(
+        alreadyMigrated: Boolean,
+        identityCommitSucceeded: Boolean?
+    ): Boolean = identityCommitSucceeded ?: alreadyMigrated
+
     private fun identityPrefs(
         context: Context
     ): android.content.SharedPreferences =
@@ -154,7 +183,10 @@ object WidgetAndFloatingBridge {
                 KEY_DELETING_USER_ID, KEY_DELETING_SINCE_MILLIS,
                 KEY_CACHED_USER_ID
             )
-            if (!identity.getBoolean(KEY_IDENTITY_MIGRATED, false)) {
+            val alreadyMigrated =
+                identity.getBoolean(KEY_IDENTITY_MIGRATED, false)
+            var identityCommitSucceeded: Boolean? = null
+            if (!alreadyMigrated) {
                 val editor = identity.edit()
                 counts.getString(KEY_ACTIVE_USER_ID, null)?.let {
                     editor.putString(KEY_ACTIVE_USER_ID, it)
@@ -178,12 +210,55 @@ object WidgetAndFloatingBridge {
                     )
                 }
                 editor.putBoolean(KEY_IDENTITY_MIGRATED, true)
+                editor.putLong(
+                    KEY_IDENTITY_MIGRATED_AT, System.nanoTime()
+                )
                 // Identity first, scrub second: a crash between
                 // them re-scrubs next access, never loses the
-                // guard/marker.
-                editor.commit()
+                // guard/marker. P3-4: the commit result gates
+                // the scrub — a failed commit leaves the
+                // counts copy as the only durable one.
+                identityCommitSucceeded = editor.commit()
+                identityMigrationDurable = identityCommitSucceeded
+            } else if (identityMigrationDurable == false) {
+                // P3-4 retry: an earlier commit failed, so
+                // memory says migrated but disk may not.
+                // Re-commit the identity values now standing
+                // (memory is authoritative in-process) and
+                // keep holding the scrub until one succeeds.
+                val retry = identity.edit()
+                identity.getString(KEY_ACTIVE_USER_ID, null)?.let {
+                    retry.putString(KEY_ACTIVE_USER_ID, it)
+                }
+                if (identity.contains(KEY_SIGNED_OUT)) {
+                    retry.putBoolean(
+                        KEY_SIGNED_OUT,
+                        identity.getBoolean(KEY_SIGNED_OUT, false)
+                    )
+                }
+                identity.getString(KEY_DELETING_USER_ID, null)?.let {
+                    retry.putString(KEY_DELETING_USER_ID, it)
+                }
+                identity.getString(KEY_CACHED_USER_ID, null)?.let {
+                    retry.putString(KEY_CACHED_USER_ID, it)
+                }
+                if (identity.contains(KEY_DELETING_SINCE_MILLIS)) {
+                    retry.putLong(
+                        KEY_DELETING_SINCE_MILLIS,
+                        identity.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
+                    )
+                }
+                retry.putBoolean(KEY_IDENTITY_MIGRATED, true)
+                retry.putLong(
+                    KEY_IDENTITY_MIGRATED_AT, System.nanoTime()
+                )
+                identityCommitSucceeded = retry.commit()
+                identityMigrationDurable = identityCommitSucceeded
             }
-            if (identityKeys.any { counts.contains(it) }) {
+            if (identityScrubAllowed(
+                    alreadyMigrated, identityCommitSucceeded
+                ) && identityKeys.any { counts.contains(it) }
+            ) {
                 val scrub = counts.edit()
                 identityKeys.forEach { scrub.remove(it) }
                 scrub.commit()
@@ -962,6 +1037,7 @@ object WidgetAndFloatingBridge {
     fun resetForTest(context: Context) {
         synchronized(deletionGuardLock) {
             pendingDeletionUserId = null
+            identityMigrationDurable = null
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()

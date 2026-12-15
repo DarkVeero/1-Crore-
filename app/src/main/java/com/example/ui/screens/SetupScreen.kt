@@ -41,6 +41,28 @@ import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+/**
+ * Round 19 Area A P3-7: Setup twins of the Settings
+ * EditPlanDialog guards (Round 2 P3-15 / Round 4 P3).
+ * Setup silently clamped a tiny years value to
+ * 10,000,000/day and take(8)-truncated a typed
+ * 100000000 daily target to 10000000, with Start left
+ * enabled on the clamped plan.
+ */
+internal fun setupDailyOverMax(dailyInput: String): Boolean =
+    (dailyInput.toLongOrNull() ?: 0L) >
+        DuroodRepository.ONE_CRORE
+
+internal fun setupYearsOutOfRange(yearsInput: String): Boolean {
+    val parsedYears = yearsInput.toDoubleOrNull()
+    if (parsedYears == null || parsedYears <= 0.0) return false
+    val impliedDaily = DuroodRepository.ONE_CRORE.toDouble() /
+        (parsedYears * 365.0)
+    return impliedDaily >
+        DuroodRepository.ONE_CRORE.toDouble() ||
+        impliedDaily < 1.0
+}
+
 @Composable
 fun SetupScreen(
     initialName: String,
@@ -60,6 +82,10 @@ fun SetupScreen(
     // C-P3-2: typed 0 must stay 0 (Start disabled) — the old coerceIn
     // turned 0 into 1 and enabled Start with a 1/day plan.
     val parsedDaily = dailyInput.toIntOrNull()?.takeIf { it > 0 }?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
+    // P3-7: warn + block Start, like Settings — never
+    // silently clamp/truncate into a different plan.
+    val dailyOverMax = setupDailyOverMax(dailyInput)
+    val yearsOutOfRange = setupYearsOutOfRange(yearsInput)
     val yearsValue = if (parsedDaily > 0) {
         DuroodRepository.ONE_CRORE.toDouble() / (parsedDaily * 365.0)
     } else {
@@ -161,6 +187,17 @@ fun SetupScreen(
                             }
                         },
                         label = { Text("Years to complete 1 Crore") },
+                        supportingText = if (yearsOutOfRange) {
+                            {
+                                Text(
+                                    "That needs a daily target outside 1 to 10,000,000.",
+                                    color = palette.onCardSubtext
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        isError = yearsOutOfRange,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         colors = appOutlinedTextFieldColors(),
@@ -172,7 +209,13 @@ fun SetupScreen(
                     OutlinedTextField(
                         value = dailyInput,
                         onValueChange = { raw ->
-                            val filtered = raw.filter { it.isDigit() }.take(8)
+                            // P3-7: no silent truncation —
+                            // take(8) turned a typed
+                            // 100000000 into 10000000 (the
+                            // max) with no warning. Keep
+                            // enough digits for the over-max
+                            // warning to show and block Start.
+                            val filtered = raw.filter { it.isDigit() }.take(12)
                             dailyInput = filtered
                             val daily = filtered.toLongOrNull()
                             if (daily != null && daily > 0L) {
@@ -181,6 +224,17 @@ fun SetupScreen(
                             }
                         },
                         label = { Text("Daily Target") },
+                        supportingText = if (dailyOverMax) {
+                            {
+                                Text(
+                                    "Maximum is 10,000,000 per day.",
+                                    color = palette.onCardSubtext
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        isError = dailyOverMax,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = appOutlinedTextFieldColors(),
@@ -240,7 +294,8 @@ fun SetupScreen(
 
             BlackPillButton(
                 text = "Start Journey",
-                enabled = parsedDaily > 0 && nameInput.isNotBlank() &&
+                enabled = parsedDaily > 0 && !dailyOverMax &&
+                    !yearsOutOfRange && nameInput.isNotBlank() &&
                     nameInput.trim().length <= 60,
                 onClick = {
                     onCompleteSetup(nameInput.trim(), parsedDaily)

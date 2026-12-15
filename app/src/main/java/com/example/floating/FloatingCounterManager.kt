@@ -379,7 +379,9 @@ object FloatingCounterManager {
                         _state.value.isRunning &&
                         !FloatingOverlayController.isOverlayShowing()
                     ) {
-                        stopFloatingButton(appContext)
+                        stopFloatingButtonIfGeneration(
+                            appContext, capturedGeneration
+                        )
                     }
                 }, 500L)
             }
@@ -691,9 +693,40 @@ object FloatingCounterManager {
             state.activeGroupId == expectedGroupId &&
             expectedGeneration == currentGeneration
 
+    /**
+     * Round 19 Area A P3-1: capture state + generation as
+     * ONE identity. The helpers/tap read _state first and
+     * generation second, outside any lock — a stop+restart
+     * of the SAME group landing between the two reads
+     * paired the OLD pill's state with the NEW pill's
+     * generation, so the in-lock re-verify matched and the
+     * check stopped (or the tap acted on) a pill it never
+     * saw. Start/stop bump + set state under the deletion-
+     * guard lock, so capturing the pair under the same
+     * lock is atomic: the pair always names one pill.
+     */
+    internal fun capturePillIdentity(
+    ): Pair<FloatingBubbleUiState, Long> =
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            _state.value to generation
+        }
+
+    /** Stop only if [expectedGeneration] is still the
+     *  running pill — check + stop in one lock section,
+     *  so a restart landing between them is not stopped. */
+    internal fun stopFloatingButtonIfGeneration(
+        context: Context,
+        expectedGeneration: Long
+    ) {
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (generation == expectedGeneration) {
+                stopFloatingButton(context)
+            }
+        }
+    }
+
     fun stopGroupFloatingButtonIfActive(context: Context) {
-        val checked = _state.value
-        val checkedGeneration = generation
+        val (checked, checkedGeneration) = capturePillIdentity()
         if (!checked.isRunning ||
             checked.mode != FloatingTargetMode.GROUP
         ) {
@@ -711,8 +744,7 @@ object FloatingCounterManager {
     }
 
     fun onGroupRemovedOrLeft(context: Context, groupId: String) {
-        val checked = _state.value
-        val checkedGeneration = generation
+        val (checked, checkedGeneration) = capturePillIdentity()
         if (!checked.isRunning ||
             checked.mode != FloatingTargetMode.GROUP ||
             checked.activeGroupId != groupId
@@ -731,8 +763,7 @@ object FloatingCounterManager {
     }
 
     fun syncActiveGroupState(context: Context, currentUserId: String? = null) {
-        val current = _state.value
-        val checkedGeneration = generation
+        val (current, checkedGeneration) = capturePillIdentity()
         if (!current.isRunning || current.mode != FloatingTargetMode.GROUP) return
         val groupId = current.activeGroupId ?: return
         val appContext = context.applicationContext
@@ -758,7 +789,11 @@ object FloatingCounterManager {
         val latestTotal = group.effectiveGroupTotal
         if (latestTotal != current.activeGroupTotal || group.name != current.activeGroupName) {
             _state.update {
-                if (it.isRunning && it.mode == FloatingTargetMode.GROUP &&
+                // P3-1: same-group restart since the capture
+                // is a different pill — do not stamp the old
+                // pill's registry snapshot onto it.
+                if (generation == checkedGeneration &&
+                    it.isRunning && it.mode == FloatingTargetMode.GROUP &&
                     it.activeGroupId == groupId
                 ) {
                     it.copy(activeGroupName = group.name, activeGroupTotal = latestTotal)
@@ -815,8 +850,7 @@ object FloatingCounterManager {
         todayKey: String = LocalDate.now().toString()
     ): Pair<Long, WidgetCountsSnapshot> {
         val appContext = context.applicationContext
-        val current = _state.value
-        val tapGeneration = generation
+        val (current, tapGeneration) = capturePillIdentity()
         // Round 2 Area A P3-15: a tap landing after stop (queued
         // overlay event, stale compose bubble) must not count — the
         // MAIN path incremented with no pill running.
@@ -841,14 +875,14 @@ object FloatingCounterManager {
             }
             val existingGroup = GroupRepository.getGroupById(appContext, groupId)
             if (existingGroup == null) {
-                if (generation == tapGeneration) stopFloatingButton(appContext)
+                stopFloatingButtonIfGeneration(appContext, tapGeneration)
                 // Round 2 Area A P2-5: accepted=false so the service
                 // does not pulse/vibrate for a tap that never counted.
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(appContext, db, userIdOverride, todayKey)
                 return 0L to snap.copy(accepted = false)
             }
             if (existingGroup.members.none { it.userId == userId }) {
-                if (generation == tapGeneration) stopFloatingButton(appContext)
+                stopFloatingButtonIfGeneration(appContext, tapGeneration)
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(appContext, db, userIdOverride, todayKey)
                 return 0L to snap.copy(accepted = false)
             }
