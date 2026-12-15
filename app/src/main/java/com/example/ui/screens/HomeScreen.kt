@@ -114,6 +114,7 @@ import com.example.ui.components.WhiteBorderPillButton
 import com.example.ui.components.formatNumber
 import com.example.ui.components.formatPendingSyncSummary
 import com.example.ui.components.formatSyncTime
+import com.example.ui.components.isAllowedAskLink
 import com.example.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1462,12 +1463,18 @@ private fun AkQurbatBrandCard(
     LaunchedEffect(Unit) {
         websiteConfig = QaConfigStore.fetch(context)
     }
+    // Round 10 Area C: the qa_config website URL was opened
+    // unvalidated — a mistyped or poisoned value (http:,
+    // javascript:, intent:, a userinfo spoof) reached ACTION_VIEW
+    // as-is. Same strict HTTPS rule as Ask links; an invalid URL
+    // keeps the pill in its dimmed "Coming Soon" state.
+    val websiteUrlValid = isAllowedAskLink(websiteConfig.websiteUrl)
     // Fix 260: "Coming Soon" dots animate in a loop inside the pill
     // (static when reduce-motion, and never on the Visit state once a
     // website URL is set in qa_config).
     var comingSoonDots by remember { mutableIntStateOf(0) }
-    LaunchedEffect(websiteConfig.websiteUrl, reduceMotion) {
-        if (reduceMotion || websiteConfig.websiteUrl.isNotBlank()) {
+    LaunchedEffect(websiteUrlValid, reduceMotion) {
+        if (reduceMotion || websiteUrlValid) {
             comingSoonDots = 0
             return@LaunchedEffect
         }
@@ -1589,18 +1596,18 @@ private fun AkQurbatBrandCard(
                                 // No toast/snackbar helper is in scope in
                                 // this file, so dimming (not a toast) is
                                 // the fix. Visit state stays full opacity.
-                                .alpha(if (websiteConfig.websiteUrl.isBlank()) 0.6f else 1f)
+                                .alpha(if (websiteUrlValid) 1f else 0.6f)
                                 .border(
                                     1.dp,
                                     Color(0xFFB8860B),
                                     RoundedCornerShape(50)
                                 )
-                                .clickable(enabled = websiteConfig.websiteUrl.isNotBlank()) {
+                                .clickable(enabled = websiteUrlValid) {
                                     runCatching {
                                         context.startActivity(
                                             Intent(
                                                 Intent.ACTION_VIEW,
-                                                Uri.parse(websiteConfig.websiteUrl)
+                                                Uri.parse(websiteConfig.websiteUrl.trim())
                                             ).apply {
                                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                             }
@@ -1612,7 +1619,7 @@ private fun AkQurbatBrandCard(
                         ) {
                             Text(
                                 text = websiteConfig.websiteButtonText +
-                                    if (websiteConfig.websiteUrl.isBlank()) ".".repeat(comingSoonDots) else "",
+                                    if (!websiteUrlValid) ".".repeat(comingSoonDots) else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.onCanvas,

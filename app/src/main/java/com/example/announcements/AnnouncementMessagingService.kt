@@ -35,7 +35,16 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        AnnouncementNotificationHelper.resubscribeToAnnouncementsTopic(applicationContext)
+        // Round 10 Area C (P2-1): a token rotation while signed out
+        // (or deleting) must not undo the sign-out unsubscribe. The
+        // helper gates again at subscribe entry; this keeps the
+        // intent explicit at the call site.
+        if (AnnouncementNotificationHelper
+                .canSubscribeToAnnouncementsTopic(applicationContext)
+        ) {
+            AnnouncementNotificationHelper
+                .resubscribeToAnnouncementsTopic(applicationContext)
+        }
     }
 
     // Fix 119 (Round 7 A-P2-2): cancel the posted tray notification for

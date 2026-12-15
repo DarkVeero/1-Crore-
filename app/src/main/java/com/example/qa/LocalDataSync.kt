@@ -515,6 +515,21 @@ object LocalDataSync {
     // manifest (no SHA-256: the manifest's hash is for the .gz bytes
     // of the download, and the APK signature itself guarantees the
     // asset's integrity).
+    // Round 10 Area C (P3-6): the descriptor for the v1-asset
+    // fallback — actual version 1, blank SHA (never remembered),
+    // zero counts (unknown for v1; importStarterData's own
+    // empty/duplicate/category guards still apply).
+    internal fun bundledFallbackFile(file: ManifestFile): ManifestFile =
+        file.copy(
+            version = 1,
+            sha256 = "",
+            bytes = 0,
+            qaCount = 0,
+            notesCount = 0,
+            booksCount = 0,
+            duroodCount = 0
+        )
+
     private suspend fun importBundledStarter(context: Context, db: AppDatabase) {
         val manifestText = context.assets.open(BUNDLED_MANIFEST_ASSET)
             .bufferedReader(Charsets.UTF_8).readText()
@@ -532,18 +547,36 @@ object LocalDataSync {
         // fresh install). Fall back to v1 only if the asset for
         // this version is somehow missing (a stale asset folder).
         val starterAsset = "local-data/starter-v${file.version}.json"
+        var fellBackToV1 = false
         val jsonText = try {
             context.assets.open(starterAsset)
         } catch (e: Exception) {
             if (file.version == 1) throw e
             Log.w(TAG, "Bundled starter v${file.version} missing, falling back to v1")
+            fellBackToV1 = true
             context.assets.open("local-data/starter-v1.json")
         }.bufferedReader(Charsets.UTF_8).readText()
-        val imported = importStarterData(db, jsonText, file)
+        // Round 10 Area C (P3-6): v1 CONTENT must be stamped as
+        // v1. The fallback used to import it under the newer
+        // manifest file — meta version AND remembered SHA-256
+        // claimed the new version, so syncFile saw the phone as
+        // current and the real update never downloaded. The
+        // fallback descriptor carries the actual version, no
+        // SHA, and no counts (the newer counts describe the
+        // missing file, not v1 — the empty/duplicate guards in
+        // importStarterData still verify the content itself).
+        val effectiveFile = if (fellBackToV1) {
+            bundledFallbackFile(file)
+        } else {
+            file
+        }
+        val imported = importStarterData(db, jsonText, effectiveFile)
         if (imported) {
-            rememberSha256(context, KEY_STARTER, file.sha256)
+            if (!fellBackToV1) {
+                rememberSha256(context, KEY_STARTER, file.sha256)
+            }
             dataVersion.incrementAndGet()
-            Log.i(TAG, "Bundled starter v${file.version} imported")
+            Log.i(TAG, "Bundled starter v${effectiveFile.version} imported")
         }
     }
 

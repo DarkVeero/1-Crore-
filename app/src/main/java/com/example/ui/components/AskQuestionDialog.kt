@@ -290,6 +290,14 @@ internal fun isAllowedAskLink(url: String): Boolean {
         (last.length >= 2 && last.all { it in 'a'..'z' })
 }
 
+// Round 10 Area C (P3-5): the Source line, or null when the
+// hawala is blank. Entries with no hawala (37 of the 136 Durood
+// posters) printed a bare "Source: " in share text, Durood copy
+// text and the Durood dialog — the answer card already hid it.
+// Never invent a hawala; omit the line.
+internal fun sourceLineOrNull(reference: String): String? =
+    reference.trim().takeIf { it.isNotBlank() }?.let { "Source: $it" }
+
 // Fix 251: **bold** markers in an answer render bold; share/copy text
 // strips the markers so the sent text stays plain.
 // Fix 277 (B-NEW-21): only MATCHED pairs bold — an odd segment is
@@ -620,7 +628,10 @@ fun AskQuestionDialog(
         // question is unseeded in every language — never Roman Urdu.
         val q = questionText(entry)
         val qLine = if (q.isBlank()) "" else "Q: $q\n\n"
-        return "${qLine}${stripBoldMarkers(answerText(entry))}\n\nSource: ${referenceText(entry)}\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
+        // Round 10 Area C (P3-5): no Source line on a blank hawala.
+        val sourceLine = sourceLineOrNull(referenceText(entry))
+            ?.let { "\n\n$it" }.orEmpty()
+        return "${qLine}${stripBoldMarkers(answerText(entry))}$sourceLine\n\nGet the 1 Crore app: ${UpdateConfig.SHARE_APP_DOWNLOAD_URL}"
     }
 
     // Fix 290 (owner 3 Dec 23:45 PKT): Copy takes ONLY the question +
@@ -646,8 +657,11 @@ fun AskQuestionDialog(
     // Durood dialog's Copy button.
     fun copyDuroodText(entry: QaEntry) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        // Round 10 Area C (P3-5): no Source line on a blank hawala.
+        val sourceLine = sourceLineOrNull(entry.reference)
+            ?.let { "\n\n$it" }.orEmpty()
         clipboard?.setPrimaryClip(
-            ClipData.newPlainText("Durood", "${entry.duroodTextAr}\n\nSource: ${entry.reference}")
+            ClipData.newPlainText("Durood", "${entry.duroodTextAr}$sourceLine")
         )
         Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
     }
@@ -2494,11 +2508,15 @@ private fun DuroodTextDialog(
                     color = palette.onCard,
                     modifier = Modifier.testTag("durood_dialog_text")
                 )
-                Text(
-                    text = "Source: ${entry.reference}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.onCardSubtext
-                )
+                // Round 10 Area C (P3-5): hide the Source line
+                // on a blank hawala, like the answer card does.
+                sourceLineOrNull(entry.reference)?.let { sourceLine ->
+                    Text(
+                        text = sourceLine,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
+                    )
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically

@@ -155,13 +155,19 @@ service cloud.firestore {
 
     // Fix 247: unanswered-question log — users log the question text only
     // (no identity). Owners read the log to decide what to add next.
+    // Round 10 Area C (DEPLOY PENDING — do not deploy from here):
+    // the app writes a bounded `type` ('question' | 'book', Fix 303)
+    // that hasOnly rejected, so every unanswered log was silently
+    // denied. Allow it, bounded to the two values; optional so
+    // older clients without the field keep working.
     match /qa_unanswered/{logId} {
       allow get: if false;
       allow list: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
       allow create: if isSignedIn() && isValidId(logId) &&
-                       incoming().keys().hasOnly(['questionText', 'askedAtMillis']) &&
+                       incoming().keys().hasOnly(['questionText', 'askedAtMillis', 'type']) &&
                        incoming().questionText is string && incoming().questionText.size() >= 1 && incoming().questionText.size() <= 500 &&
-                       incoming().askedAtMillis is int && incoming().askedAtMillis >= 0;
+                       incoming().askedAtMillis is int && incoming().askedAtMillis >= 0 &&
+                       (!('type' in incoming()) || incoming().type in ['question', 'book']);
       allow update, delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 

@@ -1194,8 +1194,7 @@ internal fun MainTabScaffold(
                             items = scheduledItems,
                             onBack = { navController.popBackStack() },
                             onDeleteAnnouncement = viewModel::deleteAnnouncement,
-                            onScheduleAnnouncement = viewModel::scheduleOrPublishAnnouncement,
-                            onRefresh = viewModel::refreshScheduledAnnouncements
+                            onScheduleAnnouncement = viewModel::scheduleOrPublishAnnouncement
                         )
                     }
                     composable(ROUTE_MESSAGES_HISTORY) {

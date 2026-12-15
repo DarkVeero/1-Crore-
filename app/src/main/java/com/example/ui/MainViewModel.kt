@@ -627,6 +627,13 @@ class MainViewModel(
     private var lastGlobalStatsRefreshMillis: Long = 0L
     private var lastAnnouncementRefreshMillis: Long = 0L
     private val announcementRefreshToken = AtomicLong(0L)
+    // Round 10 Area C (P2-2): bumped when an owner delete/edit
+    // lands. A Scheduled-list refresh whose fetch started before
+    // the mutation holds a pre-mutation snapshot; landing it
+    // after the mutation re-listed (and re-armed) the deleted /
+    // pre-edit announcement. refreshScheduledAnnouncements
+    // re-fetches instead of applying a stale-generation snapshot.
+    private val scheduledMutationGeneration = AtomicLong(0L)
     private var activeDownloadJob: Job? = null
     private var activeDownloadId: Long? = null
     private var downloadedApkFile: File? = null
@@ -2580,6 +2587,10 @@ class MainViewModel(
                             )
                         }
                     }
+                    // Round 10 Area C (P2-2): the edit landed —
+                    // any Scheduled refresh already in flight
+                    // holds a pre-edit snapshot and must re-fetch.
+                    scheduledMutationGeneration.incrementAndGet()
                     // Fix R5-A-P2-1 (Round 5): an edit can move an item
                     // into or out of the future window — refresh the
                     // Scheduled list so it never shows a stale entry.
@@ -2599,6 +2610,12 @@ class MainViewModel(
                     )
                     val msg = "Saved on this phone — cloud send failed, will retry when online"
                     statusMessageFlow.value = msg
+                    // Round 10 Area C (P2-2): the screen no longer
+                    // refreshes concurrently, so refresh here —
+                    // the locally saved pending edit belongs in
+                    // the Scheduled list (mergeLocalUnpublishedFuture).
+                    scheduledMutationGeneration.incrementAndGet()
+                    refreshScheduledAnnouncements()
                     onComplete?.invoke(false, msg)
                 }
             )
@@ -2652,6 +2669,13 @@ class MainViewModel(
             val result = repository.deleteAnnouncement(item.id)
             result.fold(
                 onSuccess = {
+                    // Round 10 Area C (P2-2): the delete landed —
+                    // invalidate in-flight refreshes holding a
+                    // pre-delete snapshot (Scheduled generation +
+                    // the Home refresh token), so neither can
+                    // re-list or re-arm the deleted announcement.
+                    scheduledMutationGeneration.incrementAndGet()
+                    announcementRefreshToken.incrementAndGet()
                     // Fix R5-A-P3-2 (Round 5): the delete landed — drop
                     // any pending-delete record from an earlier failure.
                     AnnouncementScheduleStore.removePendingDelete(appContext, item.id)
@@ -2889,21 +2913,74 @@ class MainViewModel(
         return cloudFuture + localUnpublished
     }
 
+    // Round 10 Area C (P2-2): drop future items a local delete
+    // tombstone blocks — a fetch snapshot taken before the delete
+    // still lists them, and neither the Scheduled list nor the
+    // alarm arming may resurrect them. Version-aware, like the
+    // dispatcher/FCM paths.
+    private fun filterTombstonedFuture(
+        futureItems: List<AnnouncementItem>
+    ): List<AnnouncementItem> {
+        if (futureItems.isEmpty()) return futureItems
+        val tombstoneEntries =
+            AnnouncementHistoryStore.getTombstonedIds(appContext, currentUserId)
+        if (tombstoneEntries.isEmpty()) return futureItems
+        return futureItems.filterNot { item ->
+            AnnouncementHistoryStore.isTombstoneBlocking(
+                tombstoneEntries, item.id, item.updatedAtMillis
+            )
+        }
+    }
+
     // Fix R5-A-P2-1 (Round 5): fresh fetch for the owner "Scheduled"
     // screen — the Home/history refresh may be stale by the time the
     // owner opens it. A transient error leaves the last list in place.
     fun refreshScheduledAnnouncements() {
         launchTracked {
-            val fetchResult = runCatching {
-                repository.fetchActiveAnnouncementsDetailed(nowMillis = System.currentTimeMillis())
-            }.getOrNull() ?: return@launchTracked
-            if (!fetchResult.hadTransientError) {
-                scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
-                // Round 8 Area C (P2): arm future cloud items too
-                // (re-login after the sign-out clear removed them).
-                AnnouncementScheduledDispatcher.armFutureCloudAnnouncements(
-                    appContext, fetchResult.futureItems
-                )
+            // Round 10 Area C (P2-2): serialize against owner
+            // delete/edit. If a mutation lands while this fetch is
+            // in flight, the snapshot predates it — re-fetch
+            // (bounded) instead of applying it. The tombstone
+            // filter below is the second line for a snapshot the
+            // server itself served stale.
+            var attempts = 0
+            while (attempts < 3) {
+                attempts++
+                val generationAtFetchStart = scheduledMutationGeneration.get()
+                val fetchResult = runCatching {
+                    repository.fetchActiveAnnouncementsDetailed(nowMillis = System.currentTimeMillis())
+                }.getOrNull() ?: return@launchTracked
+                if (scheduledMutationGeneration.get() != generationAtFetchStart) {
+                    continue
+                }
+                if (!fetchResult.hadTransientError) {
+                    // Round 10 Area C (P2-2): tombstoned docs in
+                    // this batch purge the local copy + alarm —
+                    // this refresh used to ignore deletedIds, so
+                    // a deleted future announcement stayed armed
+                    // until a Home refresh happened to run.
+                    for (deletedId in fetchResult.deletedIds) {
+                        AnnouncementHistoryStore.removeAnnouncementById(
+                            context = appContext,
+                            userId = currentUserId,
+                            announcementId = deletedId
+                        )
+                        if (!isOtherAccountPendingCopy(deletedId)) {
+                            AnnouncementScheduledDispatcher
+                                .cancelScheduledAnnouncement(appContext, deletedId)
+                        }
+                    }
+                    val liveFuture = filterTombstonedFuture(fetchResult.futureItems)
+                        .filterNot { it.id in fetchResult.deletedIds }
+                    scheduledAnnouncementsFlow.value =
+                        mergeLocalUnpublishedFuture(liveFuture)
+                    // Round 8 Area C (P2): arm future cloud items too
+                    // (re-login after the sign-out clear removed them).
+                    AnnouncementScheduledDispatcher.armFutureCloudAnnouncements(
+                        appContext, liveFuture
+                    )
+                }
+                break
             }
         }
     }
@@ -3069,7 +3146,10 @@ class MainViewModel(
         }
 
         latestCloudAnnouncementsForHistory = fetchResult.items
-        scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
+        // Round 10 Area C (P2-2): never re-list a tombstoned
+        // future item from a pre-delete snapshot.
+        scheduledAnnouncementsFlow.value =
+            mergeLocalUnpublishedFuture(filterTombstonedFuture(fetchResult.futureItems))
         lastHistoryCloudFetchMillis = System.currentTimeMillis()
         applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
 

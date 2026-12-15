@@ -317,14 +317,43 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ): Int {
         val appContext = context.applicationContext
-        if (ensureStoreOwner(appContext, forDispatch = false)
-            is StoreOwnerCheck.Blocked
-        ) {
+        val ownerCheck = ensureStoreOwner(appContext, forDispatch = false)
+        if (ownerCheck is StoreOwnerCheck.Blocked) {
             return 0
         }
+        // Round 10 Area C (P2-2): tombstone-aware arming. A cloud
+        // fetch that started BEFORE the owner deleted a future
+        // announcement can land AFTER the delete — its pre-delete
+        // snapshot still lists the item, and arming it here saved +
+        // alarmed a deleted announcement back to life. The local
+        // delete tombstone (written when the delete lands) now
+        // blocks the stale snapshot, version-aware like every
+        // other delivery path. Identity unproven at boot falls
+        // back to the store-owner stamp for the tombstone key.
+        val tombstoneUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+            ?: AnnouncementScheduleStore.storeOwnerUserId(appContext)
+        val tombstoneEntries = tombstoneUid?.let {
+            AnnouncementHistoryStore.getTombstonedIds(appContext, it)
+        }.orEmpty()
         var armed = 0
         for (item in futureItems) {
             if (item.effectiveStartAtMillis <= nowMillis) continue
+            if (AnnouncementHistoryStore.isTombstoneBlocking(
+                    tombstoneEntries, item.id, item.updatedAtMillis
+                )
+            ) {
+                continue
+            }
+            // Round 10 Area C (P2-2, edit twin): a pre-edit snapshot
+            // landing after the edit must not overwrite the newer
+            // stored copy or re-arm the old start time.
+            val storedCopy = AnnouncementScheduleStore
+                .getAnnouncementById(appContext, item.id)
+            if (storedCopy != null && item.updatedAtMillis > 0L &&
+                storedCopy.updatedAtMillis > item.updatedAtMillis
+            ) {
+                continue
+            }
             if (!item.active) {
                 if (AnnouncementScheduleStore.getAnnouncementById(appContext, item.id) != null) {
                     pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
@@ -776,6 +805,18 @@ object AnnouncementScheduledDispatcher {
                             ?.let { it != ownerUid } == true))
             ) {
                 return@withLock dispatchedCount
+            }
+            // Round 10 Area C (P2-2): re-read the tombstones per
+            // item — the set above is a snapshot from before the
+            // loop, so a delete landing mid-loop (or after a stale
+            // refresh re-armed the copy) still posted from the
+            // local store with no fresh check.
+            if (AnnouncementHistoryStore.isTombstoneBlocking(
+                    AnnouncementHistoryStore.getTombstonedIds(appContext, userId),
+                    item.id, item.updatedAtMillis
+                )
+            ) {
+                continue
             }
             if (!AnnouncementFrequencyStore.isEligibleForPush(
                     context = appContext,

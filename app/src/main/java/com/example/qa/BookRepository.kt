@@ -677,7 +677,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // parseAudience accepts — a book whose keywords say
                 // "لڑکوں" (not "بوائز") used to fail the boys filter
                 // and vanish from the results.
-                val hits = if (aud == "boys") listOf("boys", "بوائز", "لڑکوں", "طلبہ", "talaba", "talba") else listOf("girls", "گرلز", "لڑکیوں", "طالبات", "talibat")
+                // Round 10 Area C (P3-4): "talibaat" added — the
+                // query parser accepts it (parseAudience) but the
+                // entry fallback missed it, so a girls book whose
+                // keywords say "talibaat" vanished from results.
+                val hits = if (aud == "boys") listOf("boys", "بوائز", "لڑکوں", "طلبہ", "talaba", "talba") else listOf("girls", "گرلز", "لڑکیوں", "طالبات", "talibat", "talibaat")
                 if (hits.none { containsWordTrigger(haystack, it) }) return false
             }
         }
@@ -1070,7 +1074,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         isOnline: Boolean = true
     ): BookSearchOutcome {
         val tokens = tokenize(query)
-        if (tokens.isEmpty()) return BookSearchOutcome()
+        if (tokens.isEmpty()) {
+            // Round 10 Area C (P3-3): twin of QaRepository — a
+            // stopword/punctuation-only query must still report
+            // data-not-ready while the books file downloads, or
+            // the dialog shows "Not available yet" and logs the
+            // request as unanswered.
+            return BookSearchOutcome(
+                dataNotReady = !LocalDataSync.isBooksReady(localDb)
+            )
+        }
         val setRequest = isSetRequest(query)
         val firstN = firstVolumesCount(query)
         val requested = requestedType(query)

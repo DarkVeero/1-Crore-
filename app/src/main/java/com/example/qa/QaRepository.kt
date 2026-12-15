@@ -370,7 +370,20 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
 
     private suspend fun searchKeywordUncached(question: String): QaSearchOutcome {
         val tokens = tokenize(question)
-        if (tokens.isEmpty()) return QaSearchOutcome()
+        if (tokens.isEmpty()) {
+            // Round 10 Area C (P3-3): a stopword/punctuation-only
+            // question tokenizes to nothing and used to return a
+            // plain miss (dataNotReady=false) — while the data was
+            // still downloading the dialog showed "Not available
+            // yet" and logged the question as unanswered. Report
+            // the real readiness state, exactly like a tokened
+            // search, so the dialog shows the downloading line
+            // and never logs.
+            return QaSearchOutcome(
+                dataNotReady = !LocalDataSync.isStarterReady(localDb),
+                downloading = !LocalDataSync.isBooksReady(localDb)
+            )
+        }
         return searchWithTokens(tokens)
     }
 
@@ -708,14 +721,33 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // miss during the download is a "wait" state, not a miss.
     suspend fun logUnanswered(question: String, type: String = "question") {
         runCatching {
-            val logId = "qa_" + System.currentTimeMillis()
-            firestore.collection("qa_unanswered").document(logId).set(
-                mapOf(
-                    "questionText" to question.take(500),
-                    "askedAtMillis" to System.currentTimeMillis(),
-                    "type" to type
-                )
-            ).await()
+            val nowMillis = System.currentTimeMillis()
+            firestore.collection("qa_unanswered")
+                .document(unansweredLogId(nowMillis)).set(
+                    mapOf(
+                        "questionText" to question.take(500),
+                        "askedAtMillis" to nowMillis,
+                        // Bounded to the two values the rules
+                        // allow — anything else logs as a question.
+                        "type" to normalizedUnansweredType(type)
+                    )
+                ).await()
         }
+    }
+
+    companion object {
+        // Round 10 Area C: the log id was millisecond-only, so
+        // two misses in the same millisecond (or two phones)
+        // collided on one doc and one log silently overwrote
+        // the other. The UUID suffix makes every log its own
+        // doc; the shape still passes the rules' isValidId
+        // (letters/digits/underscore/hyphen, well under 128).
+        internal fun unansweredLogId(
+            nowMillis: Long,
+            unique: String = java.util.UUID.randomUUID().toString()
+        ): String = "qa_${nowMillis}_$unique"
+
+        internal fun normalizedUnansweredType(type: String): String =
+            if (type == "book") "book" else "question"
     }
 }

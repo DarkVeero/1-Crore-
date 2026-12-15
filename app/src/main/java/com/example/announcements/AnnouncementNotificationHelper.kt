@@ -16,7 +16,9 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.widget.WidgetAndFloatingBridge
+import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -93,8 +95,40 @@ object AnnouncementNotificationHelper {
         subscribeToAnnouncementsTopic(context, attempt = 0, force = true)
     }
 
+    // Round 10 Area C (P2-1): subscribing is a signed-in-only act.
+    // Sign-out unsubscribes (Fix R5-S-P2-1), but every cold start
+    // re-subscribed unconditionally (OneCroreApp), the failure-retry
+    // coroutine never re-checked, and onNewToken force-resubscribed —
+    // so a signed-out (or deleting) phone silently rejoined the topic
+    // and pushes kept arriving. The gate is the pure rule below,
+    // checked at subscribe entry (which the retry re-enters) and
+    // again when the async subscribe lands.
+    internal fun shouldSubscribeToAnnouncementsTopic(
+        signedInUid: String?,
+        signedOutMarker: Boolean,
+        deletionInProgress: Boolean
+    ): Boolean = !signedInUid.isNullOrBlank() &&
+        !signedOutMarker && !deletionInProgress
+
+    internal fun canSubscribeToAnnouncementsTopic(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val uid = runCatching {
+            Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+        return shouldSubscribeToAnnouncementsTopic(
+            signedInUid = uid,
+            signedOutMarker = WidgetAndFloatingBridge.isSignedOut(appContext),
+            deletionInProgress =
+                WidgetAndFloatingBridge.isDeletionInProgress(appContext)
+        )
+    }
+
     private fun subscribeToAnnouncementsTopic(context: Context, attempt: Int, force: Boolean = false) {
         val appContext = context.applicationContext
+        // Round 10 Area C (P2-1): signed out / deleting — never
+        // (re)subscribe, and never queue a retry that would. The
+        // next sign-in re-subscribes via Home / cold start.
+        if (!canSubscribeToAnnouncementsTopic(appContext)) return
         // Already subscribed (and recorded) — no need to subscribe again.
         if (!force && isTopicSubscribedRecorded(appContext)) return
         try {
@@ -104,7 +138,17 @@ object AnnouncementNotificationHelper {
             FirebaseMessaging.getInstance()
                 .subscribeToTopic(TOPIC_ANNOUNCEMENTS)
                 .addOnSuccessListener {
-                    markTopicSubscribed(appContext)
+                    // Round 10 Area C (P2-1): a sign-out / deletion
+                    // landing while this subscribe was in flight
+                    // already ran its unsubscribe — possibly BEFORE
+                    // this subscribe reached the server. Re-check:
+                    // if the gate now fails, undo the subscription
+                    // instead of recording it.
+                    if (canSubscribeToAnnouncementsTopic(appContext)) {
+                        markTopicSubscribed(appContext)
+                    } else {
+                        unsubscribeFromAnnouncementsTopic(appContext)
+                    }
                 }
                 .addOnFailureListener {
                     scheduleTopicSubscribeRetry(appContext, attempt)

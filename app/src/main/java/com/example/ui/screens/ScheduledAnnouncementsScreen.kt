@@ -59,8 +59,7 @@ fun ScheduledAnnouncementsScreen(
     items: List<AnnouncementItem>,
     onBack: () -> Unit,
     onDeleteAnnouncement: (AnnouncementItem) -> Unit = {},
-    onScheduleAnnouncement: (AnnouncementItem) -> Unit = {},
-    onRefresh: () -> Unit = {}
+    onScheduleAnnouncement: (AnnouncementItem) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
     val palette = AppThemeColors.palette
@@ -186,8 +185,12 @@ fun ScheduledAnnouncementsScreen(
                 TextButton(
                     onClick = {
                         pendingDeleteAnnouncement = null
+                        // Round 10 Area C (P2-2): no concurrent
+                        // refresh here — it raced the delete and
+                        // its pre-delete snapshot re-armed the
+                        // deleted announcement. The ViewModel
+                        // updates the list when the delete lands.
                         onDeleteAnnouncement(target)
-                        onRefresh()
                     },
                     modifier = Modifier.testTag("scheduled_announcements_cancel_confirm_button")
                 ) {
@@ -217,8 +220,10 @@ fun ScheduledAnnouncementsScreen(
             onDismiss = { editingAnnouncement = null },
             onSchedule = { item ->
                 editingAnnouncement = null
+                // Round 10 Area C (P2-2): same race as delete —
+                // the ViewModel refreshes the Scheduled list
+                // after the edit lands, never concurrently.
                 onScheduleAnnouncement(item)
-                onRefresh()
             },
             existingItem = target
         )
