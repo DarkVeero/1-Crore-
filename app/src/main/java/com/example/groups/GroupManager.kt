@@ -9281,14 +9281,22 @@ object GroupRepository {
      * has a leave/delete/removal still owed, or the account
      * switched since the detail opened. A stale snapshot
      * must never hand out the invite link/code.
+     * Round 26 Area B: STRICT actor fence — signed-out
+     * fails closed. authUidMismatch(null, actor) is false
+     * (no DIFFERENT account), so a sign-out landing
+     * between the publish verdict and the Main-thread
+     * launch still handed out the live invite over the
+     * login screen, and copy still wrote the full link.
+     * Only the same account still signed in may hand out
+     * an invite; offline signed-in is unaffected (the
+     * cached auth uid is still present).
      */
     private fun inviteMembershipValid(
         context: Context,
         groupId: String,
         actorUserId: String
     ): Boolean {
-        if (actorUserId.isBlank()) return false
-        if (authUidMismatch(actorUserId)) return false
+        if (!actorStillSignedIn(actorUserId)) return false
         if (deletionBlocked(context, actorUserId)) return false
         if (isGroupDeletedForUser(context, groupId, actorUserId)) {
             return false

@@ -6785,11 +6785,17 @@ class MainViewModel(
      * execute, report status, or fire navigation callbacks
      * under account B. Each action binds actorUserId at tap
      * and rechecks at coroutine entry and after awaits.
-     * Signed-out is NOT a switch (offline/local paths and
-     * tests without Firebase auth keep working).
+     * Round 26 Area B: STRICT fence — signed-out does NOT
+     * pass. authUidMismatch(null, actor) is false, so a
+     * sign-out to the login screen left captured group /
+     * member actions (and their status/navigation
+     * callbacks) running for an account no longer signed
+     * in. The VM only exists inside the authenticated
+     * root, and offline signed-in keeps the cached auth
+     * uid, so only a real sign-out/switch blocks.
      */
     private fun groupActorStillCurrent(actorUserId: String): Boolean =
-        !GroupRepository.authUidMismatch(actorUserId)
+        GroupRepository.actorStillSignedIn(actorUserId)
 
     private suspend fun flushPendingCountsForGroup(
         groupId: String,

@@ -205,6 +205,42 @@ fun top3FreshRanking(
 }
 
 /**
+ * Round 26 Area B (Top 3 final fence): is the ranking
+ * computed before the fired-mark still EXACTLY what a
+ * fresh roster proves at notify time? The Round 25
+ * final fence re-judged only the VIEWER (membership /
+ * type / deleted / pending) — a ranked member removed
+ * or renamed, or a count moved by fresh aggregates
+ * (sanitize caps), between ranking and notify still
+ * posted the stale names/counts, and the week was
+ * already marked fired so the correct Top 3 never
+ * went out. Re-ranking from the fresh rows against
+ * the fetched days must reproduce the ranked list
+ * member-for-member (uid, sanitized name, count);
+ * any difference — including an unfetched new member
+ * or a moved join/createdAt (null re-rank) — is
+ * doubt: the caller unmarks and a later run retries
+ * with a fresh fetch. Pure for tests.
+ */
+fun top3FinalRankingStillCurrent(
+    ranked: List<Triple<String, String, Long>>,
+    freshMembers: List<com.example.groups.GroupMemberProgress>,
+    fetchedDays: Map<String, Pair<Long, Map<String, Long>>>,
+    groupCreatedAtMillis: Long,
+    weekStart: LocalDate,
+    weekEnd: LocalDate,
+    fetchedGroupCreatedAtMillis: Long = groupCreatedAtMillis
+): Boolean =
+    top3FreshRanking(
+        freshMembers = freshMembers,
+        fetchedDays = fetchedDays,
+        groupCreatedAtMillis = groupCreatedAtMillis,
+        weekStart = weekStart,
+        weekEnd = weekEnd,
+        fetchedGroupCreatedAtMillis = fetchedGroupCreatedAtMillis
+    ) == ranked
+
+/**
  * Round 16 Area B P3-2: did the SELF ledger / explicit-
  * reduce snapshot move between the history fetch and the
  * post? The self days were merged from the fetch-time
@@ -615,7 +651,41 @@ class GroupWeeklyTop3Worker(
                     formatTopThreeMessage(
                         topThree.map { (_, name, count) -> name to count }
                     )
-                )
+                ) { finalGroup ->
+                    // Round 26 Area B: judged on the
+                    // freshest group at the notify
+                    // moment — ranked members removed /
+                    // renamed, counts moved by fresh
+                    // aggregates, or the self ledger
+                    // moved since ranking all unmark
+                    // for a fresh-fetch retry instead of
+                    // posting stale names/counts.
+                    val selfMoved = fetchedSelf != null &&
+                        top3SelfSnapshotMoved(
+                            fetchedLedgerDays = fetchedSelf.first,
+                            fetchedReduceDays = fetchedSelf.second,
+                            freshLedgerDays = GroupRepository
+                                .readGroupDailyLedgerForGroup(
+                                    context, group.id, currentUserId
+                                ),
+                            freshReduceDays = GroupRepository
+                                .readPendingHistoryReduceDays(
+                                    context, group.id, currentUserId
+                                ),
+                            throughDateKey = weekEnd.toString()
+                        )
+                    !selfMoved && top3FinalRankingStillCurrent(
+                        ranked = topThree,
+                        freshMembers = finalGroup.members,
+                        fetchedDays = memberDays.toMap(),
+                        groupCreatedAtMillis =
+                            finalGroup.createdAtMillis,
+                        weekStart = weekStart,
+                        weekEnd = weekEnd,
+                        fetchedGroupCreatedAtMillis =
+                            group.createdAtMillis
+                    )
+                }
             } catch (err: Exception) {
                 unmarkFired(context, firedKey)
                 throw err
@@ -629,7 +699,11 @@ class GroupWeeklyTop3Worker(
         group: GroupItem,
         closedWeekKey: String,
         currentUserId: String,
-        message: String
+        message: String,
+        // Round 26 Area B: revalidates the ranked list
+        // against the freshest group at the notify
+        // moment (see top3FinalRankingStillCurrent).
+        finalRankingStillCurrent: (GroupItem) -> Boolean
     ): Boolean {
         val appContext = context.applicationContext
         // Round 2 Area C: recheck the channel AT POST TIME. The
@@ -705,7 +779,22 @@ class GroupWeeklyTop3Worker(
             .build()
         // Round 25: final fence immediately before
         // notify — doubt unmarks via the false return.
-        if (freshPostGroup() == null) return false
+        // Round 26 Area B: the fence also revalidates
+        // the RANKED members (fresh roster names /
+        // counts) and the group title name — viewer-only
+        // revalidation posted removed/renamed ranked
+        // members under a stale title. Any doubt returns
+        // false and the caller unmarks for retry.
+        val finalGroup = freshPostGroup() ?: return false
+        if (GroupLogic.sanitizeNameForMessage(
+                finalGroup.name, "1 Crore Group"
+            ) != GroupLogic.sanitizeNameForMessage(
+                freshGroup.name, "1 Crore Group"
+            )
+        ) {
+            return false
+        }
+        if (!finalRankingStillCurrent(finalGroup)) return false
         if (!canPostTop3(appContext)) return false
         return try {
             NotificationManagerCompat.from(appContext).notify(
