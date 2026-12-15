@@ -8,6 +8,93 @@ import androidx.room.Transaction
 import com.example.qa.truncateSurrogateSafe
 import kotlinx.coroutines.flow.Flow
 
+/**
+ * Round 44 Area A F3: an increment's outcome — how
+ * much actually landed, and whether the write left
+ * a pending row behind. A zero-added heal of a
+ * corrupt row writes pendingSync=true; callers
+ * must still enqueue sync for it, while a legit
+ * zero-move at the cap writes nothing and must
+ * not. [added] -1 (custom only) = counter gone.
+ */
+internal data class IncrementResult(
+    val added: Long,
+    val wrotePending: Boolean
+)
+
+/**
+ * Round 44 Area A F1: heal a corrupt sync baseline
+ * on write. Legit baselines (-1 unknown, 0..100M)
+ * pass through byte-identically. A negative other
+ * than -1 is unknown, exactly as the pending
+ * display already judged it, so it heals to -1.
+ * Over-cap: the clamped display pending delta was
+ * 0 (clamped count <= 100M <= clamped baseline),
+ * so the healed baseline keeps that delta honest
+ * after this write — newCount minus only the
+ * positive move this write made — instead of
+ * cementing a 100M baseline that would swallow
+ * every future tap's delta on a small count.
+ * [base]/[newCount] are clamped 0..100M by callers.
+ */
+internal fun healedSyncBaseline(
+    baseline: Long,
+    base: Long,
+    newCount: Long
+): Long = when {
+    baseline == -1L -> -1L
+    baseline < -1L -> -1L
+    baseline <= 100_000_000L -> baseline
+    else -> (newCount -
+        (newCount - base).coerceAtLeast(0L))
+        .coerceIn(0L, 100_000_000L)
+}
+
+/**
+ * Round 44 Area A F1: heal a corrupt recorded
+ * daily target on write (backup encode refuses
+ * <0 or >10M). A recorded positive target clamps
+ * to 10M; 0 (unrecorded) and corrupt negatives
+ * stamp the target in force, itself clamped
+ * 0..10M so a corrupt profile target cannot
+ * re-poison the row. Legit targets unchanged.
+ */
+internal fun healedDailyTarget(
+    existingTarget: Int?,
+    targetInForce: Int
+): Int {
+    val existing = existingTarget ?: 0
+    return if (existing > 0) {
+        existing.coerceAtMost(10_000_000)
+    } else {
+        targetInForce.coerceIn(0, 10_000_000)
+    }
+}
+
+/** Round 44 Area A F1: corrupt day fields a heal
+ *  write must repair even at zero count move. A
+ *  0 dailyTarget is legit (unrecorded), not heal. */
+internal fun dayRowNeedsHeal(
+    existing: DailyCountEntity?
+): Boolean = existing != null && (
+    existing.count !in 0L..100_000_000L ||
+        existing.lastSyncedCount < -1L ||
+        existing.lastSyncedCount > 100_000_000L ||
+        existing.dailyTarget < 0 ||
+        existing.dailyTarget > 10_000_000
+    )
+
+/** Round 44 Area A F1: custom twin of
+ *  [dayRowNeedsHeal] (targetCount legit 1..100M). */
+internal fun counterRowNeedsHeal(
+    existing: CustomCounterEntity?
+): Boolean = existing != null && (
+    existing.currentCount !in 0L..100_000_000L ||
+        existing.lastSyncedCount < -1L ||
+        existing.lastSyncedCount > 100_000_000L ||
+        existing.targetCount !in 1L..100_000_000L
+    )
+
 @Dao
 interface UserProfileDao {
     @Query("SELECT * FROM user_profiles WHERE userId = :userId LIMIT 1")
@@ -207,8 +294,15 @@ interface DailyCountDao {
      * unsynced tap and triggered a sync.
      */
     @Transaction
-    suspend fun incrementDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0): Long {
-        if (delta <= 0L) return 0L
+    suspend fun incrementDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0): Long =
+        incrementDayResult(userId, dateKey, delta, nowMillis, target).added
+
+    /** Round 44 Area A F3: [incrementDay] plus
+     *  whether a pending row was written, so a
+     *  zero-added heal still enqueues sync. */
+    @Transaction
+    suspend fun incrementDayResult(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0): IncrementResult {
+        if (delta <= 0L) return IncrementResult(0L, false)
         val existing = getDay(userId, dateKey)
         // Round 43 Area A F2: heal a corrupt
         // out-of-range row to its clamped (displayed)
@@ -230,17 +324,22 @@ interface DailyCountDao {
         }
         val added = newCount - base
         // Zero-move at the legit cap writes nothing
-        // (Round 28 F10); a corrupt over-cap row
-        // still writes its heal even though added=0.
-        if (added <= 0L &&
-            (existing?.count ?: 0L) == newCount
-        ) {
-            return 0L
+        // (Round 28 F10); a corrupt row still writes
+        // its heal even though added=0 — Round 44
+        // Area A F1: corrupt baseline/target too,
+        // not only an over-cap count (a legit-cap
+        // row with a Long.MAX baseline stayed
+        // unexportable forever).
+        if (added <= 0L && !dayRowNeedsHeal(existing)) {
+            return IncrementResult(0L, false)
         }
         // R4-C9: stamp the day with the target in force when it is first created;
         // later increments keep the recorded target (never overwrite it with
         // today's target, or History would re-judge old days).
-        val resolvedTarget = (existing?.dailyTarget ?: 0).takeIf { it > 0 } ?: target
+        // Round 44 Area A F1: a corrupt recorded
+        // target heals clamped (see healedDailyTarget).
+        val resolvedTarget =
+            healedDailyTarget(existing?.dailyTarget, target)
         upsertDay(
             DailyCountEntity(
                 userId = userId,
@@ -253,14 +352,20 @@ interface DailyCountDao {
                 // Fix 144 (Round 9 L3-P1-1): a tap must never reset the
                 // delta-sync baseline — a reset would make the next sync
                 // treat the whole local count as new taps.
-                lastSyncedCount = existing?.lastSyncedCount ?: -1L,
+                // Round 44 Area A F1: a corrupt baseline
+                // heals (see healedSyncBaseline); legit
+                // baselines pass through unchanged.
+                lastSyncedCount = healedSyncBaseline(
+                    existing?.lastSyncedCount ?: -1L,
+                    base, newCount
+                ),
                 // Round 6 Area A P2: a newly stamped target is
                 // metadata-pending; a plain tap is not.
                 metadataPendingSync = (existing?.metadataPendingSync ?: false) ||
                     resolvedTarget != (existing?.dailyTarget ?: 0)
             )
         )
-        return added
+        return IncrementResult(added, true)
     }
 
     @Transaction
@@ -275,9 +380,9 @@ interface DailyCountDao {
         // the heal alone.
         val base = (existing?.count ?: 0L)
             .coerceIn(0L, 100_000_000L)
-        if (delta == 0L &&
-            (existing == null || existing.count == base)
-        ) {
+        // Round 44 Area A F1: zero delta also heals
+        // a corrupt baseline/target, not only count.
+        if (delta == 0L && !dayRowNeedsHeal(existing)) {
             return
         }
         // Round 3 Area A P3: logging/editing an absent date to 0 (or
@@ -295,6 +400,10 @@ interface DailyCountDao {
                 if (delta <= -base) 0L else base + delta
             else -> base
         }
+        // Round 44 Area A F1: heal corrupt
+        // target/baseline on this write too.
+        val resolvedTarget =
+            healedDailyTarget(existing?.dailyTarget, target)
         upsertDay(
             DailyCountEntity(
                 userId = userId,
@@ -307,12 +416,15 @@ interface DailyCountDao {
                 // target in force now (like incrementDay) when the row
                 // has none recorded — a 0 target made History judge
                 // that day by whatever target is set later.
-                dailyTarget = (existing?.dailyTarget ?: 0).takeIf { it > 0 } ?: target,
+                dailyTarget = resolvedTarget,
                 // Fix 144 (Round 9 L3-P1-1): preserve the baseline — the
                 // manual push path re-baselines it to the pushed count.
-                lastSyncedCount = existing?.lastSyncedCount ?: -1L,
+                lastSyncedCount = healedSyncBaseline(
+                    existing?.lastSyncedCount ?: -1L,
+                    base, newCount
+                ),
                 metadataPendingSync = (existing?.metadataPendingSync ?: false) ||
-                    ((existing?.dailyTarget ?: 0) <= 0 && target > 0)
+                    resolvedTarget != (existing?.dailyTarget ?: 0)
             )
         )
     }
@@ -322,21 +434,31 @@ interface DailyCountDao {
         val existing = getDay(userId, dateKey)
         // Round 3 Area A P3: setting an absent date to 0 creates no row.
         if (existing == null && count <= 0L) return
+        // Round 44 Area A F1: heal corrupt
+        // target/baseline on this write too.
+        val base = (existing?.count ?: 0L)
+            .coerceIn(0L, 100_000_000L)
+        val newCount = count.coerceIn(0L, 100_000_000L)
+        val resolvedTarget =
+            healedDailyTarget(existing?.dailyTarget, target)
         upsertDay(
             DailyCountEntity(
                 userId = userId,
                 dateKey = dateKey,
-                count = count.coerceIn(0L, 100_000_000L),
+                count = newCount,
                 pendingSync = true,
                 isManualEdit = true,
                 updatedAtMillis = nowMillis,
                 // Round 4 Area A P3: same past-date target stamp as adjustDay.
-                dailyTarget = (existing?.dailyTarget ?: 0).takeIf { it > 0 } ?: target,
+                dailyTarget = resolvedTarget,
                 // Fix 144 (Round 9 L3-P1-1): preserve the baseline — the
                 // manual push path re-baselines it to the pushed count.
-                lastSyncedCount = existing?.lastSyncedCount ?: -1L,
+                lastSyncedCount = healedSyncBaseline(
+                    existing?.lastSyncedCount ?: -1L,
+                    base, newCount
+                ),
                 metadataPendingSync = (existing?.metadataPendingSync ?: false) ||
-                    ((existing?.dailyTarget ?: 0) <= 0 && target > 0)
+                    resolvedTarget != (existing?.dailyTarget ?: 0)
             )
         )
     }
@@ -506,10 +628,19 @@ interface CustomCounterDao {
      * not report "maximum reached" for a gone counter.
      */
     @Transaction
-    suspend fun incrementCounter(userId: String, counterId: String, delta: Long, nowMillis: Long): Long {
-        if (delta <= 0L) return 0L
-        val existing = getCounter(counterId) ?: return -1L
-        if (existing.userId != userId || existing.isDeleted) return -1L
+    suspend fun incrementCounter(userId: String, counterId: String, delta: Long, nowMillis: Long): Long =
+        incrementCounterResult(userId, counterId, delta, nowMillis).added
+
+    /** Round 44 Area A F3: day twin — see
+     *  [DailyCountDao.incrementDayResult]. */
+    @Transaction
+    suspend fun incrementCounterResult(userId: String, counterId: String, delta: Long, nowMillis: Long): IncrementResult {
+        if (delta <= 0L) return IncrementResult(0L, false)
+        val existing = getCounter(counterId)
+            ?: return IncrementResult(-1L, false)
+        if (existing.userId != userId || existing.isDeleted) {
+            return IncrementResult(-1L, false)
+        }
         // Round 43 Area A F2: clamped-base heal,
         // day twin (see incrementDay). added is the
         // actual display delta; a corrupt over-cap
@@ -523,17 +654,28 @@ interface CustomCounterDao {
             base + delta
         }
         val added = newCount - base
-        if (added <= 0L && existing.currentCount == newCount) {
-            return 0L
+        // Round 44 Area A F1: zero-move heal covers
+        // corrupt baseline/targetCount too.
+        if (added <= 0L && !counterRowNeedsHeal(existing)) {
+            return IncrementResult(0L, false)
         }
+        val healedTarget =
+            existing.targetCount.coerceIn(1L, 100_000_000L)
         upsertCounter(
             existing.copy(
                 currentCount = newCount,
+                targetCount = healedTarget,
+                lastSyncedCount = healedSyncBaseline(
+                    existing.lastSyncedCount, base, newCount
+                ),
+                metadataPendingSync =
+                    existing.metadataPendingSync ||
+                        healedTarget != existing.targetCount,
                 pendingSync = true,
                 updatedAtMillis = nowMillis
             )
         )
-        return added
+        return IncrementResult(added, true)
     }
 
     // Fix R2-U-P3-2 (Round 2): atomic signed adjust — the repository used
@@ -553,7 +695,9 @@ interface CustomCounterDao {
         // one.
         val base = existing.currentCount
             .coerceIn(0L, 100_000_000L)
-        if (delta == 0L && existing.currentCount == base) {
+        // Round 44 Area A F1: zero delta also heals
+        // a corrupt baseline/targetCount.
+        if (delta == 0L && !counterRowNeedsHeal(existing)) {
             return
         }
         val newCount = when {
@@ -567,9 +711,18 @@ interface CustomCounterDao {
                 if (delta <= -base) 0L else base + delta
             else -> base
         }
+        val healedTarget =
+            existing.targetCount.coerceIn(1L, 100_000_000L)
         upsertCounter(
             existing.copy(
                 currentCount = newCount,
+                targetCount = healedTarget,
+                lastSyncedCount = healedSyncBaseline(
+                    existing.lastSyncedCount, base, newCount
+                ),
+                metadataPendingSync =
+                    existing.metadataPendingSync ||
+                        healedTarget != existing.targetCount,
                 pendingSync = true,
                 // Fix 115 (Round 6 S6-P3-5): an edit-dialog reduction is a
                 // manual edit, exactly like adjustDay — otherwise a sync
@@ -592,10 +745,21 @@ interface CustomCounterDao {
         val cleanName = name.trim().ifBlank { existing.name }
             .truncateSurrogateSafe(80).trimEnd()
             .ifBlank { existing.name.truncateSurrogateSafe(80) }
+        // Round 44 Area A F1: this write preserves
+        // the count, so heal a corrupt count/baseline
+        // to the displayed value instead of carrying
+        // them past another write unexportable.
+        val healedCurrent = existing.currentCount
+            .coerceIn(0L, 100_000_000L)
         upsertCounter(
             existing.copy(
                 name = cleanName,
                 targetCount = targetCount.coerceIn(1L, 100_000_000L),
+                currentCount = healedCurrent,
+                lastSyncedCount = healedSyncBaseline(
+                    existing.lastSyncedCount,
+                    healedCurrent, healedCurrent
+                ),
                 pendingSync = true,
                 // Round 2 Area A P1-1: a rename/target-only edit is NOT
                 // a manual count edit — marking it manual made the next
@@ -620,11 +784,21 @@ interface CustomCounterDao {
         val cleanName = name.trim().ifBlank { existing.name }
             .truncateSurrogateSafe(80).trimEnd()
             .ifBlank { existing.name.truncateSurrogateSafe(80) }
+        // Round 44 Area A F1: heal a corrupt
+        // baseline on this write too.
+        val healedBase = existing.currentCount
+            .coerceIn(0L, 100_000_000L)
+        val healedCurrent = currentCount
+            .coerceIn(0L, 100_000_000L)
         upsertCounter(
             existing.copy(
                 name = cleanName,
                 targetCount = targetCount.coerceIn(1L, 100_000_000L),
-                currentCount = currentCount.coerceIn(0L, 100_000_000L),
+                currentCount = healedCurrent,
+                lastSyncedCount = healedSyncBaseline(
+                    existing.lastSyncedCount,
+                    healedBase, healedCurrent
+                ),
                 pendingSync = true,
                 isManualEdit = existing.isManualEdit || currentCount.coerceIn(0L, 100_000_000L) != existing.currentCount,
                 metadataPendingSync = existing.metadataPendingSync ||

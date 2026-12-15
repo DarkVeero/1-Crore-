@@ -252,6 +252,37 @@ internal fun persistedTodayForCap(
 )
 
 /**
+ * Round 44 Area A F4: synchronous exact-cap refusal
+ * only when the RAW today row is in the recent-366
+ * window proving the cap is legit. The clamped
+ * sources (collector/uiState) read exactly MAX for
+ * both a legit cap and a corrupt over-cap row; when
+ * future-dated rows push today out of the window
+ * the raw row is absent and refusing here blocked
+ * the DAO heal forever. Absent raw row: let the
+ * DAO judge — a legit cap zero-moves with the same
+ * cap message, a corrupt row heals. Pure.
+ */
+internal fun exactCapRefusal(
+    persistedToday: Long,
+    rawTodayRowInWindow: Boolean,
+    maxCount: Long
+): Boolean =
+    persistedToday == maxCount && rawTodayRowInWindow
+
+/**
+ * Round 44 Area A F3: enqueue sync after an
+ * increment when anything landed OR a zero-added
+ * heal wrote a pending row. A legit zero-move
+ * (added 0, nothing written) enqueues nothing.
+ * Pure.
+ */
+internal fun shouldEnqueueAfterIncrement(
+    added: Long,
+    wrotePending: Boolean
+): Boolean = added > 0L || wrotePending
+
+/**
  * Round 33 Area A F5: honest create-counter cap
  * refusal, judged synchronously from the counter
  * count the UI already holds. Null under the cap.
@@ -2521,6 +2552,14 @@ class MainViewModel(
         )
     }
 
+    // Round 44 Area A F4: is today's RAW row in
+    // the recent-366 window (see exactCapRefusal)?
+    private fun rawTodayRowInWindow(
+        tapDate: LocalDate
+    ): Boolean = uiState.value.allDays.any {
+        it.dateKey == tapDate.toString()
+    }
+
     /**
      * Round 28 Area A F9/F10: [onAccepted] (the tap
      * vibration) fires ONLY when the tap actually
@@ -2551,7 +2590,15 @@ class MainViewModel(
         // the tap heals it to the displayed 100M
         // (added=0, cap message below); refusing
         // here left it corrupt/unexportable forever.
-        if (persistedTodayForTapDate == DuroodRepository.MAX_COUNT) {
+        // Round 44 Area A F4: and only with the raw
+        // row in window — clamped sources alone
+        // cannot tell legit cap from corrupt.
+        if (exactCapRefusal(
+                persistedTodayForTapDate,
+                rawTodayRowInWindow(tapDate),
+                DuroodRepository.MAX_COUNT
+            )
+        ) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = 1L, added = 0L)
             return
@@ -2585,19 +2632,32 @@ class MainViewModel(
             val tapEpoch = WidgetAndFloatingBridge
                 .unsyncedTapSnapshot(appContext).epoch
             var added = 0L
+            var wrotePending = false
             try {
-                added = repository.incrementCount(
+                val result = repository.incrementCountResult(
                     tapUserId, activeDateKey, 1L
                 )
+                added = result.added
+                wrotePending = result.wrotePending
             } finally {
                 rollbackOptimisticTap()
             }
             // F10: zero-move at the cap (persisted base
             // was stale) — honest message, and none of
             // the counted-tap side effects below.
+            // Round 44 Area A F3: a zero-added heal
+            // still wrote pendingSync — enqueue sync
+            // for it (no vibration/record: nothing
+            // counted). Legit zero-move enqueues none.
             if (added <= 0L) {
                 statusMessageFlow.value =
                     capFeedbackMessage(requested = 1L, added = 0L)
+                if (shouldEnqueueAfterIncrement(
+                        added, wrotePending
+                    )
+                ) {
+                    SyncWorker.enqueueWhenOnline(appContext)
+                }
                 return@launchSafe
             }
             onAccepted()
@@ -2636,16 +2696,25 @@ class MainViewModel(
         // losing the typed amount.
         val persistedToday =
             persistedTodayForCapCheck(tapDate)
-        if (persistedToday == DuroodRepository.MAX_COUNT) {
+        // Round 44 Area A F4: raw-row-in-window
+        // proof required (see onTapPlusOne); absent
+        // raw row lets the DAO judge/heal.
+        if (exactCapRefusal(
+                persistedToday,
+                rawTodayRowInWindow(tapDate),
+                DuroodRepository.MAX_COUNT
+            )
+        ) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = amount, added = 0L)
             return false
         }
         return launchSafe {
             val activeDateKey = refreshCurrentDate().toString()
-            val added = repository.incrementCount(
+            val result = repository.incrementCountResult(
                 currentUserId, activeDateKey, amount
             )
+            val added = result.added
             // Round 28 Area A F9/F10: vibration + sync
             // only for what actually landed; a partial
             // add near the cap says so instead of the
@@ -2653,7 +2722,17 @@ class MainViewModel(
             capFeedbackMessage(amount, added)?.let {
                 statusMessageFlow.value = it
             }
-            if (added <= 0L) return@launchSafe
+            // Round 44 Area A F3: zero-added heal
+            // enqueues sync; legit zero-move none.
+            if (added <= 0L) {
+                if (shouldEnqueueAfterIncrement(
+                        added, result.wrotePending
+                    )
+                ) {
+                    SyncWorker.enqueueWhenOnline(appContext)
+                }
+                return@launchSafe
+            }
             onAccepted()
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
@@ -2727,16 +2806,26 @@ class MainViewModel(
             // (see onTapPlusOne).
             val tapEpoch = WidgetAndFloatingBridge
                 .unsyncedTapSnapshot(appContext).epoch
-            val added = repository.incrementCustomCounter(
-                tapUserId, counterId, 1L
-            )
+            val result = repository
+                .incrementCustomCounterResult(
+                    tapUserId, counterId, 1L
+                )
+            val added = result.added
             // Round 28 Area A F9/F10: at-cap / refused
             // taps do not vibrate, record or sync.
             // added < 0 = counter gone, stay silent.
+            // Round 44 Area A F3: a zero-added heal
+            // wrote pending — enqueue sync for it.
             if (added <= 0L) {
                 if (added == 0L) {
                     statusMessageFlow.value =
                         capFeedbackMessage(requested = 1L, added = 0L)
+                }
+                if (shouldEnqueueAfterIncrement(
+                        added, result.wrotePending
+                    )
+                ) {
+                    SyncWorker.enqueueWhenOnline(appContext)
                 }
                 return@launchSafe
             }
@@ -2774,9 +2863,11 @@ class MainViewModel(
             return false
         }
         return launchSafe {
-            val added = repository.incrementCustomCounter(
-                currentUserId, counterId, amount
-            )
+            val result = repository
+                .incrementCustomCounterResult(
+                    currentUserId, counterId, amount
+                )
+            val added = result.added
             // Round 28 Area A F9/F10: partial add near
             // the cap is reported, not silent success;
             // vibration/sync only for what landed.
@@ -2786,7 +2877,17 @@ class MainViewModel(
                     statusMessageFlow.value = it
                 }
             }
-            if (added <= 0L) return@launchSafe
+            // Round 44 Area A F3: zero-added heal
+            // enqueues sync; legit zero-move none.
+            if (added <= 0L) {
+                if (shouldEnqueueAfterIncrement(
+                        added, result.wrotePending
+                    )
+                ) {
+                    SyncWorker.enqueueWhenOnline(appContext)
+                }
+                return@launchSafe
+            }
             onAccepted()
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {

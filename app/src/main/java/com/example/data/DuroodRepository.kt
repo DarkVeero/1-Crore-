@@ -19,6 +19,7 @@ import com.example.announcements.OrderedIdListStore
 import com.example.data.local.AppDatabase
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
+import com.example.data.local.IncrementResult
 import com.example.data.local.UserProfileEntity
 import com.example.data.remote.FirestoreCustomCounter
 import com.example.data.remote.FirestoreDailyCount
@@ -949,14 +950,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * callers must not sync/vibrate/report success for
      * the part the cap ate.
      */
-    suspend fun incrementCount(userId: String, dateKey: String = LocalDate.now().toString(), delta: Long): Long {
+    suspend fun incrementCount(userId: String, dateKey: String = LocalDate.now().toString(), delta: Long): Long =
+        incrementCountResult(userId, dateKey, delta).added
+
+    /** Round 44 Area A F3: [incrementCount] plus
+     *  whether a pending row was written (a
+     *  zero-added corrupt-row heal), so callers
+     *  enqueue sync for the heal. */
+    suspend fun incrementCountResult(userId: String, dateKey: String = LocalDate.now().toString(), delta: Long): IncrementResult {
         checkNotDeleting(userId)
-        if (delta <= 0L) return 0L
+        if (delta <= 0L) return IncrementResult(0L, false)
         // R4-C9: stamp the day with the target in force now, so History judges
         // this day by its own target even if the user changes it later.
         val target = profileDao.getProfile(userId)?.dailyTarget?.takeIf { it > 0 }
             ?: DEFAULT_DAILY_TARGET
-        return dailyDao.incrementDay(userId, dateKey, delta, System.currentTimeMillis(), target = target)
+        return dailyDao.incrementDayResult(userId, dateKey, delta, System.currentTimeMillis(), target = target)
     }
 
     suspend fun setDayCount(userId: String, dateKey: String, newCount: Long) {
@@ -1024,10 +1032,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     /** Actually-added amount — see [incrementCount]. */
-    suspend fun incrementCustomCounter(userId: String, counterId: String, delta: Long): Long {
+    suspend fun incrementCustomCounter(userId: String, counterId: String, delta: Long): Long =
+        incrementCustomCounterResult(userId, counterId, delta).added
+
+    /** Round 44 Area A F3: custom twin of
+     *  [incrementCountResult]. */
+    suspend fun incrementCustomCounterResult(userId: String, counterId: String, delta: Long): IncrementResult {
         checkNotDeleting(userId)
-        if (delta <= 0L) return 0L
-        return customDao.incrementCounter(userId, counterId, delta, System.currentTimeMillis())
+        if (delta <= 0L) return IncrementResult(0L, false)
+        return customDao.incrementCounterResult(userId, counterId, delta, System.currentTimeMillis())
     }
 
     suspend fun updateCustomCounterDetails(

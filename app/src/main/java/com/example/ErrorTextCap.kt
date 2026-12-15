@@ -197,13 +197,22 @@ internal fun boundedIdForTag(raw: String): String =
 internal const val MAX_DISPLAY_COUNT = 100_000_000L
 internal const val MAX_DISPLAY_DAILY_TARGET = 10_000_000
 
+// Round 44 Area A F6: sane all-time bound —
+// MAX_BACKUP_DAYS (36,600) day rows at the per-day
+// cap. A corrupt cached/SQL total rendered raw
+// (Long.MAX on the widget) with only a lower
+// clamp. Legit totals (<= 100 years of capped
+// days, the backup limit) are unchanged.
+internal const val MAX_DISPLAY_TOTAL =
+    36_600L * MAX_DISPLAY_COUNT
+
 /** Today / one day / custom current: 0..MAX_COUNT. */
 internal fun boundedDisplayCount(raw: Long): Long =
     raw.coerceIn(0L, MAX_DISPLAY_COUNT)
 
-/** All-time / pending total: never negative. */
+/** All-time / pending total: 0..MAX_DISPLAY_TOTAL. */
 internal fun boundedDisplayTotal(raw: Long): Long =
-    raw.coerceAtLeast(0L)
+    raw.coerceIn(0L, MAX_DISPLAY_TOTAL)
 
 /** Daily target: 1..ONE_CRORE. */
 internal fun boundedDisplayDailyTarget(raw: Int): Int =

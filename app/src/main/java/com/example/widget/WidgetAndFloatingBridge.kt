@@ -130,6 +130,33 @@ object WidgetAndFloatingBridge {
         if (raw == null || raw.length > 128) return null
         return raw.trim().takeIf { it.isNotBlank() }
     }
+
+    /**
+     * Round 44 Area A F7: next unsynced-tap epoch,
+     * overflow-safe. A corrupt Long.MAX epoch + 1
+     * wrapped negative, read back coerced to 0, and
+     * collided with an ancient epoch-0 snapshot
+     * (subtract/record then matched the wrong
+     * epoch). Normal epochs increment by 1; at the
+     * top the epoch resets to a wall-clock seed —
+     * distinct from the corrupt top value and from
+     * the small epochs snapshots normally hold —
+     * and increments from there. Pure for tests
+     * ([resetSeed] injectable).
+     */
+    internal fun nextUnsyncedTapEpoch(
+        current: Long,
+        resetSeed: Long = System.currentTimeMillis()
+    ): Long = when {
+        current < 0L -> 1L
+        current < Long.MAX_VALUE - 1L -> current + 1L
+        else -> {
+            val seed = resetSeed.coerceIn(
+                1L, Long.MAX_VALUE - 2L
+            )
+            if (seed == current) seed + 1L else seed
+        }
+    }
     // Round 7 Area A P1: the WHOLE delete (mutation wait +
     // group refresh/leaves + repository phases) runs inside
     // this budget, strictly under the guard expiry above —
@@ -409,10 +436,19 @@ object WidgetAndFloatingBridge {
                     )
                     migrate.putLong(
                         KEY_UNSYNCED_TAP_EPOCH,
-                        counts.safeGetLong(
-                            KEY_UNSYNCED_TAP_EPOCH, 0L
-                        ).coerceAtLeast(0L) +
-                            if (owner == null) 1L else 0L
+                        // Round 44 Area A F7:
+                        // overflow-safe bump.
+                        if (owner == null) {
+                            nextUnsyncedTapEpoch(
+                                counts.safeGetLong(
+                                    KEY_UNSYNCED_TAP_EPOCH, 0L
+                                )
+                            )
+                        } else {
+                            counts.safeGetLong(
+                                KEY_UNSYNCED_TAP_EPOCH, 0L
+                            ).coerceAtLeast(0L)
+                        }
                     )
                     migrate.putLong(
                         KEY_IDENTITY_WRITE_ATTEMPT,
@@ -842,8 +878,10 @@ object WidgetAndFloatingBridge {
         // next account's taps.
         identityEditor.putLong(
             KEY_UNSYNCED_TAP_EPOCH,
-            identity.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
-                .coerceAtLeast(0L) + 1L
+            // Round 44 Area A F7: overflow-safe.
+            nextUnsyncedTapEpoch(
+                identity.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+            )
         )
     }
 
@@ -890,10 +928,14 @@ object WidgetAndFloatingBridge {
             prefs.edit()
                 .putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
                 // P3-1: new epoch (see UnsyncedTapSnapshot).
+                // Round 44 Area A F7: overflow-safe.
                 .putLong(
                     KEY_UNSYNCED_TAP_EPOCH,
-                    prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
-                        .coerceAtLeast(0L) + 1L
+                    nextUnsyncedTapEpoch(
+                        prefs.safeGetLong(
+                            KEY_UNSYNCED_TAP_EPOCH, 0L
+                        )
+                    )
                 )
                 .apply()
         }
@@ -979,8 +1021,12 @@ object WidgetAndFloatingBridge {
             if (reached) {
                 editor.putLong(
                     KEY_UNSYNCED_TAP_EPOCH,
-                    prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
-                        .coerceAtLeast(0L) + 1L
+                    // Round 44 Area A F7: overflow-safe.
+                    nextUnsyncedTapEpoch(
+                        prefs.safeGetLong(
+                            KEY_UNSYNCED_TAP_EPOCH, 0L
+                        )
+                    )
                 )
             }
             editor.apply()
@@ -1033,7 +1079,11 @@ object WidgetAndFloatingBridge {
         val editor = prefs.edit()
             .putLong(KEY_UNSYNCED_TAP_COUNT, next)
         if (reached) {
-            editor.putLong(KEY_UNSYNCED_TAP_EPOCH, epoch + 1L)
+            // Round 44 Area A F7: overflow-safe.
+            editor.putLong(
+                KEY_UNSYNCED_TAP_EPOCH,
+                nextUnsyncedTapEpoch(epoch)
+            )
         }
         editor.apply()
         reached
@@ -1100,7 +1150,12 @@ object WidgetAndFloatingBridge {
                 KEY_CACHED_TODAY_COUNT,
                 com.example.boundedDisplayCount(todayCount)
             )
-            .putLong(KEY_CACHED_TOTAL_COUNT, totalCount.coerceAtLeast(0L))
+            // Round 44 Area A F6: total clamped to
+            // the sane bound on write (and read).
+            .putLong(
+                KEY_CACHED_TOTAL_COUNT,
+                com.example.boundedDisplayTotal(totalCount)
+            )
             .putString(KEY_CACHED_DATE_KEY, dateKey)
             .apply()
     }
@@ -1140,7 +1195,11 @@ object WidgetAndFloatingBridge {
         } else {
             0L
         }
-        val total = prefs.safeGetLong(KEY_CACHED_TOTAL_COUNT, 0L).coerceAtLeast(0L)
+        // Round 44 Area A F6: a corrupt cached
+        // total clamps on read too.
+        val total = com.example.boundedDisplayTotal(
+            prefs.safeGetLong(KEY_CACHED_TOTAL_COUNT, 0L)
+        )
         return today to total
     }
 
@@ -1221,8 +1280,10 @@ object WidgetAndFloatingBridge {
         val todayCount = com.example.boundedDisplayCount(
             dailyDao.getDay(userId, todayKey)?.count ?: 0L
         )
-        val totalCount = dailyDao.getTotalCountOnce(userId)
-            .coerceAtLeast(0L)
+        // Round 44 Area A F6: sane total bound.
+        val totalCount = com.example.boundedDisplayTotal(
+            dailyDao.getTotalCountOnce(userId)
+        )
         todayCount to totalCount
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
@@ -1298,6 +1359,9 @@ object WidgetAndFloatingBridge {
         // zero-move from a counted tap.
         var tapEpoch = -1L
         var addedAmount = 0L
+        // Round 44 Area A F3: zero-added heal wrote
+        // pending — it must still enqueue sync.
+        var healWrotePending = false
         if (delta > 0L) {
             // Round 7 Area A P2: check+write under the deletion
             // write mutex — beginAccountDeletion waits for this
@@ -1332,13 +1396,15 @@ object WidgetAndFloatingBridge {
                     val target = runCatching { db.userProfileDao().getProfile(userId)?.dailyTarget }
                         .getOrNull()?.takeIf { it > 0 }
                         ?: com.example.data.DuroodRepository.DEFAULT_DAILY_TARGET
-                    addedAmount = dailyDao.incrementDay(
+                    val result = dailyDao.incrementDayResult(
                         userId = userId,
                         dateKey = todayKey,
                         delta = delta,
                         nowMillis = nowMillis,
                         target = target
                     )
+                    addedAmount = result.added
+                    healWrotePending = result.wrotePending
                     tapEpoch = unsyncedTapSnapshot(appContext).epoch
                     true
                 }
@@ -1372,12 +1438,20 @@ object WidgetAndFloatingBridge {
             )
 
         // Round 28 Area A F10: at the 100M cap the tap
-        // counted nothing (zero-move, DAO wrote nothing).
-        // Report it refused — no session bump, flash or
-        // vibration — and do not enqueue a sync or record
-        // an unsynced tap for it. The widget above still
-        // shows the true counts.
+        // counted nothing. Report it refused — no
+        // session bump, flash or vibration — and do
+        // not record an unsynced tap for it. The
+        // widget above still shows the true counts.
+        // Round 44 Area A F3: a LEGIT zero-move wrote
+        // nothing and enqueues no sync; a zero-added
+        // corrupt-row heal DID write pendingSync, so
+        // it enqueues sync before returning refused
+        // (the old comment claimed the DAO wrote
+        // nothing in both cases — false for a heal).
         if (delta > 0L && addedAmount <= 0L) {
+            if (healWrotePending) {
+                SyncWorker.enqueueWhenOnline(appContext)
+            }
             return WidgetCountsSnapshot(
                 userId = userId,
                 todayCount = todayCount,

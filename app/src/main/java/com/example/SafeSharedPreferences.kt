@@ -145,7 +145,18 @@ internal fun corruptRawBase(key: String): String {
     return if (
         Regex("#corrupt_raw(#\\d+)?$").containsMatchIn(tail)
     ) {
-        key + "#escaped" + CORRUPT_RAW_SUFFIX
+        // Round 44 Area A F5: injective escape. The
+        // old key + "#escaped" + suffix collided:
+        // "x#corrupt_raw" escaped to the NORMAL base
+        // of "x#corrupt_raw#escaped". The escaped
+        // form now ends "#escaped", which no normal
+        // base/chunk/marker ends with (they end
+        // "#corrupt_raw", "#corrupt_raw#<n>" or
+        // "#corrupt_raw#marker"), and the fixed
+        // suffix keeps distinct escaped keys
+        // distinct. Chunk/marker keys append after
+        // it, staying out of the normal namespace.
+        key + "#escaped" + CORRUPT_RAW_SUFFIX + "#escaped"
     } else {
         corruptRawKey(key)
     }
@@ -228,6 +239,23 @@ private fun corruptRawSetFingerprintAndBlank(
         totalChars += text.length
         val digest = java.security.MessageDigest
             .getInstance("SHA-256")
+        // Round 44 Area A minor: type tag first —
+        // {1} and {"1"} hashed identically, so a
+        // re-corruption with the other type
+        // short-circuited as a repeat.
+        val typeTag = when (item) {
+            is String -> "s"
+            is Int -> "i"
+            is Long -> "l"
+            is Short -> "h"
+            is Byte -> "b"
+            is Boolean -> "z"
+            is Float -> "f"
+            is Double -> "d"
+            is Char -> "c"
+            else -> item?.javaClass?.name ?: "null"
+        }
+        hashCharsStreaming(typeTag, digest)
         // Length prefix: element boundaries matter.
         val len = text.length.toLong()
         digest.update(
@@ -405,6 +433,13 @@ private fun alreadyPreservedEntry(
     }
 }
 
+/** Round 44 Area A minor: chunk count for a
+ *  preserved copy, arithmetically — chunked().size
+ *  copied every chunk just to count them. */
+internal fun corruptRawChunkCount(length: Int): Int =
+    if (length <= 0) 0
+    else (length - 1) / CORRUPT_RAW_CHUNK_CHARS + 1
+
 internal fun SharedPreferences.preserveCorruptRaw(
     key: String,
     raw: Any?
@@ -459,9 +494,8 @@ internal fun SharedPreferences.preserveCorruptRaw(
         if (alreadyPreserved) {
             // Record the fingerprint so the next
             // read short-circuits before any join.
-            val chunks = existing!!.chunked(
-                CORRUPT_RAW_CHUNK_CHARS
-            ).size
+            val chunks =
+                corruptRawChunkCount(existing!!.length)
             editor.putString(
                 corruptRawMarkerKey(key),
                 (listOf(chunks.toString()) +
@@ -475,14 +509,35 @@ internal fun SharedPreferences.preserveCorruptRaw(
         // mega repr whole, then take()d it down.
         // existing is capped at maxChars; only the
         // bounded head/suffix ever materialises.
+        // Round 44 Area A F2: an evicting merge must
+        // not leave the evicted entries' fingerprints
+        // in the marker — a later re-corruption of
+        // the same raw short-circuited on the stale
+        // fingerprint, never re-preserved, and the
+        // next write destroyed the only copy. Entry
+        // boundaries inside a multi-line repr are
+        // unknowable here, so eviction conservatively
+        // invalidates every prior fingerprint (below):
+        // a still-preserved entry re-marks through
+        // the alreadyPreserved check on its next
+        // corrupt read, an evicted one re-preserves.
+        var evictedExisting = false
         val merged: String = when {
-            existing.isNullOrBlank() ->
+            existing.isNullOrBlank() -> {
+                // No preserved copy stands, so no
+                // marked fingerprint can be trusted.
+                evictedExisting = true
                 if (repr.length <= maxChars) repr
                 else repr.take(maxChars)
-            repr.length >= maxChars -> repr.take(maxChars)
+            }
+            repr.length >= maxChars -> {
+                evictedExisting = true
+                repr.take(maxChars)
+            }
             existing.length + 1 + repr.length <= maxChars ->
                 existing + "\n" + repr
             else -> {
+                evictedExisting = true
                 // Drop oldest entries until the newest
                 // fits; search only the capped existing.
                 val excess = existing.length + 1 +
@@ -502,9 +557,8 @@ internal fun SharedPreferences.preserveCorruptRaw(
             // fingerprint so repeats short-circuit
             // before the preserved-copy join.
             if (existing != null) {
-                val chunks = existing.chunked(
-                    CORRUPT_RAW_CHUNK_CHARS
-                ).size
+                val chunks =
+                    corruptRawChunkCount(existing.length)
                 editor.putString(
                     corruptRawMarkerKey(key),
                     (listOf(chunks.toString()) +
@@ -527,7 +581,11 @@ internal fun SharedPreferences.preserveCorruptRaw(
         editor.putString(
             corruptRawMarkerKey(key),
             (listOf(chunks.size.toString()) +
-                (marked + fingerprint).takeLast(16))
+                if (evictedExisting) {
+                    listOf(fingerprint)
+                } else {
+                    (marked + fingerprint).takeLast(16)
+                })
                 .joinToString("\n")
         )
         editor.apply()

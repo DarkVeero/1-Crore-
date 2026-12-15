@@ -235,9 +235,13 @@ class AreaARound41Test {
         )
         assertEquals(42L, boundedDisplayCount(42L))
         assertEquals(0L, boundedDisplayTotal(-1L))
+        // Round 44 Area A F6: total clamps to the
+        // sane rows x per-day-cap bound, not raw.
         assertEquals(
-            Long.MAX_VALUE, boundedDisplayTotal(Long.MAX_VALUE)
+            MAX_DISPLAY_TOTAL,
+            boundedDisplayTotal(Long.MAX_VALUE)
         )
+        assertEquals(42L, boundedDisplayTotal(42L))
         assertEquals(1, boundedDisplayDailyTarget(0))
         assertEquals(1, boundedDisplayDailyTarget(-9))
         assertEquals(

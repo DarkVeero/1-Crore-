@@ -314,7 +314,9 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             val views = RemoteViews(appContext.packageName, R.layout.widget_one_crore)
 
             views.setTextViewText(R.id.widget_today_count, formatNumber(com.example.boundedDisplayCount(todayCount)))
-            views.setTextViewText(R.id.widget_total_count, formatNumber(totalCount.coerceAtLeast(0L)))
+            // Round 44 Area A F6: total renders
+            // clamped to the sane bound, never raw.
+            views.setTextViewText(R.id.widget_total_count, formatNumber(com.example.boundedDisplayTotal(totalCount)))
 
             // Round 29 Area A F4: spoken names for the
             // three buttons (real <Button> elements in
@@ -446,12 +448,19 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             val ownerId = userId?.trim()?.takeIf { it.isNotBlank() }
             if (ownerId != null && ownerId != activeUserId) return
             val effectiveUserId = ownerId ?: activeUserId
+            // Round 44 Area A F6: clamp once at the
+            // push choke — cache, dedup state and
+            // render all carry the bounded total.
+            val safeToday =
+                com.example.boundedDisplayCount(todayCount)
+            val safeTotal =
+                com.example.boundedDisplayTotal(totalCount)
             WidgetAndFloatingBridge.cacheLatestCounts(
-                appContext, todayCount, totalCount, userId = effectiveUserId
+                appContext, safeToday, safeTotal, userId = effectiveUserId
             )
             // R3-P2-16: same as buildRemoteViews — ON whenever any pill runs.
             val isFloatingRunning = FloatingCounterManager.isRunning(appContext)
-        if (lastPushedToday == todayCount && lastPushedTotal == totalCount && lastPushedFloating == isFloatingRunning && lastPushedUserId == effectiveUserId) return
+        if (lastPushedToday == safeToday && lastPushedTotal == safeTotal && lastPushedFloating == isFloatingRunning && lastPushedUserId == effectiveUserId) return
             runCatching {
                 val manager = AppWidgetManager.getInstance(appContext) ?: return
                 val component = ComponentName(appContext, OneCroreWidgetProvider::class.java)
@@ -465,8 +474,8 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                             id,
                             buildRemoteViews(
                                 context = appContext,
-                                todayCount = todayCount,
-                                totalCount = totalCount,
+                                todayCount = safeToday,
+                                totalCount = safeTotal,
                                 isFloatingRunning = isFloatingRunning
                             )
                         )
@@ -476,8 +485,8 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                         component,
                         buildRemoteViews(
                             context = appContext,
-                            todayCount = todayCount,
-                            totalCount = totalCount,
+                            todayCount = safeToday,
+                            totalCount = safeTotal,
                             isFloatingRunning = isFloatingRunning
                         )
                     )
@@ -486,8 +495,8 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 // code recorded it first, so one failed push froze the widget
                 // on stale numbers until the counts changed or the process
                 // died — the dedup guard kept skipping every retry.
-                lastPushedToday = todayCount
-                lastPushedTotal = totalCount
+                lastPushedToday = safeToday
+                lastPushedTotal = safeTotal
                 lastPushedFloating = isFloatingRunning
                 lastPushedUserId = effectiveUserId
             }

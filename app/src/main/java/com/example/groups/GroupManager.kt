@@ -4051,16 +4051,40 @@ object GroupRepository {
         }
     }
 
+    /**
+     * Round 44 Area A F7: next group floating-tap
+     * batch state, overflow-safe (bridge
+     * nextUnsyncedTapState twin). A corrupt
+     * Long.MAX counter + 1 wrapped negative, stored
+     * it, and the threshold flush receded by a full
+     * batch. Over-threshold reaches the threshold
+     * on this tap; negative coerces to 0 first.
+     * Returns (newCount, thresholdReached). Pure.
+     */
+    internal fun nextGroupFloatingTapState(
+        current: Long
+    ): Pair<Long, Boolean> {
+        val next = current.coerceIn(
+            0L, GROUP_FLOATING_BATCH_SYNC_THRESHOLD - 1L
+        ) + 1L
+        return if (next >= GROUP_FLOATING_BATCH_SYNC_THRESHOLD) {
+            0L to true
+        } else {
+            next to false
+        }
+    }
+
     fun recordFloatingTapForGroupBatchSync(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val next = prefs.safeGetLongPreserving(KEY_GROUP_FLOATING_UNSYNCED_TAPS, 0L).coerceAtLeast(0L) + 1L
-        return if (next >= GROUP_FLOATING_BATCH_SYNC_THRESHOLD) {
-            prefs.edit().putLong(KEY_GROUP_FLOATING_UNSYNCED_TAPS, 0L).apply()
-            true
-        } else {
-            prefs.edit().putLong(KEY_GROUP_FLOATING_UNSYNCED_TAPS, next).apply()
-            false
-        }
+        val (next, reached) = nextGroupFloatingTapState(
+            prefs.safeGetLongPreserving(
+                KEY_GROUP_FLOATING_UNSYNCED_TAPS, 0L
+            )
+        )
+        prefs.edit()
+            .putLong(KEY_GROUP_FLOATING_UNSYNCED_TAPS, next)
+            .apply()
+        return reached
     }
 
     fun resetFloatingTapBatchCounter(context: Context) {
