@@ -1431,16 +1431,9 @@ fun FloatingButtonHomeToggleRow(
 
 // Fix 255 (AK Qurbat brand): WhatsApp order link for the Home brand card.
 // Pre-filled salaam, so the user only has to press Send.
+// Owner correction 15 Dec 2026 10:49 PKT: the app order place shows ONE
+// number only — 0327-7375491 IN PLACE OF the previous number, not both.
 private const val AK_QURBAT_ORDER_URL =
-    // Fix 318 (7 Dec 23:06 PKT): order WhatsApp number is now 0318 8366035 —
-    // REVERSAL of Fix 286 (owner had reverted Fix 266's 0318 number back to
-    // 0327; now he explicitly ordered "18 wala laga do, 27 wala hata do").
-    // Same pre-filled greeting.
-    "https://wa.me/923188366035?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
-
-// Owner order 15 Dec 2026: second order number 0327-7375491 also shown
-// at the order place, below the primary 0318-8366035. Same greeting.
-private const val AK_QURBAT_ORDER_URL_2 =
     "https://wa.me/923277375491?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
 
 // Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats
@@ -1646,7 +1639,7 @@ private fun AkQurbatBrandCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             BlackPillButton(
-                text = "Order Now \u00b7 0318-8366035",
+                text = "Order Now \u00b7 0327-7375491",
                 onClick = {
                     runCatching {
                         context.startActivity(
@@ -1665,28 +1658,6 @@ private fun AkQurbatBrandCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("home_ak_qurbat_order_button")
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            BlackPillButton(
-                text = "Order Now \u00b7 0327-7375491",
-                onClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(
-                                Intent.ACTION_VIEW,
-                                Uri.parse(AK_QURBAT_ORDER_URL_2)
-                            ).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        )
-                    }
-                },
-                reduceMotion = reduceMotion,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                maxLines = 1,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("home_ak_qurbat_order_button_2")
             )
         }
     }
