@@ -46,7 +46,23 @@ object WidgetAndFloatingBridge {
     // written under it were orphaned on sign-in (nothing migrates them), so
     // the write paths refuse to count under it — see incrementCountAndSync.
     const val FALLBACK_USER_ID = "local_default_user"
+    // Round 16 Area A (owner auto-backup): counts prefs
+    // (cached widget counts + unsynced-tap counter) stay in
+    // this file and ARE auto-backed up, like the Room
+    // database — counts durability is kept. Identity /
+    // session state (active uid, signed-out marker,
+    // deletion guard) lives in IDENTITY_PREFS_NAME below,
+    // which backup_rules.xml / data_extraction_rules.xml
+    // EXCLUDE: a restored deletion guard would fence taps
+    // on the new phone, a restored signed-out marker /
+    // active uid would resurrect the old phone's session
+    // identity before sign-in. Backup rules exclude whole
+    // files, not keys, so the split is the only way to
+    // exclude identity without losing counts.
     private const val PREFS_NAME = "one_crore_widget_floating_prefs"
+    internal const val IDENTITY_PREFS_NAME =
+        "one_crore_widget_identity_prefs"
+    private const val KEY_IDENTITY_MIGRATED = "identity_migrated_v1"
     private const val KEY_ACTIVE_USER_ID = "active_user_id"
     private const val KEY_CACHED_TODAY_COUNT = "cached_today_count"
     private const val KEY_CACHED_TOTAL_COUNT = "cached_total_count"
@@ -112,7 +128,72 @@ object WidgetAndFloatingBridge {
     internal fun <T> withDeletionGuardLock(block: () -> T): T =
         synchronized(deletionGuardLock, block)
 
-    fun beginAccountDeletion(context: Context, userId: String) {
+    /**
+     * Round 16 Area A: identity/session prefs (excluded
+     * from auto-backup — see PREFS_NAME). One-time
+     * migration from the old combined file: identity keys
+     * are copied over and scrubbed from the counts file,
+     * so the next auto-backup of the counts file carries
+     * counts only. The scrub runs on every access while
+     * stale keys remain (e.g. a restore of a pre-split
+     * backup), never re-copying after migration.
+     */
+    private fun identityPrefs(
+        context: Context
+    ): android.content.SharedPreferences =
+        synchronized(deletionGuardLock) {
+            val appContext = context.applicationContext
+            val identity = appContext.getSharedPreferences(
+                IDENTITY_PREFS_NAME, Context.MODE_PRIVATE
+            )
+            val counts = appContext.getSharedPreferences(
+                PREFS_NAME, Context.MODE_PRIVATE
+            )
+            val identityKeys = listOf(
+                KEY_ACTIVE_USER_ID, KEY_SIGNED_OUT,
+                KEY_DELETING_USER_ID, KEY_DELETING_SINCE_MILLIS
+            )
+            if (!identity.getBoolean(KEY_IDENTITY_MIGRATED, false)) {
+                val editor = identity.edit()
+                counts.getString(KEY_ACTIVE_USER_ID, null)?.let {
+                    editor.putString(KEY_ACTIVE_USER_ID, it)
+                }
+                if (counts.contains(KEY_SIGNED_OUT)) {
+                    editor.putBoolean(
+                        KEY_SIGNED_OUT,
+                        counts.getBoolean(KEY_SIGNED_OUT, false)
+                    )
+                }
+                counts.getString(KEY_DELETING_USER_ID, null)?.let {
+                    editor.putString(KEY_DELETING_USER_ID, it)
+                }
+                if (counts.contains(KEY_DELETING_SINCE_MILLIS)) {
+                    editor.putLong(
+                        KEY_DELETING_SINCE_MILLIS,
+                        counts.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
+                    )
+                }
+                editor.putBoolean(KEY_IDENTITY_MIGRATED, true)
+                // Identity first, scrub second: a crash between
+                // them re-scrubs next access, never loses the
+                // guard/marker.
+                editor.commit()
+            }
+            if (identityKeys.any { counts.contains(it) }) {
+                val scrub = counts.edit()
+                identityKeys.forEach { scrub.remove(it) }
+                scrub.commit()
+            }
+            identity
+        }
+
+    fun beginAccountDeletion(
+        context: Context,
+        userId: String,
+        // Round 16 Area A P2-1 test seam: bounded tap-mutex
+        // wait (production default unchanged).
+        waitMillis: Long = 5_000L // BEGIN_DELETION_WAIT_MILLIS
+    ) {
         synchronized(deletionGuardLock) {
             pendingDeletionUserId = userId
         }
@@ -123,7 +204,7 @@ object WidgetAndFloatingBridge {
             // A tap starting during the wait sees the pending uid
             // above and refuses instead of queueing a write.
             val settled = runBlocking {
-                withTimeoutOrNull(BEGIN_DELETION_WAIT_MILLIS) {
+                withTimeoutOrNull(waitMillis) {
                     deletionWriteMutex.withLock { }
                     true
                 }
@@ -139,8 +220,7 @@ object WidgetAndFloatingBridge {
                 // the delete proceeded as if widget/reminder/
                 // background paths were fenced. Fail the begin
                 // so the caller aborts before anything destructive.
-                val committed = context.applicationContext
-                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val committed = identityPrefs(context)
                     .edit()
                     .putString(KEY_DELETING_USER_ID, userId)
                     .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
@@ -155,13 +235,18 @@ object WidgetAndFloatingBridge {
                 }
             }
         } catch (e: Throwable) {
-            // Never leave a pending uid wedging taps when the
-            // persisted guard was not committed.
+            // Round 16 Area A P2-1: a failed begin committed
+            // NOTHING persisted (mutex-wait timeout / commit
+            // failure are both pre-commit), so any persisted
+            // guard still standing is PRE-EXISTING (an
+            // earlier landing-unknown delete) and must not
+            // be cleared here or by the caller. Only this
+            // begin's own pending uid is withdrawn — the
+            // old code kept it when a same-uid guard already
+            // stood, wedging taps on a pending uid with no
+            // expiry even after that guard expired.
             synchronized(deletionGuardLock) {
-                val persisted = context.applicationContext
-                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .getString(KEY_DELETING_USER_ID, null)
-                if (pendingDeletionUserId == userId && persisted != userId) {
+                if (pendingDeletionUserId == userId) {
                     pendingDeletionUserId = null
                 }
             }
@@ -181,8 +266,7 @@ object WidgetAndFloatingBridge {
             if (pendingDeletionUserId == userId) {
                 pendingDeletionUserId = null
             }
-            val prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = identityPrefs(context)
             if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return true
             fun clearOnce(): Boolean = prefs.edit()
                 .remove(KEY_DELETING_USER_ID)
@@ -202,8 +286,7 @@ object WidgetAndFloatingBridge {
         // as deleting from the instant it was published.
         pendingDeletionUserId?.takeIf { it.isNotBlank() }
             ?.let { return@synchronized it }
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = identityPrefs(context)
         val uid = prefs.getString(KEY_DELETING_USER_ID, null)
             ?.takeIf { it.isNotBlank() } ?: return@synchronized null
         val since = prefs.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
@@ -274,11 +357,46 @@ object WidgetAndFloatingBridge {
             ?: FALLBACK_USER_ID
     }
 
+    /**
+     * Round 16 Area A P2-2: is [userId] (resolved before
+     * the tap queued on deletionWriteMutex) still the
+     * identity taps may count under NOW, inside the
+     * mutex? A sign-out (signed-out marker / auth uid
+     * gone) or account switch (auth uid / stored active
+     * uid changed) landing while the tap waited must
+     * refuse the write — the old in-mutex check only
+     * re-checked the deletion guard, so the tap wrote
+     * under the previous account. Auth unavailable
+     * (early boot) falls back to the stored active uid,
+     * mirroring verifiedUserId.
+     */
+    internal fun widgetTapIdentityStillValid(
+        userId: String,
+        identity: FirebaseIdentity,
+        signedOut: Boolean,
+        storedActiveUserId: String?
+    ): Boolean {
+        if (signedOut) return false
+        if (userId.isBlank() || userId == FALLBACK_USER_ID) {
+            return false
+        }
+        if (identity.authAvailable) {
+            return identity.uid == userId
+        }
+        return storedActiveUserId?.trim() == userId
+    }
+
     fun setActiveUserId(context: Context, userId: String?) =
         synchronized(deletionGuardLock) { setActiveUserIdLocked(context, userId) }
 
     private fun setActiveUserIdLocked(context: Context, userId: String?) {
+        // Round 16 Area A: identity keys go to the
+        // backup-excluded identity file; cached counts stay
+        // in the backed-up counts file. Identity commits
+        // FIRST (the signed-out marker / new active uid is
+        // durable before the counts clear lands).
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val identity = identityPrefs(context)
         // Round 1 Area A: the cached counts belong to one user. Sign-out
         // (userId == null, called from the sign-out path) and switching
         // accounts must clear them — the widget kept showing the
@@ -287,16 +405,17 @@ object WidgetAndFloatingBridge {
         // tap counter is per-user too. KEY_SIGNED_OUT also stops
         // resolveUserId's database fallback from resurrecting the
         // signed-out user (their profile row is still in Room).
-        val previousUserId = prefs.getString(KEY_ACTIVE_USER_ID, null)
+        val previousUserId = identity.getString(KEY_ACTIVE_USER_ID, null)
         val editor = prefs.edit()
+        val identityEditor = identity.edit()
         if (userId.isNullOrBlank()) {
-            editor.remove(KEY_ACTIVE_USER_ID)
-            editor.putBoolean(KEY_SIGNED_OUT, true)
+            identityEditor.remove(KEY_ACTIVE_USER_ID)
+            identityEditor.putBoolean(KEY_SIGNED_OUT, true)
             clearCachedCounts(prefs, editor)
         } else {
             val trimmed = userId.trim()
-            editor.putString(KEY_ACTIVE_USER_ID, trimmed)
-            editor.remove(KEY_SIGNED_OUT)
+            identityEditor.putString(KEY_ACTIVE_USER_ID, trimmed)
+            identityEditor.remove(KEY_SIGNED_OUT)
             // Round 2 Area A P2-6: also clear when there was no stored
             // active user but a cache owned by someone else exists
             // (sign-out cleared the active id in an older build, or
@@ -309,6 +428,7 @@ object WidgetAndFloatingBridge {
                 clearCachedCounts(prefs, editor)
             }
         }
+        identityEditor.commit()
         editor.apply()
     }
 
@@ -331,10 +451,10 @@ object WidgetAndFloatingBridge {
         )
     }
 
-    fun getStoredActiveUserId(context: Context): String? {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_ACTIVE_USER_ID, null)?.takeIf { it.isNotBlank() }
-    }
+    fun getStoredActiveUserId(context: Context): String? =
+        identityPrefs(context)
+            .getString(KEY_ACTIVE_USER_ID, null)
+            ?.takeIf { it.isNotBlank() }
 
     // Round 7 Area C (P2): the explicit signed-out marker
     // setActiveUserId(null) writes — distinct from "Firebase auth
@@ -343,9 +463,7 @@ object WidgetAndFloatingBridge {
     // decisions key off this flag so a boot-time transient never
     // wipes a signed-in user's schedule.
     fun isSignedOut(context: Context): Boolean =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SIGNED_OUT, false)
+        identityPrefs(context).getBoolean(KEY_SIGNED_OUT, false)
 
     // Round 12 Area A P3-9: the unsynced-tap counter is
     // read-modify-written under deletionGuardLock (the same
@@ -557,9 +675,7 @@ object WidgetAndFloatingBridge {
         db: AppDatabase = AppDatabase.getInstance(context),
         userIdOverride: String? = null
     ): String {
-        val signedOut = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SIGNED_OUT, false)
+        val signedOut = isSignedOut(context)
         val identity = firebaseIdentity()
         val verified = verifiedUserId(
             override = userIdOverride,
@@ -664,7 +780,21 @@ object WidgetAndFloatingBridge {
             // lands before the guard and is wiped with the
             // account, or sees the guard and refuses).
             val accepted = deletionWriteMutex.withLock {
-                if (isDeletionInProgress(appContext, userId)) {
+                // Round 16 Area A P2-2: re-verify identity
+                // INSIDE the mutex (see
+                // widgetTapIdentityStillValid) — resolve
+                // happened before queueing, and a sign-out /
+                // account switch in between must not let
+                // this tap write under the old uid.
+                if (isDeletionInProgress(appContext, userId) ||
+                    !widgetTapIdentityStillValid(
+                        userId = userId,
+                        identity = firebaseIdentity(),
+                        signedOut = isSignedOut(appContext),
+                        storedActiveUserId =
+                            getStoredActiveUserId(appContext)
+                    )
+                ) {
                     false
                 } else {
                     // Round 1 Area A: stamp the day with the target in force,
@@ -756,6 +886,13 @@ object WidgetAndFloatingBridge {
             pendingDeletionUserId = null
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .commit()
+            context.applicationContext
+                .getSharedPreferences(
+                    IDENTITY_PREFS_NAME, Context.MODE_PRIVATE
+                )
                 .edit()
                 .clear()
                 .commit()

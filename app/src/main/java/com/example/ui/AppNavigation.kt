@@ -319,6 +319,16 @@ fun AppNavigation(
             val updated = firebaseAuth.currentUser
             if (isAuthSessionChange(lastAuthUid, updated?.uid)) {
                 authSessionGeneration++
+                // Round 16 Area A P1-1: clearing here is
+                // safe even when this auth change IS the
+                // account deletion landing — the delete
+                // coroutine + sign-out handoff run in a
+                // non-VM scope (MainViewModel
+                // .accountDeleteScope) and the repository
+                // Auth-delete phase is NonCancellable, so
+                // the local wipe and guard release finish
+                // after this clear instead of being
+                // cancelled by it.
                 runCatching { viewModelStoreOwner?.viewModelStore?.clear() }
             }
             lastAuthUid = updated?.uid

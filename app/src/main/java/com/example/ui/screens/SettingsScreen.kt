@@ -322,6 +322,20 @@ fun SettingsScreen(
                                     "The file you chose may " +
                                     "be damaged — please " +
                                     "export again to a new file."
+                            // Round 16 Area A P2-4: previous
+                            // backup unreadable, or the file
+                            // read empty (new file OR picker
+                            // already truncated the previous
+                            // backup) — never claim it was kept.
+                            is com.example.data.BackupFileWriter
+                                .Outcome.FailedPreviousUnknown ->
+                                "Backup export failed: " +
+                                    "${outcome.cause.localizedMessage} " +
+                                    "Your previous backup in " +
+                                    "that file could not be " +
+                                    "checked and may not have " +
+                                    "been kept — please export " +
+                                    "again to a new file."
                         }
                     )
                 } catch (e: CancellationException) {

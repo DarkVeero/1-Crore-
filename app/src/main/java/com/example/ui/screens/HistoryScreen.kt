@@ -57,6 +57,19 @@ private val DATE_LABEL_FORMATTER: DateTimeFormatter =
 private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
 
+/**
+ * Round 16 Area A P3-4: Log Past Date bound aligned to
+ * 2000-01-01 — the bound BackupCodec and the cloud
+ * date-key validator already use. The dialog's 2020
+ * bound refused logging 2000–2019 days that backup
+ * restore / cloud sync happily carry.
+ */
+internal fun isValidLogPastDate(
+    date: LocalDate,
+    today: LocalDate
+): Boolean = !date.isAfter(today) &&
+    !date.isBefore(LocalDate.of(2000, 1, 1))
+
 private data class PendingReduction(
     val dateKey: String,
     val newCount: Long,
@@ -488,7 +501,7 @@ private fun AddPastDateDialog(
     var countInput by remember { mutableStateOf("") }
     val validDate = try {
         val d = LocalDate.parse(dateInput.trim())
-        !d.isAfter(today) && !d.isBefore(LocalDate.of(2020, 1, 1))
+        isValidLogPastDate(d, today)
     } catch (_: Exception) {
         false
     }

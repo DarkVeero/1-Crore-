@@ -30,6 +30,9 @@ import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -87,6 +90,65 @@ class DuroodRepository(
             )
         }
     }
+
+    /**
+     * Round 16 Area A P1-2: bounded Firestore awaits in
+     * the detached sync. The sync runs detached holding
+     * syncMutex until it truly completes (Round 15
+     * P2-2), but its Firestore awaits were UNBOUNDED —
+     * one stalled get/transaction held the mutex
+     * forever and delete/export/restore queued behind
+     * it with no bound (hang, guard expiry, wedged UI).
+     * Reads now time out plainly (cancelling a read
+     * await lands nothing). Writes time out as
+     * landing-unknown: the Task is registered on the
+     * landing barrier, syncMutex is released only after
+     * it settles (see syncWithCloud), and
+     * delete/export/restore bound their mutex wait and
+     * fail landing-unknown instead of hanging or racing
+     * a late write.
+     */
+    internal suspend fun <T> com.google.android.gms.tasks.Task<T>
+        .awaitBoundedSyncTask(
+            timeoutMs: Long,
+            phase: String,
+            landingUnknown: Boolean
+        ): T {
+        val task = this
+        val result = try {
+            withTimeoutOrNull(timeoutMs) { task.await() }
+        } catch (e: CancellationException) {
+            if (landingUnknown && !task.isComplete) {
+                registerSyncLandingBarrier(task)
+            }
+            throw e
+        }
+        if (result != null || task.isComplete) {
+            return task.await()
+        }
+        if (landingUnknown) {
+            registerSyncLandingBarrier(task)
+            throw SyncLandingUnknownException(
+                "$phase timed out and may still land — " +
+                    "sync will finish in the background"
+            )
+        }
+        throw TimeoutException("$phase timed out")
+    }
+
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>
+        .awaitSyncRead(phase: String): T =
+        awaitBoundedSyncTask(
+            SYNC_FIRESTORE_READ_TIMEOUT_MS, phase,
+            landingUnknown = false
+        )
+
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>
+        .awaitSyncWrite(phase: String): T =
+        awaitBoundedSyncTask(
+            SYNC_FIRESTORE_WRITE_TIMEOUT_MS, phase,
+            landingUnknown = true
+        )
 
     // Round 11 Area A P2-1: a restored counter is a re-creation,
     // but that fact must NOT be encoded as baseline -1 (the
@@ -170,7 +232,8 @@ class DuroodRepository(
     private suspend fun assertProfileNotTombstoned(uid: String) {
         val profileRef = firestore.collection("users").document(uid)
         val snap = try {
-            profileRef.get(Source.SERVER).await()
+            profileRef.get(Source.SERVER)
+                .awaitSyncRead("tombstone check")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -197,7 +260,7 @@ class DuroodRepository(
                 tx.set(profileRef, payload, SetOptions.merge())
             }
             null
-        }.await()
+        }.awaitSyncWrite("profile create")
         if (tombstoned) throw deletedAccountException()
     }
 
@@ -217,7 +280,7 @@ class DuroodRepository(
                 tx.update(profileRef, payload)
             }
             null
-        }.await()
+        }.awaitSyncWrite("profile update")
         if (gone) throw deletedAccountException()
     }
 
@@ -288,7 +351,7 @@ class DuroodRepository(
                 tx.update(profileRef, payload)
             }
             null
-        }.await()
+        }.awaitSyncWrite("profile heal")
         if (gone) throw deletedAccountException()
         return merged ?: local
     }
@@ -660,7 +723,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix 322 Step 7: the group daily ledger (groupId -> dateKey ->
         // count), supplied by the caller the same way as the groups.
         groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
-    ): String = syncMutex.withLock {
+    ): String {
+        // Round 16 Area A P1-2: bounded mutex wait — a
+        // detached sync whose write landing is unknown
+        // holds the mutex until it settles; export must
+        // fail retryable, never hang behind it.
+        if (!tryAcquireMutexBounded(syncMutex, SYNC_MUTEX_WAIT_MS)) {
+            throw SyncLandingUnknownException(
+                "Sync is still finishing — please retry export in a moment."
+            )
+        }
+        try {
         checkNotDeleting(userId)
         // Round 4 Area A P1/P2: export runs under the same mutex as
         // sync/restore/delete — an export racing a delete could read
@@ -679,7 +752,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val encoded = BackupCodec.encode(profile, days, counters, groupJson, groupDailyLedger)
         // Restore-test gate on export: guarantee exported backup is valid and round-trip restorable
         BackupCodec.verifyBackupRoundTrip(encoded).getOrThrow()
-        encoded
+        return encoded
+        } finally {
+            syncMutex.unlock()
+        }
     }
 
     // Round 1 P1-3: groupsJson carries the backup's groups as raw JSON — the
@@ -699,13 +775,30 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val warning: String? = null
     )
 
-    suspend fun restoreBackupJson(userId: String, jsonText: String): Result<RestoreOutcome> =
+    suspend fun restoreBackupJson(
+        userId: String, jsonText: String
+    ): Result<RestoreOutcome> {
         // Round 3 Area A P2-3: restore runs under the same mutex as
         // sync. Restoring mid-sync raced the merge/push snapshots —
         // restored rows could be overwritten by the merge or pushed
         // with a stale baseline. Restore waits for the in-flight sync
-        // (bounded by its 10s timeout) instead.
-        syncMutex.withLock { restoreBackupJsonLocked(userId, jsonText) }
+        // instead. Round 16 Area A P1-2: that wait is BOUNDED —
+        // a detached sync with landing-unknown writes holds the
+        // mutex until they settle, and restore must fail
+        // retryable instead of hanging behind it.
+        if (!tryAcquireMutexBounded(syncMutex, SYNC_MUTEX_WAIT_MS)) {
+            return Result.failure(
+                SyncLandingUnknownException(
+                    "Sync is still finishing — please retry restore in a moment."
+                )
+            )
+        }
+        return try {
+            restoreBackupJsonLocked(userId, jsonText)
+        } finally {
+            syncMutex.unlock()
+        }
+    }
 
     private suspend fun restoreBackupJsonLocked(userId: String, jsonText: String): Result<RestoreOutcome> {
         return try {
@@ -1359,7 +1452,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
             healedModel = healedDayModel(uid, fresh)
             null
-        }.await()
+        }.awaitSyncWrite("day heal")
         if (tombstoned) throw deletedAccountException()
         return healedModel
     }
@@ -1410,7 +1503,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 localTargetCount = localCounter?.targetCount
             )
             null
-        }.await()
+        }.awaitSyncWrite("counter heal")
         if (tombstoned) throw deletedAccountException()
         return healedModel
     }
@@ -1462,6 +1555,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val syncJob = syncScope.async { performSyncWithCloud() }
         var unlockHandedOff = false
         fun handOffUnlock() {
+            if (unlockHandedOff) return
             unlockHandedOff = true
             syncScope.launch {
                 try {
@@ -1470,6 +1564,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // Result already reported as timeout /
                     // cancellation to the caller; completion
                     // is all the unlock waits for.
+                }
+                // Round 16 Area A P1-2: a write that timed
+                // out landing-unknown registered on the
+                // barrier before performSync returned —
+                // the mutex releases only after it settles.
+                try {
+                    currentSyncLandingBarrier()?.join()
                 } finally {
                     syncMutex.unlock()
                 }
@@ -1490,6 +1591,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (!syncJob.isCompleted) handOffUnlock()
             throw e
         } finally {
+            // Round 16 Area A P1-2: even a sync that
+            // returned inside the caller timeout may have
+            // left a landing-unknown write on the barrier
+            // — hand the unlock off instead of releasing
+            // the mutex over a write that may still land.
+            val barrier = currentSyncLandingBarrier()
+            if (!unlockHandedOff &&
+                barrier != null && !barrier.isCompleted
+            ) {
+                handOffUnlock()
+            }
             if (!unlockHandedOff) syncMutex.unlock()
         }
     }
@@ -1545,7 +1657,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // Source.SERVER — offline sync fails and retries
             // instead of deciding on stale cache.
             val cloudProfileSnap = try {
-                profileRef.get(Source.SERVER).await()
+                profileRef.get(Source.SERVER)
+                    .awaitSyncRead("profile fetch")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2021,7 +2134,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             // 2. Fetch cloud daily counts
             val cloudCountsSnap = try {
-                countsCollection.get(Source.SERVER).await()
+                countsCollection.get(Source.SERVER)
+                    .awaitSyncRead("daily counts fetch")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2281,7 +2395,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             // 6. Sync Custom Counters
             val cloudCustomSnap = try {
-                customCollection.get(Source.SERVER).await()
+                customCollection.get(Source.SERVER)
+                    .awaitSyncRead("custom counters fetch")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2421,7 +2536,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     ) {
                         val docRef = customCollection.document(local.id)
                         try {
-                            docRef.delete().await()
+                            docRef.delete()
+                                .awaitSyncWrite("counter delete")
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -3301,7 +3417,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         }
                     }
                     null
-                }.await()
+                }.awaitSyncWrite("manual days push")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3512,7 +3628,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         }
                     }
                     results
-                }.await()
+                }.awaitSyncWrite("pending days push")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3774,7 +3890,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         }
                     }
                 }
-            }.await()
+            }.awaitSyncWrite("counter push")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -3888,18 +4004,40 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // the guard expiry); every phase draws from it.
         deadlineMillis: Long = System.currentTimeMillis() +
             com.example.widget.WidgetAndFloatingBridge.DELETE_TOTAL_BUDGET_MILLIS
-    ): Result<Unit> =
+    ): Result<Unit> {
         // Round 4 Area A P1: delete runs under syncMutex — the same
         // lock as sync/export/restore. Before, a sync in flight (or
         // starting mid-delete) could push counts back after the
         // tombstone/wipe, recreate docs the wipe had removed, or
         // resurrect the profile; an export/restore racing the delete
         // read/wrote half-deleted state. Delete now waits for the
-        // in-flight sync (bounded by its 10s timeout; the ViewModel
-        // also cancels its sync job first), and every sync/export/
-        // restore starting during the delete queues behind it (sync
-        // tryLock fails fast and retries later, by then signed out).
-        syncMutex.withLock { deleteAllUserDataLocked(userId, deadlineMillis) }
+        // in-flight sync, and every sync/export/restore starting
+        // during the delete queues behind it (sync tryLock fails
+        // fast and retries later, by then signed out).
+        // Round 16 Area A P1-2: the wait is BOUNDED (and never
+        // past the delete deadline). A detached sync with
+        // landing-unknown writes holds the mutex until they
+        // settle; delete fails landing-unknown — persisted
+        // guard kept, retry delete finishes — instead of
+        // hanging past guard expiry behind it.
+        val waitMs = minOf(
+            DELETE_SYNC_MUTEX_WAIT_MS,
+            deadlineMillis - System.currentTimeMillis()
+        )
+        if (!tryAcquireMutexBounded(syncMutex, waitMs)) {
+            return Result.failure(
+                DeleteLandingUnknownException(
+                    "Sync is still finishing and may still land — " +
+                        "please retry delete to finish."
+                )
+            )
+        }
+        return try {
+            deleteAllUserDataLocked(userId, deadlineMillis)
+        } finally {
+            syncMutex.unlock()
+        }
+    }
 
     private suspend fun deleteAllUserDataLocked(userId: String, deadlineMillis: Long): Result<Unit> {
         return try {
@@ -4166,98 +4304,109 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
             }
 
-            try {
-                awaitLanding(
-                    firebaseUser.delete(),
-                    phaseBudget(DELETE_AUTH_TIMEOUT_MS),
-                    "auth delete"
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: DeleteLandingUnknownException) {
-                // The Auth account may already be gone: rolling
-                // the tombstone back / re-marking repush would
-                // resurrect a deleted account's profile. Retry
-                // delete finishes idempotently if it did not land.
-                if (auth.currentUser == null) {
-                    dailyDao.deleteAllForUser(uid)
-                    customDao.deleteAllForUser(uid)
-                    profileDao.deleteProfile(uid)
-                    clearAllManualEditConflicts(uid)
-                    clearAllRecreatedCounters(uid)
-                    setSyncWarning(uid, null)
-                    return Result.success(Unit)
-                }
-                return Result.failure(e)
-            } catch (e: Exception) {
-                // Fix 322 Step 2: the tombstone above stands while the
-                // user is still signed in — the next sync would hit the
-                // Fix 121 guard and fail blaming "another device".
-                // Roll it back so the account works again and the user
-                // can retry delete. Only when a tombstone was actually
-                // written (profileExists != false).
-                // Round 3 Area A P2-1: the cloud wipe above may have
-                // already deleted the day/counter docs. Surviving
-                // local rows must re-push as never-pushed (baseline
-                // -1): with the old baseline kept, the next sync's
-                // deleted-elsewhere purge hard-deleted every counter
-                // whose doc this delete itself had wiped.
-                dailyDao.markAllDaysForRepush(uid)
-                customDao.markAllCountersForRepush(uid)
-                if (profileExists != false) {
-                    try {
-                        // Conditional rollback: only undo OUR
-                        // tombstone (same deletedAtMillis). A
-                        // plain merge-set landing late — after a
-                        // retry delete wrote a fresh tombstone —
-                        // would un-delete the account mid-retry;
-                        // the transaction re-checks at commit.
-                        awaitLanding(
-                            firestore.runTransaction { tx ->
-                                val snap = tx.get(userDocRef)
-                                val currentDeletedAt =
-                                    runCatching { snap.getLong("deletedAtMillis") }
-                                        .getOrNull() ?: 0L
-                                if (snap.exists() &&
-                                    currentDeletedAt == tombstoneMillis
-                                ) {
-                                    tx.set(
-                                        userDocRef,
-                                        mapOf(
-                                            "deleted" to false,
-                                            // Original value, not hardcoded true.
-                                            "setupCompleted" to originalSetupCompleted,
-                                            "deletedAtMillis" to FieldValue.delete()
-                                        ),
-                                        SetOptions.merge()
-                                    )
-                                }
-                                null
-                            },
-                            phaseBudget(),
-                            "tombstone rollback"
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Rollback is best-effort; the failure below
-                        // still tells the user to retry delete.
+            // Round 16 Area A P1-1: the Auth delete is the
+            // point of no return — it fires the auth-state
+            // listener, which clears the ViewModel store.
+            // The delete coroutine now runs in a non-VM
+            // scope (MainViewModel), and this whole phase
+            // (Auth delete + local wipe, or repush/rollback
+            // on failure) is NonCancellable besides: a
+            // cancellation landing here used to skip the
+            // local wipe after the account was already
+            // gone, stranding counts under the dead uid.
+            return withContext(NonCancellable) {
+                try {
+                    awaitLanding(
+                        firebaseUser.delete(),
+                        phaseBudget(DELETE_AUTH_TIMEOUT_MS),
+                        "auth delete"
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: DeleteLandingUnknownException) {
+                    // The Auth account may already be gone: rolling
+                    // the tombstone back / re-marking repush would
+                    // resurrect a deleted account's profile. Retry
+                    // delete finishes idempotently if it did not land.
+                    if (auth.currentUser == null) {
+                        dailyDao.deleteAllForUser(uid)
+                        customDao.deleteAllForUser(uid)
+                        profileDao.deleteProfile(uid)
+                        clearAllManualEditConflicts(uid)
+                        clearAllRecreatedCounters(uid)
+                        setSyncWarning(uid, null)
+                        return@withContext Result.success(Unit)
                     }
+                    return@withContext Result.failure(e)
+                } catch (e: Exception) {
+                    // Fix 322 Step 2: the tombstone above stands while the
+                    // user is still signed in — the next sync would hit the
+                    // Fix 121 guard and fail blaming "another device".
+                    // Roll it back so the account works again and the user
+                    // can retry delete. Only when a tombstone was actually
+                    // written (profileExists != false).
+                    // Round 3 Area A P2-1: the cloud wipe above may have
+                    // already deleted the day/counter docs. Surviving
+                    // local rows must re-push as never-pushed (baseline
+                    // -1): with the old baseline kept, the next sync's
+                    // deleted-elsewhere purge hard-deleted every counter
+                    // whose doc this delete itself had wiped.
+                    dailyDao.markAllDaysForRepush(uid)
+                    customDao.markAllCountersForRepush(uid)
+                    if (profileExists != false) {
+                        try {
+                            // Conditional rollback: only undo OUR
+                            // tombstone (same deletedAtMillis). A
+                            // plain merge-set landing late — after a
+                            // retry delete wrote a fresh tombstone —
+                            // would un-delete the account mid-retry;
+                            // the transaction re-checks at commit.
+                            awaitLanding(
+                                firestore.runTransaction { tx ->
+                                    val snap = tx.get(userDocRef)
+                                    val currentDeletedAt =
+                                        runCatching { snap.getLong("deletedAtMillis") }
+                                            .getOrNull() ?: 0L
+                                    if (snap.exists() &&
+                                        currentDeletedAt == tombstoneMillis
+                                    ) {
+                                        tx.set(
+                                            userDocRef,
+                                            mapOf(
+                                                "deleted" to false,
+                                                // Original value, not hardcoded true.
+                                                "setupCompleted" to originalSetupCompleted,
+                                                "deletedAtMillis" to FieldValue.delete()
+                                            ),
+                                            SetOptions.merge()
+                                        )
+                                    }
+                                    null
+                                },
+                                phaseBudget(),
+                                "tombstone rollback"
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Rollback is best-effort; the failure below
+                            // still tells the user to retry delete.
+                        }
+                    }
+                    return@withContext Result.failure(
+                        IllegalStateException("Could not delete your account. Please sign in again and retry delete.", e)
+                    )
                 }
-                return Result.failure(
-                    IllegalStateException("Could not delete your account. Please sign in again and retry delete.", e)
-                )
+
+
+                dailyDao.deleteAllForUser(uid)
+                customDao.deleteAllForUser(uid)
+                profileDao.deleteProfile(uid)
+                clearAllManualEditConflicts(uid)
+                clearAllRecreatedCounters(uid)
+                setSyncWarning(uid, null)
+                Result.success(Unit)
             }
-
-
-            dailyDao.deleteAllForUser(uid)
-            customDao.deleteAllForUser(uid)
-            profileDao.deleteProfile(uid)
-            clearAllManualEditConflicts(uid)
-            clearAllRecreatedCounters(uid)
-            setSyncWarning(uid, null)
-
-            Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -4369,6 +4518,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
 
         // Network calls happen strictly OUTSIDE globalStatsMutex so a stalled read cannot wedge later refreshes.
+        // Round 16 Area A P3-2: claim the fetch-start
+        // sequence before the network call. Server
+        // outcomes apply only if no newer load/listener
+        // outcome applied meanwhile — a stale
+        // ConfirmedMissing used to clear the cache a
+        // newer load had just saved (and the VM then
+        // nulled the total + stopped recovery).
+        val fetchSeq = claimGlobalStatsFetchSeq()
         val remoteOutcome = remoteFetcher(cachedBeforeFetch)
 
         return when (remoteOutcome) {
@@ -4377,8 +4534,35 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // cache-source copy risks stamping its (possibly
                 // unknown) fetch time over the real one.
                 if (remoteOutcome.fromServer) {
-                    globalStatsMutex.withLock {
-                        GlobalStatsCache.saveCached(context, remoteOutcome.stats)
+                    val applied = globalStatsMutex.withLock {
+                        if (tryApplyGlobalStatsServerSeq(fetchSeq)) {
+                            GlobalStatsCache.saveCached(
+                                context, remoteOutcome.stats
+                            )
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!applied) {
+                        val latest = globalStatsMutex.withLock {
+                            GlobalStatsCache.getCached(context)
+                        }
+                        Log.w(
+                            GLOBAL_STATS_LOG_TAG,
+                            "loadGlobalStatsDetailed stale Loaded discarded (seq=$fetchSeq)"
+                        )
+                        return if (latest != null) {
+                            GlobalStatsLoadOutcome.Loaded(
+                                latest, fromServer = false
+                            )
+                        } else {
+                            GlobalStatsLoadOutcome
+                                .TransientUnavailable(
+                                    null,
+                                    failureReason = "STALE_LOADED"
+                                )
+                        }
                     }
                 }
                 Log.i(
@@ -4389,8 +4573,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             is GlobalStatsLoadOutcome.ConfirmedMissing -> {
-                globalStatsMutex.withLock {
-                    GlobalStatsCache.clearCache(context)
+                val applied = globalStatsMutex.withLock {
+                    if (tryApplyGlobalStatsServerSeq(fetchSeq)) {
+                        GlobalStatsCache.clearCache(context)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!applied) {
+                    val latest = globalStatsMutex.withLock {
+                        GlobalStatsCache.getCached(context)
+                    }
+                    Log.w(
+                        GLOBAL_STATS_LOG_TAG,
+                        "loadGlobalStatsDetailed stale ConfirmedMissing discarded (seq=$fetchSeq)"
+                    )
+                    return if (latest != null) {
+                        GlobalStatsLoadOutcome.Loaded(
+                            latest, fromServer = false
+                        )
+                    } else {
+                        GlobalStatsLoadOutcome
+                            .TransientUnavailable(
+                                null,
+                                failureReason = "STALE_MISSING"
+                            )
+                    }
                 }
                 Log.w(GLOBAL_STATS_LOG_TAG, "loadGlobalStatsDetailed outcome=ConfirmedMissing")
                 GlobalStatsLoadOutcome.ConfirmedMissing
@@ -4595,14 +4804,29 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (parsed != null) {
                 // P3-6: saveCached refuses implausible fetch
                 // times, so a cache snapshot cannot poison it.
-                GlobalStatsCache.saveCached(context, parsed)
+                // Round 16 Area A P3-2: a server listener
+                // event is the freshest outcome — claim a
+                // fresh sequence under the seq lock (with
+                // the cache write) so any fetch started
+                // before it applies as stale.
+                if (!snapshot.metadata.isFromCache) {
+                    withGlobalStatsSeqLock {
+                        claimFreshGlobalStatsServerSeq()
+                        GlobalStatsCache.saveCached(context, parsed)
+                    }
+                } else {
+                    GlobalStatsCache.saveCached(context, parsed)
+                }
                 Log.i(
                     GLOBAL_STATS_LOG_TAG,
                     "observeGlobalStatsOnce outcome=Loaded(total=${parsed.totalCount}, users=${parsed.userCount}, fromServer=${!snapshot.metadata.isFromCache})"
                 )
                 onStatsLoaded(parsed, !snapshot.metadata.isFromCache)
             } else if (!snapshot.exists() && !snapshot.metadata.isFromCache) {
-                GlobalStatsCache.clearCache(context)
+                withGlobalStatsSeqLock {
+                    claimFreshGlobalStatsServerSeq()
+                    GlobalStatsCache.clearCache(context)
+                }
                 Log.w(GLOBAL_STATS_LOG_TAG, "observeGlobalStatsOnce outcome=ConfirmedMissing")
                 onConfirmedMissing()
             } else {
@@ -6003,6 +6227,112 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // had just landed (or publish over a concurrent
         // delete), each acting on the other's stale snapshot.
         private val announcementWriteMutex = Mutex()
+
+        // Round 16 Area A P1-2: per-op Firestore bounds
+        // inside the detached sync + bounded syncMutex
+        // waits for delete/export/restore.
+        const val SYNC_FIRESTORE_READ_TIMEOUT_MS = 10_000L
+        const val SYNC_FIRESTORE_WRITE_TIMEOUT_MS = 15_000L
+        const val SYNC_MUTEX_WAIT_MS = 30_000L
+        const val DELETE_SYNC_MUTEX_WAIT_MS = 30_000L
+
+        /** A sync write timed out and may still land. */
+        class SyncLandingUnknownException(
+            message: String
+        ) : TimeoutException(message)
+
+        // Landing barrier: the latest timed-out sync
+        // write Task, chained. syncMutex is released
+        // only after it settles, so delete/restore/export
+        // can never race the late write; their bounded
+        // wait fails landing-unknown meanwhile.
+        private val syncLandingBarrierLock = Any()
+        private var syncLandingBarrier: Job? = null
+
+        internal fun registerSyncLandingBarrier(
+            task: com.google.android.gms.tasks.Task<*>
+        ) {
+            synchronized(syncLandingBarrierLock) {
+                val previous = syncLandingBarrier
+                syncLandingBarrier = CoroutineScope(
+                    SupervisorJob() + Dispatchers.IO
+                ).launch {
+                    previous?.join()
+                    runCatching { task.await() }
+                }
+            }
+        }
+
+        internal fun currentSyncLandingBarrier(): Job? =
+            synchronized(syncLandingBarrierLock) {
+                syncLandingBarrier
+            }
+
+        /**
+         * Round 16 Area A P1-2: bounded mutex acquisition.
+         * False = not acquired within [waitMs] (caller
+         * fails landing-unknown / retry, never hangs).
+         * Cancellation of the wait itself propagates.
+         */
+        internal suspend fun tryAcquireMutexBounded(
+            mutex: Mutex,
+            waitMs: Long
+        ): Boolean {
+            if (waitMs <= 0L) return mutex.tryLock()
+            return withTimeoutOrNull(waitMs) {
+                mutex.lock()
+                true
+            } ?: false
+        }
+
+        // Round 16 Area A P3-2: global-stats server
+        // outcomes serialize monotonically by FETCH START
+        // sequence. A slow fetch that started before a
+        // newer load/listener outcome applied is stale:
+        // its ConfirmedMissing must not clear the newer
+        // cache (and its Loaded must not overwrite it).
+        private val globalStatsSeqLock = Any()
+        private var globalStatsNextSeq = 0L
+        private var globalStatsAppliedServerSeq = 0L
+
+        internal fun claimGlobalStatsFetchSeq(): Long =
+            synchronized(globalStatsSeqLock) {
+                ++globalStatsNextSeq
+            }
+
+        /** True + records [seq] when it is not stale. */
+        internal fun tryApplyGlobalStatsServerSeq(
+            seq: Long
+        ): Boolean = synchronized(globalStatsSeqLock) {
+            if (seq < globalStatsAppliedServerSeq) {
+                false
+            } else {
+                globalStatsAppliedServerSeq = seq
+                true
+            }
+        }
+
+        /** Listener server event: freshest by definition;
+         *  every fetch started before it becomes stale. */
+        internal fun claimFreshGlobalStatsServerSeq(): Long =
+            synchronized(globalStatsSeqLock) {
+                val seq = ++globalStatsNextSeq
+                globalStatsAppliedServerSeq = seq
+                seq
+            }
+
+        internal fun withGlobalStatsSeqLock(
+            block: () -> Unit
+        ) {
+            synchronized(globalStatsSeqLock, block)
+        }
+
+        internal fun resetGlobalStatsSeqForTest() {
+            synchronized(globalStatsSeqLock) {
+                globalStatsNextSeq = 0L
+                globalStatsAppliedServerSeq = 0L
+            }
+        }
     
         const val ONE_CRORE = 10_000_000L
         // Round 2 Area A P3-9: hard cap for any single day/counter
@@ -6898,6 +7228,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     lastSyncedCount = safeCloudCount
                 )
             }
+            // Round 16 Area A P3-3: saturate the LOCAL row
+            // like the cloud side. A poisoned local count /
+            // baseline (Long.MAX) overflowed
+            // safeCloudCount + unsyncedTaps negative in the
+            // rebase below (minOf(MAX, negative) = negative)
+            // and survived uncapped in the keep-local
+            // branches. Decisions + result use the capped
+            // copy; -1 baseline (unknown) is preserved.
+            val local = local.copy(
+                count = local.count.coerceIn(0L, MAX_COUNT),
+                lastSyncedCount = if (local.lastSyncedCount >= 0L) {
+                    local.lastSyncedCount.coerceIn(0L, MAX_COUNT)
+                } else {
+                    -1L
+                }
+            )
             // R4-C9 + Round 7 Area A P2 (day-target adoption):
             // a metadata-pending local target is this device's
             // un-uploaded edit and stays; otherwise the cloud
@@ -6944,7 +7290,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             ) {
                 val unsyncedTaps = (local.count - local.lastSyncedCount).coerceAtLeast(0L)
                 return local.copy(
-                    count = minOf(MAX_COUNT, safeCloudCount + unsyncedTaps),
+                    count = cappedDeltaFinalCount(safeCloudCount, unsyncedTaps),
                     pendingSync = unsyncedTaps > 0L || metadataPending,
                     isManualEdit = false,
                     dailyTarget = resolvedTarget,
@@ -7062,6 +7408,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val safeCloudCount = cloudCount.coerceIn(0L, MAX_COUNT)
             val safeCloudUpdatedAt = boundedCloudMillis(cloudUpdatedAtMillis)
             val safeManualEditAt = boundedCloudMillis(cloudManualEditAtMillis)
+            // Round 16 Area A P3-3: saturate local count /
+            // baseline like the day resolver — Long.MAX
+            // overflowed the rebase sum negative and
+            // survived uncapped in keep-local branches.
+            val local = local.copy(
+                currentCount = local.currentCount
+                    .coerceIn(0L, MAX_COUNT),
+                lastSyncedCount = if (local.lastSyncedCount >= 0L) {
+                    local.lastSyncedCount.coerceIn(0L, MAX_COUNT)
+                } else {
+                    -1L
+                }
+            )
             // Round 1 Area A (manual-correction resurrection), same rule
             // as days: a correction not yet incorporated (cloud count
             // differs from this row's baseline) rebases the row to the
@@ -7074,7 +7433,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             ) {
                 val unsyncedTaps = (local.currentCount - local.lastSyncedCount).coerceAtLeast(0L)
                 return ResolvedCustomCounterCount(
-                    count = minOf(MAX_COUNT, safeCloudCount + unsyncedTaps),
+                    count = cappedDeltaFinalCount(safeCloudCount, unsyncedTaps),
                     pendingSync = unsyncedTaps > 0L,
                     updatedAtMillis = local.updatedAtMillis,
                     lastSyncedCount = safeCloudCount

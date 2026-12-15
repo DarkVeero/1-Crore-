@@ -19,7 +19,13 @@ import java.io.OutputStream
  * 1. Read the existing content first (bounded) and hold
  *    it as insurance — some providers truncate on pick,
  *    in which case it already reads empty and nothing
- *    can be held; the result says so.
+ *    can be held. Round 16 Area A P2-4: that empty read
+ *    is indistinguishable from a brand-new file, and an
+ *    unreadable existing file is indistinguishable from
+ *    no file — both used to report "previous kept" on
+ *    failure, which was false exactly when the picker
+ *    had already truncated the previous backup. They
+ *    now report FailedPreviousUnknown.
  * 2. Write the new bytes, flush, fsync when the stream
  *    supports it.
  * 3. Read back and compare byte-for-byte.
@@ -47,6 +53,29 @@ internal object BackupFileWriter {
         data class FailedPreviousLost(
             val cause: Exception
         ) : Outcome
+
+        /** Why the previous content could not be held. */
+        enum class PreviousUnknownReason {
+            /** Existing file could not be opened/read. */
+            UNREADABLE,
+
+            /**
+             * Read back empty: a new file, or an existing
+             * backup the picker already truncated.
+             */
+            EMPTY_OR_TRUNCATED
+        }
+
+        /**
+         * Write/verify failed and whether a previous
+         * backup survived is UNKNOWN (see
+         * [PreviousUnknownReason]) — never claim it was
+         * kept. The caller must warn accordingly.
+         */
+        data class FailedPreviousUnknown(
+            val cause: Exception,
+            val reason: PreviousUnknownReason
+        ) : Outcome
     }
 
     fun writeVerified(
@@ -59,21 +88,37 @@ internal object BackupFileWriter {
         // unreadable previous file cannot be held.
         var previous: ByteArray? = null
         var previousExistedUnheld = false
+        // Round 16 Area A P2-4: unreadable / empty-or-
+        // truncated are UNKNOWN, not "nothing to lose".
+        var previousUnknown: Outcome.PreviousUnknownReason? =
+            null
         try {
-            val existing = openInput()?.use { input ->
-                readBounded(input, BackupCodec.MAX_BACKUP_BYTES)
-            }
-            when {
-                existing == null -> Unit
-                existing.isEmpty() -> Unit
-                existing.size > BackupCodec.MAX_BACKUP_BYTES ->
-                    previousExistedUnheld = true
-                else -> previous = existing
+            val input = openInput()
+            if (input == null) {
+                previousUnknown =
+                    Outcome.PreviousUnknownReason.UNREADABLE
+            } else {
+                val existing = input.use { stream ->
+                    readBounded(
+                        stream, BackupCodec.MAX_BACKUP_BYTES
+                    )
+                }
+                when {
+                    existing.isEmpty() -> previousUnknown =
+                        Outcome.PreviousUnknownReason
+                            .EMPTY_OR_TRUNCATED
+                    existing.size >
+                        BackupCodec.MAX_BACKUP_BYTES ->
+                        previousExistedUnheld = true
+                    else -> previous = existing
+                }
             }
         } catch (_: Exception) {
             // Unreadable existing file: proceed, but a
-            // failure below cannot promise a restore.
-            previousExistedUnheld = true
+            // failure below cannot promise a restore — nor
+            // that it was lost; it was never read.
+            previousUnknown =
+                Outcome.PreviousUnknownReason.UNREADABLE
         }
 
         val failure: Exception? = try {
@@ -86,12 +131,22 @@ internal object BackupFileWriter {
 
         val held = previous
         if (held == null) {
-            return if (previousExistedUnheld) {
-                Outcome.FailedPreviousLost(failure)
-            } else {
-                // No previous content to lose (new/empty
-                // file) — nothing was destroyed.
-                Outcome.FailedPreviousRestored(failure)
+            val unknown = previousUnknown
+            return when {
+                previousExistedUnheld ->
+                    Outcome.FailedPreviousLost(failure)
+                unknown != null ->
+                    Outcome.FailedPreviousUnknown(
+                        failure, unknown
+                    )
+                else ->
+                    // Unreachable today (every no-held path
+                    // sets unheld/unknown); kept honest.
+                    Outcome.FailedPreviousUnknown(
+                        failure,
+                        Outcome.PreviousUnknownReason
+                            .EMPTY_OR_TRUNCATED
+                    )
             }
         }
         return try {

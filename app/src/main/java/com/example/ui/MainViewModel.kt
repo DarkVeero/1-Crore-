@@ -64,6 +64,8 @@ import com.example.update.AppUpdateManager
 import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -739,8 +741,13 @@ class MainViewModel(
     // handed back a resurrectable backup of the deleted account.
     // The flag is claimed synchronously on the calling thread,
     // before any coroutine launches, so the second tap sees it.
-    private val accountOperationInFlight =
-        java.util.concurrent.atomic.AtomicBoolean(false)
+    // Round 16 Area A P3-1: tokenized claim — a late
+    // abort/finally from a superseded restore/export/
+    // delete releases only its OWN claim, never the
+    // operation that claimed after it (the bare boolean
+    // let a stale restore abort clear a live delete's
+    // claim, admitting a second account operation).
+    private val accountOperationClaim = AccountOperationClaim()
     // True only while a delete owns the flag — triggerSync is
     // blocked (and the in-flight sync cancelled) for its duration.
     // Round 5 Area A P2: a StateFlow so the UI can block Logout
@@ -749,7 +756,7 @@ class MainViewModel(
     private val deleteInFlight: Boolean get() = deleteInFlightFlow.value
     // Round 9 Area A P2: restore/export in-flight state for
     // the UI (logout block). Set synchronously with the
-    // accountOperationInFlight claim, cleared on every exit.
+    // account-operation claim, cleared on every exit.
     private val restoreInFlightFlow = MutableStateFlow(false)
     private val exportInFlightFlow = MutableStateFlow(false)
     // Round 10 Area A P3-2: see BackupTransferState.
@@ -792,6 +799,23 @@ class MainViewModel(
     private val databaseErrorLock = Any()
 
     /**
+     * Round 16 Area A P2-3: the error flag is DERIVED
+     * from the failing-flow count under the lock, never
+     * reset bare. Initial-load retry used to set it
+     * false while flows were still failing (count > 0),
+     * dropping the error screen over a broken database
+     * and leaving flag/count disagreeing.
+     */
+    private fun refreshDatabaseErrorFlagFromCount() {
+        synchronized(databaseErrorLock) {
+            databaseErrorFlow.value =
+                databaseErrorFlagForCount(
+                    databaseErrorFlowCount.get()
+                )
+        }
+    }
+
+    /**
      * Round 14 Area A P3-2: retry, never die. The old
      * catch{ emit(fallback) } COMPLETED the flow after one
      * database error — every collector (UI state, widget
@@ -829,9 +853,11 @@ class MainViewModel(
             fun clearFailing() {
                 if (failing.compareAndSet(true, false)) {
                     synchronized(databaseErrorLock) {
+                        databaseErrorFlowCount.decrementAndGet()
                         databaseErrorFlow.value =
-                            databaseErrorFlowCount
-                                .decrementAndGet() > 0L
+                            databaseErrorFlagForCount(
+                                databaseErrorFlowCount.get()
+                            )
                     }
                 }
             }
@@ -858,7 +884,10 @@ class MainViewModel(
                                 databaseErrorFlowCount
                                     .incrementAndGet()
                             }
-                            databaseErrorFlow.value = true
+                            databaseErrorFlow.value =
+                                databaseErrorFlagForCount(
+                                    databaseErrorFlowCount.get()
+                                )
                         }
                         if (emitFallbackOnError) emit(fallback)
                         delay(databaseRetryDelayMillis(attempt))
@@ -984,6 +1013,20 @@ class MainViewModel(
     // total. Recovery now ends only on server confirmation.
     @Volatile
     private var globalStatsServerConfirmed = false
+    // Round 16 Area A P3-2: server outcomes (refresh /
+    // bootstrap recovery / listener) serialize
+    // monotonically by fetch-start sequence under one
+    // lock. A stale ConfirmedMissing completing after a
+    // newer Loaded used to null the total, mark the
+    // server confirmed and stop recovery.
+    private val globalStatsOutcomeLock = Any()
+    private var globalStatsNextSeq = 0L
+    private var globalStatsAppliedServerSeq = 0L
+
+    private fun claimGlobalStatsFetchSeq(): Long =
+        synchronized(globalStatsOutcomeLock) {
+            ++globalStatsNextSeq
+        }
     private var openGroupListenerRemover: (() -> Unit)? = null
     private var openGroupListenerGroupId: String? = null
     private var openGroupFlushJob: Job? = null
@@ -1663,8 +1706,11 @@ class MainViewModel(
             initialLoadOfflineErrorFlow.value = false
             // Fix 304: a retry re-arms the database-error flag too —
             // without this, a recovered database would keep showing
-            // the error screen forever.
-            databaseErrorFlow.value = false
+            // the error screen forever. Round 16 Area A P2-3:
+            // derive it from the failing-flow count under the
+            // lock — a bare false dropped the error screen
+            // while flows were still in their retry loop.
+            refreshDatabaseErrorFlagFromCount()
 
             // Fix 241 (2 Dec 2026 re-test): the body below had NO catch — any
             // throw (e.g. a Room read failing) left initializedFlow false
@@ -2566,15 +2612,14 @@ class MainViewModel(
             )
         }
         // Round 4 Area A P1/P2: export vs delete/restore — see
-        // accountOperationInFlight. The repository export also runs
+        // accountOperationClaim. The repository export also runs
         // under syncMutex with a transactional snapshot; this guard
         // covers the group/ledger reads below, which happen outside
         // that mutex.
-        if (!accountOperationInFlight.compareAndSet(false, true)) {
-            throw IllegalStateException(
+        val claimToken = accountOperationClaim.tryClaim()
+            ?: throw IllegalStateException(
                 "Another account operation is in progress — please wait and retry export."
             )
-        }
         exportInFlightFlow.value = true
         try {
         // Round 1 P1-3: groups are local-only, so the backup is their only
@@ -2625,8 +2670,10 @@ class MainViewModel(
             )
         }
         } finally {
-            exportInFlightFlow.value = false
-            accountOperationInFlight.set(false)
+            // Round 16 Area A P3-1: release only OUR claim.
+            if (accountOperationClaim.release(claimToken)) {
+                exportInFlightFlow.value = false
+            }
         }
     }
 
@@ -2645,29 +2692,41 @@ class MainViewModel(
         // Round 4 Area A P1: restore vs delete/export — claimed
         // synchronously so a Delete tap during the restore (or a
         // second Restore tap) cannot interleave with it.
-        if (!accountOperationInFlight.compareAndSet(false, true)) {
+        val claimToken = accountOperationClaim.tryClaim()
+        if (claimToken == null) {
             statusMessageFlow.value =
                 "Another account operation is in progress — please wait and retry restore."
             return
         }
+        val restoreClaimToken: Long = claimToken
         restoreInFlightFlow.value = true
+        // Round 16 Area A P3-1: every release path
+        // (rejected / aborted / finally) releases only
+        // THIS restore's claim token. A late abort after
+        // the finally already released and a delete/
+        // export/next restore claimed must not clear
+        // that operation's claim or its in-flight UI.
+        fun releaseRestoreClaim(): Boolean {
+            val released = accountOperationClaim.release(restoreClaimToken)
+            if (released) restoreInFlightFlow.value = false
+            return released
+        }
         launchTracked(
             // Round 8 Area A P1: if the restore block never runs
             // (delete refused it / cancelled before start), the
             // account-operation flag claimed above must still
             // release — it was only freed in the block's finally.
             onRejected = {
-                restoreInFlightFlow.value = false
-                accountOperationInFlight.set(false)
-                statusMessageFlow.value =
-                    "Restore could not start — please try again."
+                if (releaseRestoreClaim()) {
+                    statusMessageFlow.value =
+                        "Restore could not start — please try again."
+                }
             },
             // Cancelled/threw after start: the block's finally
-            // releases the claim; just settle the UI state.
-            onAborted = {
-                restoreInFlightFlow.value = false
-                accountOperationInFlight.set(false)
-            }
+            // releases the claim; token release here is a
+            // no-op if it already did (or a newer operation
+            // has since claimed).
+            onAborted = { releaseRestoreClaim() }
         ) {
             // Fix 316 (BUG-10): a Room throw during a user-initiated backup
             // restore must never crash the app — guard the whole restore.
@@ -2753,12 +2812,20 @@ class MainViewModel(
                         (if (groupRestoreFailed) " Groups could not be restored — try restoring again." else "")
                 },
                 onFailure = { error ->
-                    // Round 4 Area A P3: empty-backup refusal says so
-                    // instead of the generic invalid-file line.
-                    if (error.message?.contains("empty", ignoreCase = true) == true) {
-                        "Backup file is empty — nothing was restored."
-                    } else {
-                        "Invalid backup file."
+                    when {
+                        // Round 16 Area A P1-2: bounded mutex
+                        // wait — sync landing unknown, retry.
+                        error is DuroodRepository
+                            .SyncLandingUnknownException ->
+                            error.message
+                                ?: "Sync is still finishing — please retry restore in a moment."
+                        // Round 4 Area A P3: empty-backup refusal says so
+                        // instead of the generic invalid-file line.
+                        error.message?.contains(
+                            "empty", ignoreCase = true
+                        ) == true ->
+                            "Backup file is empty — nothing was restored."
+                        else -> "Invalid backup file."
                     }
                 }
             )
@@ -2772,8 +2839,7 @@ class MainViewModel(
                     "Invalid backup file."
                 }
             } finally {
-                restoreInFlightFlow.value = false
-                accountOperationInFlight.set(false)
+                releaseRestoreClaim()
             }
             // Round 4 Area A P3: sync runs even when the group half
             // threw — restored personal rows are pending either way.
@@ -2792,8 +2858,8 @@ class MainViewModel(
         // post-failure restart refresh.
         if (deleteInFlight) return
         val cachedNow = GlobalStatsCache.getCached(appContext)
-        if (globalStatsFlow.value == null && cachedNow != null) {
-            globalStatsFlow.value = cachedNow
+        if (cachedNow != null) {
+            onGlobalStatsUpdated(cachedNow)
         }
         // Fix 245 (2 Dec 2026): the live stats/global listener used to
         // attach ONLY when no value existed yet — but the flow starts from
@@ -2812,9 +2878,10 @@ class MainViewModel(
         globalStatsRefreshJob = viewModelScope.launch {
           try {
             val currentCached = GlobalStatsCache.getCached(appContext)
-            if (globalStatsFlow.value == null && currentCached != null) {
-                globalStatsFlow.value = currentCached
+            if (currentCached != null) {
+                onGlobalStatsUpdated(currentCached)
             }
+            val fetchSeq = claimGlobalStatsFetchSeq()
             val online = NetworkMonitor.isCurrentlyOnline(appContext) ||
                 NetworkMonitor.hasNetworkConnection(appContext)
             val forceWhenEmpty = currentCached == null
@@ -2826,14 +2893,12 @@ class MainViewModel(
                 )
             ) {
                 is DuroodRepository.GlobalStatsLoadOutcome.Loaded -> {
-                    onGlobalStatsUpdated(outcome.stats)
                     // P3-6: a cache-source load must not stop
                     // recovery / detach the listener — the server
-                    // snapshot is still owed.
-                    if (outcome.fromServer) {
-                        globalStatsServerConfirmed = true
-                        stopGlobalStatsBootstrapRecovery()
-                    }
+                    // snapshot is still owed (apply handles it).
+                    applyGlobalStatsLoaded(
+                        outcome.stats, outcome.fromServer, fetchSeq
+                    )
                 }
 
                 is DuroodRepository.GlobalStatsLoadOutcome.ConfirmedMissing -> {
@@ -2841,9 +2906,7 @@ class MainViewModel(
                         DuroodRepository.GLOBAL_STATS_LOG_TAG,
                         "refreshGlobalStats outcome=ConfirmedMissing on primary DB"
                     )
-                    globalStatsFlow.value = null
-                    globalStatsServerConfirmed = true
-                    stopGlobalStatsBootstrapRecovery()
+                    applyGlobalStatsMissing(fetchSeq)
                 }
 
                 is DuroodRepository.GlobalStatsLoadOutcome.TransientUnavailable -> {
@@ -2869,24 +2932,72 @@ class MainViewModel(
     }
 
     private fun onGlobalStatsUpdated(stats: GlobalCounterStats) {
-        // Round 14 Area A P3-4: monotonic guard — a stale
-        // fetch completing after a newer listener update
-        // regressed the Home total to the older copy.
-        if (!GlobalStatsCache.shouldAcceptStats(
-                globalStatsFlow.value, stats
-            )
-        ) {
-            return
+        applyGlobalStatsLoaded(stats, fromServer = false, fetchSeq = null)
+    }
+
+    /**
+     * Round 16 Area A P3-2: serialized monotonic apply.
+     * [fetchSeq] is the fetch-start sequence (null =
+     * listener event, freshest by definition when
+     * [fromServer]). A server outcome older than the
+     * last applied server outcome is discarded whole —
+     * no flow write, no confirmed flag, no recovery
+     * stop. Cache-source copies only monotonic-check
+     * against the flow (Round 14 P3-4). Returns false
+     * when discarded as stale.
+     */
+    private fun applyGlobalStatsLoaded(
+        stats: GlobalCounterStats,
+        fromServer: Boolean,
+        fetchSeq: Long?
+    ): Boolean {
+        var flowUpdated = false
+        synchronized(globalStatsOutcomeLock) {
+            if (fromServer) {
+                val seq = fetchSeq ?: ++globalStatsNextSeq
+                if (seq < globalStatsAppliedServerSeq) {
+                    return false
+                }
+                globalStatsAppliedServerSeq = seq
+                globalStatsServerConfirmed = true
+            }
+            if (GlobalStatsCache.shouldAcceptStats(
+                    globalStatsFlow.value, stats
+                )
+            ) {
+                globalStatsFlow.value = stats
+                flowUpdated = true
+            }
         }
-        globalStatsFlow.value = stats
-        if (MilestoneAnnouncementManager.getEligibleMilestoneCandidates(
-                context = appContext,
-                userId = currentUserId,
-                globalStats = stats
-            ).isNotEmpty()
+        if (fromServer) {
+            stopGlobalStatsBootstrapRecovery()
+        }
+        if (flowUpdated &&
+            MilestoneAnnouncementManager
+                .getEligibleMilestoneCandidates(
+                    context = appContext,
+                    userId = currentUserId,
+                    globalStats = stats
+                ).isNotEmpty()
         ) {
             refreshAnnouncements()
         }
+        return true
+    }
+
+    /** Round 16 Area A P3-2: see applyGlobalStatsLoaded. */
+    private fun applyGlobalStatsMissing(fetchSeq: Long?): Boolean {
+        synchronized(globalStatsOutcomeLock) {
+            val seq = fetchSeq ?: ++globalStatsNextSeq
+            if (seq < globalStatsAppliedServerSeq) {
+                return false
+            }
+            globalStatsAppliedServerSeq = seq
+            globalStatsFlow.value = null
+            globalStatsServerConfirmed = true
+        }
+        stopGlobalStatsBootstrapRecovery()
+        return true
     }
 
     internal fun attachGlobalStatsListenerIfNeeded(
@@ -2912,21 +3023,18 @@ class MainViewModel(
         val remover = attachObserver(
             { stats, fromServer ->
                 if (!deleteInFlight) {
-                    onGlobalStatsUpdated(stats)
                     // P3-6: Firestore delivers the cached snapshot
                     // first — stopping recovery there removed the
-                    // listener before the server snapshot arrived.
-                    if (fromServer) {
-                        globalStatsServerConfirmed = true
-                        stopGlobalStatsBootstrapRecovery()
-                    }
+                    // listener before the server snapshot arrived
+                    // (apply stops recovery only fromServer).
+                    applyGlobalStatsLoaded(
+                        stats, fromServer, fetchSeq = null
+                    )
                 }
             },
             {
                 if (!deleteInFlight) {
-                    globalStatsFlow.value = null
-                    globalStatsServerConfirmed = true
-                    stopGlobalStatsBootstrapRecovery()
+                    applyGlobalStatsMissing(fetchSeq = null)
                 }
             },
             { error ->
@@ -2985,6 +3093,7 @@ class MainViewModel(
                 attachGlobalStatsListenerIfNeeded()
                 val online = NetworkMonitor.isCurrentlyOnline(appContext) ||
                     NetworkMonitor.hasNetworkConnection(appContext)
+                val fetchSeq = claimGlobalStatsFetchSeq()
                 when (
                     val outcome = repository.loadGlobalStatsDetailed(
                         context = appContext,
@@ -2993,13 +3102,17 @@ class MainViewModel(
                     )
                 ) {
                     is DuroodRepository.GlobalStatsLoadOutcome.Loaded -> {
-                        onGlobalStatsUpdated(outcome.stats)
-                        if (outcome.fromServer) {
-                            globalStatsServerConfirmed = true
-                            stopGlobalStatsBootstrapRecovery()
+                        val applied = applyGlobalStatsLoaded(
+                            outcome.stats, outcome.fromServer,
+                            fetchSeq
+                        )
+                        if (applied && outcome.fromServer) {
                             break
                         }
-                        // Cache-source load: keep recovering.
+                        // Cache-source / stale load: keep
+                        // recovering (stale means a newer
+                        // server outcome already landed; the
+                        // loop head then breaks on confirmed).
                     }
 
                     is DuroodRepository.GlobalStatsLoadOutcome.ConfirmedMissing -> {
@@ -3007,10 +3120,9 @@ class MainViewModel(
                             DuroodRepository.GLOBAL_STATS_LOG_TAG,
                             "Bootstrap retry outcome=ConfirmedMissing on primary DB"
                         )
-                        globalStatsFlow.value = null
-                        globalStatsServerConfirmed = true
-                        stopGlobalStatsBootstrapRecovery()
-                        break
+                        if (applyGlobalStatsMissing(fetchSeq)) {
+                            break
+                        }
                     }
 
                     is DuroodRepository.GlobalStatsLoadOutcome.TransientUnavailable -> {
@@ -6973,7 +7085,8 @@ class MainViewModel(
         // before launching — a second tap used to launch a second
         // delete (double group-leave / tombstone / wipe). Also
         // blocks delete during a restore/export (P1 race).
-        if (!accountOperationInFlight.compareAndSet(false, true)) {
+        val claimToken = accountOperationClaim.tryClaim()
+        if (claimToken == null) {
             dropDelete(
                 "Account deletion did not start — another account " +
                     "operation is in progress. Nothing was deleted; " +
@@ -6981,6 +7094,7 @@ class MainViewModel(
             )
             return
         }
+        val deleteClaimToken: Long = claimToken
         deleteInFlightFlow.value = true
         // Delete has started: isDeletingAccount fences from
         // here, the confirm-window flag can clear.
@@ -7000,12 +7114,15 @@ class MainViewModel(
                 "MainViewModel", "Account deletion could not start",
                 beginResult.exceptionOrNull()
             )
-            // Clear any partial guard the failed begin left.
-            runCatching {
-                WidgetAndFloatingBridge.endAccountDeletion(appContext, currentUserId)
-            }
+            // Round 16 Area A P2-1: do NOT endAccountDeletion
+            // here. A failed begin committed no persisted
+            // guard (bridge withdraws only its own pending
+            // uid), so any guard still standing is
+            // PRE-EXISTING from an earlier landing-unknown
+            // delete — clearing it resumed taps under an
+            // account whose deletion may still land.
             deleteInFlightFlow.value = false
-            accountOperationInFlight.set(false)
+            accountOperationClaim.release(deleteClaimToken)
             backupTransferState.clearDeleteConfirm()
             backupTransferState.setNotice(
                 "Account deletion could not start — please try again."
@@ -7142,7 +7259,7 @@ class MainViewModel(
                 }
             }
             deleteInFlightFlow.value = false
-            accountOperationInFlight.set(false)
+            accountOperationClaim.release(deleteClaimToken)
         }
         fun restartInitialLoadIfNeeded() {
             // Round 9 Area A P2: re-run whatever init work the
@@ -7163,7 +7280,15 @@ class MainViewModel(
                 loadInitialUserSession(keepInitialized = true)
             }
         }
-        val deleteJob = viewModelScope.launch {
+        // Round 16 Area A P1-1: delete + sign-out handoff
+        // run in a process-lifetime NON-VM scope. The Auth
+        // delete fires the auth-state listener, which
+        // clears the ViewModel store (AppNavigation) —
+        // in viewModelScope that cancelled this coroutine
+        // mid-delete, skipping the local wipe and the
+        // guard-release handoff. Main dispatcher keeps
+        // the thread assumptions the delete body had.
+        val deleteJob = accountDeleteScope.launch {
             // Fix R4-U-P3-1 (Round 4): stop the floating button and clear
             // the widget user BEFORE the delete starts, not only on success
             // (signOutUser does it at the end). During the network-bound
@@ -7513,7 +7638,7 @@ class MainViewModel(
                     // until process death. releaseDeleteGuard is
                     // idempotent, and the persisted guard has its
                     // own expiry besides.
-                    viewModelScope.launch {
+                    accountDeleteScope.launch {
                         delay(DELETE_SIGN_OUT_HANDOFF_TIMEOUT_MS)
                         releaseDeleteGuard()
                     }
@@ -7677,6 +7802,56 @@ class MainViewModel(
 
     companion object {
         const val BATCH_SYNC_TAP_THRESHOLD = 100
+
+        /**
+         * Round 16 Area A P1-1: process-lifetime scope for
+         * account deletion + its sign-out handoff. NOT
+         * viewModelScope: the Auth delete triggers the
+         * auth listener's ViewModel-store clear, which
+         * cancelled the delete coroutine mid-wipe.
+         */
+        // Lazy: companion init must not touch
+        // Dispatchers.Main (pure unit tests load the
+        // companion without an Android main looper).
+        internal val accountDeleteScope: CoroutineScope by lazy {
+            CoroutineScope(
+                SupervisorJob() + Dispatchers.Main.immediate
+            )
+        }
+
+        /**
+         * Round 16 Area A P3-1: tokenized account-operation
+         * claim (delete / restore / export). Release only
+         * succeeds for the owning token, so a stale
+         * abort/finally can never clear a newer
+         * operation's claim.
+         */
+        internal class AccountOperationClaim {
+            private val owner =
+                java.util.concurrent.atomic
+                    .AtomicReference<Long?>(null)
+            private val nextToken = AtomicLong(0L)
+
+            fun tryClaim(): Long? {
+                val token = nextToken.incrementAndGet()
+                return if (owner.compareAndSet(null, token)) {
+                    token
+                } else {
+                    null
+                }
+            }
+
+            fun release(token: Long): Boolean =
+                owner.compareAndSet(token, null)
+
+            fun isClaimed(): Boolean = owner.get() != null
+        }
+
+        /** Round 16 Area A P2-3: database error flag
+         *  derived from the failing-flow count. */
+        internal fun databaseErrorFlagForCount(
+            failingFlowCount: Long
+        ): Boolean = failingFlowCount > 0L
 
         /**
          * Round 14 Area A P3-2: database-flow retry backoff
