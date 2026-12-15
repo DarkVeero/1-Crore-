@@ -323,6 +323,15 @@ internal fun boundedPendingCodeKey(raw: String?): String? {
  * ends, and only a span that passes is copied out
  * — a mega part is never trim-copied whole. Pure
  * for tests.
+ * Round 45 Area B P3: a span carrying the entry
+ * separator '|' (or a newline, the beyond-scan
+ * preservation separator) is no uid either — it
+ * can never round-trip a "CODE|uid|stamp" entry
+ * (split reads 4 parts, never active, prune drops
+ * it), so every write judge below stores nothing
+ * for it and the legacy owner reads sentinel-
+ * hidden instead of encoding a doomed entry whose
+ * legacy keys the next write removes.
  */
 internal fun boundedStoredUidOrNull(raw: String): String? {
     if (raw.length > MAX_PADDED_ID_CHARS) return null
@@ -331,6 +340,10 @@ internal fun boundedStoredUidOrNull(raw: String): String? {
     while (start < end && raw[start].isWhitespace()) start++
     while (end > start && raw[end - 1].isWhitespace()) end--
     if (end - start > 128) return null
+    for (i in start until end) {
+        val c = raw[i]
+        if (c == '|' || c == '\n' || c == '\r') return null
+    }
     return raw.substring(start, end)
 }
 
@@ -545,6 +558,18 @@ object PendingInviteStore {
     private const val MAX_KEPT_NOTICES_PER_OWNER = 4
     private const val MAX_KEPT_NOTICES_TOTAL = 64
 
+    // Round 45 Area B audit: the only separator-
+    // joined stores here are this kept-notice entry
+    // and the clipboard-dismissal entry (both
+    // "CODE|uid|stamp"), plus the beyond-scan
+    // preservation text joined by "\n". Code is
+    // canonical [A-Z0-9]{6} and stamp a Long at
+    // every encode site, so neither can carry a
+    // separator; the uid/owner is separator-judged
+    // at every write/read judge (boundedStoredUid-
+    // OrNull, mark/kept write, legacy sentinel).
+    // The pending slot itself is separate keys, so
+    // a bound uid there is never joined or split.
     private data class KeptNotice(
         val code: String,
         val owner: String,
@@ -672,11 +697,21 @@ object PendingInviteStore {
             // hide it behind the sentinel instead of
             // writing a doomed entry that can crowd
             // the notice caps first.
+            // Round 45 Area B P3: an owner carrying
+            // '|' (or a newline) is the same doomed
+            // encode ("CODE|a|b|stamp" splits in 4,
+            // read drops it, and writeKeptNotices
+            // removes the legacy keys) — sentinel-
+            // hidden until expiry, never claimable
+            // as an unbound notice.
             val legacyOwner = if ((rawOwner != null &&
                     rawOwner !is String &&
                     recoveredOwner.isBlank()) ||
                 recoveredOwnerRaw.length > MAX_PADDED_ID_CHARS ||
-                recoveredOwner.length > 128
+                recoveredOwner.length > 128 ||
+                recoveredOwner.any {
+                    it == '|' || it == '\n' || it == '\r'
+                }
             ) {
                 " corrupt-owner"
             } else {
@@ -874,7 +909,16 @@ object PendingInviteStore {
             // (read gate) — writing it only crowds the
             // notice caps before the next read drops
             // it. The KEPT result still surfaces.
-            if (actorUid.length <= 128) {
+            // Round 45 Area B P3: same for an actor
+            // uid carrying '|' / a newline — its
+            // encoded entry splits in 4 and the
+            // notice is lost on the next read, so
+            // store nothing for it.
+            if (actorUid.length <= 128 &&
+                actorUid.none {
+                    it == '|' || it == '\n' || it == '\r'
+                }
+            ) {
                 notices += KeptNotice(normalized, actorUid, nowMillis)
             }
             writeKeptNotices(prefs.edit(), notices).commit()
@@ -1255,7 +1299,16 @@ object PendingInviteStore {
         // the prune/read gates — storing it wrote a
         // doomed entry (and pruned the whole set for
         // nothing). Parity with the stored judge.
-        if (uid.length > 128) return
+        // Round 45 Area B P3: same for a uid
+        // carrying '|' / a newline — the stored
+        // "CODE|a|b|now" splits in 4, is never
+        // active, and the prune drops it. Store
+        // nothing, touch nothing.
+        if (uid.length > 128 ||
+            uid.any { it == '|' || it == '\n' || it == '\r' }
+        ) {
+            return
+        }
         // Prune expired/corrupt entries and cap on
         // write so the set stays bounded (N5).
         // Round 42 Area B N4: beyond-scan entries are
