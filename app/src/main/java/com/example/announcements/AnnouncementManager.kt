@@ -6,6 +6,7 @@ import com.example.safeGetBoolean
 import com.example.safeGetInt
 import com.example.safeGetString
 import com.example.safeGetStringSet
+import com.example.preserveCorruptRaw
 import android.os.SystemClock
 import com.example.BuildConfig
 import com.example.qa.truncateSurrogateSafe
@@ -44,27 +45,95 @@ internal object AnnouncementStoreLock {
 // a JSON array string in insertion order; a legacy StringSet value
 // is read once and rewritten in the ordered form on the next save.
 internal object OrderedIdListStore {
-    fun read(prefs: SharedPreferences, key: String): List<String> {
-        return when (val raw = prefs.all[key]) {
-            is Set<*> -> raw.filterIsInstance<String>().distinct()
-            is String -> try {
-                val arr = JSONArray(raw)
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val value = arr.optString(i)
-                        if (value.isNotEmpty() && value !in this) add(value)
+    // Round 36 Area C (C6): caps apply on READ too, not
+    // only on write. A corrupt/oversized stored list
+    // (hand-edited, cross-version, or written before a
+    // cap existed) returned whole — thousands of
+    // tombstones/pending deletes re-serialized on every
+    // read-modify-write. Callers pass their store cap
+    // (tombstones 200, pending deletes 100, retry order
+    // 100); the default is a hard safety bound so no
+    // caller reads unbounded. Newest entries win
+    // (oldest-first eviction, like addBounded), a
+    // duplicate keeps its NEWEST position, and an
+    // entry past the id length bound drops.
+    internal const val DEFAULT_MAX_IDS = 1_000
+    internal const val MAX_ID_CHARS = 512
+
+    fun read(
+        prefs: SharedPreferences,
+        key: String,
+        maxSize: Int = DEFAULT_MAX_IDS
+    ): List<String> {
+        val cap = maxSize.coerceAtLeast(0)
+        val raw = runCatching { prefs.all[key] }.getOrNull()
+            ?: return emptyList()
+        val parsed: List<String>? = when (raw) {
+            is Set<*> -> raw.filterIsInstance<String>()
+            is String -> {
+                if (raw.isBlank()) {
+                    emptyList()
+                } else {
+                    try {
+                        val arr = JSONArray(raw)
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                // Only genuine strings are
+                                // ids — optString invented
+                                // "123"/"true" from numbers/
+                                // booleans.
+                                (arr.opt(i) as? String)
+                                    ?.let { add(it) }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
                     }
                 }
-            } catch (_: Exception) {
-                emptyList()
             }
-            else -> emptyList()
+            else -> null
+        }
+        if (parsed == null) {
+            // Round 36 Area C (C6): present-but-corrupt
+            // is not absent. Preserve the raw aside
+            // before returning empty, so the next
+            // read-modify-write overwrites only the
+            // corrupt slot — never the only copy of
+            // the tombstones/pending deletes it held
+            // (a lost tombstone resurrects a deleted
+            // announcement).
+            prefs.preserveCorruptRaw(key, raw)
+            return emptyList()
+        }
+        val bounded = parsed.filter {
+            it.isNotEmpty() && it.length <= MAX_ID_CHARS
+        }
+        // Dedupe keeping the newest position.
+        val seen = HashSet<String>()
+        val deduped = bounded.asReversed()
+            .filter { seen.add(it) }.asReversed()
+        return if (deduped.size <= cap) {
+            deduped
+        } else {
+            deduped.takeLast(cap)
         }
     }
 
-    fun write(editor: SharedPreferences.Editor, key: String, ids: List<String>) {
+    fun write(
+        editor: SharedPreferences.Editor,
+        key: String,
+        ids: List<String>,
+        maxSize: Int = DEFAULT_MAX_IDS
+    ) {
+        val bounded = ids.filter {
+            it.isNotEmpty() && it.length <= MAX_ID_CHARS
+        }
+        val seen = HashSet<String>()
+        val deduped = bounded.asReversed()
+            .filter { seen.add(it) }.asReversed()
+            .takeLast(maxSize.coerceAtLeast(0))
         val arr = JSONArray()
-        ids.distinct().forEach { arr.put(it) }
+        deduped.forEach { arr.put(it) }
         editor.putString(key, arr.toString())
     }
 
@@ -76,13 +145,15 @@ internal object OrderedIdListStore {
         maxSize: Int,
         syncCommit: Boolean = false
     ): List<String> {
-        val current = read(prefs, key).toMutableList()
-        if (id !in current) {
+        val current = read(prefs, key, maxSize).toMutableList()
+        if (id.isNotEmpty() && id.length <= MAX_ID_CHARS &&
+            id !in current
+        ) {
             current.add(id)
             while (current.size > maxSize) current.removeAt(0)
         }
         val editor = prefs.edit()
-        write(editor, key, current)
+        write(editor, key, current, maxSize)
         if (syncCommit) editor.commit() else editor.apply()
         return current
     }
@@ -876,6 +947,7 @@ data class AnnouncementItem(
                 cloudPublished = cloudPublished,
                 needsRepush = obj.optBoolean("needsRepush", false),
                 pendingOwnerUserId = str("pendingOwnerUserId")
+                    .truncateSurrogateSafe(512)
             )
         }
     }
@@ -1624,10 +1696,42 @@ object AnnouncementScheduleStore {
     // before the per-item stamps existed.
     private const val KEY_PENDING_DELETE_OWNERS = "pending_delete_owner_user_ids"
 
-    private fun writeItems(prefs: SharedPreferences, items: List<AnnouncementItem>) {
+    // Round 36 Area C (C6): present-but-corrupt is not
+    // absent. Before any overwrite of the items slot,
+    // a corrupt raw (wrong type, unparseable JSON) is
+    // preserved aside — the old read-empty-then-write
+    // destroyed the only copy of the schedule (pending
+    // unpublished work included) on the next save.
+    private fun preserveCorruptItemsRaw(prefs: SharedPreferences) {
+        val raw = runCatching { prefs.all[KEY_ITEMS] }
+            .getOrNull() ?: return
+        val corrupt = when (raw) {
+            is String -> raw.isNotBlank() && try {
+                JSONArray(raw)
+                false
+            } catch (_: Exception) {
+                true
+            }
+            else -> true
+        }
+        if (corrupt) prefs.preserveCorruptRaw(KEY_ITEMS, raw)
+    }
+
+    private fun putItems(
+        editor: SharedPreferences.Editor,
+        prefs: SharedPreferences,
+        items: List<AnnouncementItem>
+    ) {
+        preserveCorruptItemsRaw(prefs)
         val arr = JSONArray()
         items.forEach { arr.put(it.toJsonObject()) }
-        prefs.edit().putString(KEY_ITEMS, arr.toString()).apply()
+        editor.putString(KEY_ITEMS, arr.toString())
+    }
+
+    private fun writeItems(prefs: SharedPreferences, items: List<AnnouncementItem>) {
+        val editor = prefs.edit()
+        putItems(editor, prefs, items)
+        editor.apply()
     }
 
     private fun pruneDispatchedIds(prefs: SharedPreferences, liveIds: Set<String>) {
@@ -1645,25 +1749,85 @@ object AnnouncementScheduleStore {
     // Round 8 Area C (P2): pending-delete owner map (see
     // KEY_PENDING_DELETE_OWNERS). Callers hold AnnouncementStoreLock.
     private fun readPendingDeleteOwners(prefs: SharedPreferences): MutableMap<String, String> {
-        val raw = prefs.safeGetString(KEY_PENDING_DELETE_OWNERS, null) ?: return mutableMapOf()
+        // Round 36 Area C (C6): absent vs present-corrupt
+        // distinguished — a corrupt owners map read as
+        // empty and the next write overwrote it whole.
+        // Preserve the raw aside; cap the read at the
+        // pending-delete bound (newest entries win) and
+        // bound id/uid lengths, like OrderedIdListStore.
+        val rawValue = runCatching {
+            prefs.all[KEY_PENDING_DELETE_OWNERS]
+        }.getOrNull() ?: return mutableMapOf()
+        val raw = rawValue as? String
+        if (raw == null) {
+            prefs.preserveCorruptRaw(
+                KEY_PENDING_DELETE_OWNERS, rawValue
+            )
+            return mutableMapOf()
+        }
+        if (raw.isBlank()) return mutableMapOf()
         return try {
             val obj = JSONObject(raw)
-            buildMap {
+            val entries = buildList {
                 obj.keys().forEach { id ->
-                    obj.optString(id).takeIf { it.isNotBlank() }?.let { put(id, it) }
+                    val uid = obj.opt(id) as? String
+                    if (id.isNotEmpty() &&
+                        id.length <= OrderedIdListStore.MAX_ID_CHARS &&
+                        !uid.isNullOrBlank() && uid.length <= 512
+                    ) {
+                        add(id to uid)
+                    }
                 }
-            }.toMutableMap()
+            }
+            entries.takeLast(MAX_PENDING_DELETES)
+                .toMap().toMutableMap()
         } catch (_: Exception) {
+            prefs.preserveCorruptRaw(
+                KEY_PENDING_DELETE_OWNERS, raw
+            )
             mutableMapOf()
         }
     }
 
     private fun writePendingDeleteOwners(
         editor: SharedPreferences.Editor,
-        owners: Map<String, String>
+        owners: Map<String, String>,
+        prefs: SharedPreferences? = null
     ) {
+        // Round 36 Area C (C6): preserve a corrupt raw
+        // before this overwrite (readers already do;
+        // this covers a write that never read first).
+        if (prefs != null) {
+            val rawValue = runCatching {
+                prefs.all[KEY_PENDING_DELETE_OWNERS]
+            }.getOrNull()
+            val corrupt = when (rawValue) {
+                null -> false
+                is String -> rawValue.isNotBlank() && try {
+                    JSONObject(rawValue)
+                    false
+                } catch (_: Exception) {
+                    true
+                }
+                else -> true
+            }
+            if (corrupt) {
+                prefs.preserveCorruptRaw(
+                    KEY_PENDING_DELETE_OWNERS, rawValue
+                )
+            }
+        }
         val obj = JSONObject()
-        owners.forEach { (id, uid) -> obj.put(id, uid) }
+        owners.entries
+            .filter {
+                it.key.isNotEmpty() &&
+                    it.key.length <=
+                    OrderedIdListStore.MAX_ID_CHARS &&
+                    it.value.isNotBlank() &&
+                    it.value.length <= 512
+            }
+            .takeLast(MAX_PENDING_DELETES)
+            .forEach { (id, uid) -> obj.put(id, uid) }
         editor.putString(KEY_PENDING_DELETE_OWNERS, obj.toString())
     }
 
@@ -1698,14 +1862,16 @@ object AnnouncementScheduleStore {
         val owner = ownerUserId?.takeIf { it.isNotBlank() }
             ?: prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
             ?: prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
-        val liveIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS).toSet()
+        val liveIds = OrderedIdListStore.read(
+            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+        ).toSet()
         val owners = readPendingDeleteOwners(prefs)
             .filterKeys { it in liveIds }.toMutableMap()
         if (owner != null && announcementId in liveIds) {
             owners[announcementId] = owner
         }
         val editor = prefs.edit()
-        writePendingDeleteOwners(editor, owners)
+        writePendingDeleteOwners(editor, owners, prefs)
         editor.apply()
         }
     }
@@ -1713,12 +1879,17 @@ object AnnouncementScheduleStore {
     fun removePendingDelete(context: Context, announcementId: String) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val current = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
+        val current = OrderedIdListStore.read(
+            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+        )
         val owners = readPendingDeleteOwners(prefs)
         if (announcementId in current || announcementId in owners) {
             val editor = prefs.edit()
-            OrderedIdListStore.write(editor, KEY_PENDING_DELETE_IDS, current - announcementId)
-            writePendingDeleteOwners(editor, owners - announcementId)
+            OrderedIdListStore.write(
+                editor, KEY_PENDING_DELETE_IDS,
+                current - announcementId, MAX_PENDING_DELETES
+            )
+            writePendingDeleteOwners(editor, owners - announcementId, prefs)
             editor.apply()
         }
         }
@@ -1727,7 +1898,9 @@ object AnnouncementScheduleStore {
     /** Pending deletes oldest-first (replay order). */
     fun getPendingDeletes(context: Context): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return LinkedHashSet(OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS))
+        return LinkedHashSet(OrderedIdListStore.read(
+            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+        ))
     }
 
     /**
@@ -1955,10 +2128,26 @@ object AnnouncementScheduleStore {
         // outside the parse try below — one corrupt
         // store aborted every reader (incl. the pre-26
         // tray sweep). Corrupt reads as empty.
-        val raw = runCatching {
-            prefs.safeGetString(KEY_ITEMS, null)
-        }.getOrNull() ?: return emptyList()
-        return try {
+        // Round 36 Area C (C6): absent vs present-corrupt
+        // distinguished and the corrupt raw preserved
+        // aside (see preserveCorruptItemsRaw), and the
+        // read itself is capped + deduped like the
+        // write — an oversized/duplicated stored list
+        // returned whole and re-serialized on every
+        // read-modify-write. Newest copy of a duplicated
+        // id wins; the cap is the write cap, with the
+        // pending exemption itself bounded by it on
+        // read (a corrupt list of thousands of pending
+        // items cannot pin the store open).
+        val rawValue = runCatching { prefs.all[KEY_ITEMS] }
+            .getOrNull() ?: return emptyList()
+        val raw = rawValue as? String
+        if (raw == null) {
+            prefs.preserveCorruptRaw(KEY_ITEMS, rawValue)
+            return emptyList()
+        }
+        if (raw.isBlank()) return emptyList()
+        val parsed = try {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -1967,8 +2156,26 @@ object AnnouncementScheduleStore {
                 }
             }
         } catch (_: Exception) {
-            emptyList()
+            prefs.preserveCorruptRaw(KEY_ITEMS, raw)
+            return emptyList()
         }
+        val deduped = buildList {
+            val indexById = mutableMapOf<String, Int>()
+            parsed.forEach { item ->
+                val existingIndex = indexById[item.id]
+                if (existingIndex == null) {
+                    indexById[item.id] = size
+                    add(item)
+                } else if (item.updatedAtMillis >
+                    this[existingIndex].updatedAtMillis
+                ) {
+                    this[existingIndex] = item
+                }
+            }
+        }
+        return capStoredAnnouncements(
+            deduped, MAX_STORED_ANNOUNCEMENTS
+        ).take(MAX_STORED_ANNOUNCEMENTS)
     }
 
     fun getAnnouncementById(context: Context, announcementId: String): AnnouncementItem? {
@@ -2185,9 +2392,8 @@ object AnnouncementScheduleStore {
             else stored?.updatedAtMillis
                 ?: dispatchedEntryVersionFor(context, announcementId)
         val kept = existing.filterNot { it.id == announcementId }
-        val arr = JSONArray()
-        kept.forEach { arr.put(it.toJsonObject()) }
-        val itemsEditor = prefs.edit().putString(KEY_ITEMS, arr.toString())
+        val itemsEditor = prefs.edit()
+        putItems(itemsEditor, prefs, kept)
         if (syncCommit) itemsEditor.commit() else itemsEditor.apply()
         if (version > 0L) {
             markPushDispatched(context, announcementId, version, syncCommit = syncCommit)
@@ -2259,9 +2465,8 @@ object AnnouncementScheduleStore {
                         it.copy(active = false, pendingOwnerUserId = stampedOwner)
                     } else it
                 }
-                val arr = JSONArray()
-                kept.forEach { arr.put(it.toJsonObject()) }
-                val editor = prefs.edit().putString(KEY_ITEMS, arr.toString())
+                val editor = prefs.edit()
+                putItems(editor, prefs, kept)
                 if (syncCommit) editor.commit() else editor.apply()
             }
             // Same dispatched guard as a removal: a redelivered
@@ -2338,15 +2543,18 @@ object AnnouncementScheduleStore {
             if (legacyPendingOwner == null || legacyPendingOwner == userId) {
                 val all = getAllAnnouncements(context)
                 if (all.any { it.isPendingWork && it.pendingOwnerUserId.isBlank() }) {
-                    val arr = JSONArray()
-                    all.map {
-                        if (it.isPendingWork && it.pendingOwnerUserId.isBlank()) {
-                            it.copy(pendingOwnerUserId = userId)
-                        } else it
-                    }.forEach { arr.put(it.toJsonObject()) }
-                    editor.putString(KEY_ITEMS, arr.toString())
+                    putItems(
+                        editor, prefs,
+                        all.map {
+                            if (it.isPendingWork && it.pendingOwnerUserId.isBlank()) {
+                                it.copy(pendingOwnerUserId = userId)
+                            } else it
+                        }
+                    )
                 }
-                val liveDeleteIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
+                val liveDeleteIds = OrderedIdListStore.read(
+                    prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+                )
                 val owners = readPendingDeleteOwners(prefs)
                     .filterKeys { it in liveDeleteIds }.toMutableMap()
                 var ownersChanged = false
@@ -2356,7 +2564,7 @@ object AnnouncementScheduleStore {
                         ownersChanged = true
                     }
                 }
-                if (ownersChanged) writePendingDeleteOwners(editor, owners)
+                if (ownersChanged) writePendingDeleteOwners(editor, owners, prefs)
             }
             editor.apply()
         }
@@ -2448,12 +2656,14 @@ object AnnouncementScheduleStore {
             val removedIds = removed.map { it.id }
             // Commit, not apply: the clear must survive the process
             // death that can follow a sign-out at once.
-            val arr = JSONArray()
-            kept.forEach { arr.put(it.toJsonObject()) }
-            prefs.edit().putString(KEY_ITEMS, arr.toString()).commit()
+            val itemsEditor = prefs.edit()
+            putItems(itemsEditor, prefs, kept)
+            itemsEditor.commit()
             pruneDispatchedIds(prefs, kept.map { it.id }.toSet())
             val editor = prefs.edit().remove(KEY_STORE_OWNER_USER_ID)
-            val liveDeleteIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
+            val liveDeleteIds = OrderedIdListStore.read(
+                prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+            )
             // Round 8 Area C (P2/P3): queued deletes partition the
             // same way — unstamped deletes take the signing-out
             // uid, stamped ones keep their owner across the clear.
@@ -2464,7 +2674,7 @@ object AnnouncementScheduleStore {
                     if (id !in deleteOwners) deleteOwners[id] = unstampedOwner
                 }
             }
-            writePendingDeleteOwners(editor, deleteOwners)
+            writePendingDeleteOwners(editor, deleteOwners, prefs)
             val hasPendingWork = kept.isNotEmpty() || liveDeleteIds.isNotEmpty()
             if (hasPendingWork) {
                 if (legacyPendingOwner == null) {

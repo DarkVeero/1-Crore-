@@ -569,6 +569,20 @@ internal fun cleanNullText(value: String?): String =
 internal fun cleanNullTextOrNull(value: String?): String? =
     value?.takeIf { it.isNotBlank() && it != "null" }
 
+// Round 36 Area C (C5): the one URL length bound for
+// data-file links (bookDownloadUrl/bookPageUrl/
+// downloadUrl/coverUrl/driveUrl), the same 2048 the
+// announcement/QaConfig URLs carry. Import drops an
+// overlong field to blank; the read side bounds rows
+// stored before the import cap the same way, so a
+// multi-MB URL never reaches ACTION_VIEW / Coil.
+// Never truncated — a cut URL is a wrong URL.
+internal const val MAX_DATA_URL_CHARS = 2_048
+
+internal fun boundedStoredUrl(value: String?): String =
+    cleanNullText(value).trim()
+        .takeIf { it.length <= MAX_DATA_URL_CHARS } ?: ""
+
 // Round 14 Area C (P3-5): local-data numerics are bounded at
 // import AND on read (display/sort), so a hostile/broken data
 // file cannot pin a book first forever (createdAtMillis =
@@ -782,6 +796,11 @@ private fun combinedVolumeBody(clean: String): String =
         Regex("(?i)^(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*"),
         ""
     ).trim()
+        // Round 36 Area C (C4): real titles/fields wrap
+        // the combined numbers in parentheses —
+        // "جلد-(3/4)" (فتاویٰ امجدیہ), "(3/4)". The
+        // parens are wrapping, not part of the label.
+        .removeSurrounding("(", ")").trim()
 
 internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return emptySet()
@@ -809,9 +828,72 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     }
 }
 
+// Round 36 Area C (C2): a combined-LOOKING phrase whose
+// numbers do not parse safely — mixed separators
+// ("جلد 3-5/7", "3-4-5"), a decimal part ("3/4.5"), a
+// comma list ("3,4"), an out-of-range part
+// ("جلد 3/1001") — is still a combined label, never
+// its first number. Round 35 made the SAFE combined
+// forms unnumbered, but these fell through to the
+// prefix capture and read as volume 3 everywhere
+// (bounded/title/query/dedup), and normalizeBookVolume
+// canonicalized "جلد 3/1001" to "3", destroying the
+// label at import. Detection is shape-only: a number,
+// a separator, another number (decimals allowed in the
+// parts), optionally parenthesized, after an optional
+// volume word in the field form.
+private val COMBINED_LIKE_BODY = Regex(
+    "^\\(?\\s*-?\\d+(?:\\.\\d+)?" +
+        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+\\)?$"
+)
+
+internal fun isCombinedLikeBookVolume(raw: String?): Boolean {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return false
+    val body = combinedVolumeBody(normalizeUrduDigits(clean))
+    return COMBINED_LIKE_BODY.matches(body)
+}
+
+// Round 36 Area C (C2) decision, explicit: an
+// all-equal combined phrase ("3/3", "3-3", "3 تا 3")
+// names ONE volume — that volume. It canonicalizes
+// to the plain number, filters/sorts/dedups as it,
+// exactly like "جلد 3". (combinedBookVolumeNumbers
+// stays empty for it: it is not several volumes.)
+private fun equalCombinedVolumeNumber(raw: String?): Int? {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    val body = combinedVolumeBody(normalizeUrduDigits(clean))
+    if (!body.matches(
+            Regex("^\\d+(?:\\s*(?:/|-|–|—|,|تا)\\s*\\d+)+$")
+        )
+    ) return null
+    val values = Regex("\\d+").findAll(body)
+        .mapNotNull { it.value.toIntOrNull() }.toList()
+    if (values.size < 2) return null
+    val only = values.toSet().singleOrNull() ?: return null
+    return only.takeIf { it in 1..MAX_BOOK_VOLUME }
+}
+
+// Round 36 Area C (C2): the dedup identity of an
+// UNSAFE combined label — its normalized body
+// ("3-5/7" vs "3/1001" stay distinct books), or null
+// when [raw] is not combined-like / is safe-combined /
+// is the all-equal single volume above.
+internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
+    if (!isCombinedLikeBookVolume(raw)) return null
+    if (combinedBookVolumeNumbers(raw).isNotEmpty()) return null
+    if (equalCombinedVolumeNumber(raw) != null) return null
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    return combinedVolumeBody(normalizeUrduDigits(clean))
+        .replace(Regex("\\s+"), "")
+        .takeIf { it.isNotEmpty() }
+}
+
 // Round 35 Area C (F4): the combined phrase inside a
 // TITLE ("… جلد 3/4" with no volume field) — same
 // numbers, same guard (a volume word must name it).
+// Round 36 Area C (C4): optional parentheses around
+// the numbers — "فتاویٰ امجدیہ جلد-(3/4)" with a blank
+// field read no combined volume at all.
 internal fun titleCombinedBookVolumeNumbers(
     title: String?
 ): Set<Int> {
@@ -819,11 +901,35 @@ internal fun titleCombinedBookVolumeNumbers(
         ?: return emptySet()
     val match = Regex(
         "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
-            "(\\d+(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+)"
+            "\\(?\\s*(\\d+(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+)\\s*\\)?"
     ).find(normalizeUrduDigits(clean)) ?: return emptySet()
     return combinedBookVolumeNumbers(
         match.groupValues.getOrNull(1)
     )
+}
+
+// Round 36 Area C (C2): a combined-looking phrase
+// beside a volume word inside a title/query, either
+// order ("… جلد 3-5/7", "3/4 جلد", "جلد-(3/4)") —
+// the title/query twin of isCombinedLikeBookVolume.
+// The volume word must name it, so an ordinary number
+// range in a title ("2020-2024") never counts.
+internal fun titleHasCombinedLikeBookVolume(
+    title: String?
+): Boolean {
+    val clean = cleanNullTextOrNull(title)?.trim()
+        ?: return false
+    val normalized = normalizeUrduDigits(clean)
+    val body = "-?\\d+(?:\\.\\d+)?" +
+        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
+    return Regex(
+        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
+            "\\(?\\s*(?:$body)\\s*\\)?"
+    ).containsMatchIn(normalized) ||
+        Regex(
+            "(?i)\\(?\\s*(?:$body)\\s*\\)?[\\s\\-_]+" +
+                "(?:$BOOK_VOLUME_WORD_PATTERN)"
+        ).containsMatchIn(normalized)
 }
 
 // Round 35 Area C (F4): "Jild 3/4" — the original
@@ -842,6 +948,14 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
     // Round 35 Area C (F4): combined/range — no single
     // volume (see combinedBookVolumeNumbers).
     if (combinedBookVolumeNumbers(clean).isNotEmpty()) return null
+    // Round 36 Area C (C2): combined-looking but unsafe
+    // (mixed/decimal/comma/out-of-range) — no single
+    // volume either; the prefix capture must not take
+    // its first number. The all-equal form is the one
+    // exception: it names that single volume.
+    if (isCombinedLikeBookVolume(clean)) {
+        return equalCombinedVolumeNumber(clean)
+    }
     val normalized = normalizeUrduDigits(clean)
     // A JSON numeric volume (2.0) arrives as the text "2.0".
     val decimal = normalized.toDoubleOrNull()
@@ -887,10 +1001,18 @@ internal fun normalizeBookVolume(raw: String?): String? {
         return clean.takeIf { it.length <= 32 }
     }
     boundedBookVolumeNumber(clean)?.let { return it.toString() }
+    // Round 36 Area C (C2): an unsafe combined label
+    // keeps its original short text too — "جلد 3/1001"
+    // canonicalized to "3" before, destroying it.
+    // (The all-equal form already returned its single
+    // number above.)
+    if (isCombinedLikeBookVolume(clean)) {
+        return clean.takeIf { it.length <= 32 }
+    }
     // Numeric-looking but out of range (bare or prefixed): drop
     // it rather than display/sort the raw mega/negative value.
     // Round 16 Area C (P3-4): judge the DIGIT-NORMALIZED form —
-    // "۹۹۹۹" / "جلد ۹۹۹۹" are numeric too, but \\d never matched
+    // "۹۹۹۹" / "جلد ۹۹۹۹" are numeric too, but \d never matched
     // Urdu digits, so they survived as display labels.
     val normalized = normalizeUrduDigits(clean)
     val looksNumeric = normalized.toLongOrNull() != null ||
@@ -951,28 +1073,31 @@ data class LocalBookEntity(
         // canonical, whatever the stored row carries.
         val cleanType = cleanNullText(type).trim().lowercase().ifBlank { "book" }
         val cleanSource = cleanNullText(source).trim().lowercase().ifBlank { "drive" }
+        // Round 36 Area C (C5): stored URLs bounded on
+        // read too (see boundedStoredUrl).
+        val cleanDriveUrl = boundedStoredUrl(driveUrl)
         return BookEntry(
             id = id,
             title = title,
             type = cleanType,
             source = cleanSource,
-            driveUrl = driveUrl,
+            driveUrl = cleanDriveUrl,
             // Same rule as BookRepository.scoreEntries (Fix 252/277/282):
             // Dawat-e-Islami books keep their stored direct link; a
             // Drive book's download link is built from the STORED
             // driveUrl's file id (/file/d/ or ?id=), falling back to
             // the doc id only when no file id parses out.
             downloadUrl = if (cleanSource == "dawateislami") {
-                downloadUrl
+                boundedStoredUrl(downloadUrl)
             } else {
                 val driveFileId = Regex("/file/d/([^/]+)")
-                    .find(driveUrl)?.groupValues?.getOrNull(1)
+                    .find(cleanDriveUrl)?.groupValues?.getOrNull(1)
                     ?: Regex("[?&]id=([^&]+)")
-                        .find(driveUrl)?.groupValues?.getOrNull(1)
+                        .find(cleanDriveUrl)?.groupValues?.getOrNull(1)
                     ?: fileId
                 "https://drive.google.com/uc?export=download&id=$driveFileId"
             },
-            coverUrl = cleanNullText(coverUrl),
+            coverUrl = boundedStoredUrl(coverUrl),
             // Round 31 Area C (P4): trimmed on read too
             // (rows imported before the import trim).
             bookName = cleanNullText(bookName).trim(),
@@ -1089,8 +1214,8 @@ data class LocalQaEntity(
             duroodTextAr = cleanNullText(duroodTextAr),
             linkedDuroodId = cleanNullText(linkedDuroodId).trim(),
             linkedDuroodLabel = cleanNullText(linkedDuroodLabel),
-            bookDownloadUrl = cleanNullText(bookDownloadUrl),
-            bookPageUrl = cleanNullText(bookPageUrl),
+            bookDownloadUrl = boundedStoredUrl(bookDownloadUrl),
+            bookPageUrl = boundedStoredUrl(bookPageUrl),
             // Round 17 Area C (P3): a row imported before the
             // import-side derivation (keywordsNorm absent)
             // still reaches the scorer findable.

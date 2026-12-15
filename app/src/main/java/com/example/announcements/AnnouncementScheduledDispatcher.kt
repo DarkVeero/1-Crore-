@@ -774,7 +774,7 @@ object AnnouncementScheduledDispatcher {
         // legacy keys with no order entry sort oldest.
         val liveKeys = prefs.all.keys
             .filter { parseRetryKey(it) != null }.toSet()
-        val order = OrderedIdListStore.read(prefs, KEY_RETRY_ORDER)
+        val order = OrderedIdListStore.read(prefs, KEY_RETRY_ORDER, MAX_RETRY_KEYS)
             .filter { it in liveKeys && it != key && it != legacyKey }
             .toMutableList()
         val unordered = liveKeys.filter {
@@ -784,7 +784,10 @@ object AnnouncementScheduledDispatcher {
         while (evictionQueue.size >= MAX_RETRY_KEYS) {
             editor.remove(evictionQueue.removeAt(0))
         }
-        OrderedIdListStore.write(editor, KEY_RETRY_ORDER, evictionQueue + key)
+        OrderedIdListStore.write(
+            editor, KEY_RETRY_ORDER,
+            evictionQueue + key, MAX_RETRY_KEYS
+        )
         editor.apply()
         scheduleAlarmManagerTrigger(
             appContext, announcementId, nowMillis + RETRY_DELAYS_MILLIS[attempt]
@@ -804,7 +807,10 @@ object AnnouncementScheduledDispatcher {
         removed.forEach { editor.remove(it) }
         OrderedIdListStore.write(
             editor, KEY_RETRY_ORDER,
-            OrderedIdListStore.read(prefs, KEY_RETRY_ORDER).filter { it !in removed }
+            OrderedIdListStore.read(
+                prefs, KEY_RETRY_ORDER, MAX_RETRY_KEYS
+            ).filter { it !in removed },
+            MAX_RETRY_KEYS
         )
         editor.apply()
         }

@@ -20,6 +20,7 @@ import com.example.data.local.LocalQaEntity
 import com.example.data.local.clampBookCreatedAtMillis
 import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
+import com.example.data.local.MAX_DATA_URL_CHARS
 import com.example.data.local.normalizeBookVolume
 import com.example.data.local.mergeKeywordsNorm
 import com.example.announcements.isValidHttpUrlWithHost
@@ -151,6 +152,19 @@ object LocalDataSync {
 
     internal fun JSONObject.strOrNull(key: String): String? =
         strOr(key).takeIf { it.isNotBlank() }
+
+    // Round 36 Area C (C5): data-file URL fields are
+    // bounded at import, the same 2048 cap the
+    // announcement/QaConfig URLs already carry. The
+    // 96 MB decompressed-file cap still let ONE row
+    // carry a multi-MB bookDownloadUrl/coverUrl that
+    // later reached ACTION_VIEW / Coil whole. An
+    // overlong URL field drops to blank (the row
+    // itself stays; a blank link hides its button) —
+    // never truncated, a cut URL is a wrong URL.
+    internal fun boundedDataUrl(raw: String): String =
+        raw.trim().takeIf { it.length <= MAX_DATA_URL_CHARS }
+            ?: ""
 
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
     // assets at packaging, so the export script writes the raw
@@ -901,7 +915,16 @@ object LocalDataSync {
             // NEVER wipe them, so they are read back and re-inserted
             // with the fresh Q&As, exactly like the notes/books merge.
             val duroodRows = db.localQaDao().getByCategory(DUROOD_CATEGORY)
-            db.localQaDao().replaceAll(qa + duroodRows)
+            // Round 36 Area C (C1): preserved rows are
+            // canonicalized before reinsert — the raw
+            // entity bypassed fromQaEntry's trim, so a
+            // padded " Durood " / "\tDurood\n" category
+            // was re-stored padded forever (and, with
+            // space-only SQLite TRIM, could be missed
+            // by this very read and wiped).
+            db.localQaDao().replaceAll(
+                qa + canonicalPreservedQaRows(duroodRows)
+            )
             // Round 2 Area C: empty-notes guard, like books below —
             // mergeNotes with an empty list wiped every note on the
             // phone when a starter carried books but no notes array.
@@ -1116,16 +1139,40 @@ object LocalDataSync {
         return out
     }
 
+    // Round 36 Area C (C1): identity fields of a
+    // preserved row are canonical on reinsert, like
+    // every import/write path — padding never rides
+    // through a merge forever.
+    internal fun canonicalPreservedQaRows(
+        rows: List<LocalQaEntity>
+    ): List<LocalQaEntity> = rows.map { row ->
+        row.copy(
+            category = row.category.trim(),
+            bookName = row.bookName.trim()
+        )
+    }
+
+    internal fun canonicalPreservedBookRows(
+        rows: List<LocalBookEntity>
+    ): List<LocalBookEntity> = rows.map { row ->
+        row.copy(
+            type = row.type.trim().lowercase()
+                .ifBlank { "book" },
+            darja = row.darja.trim(),
+            bookName = row.bookName.trim()
+        )
+    }
+
     private suspend fun mergeBooks(db: AppDatabase, newBooks: List<LocalBookEntity>) {
         val dao = db.localBookDao()
         val notes = dao.getByType("notes")
-        dao.replaceAll(notes + newBooks)
+        dao.replaceAll(canonicalPreservedBookRows(notes) + newBooks)
     }
 
     private suspend fun mergeNotes(db: AppDatabase, newNotes: List<LocalBookEntity>) {
         val dao = db.localBookDao()
         val nonNotes = dao.getNonNotes()
-        dao.replaceAll(nonNotes + newNotes)
+        dao.replaceAll(canonicalPreservedBookRows(nonNotes) + newNotes)
     }
 
     // Round 2 Area C: true when the two files claim a shared id.
@@ -1680,8 +1727,12 @@ object LocalDataSync {
                     // opened nothing.
                     linkedDuroodId = obj.strOr("linkedDuroodId", "").trim(),
                     linkedDuroodLabel = obj.strOr("linkedDuroodLabel", ""),
-                    bookDownloadUrl = obj.strOr("bookDownloadUrl", ""),
-                    bookPageUrl = obj.strOr("bookPageUrl", ""),
+                    bookDownloadUrl = boundedDataUrl(
+                        obj.strOr("bookDownloadUrl", "")
+                    ),
+                    bookPageUrl = boundedDataUrl(
+                        obj.strOr("bookPageUrl", "")
+                    ),
                     // Round 17 Area C (P3): see parseDuroodArray.
                     keywordsNormJson = org.json.JSONArray(qaNorm).toString(),
                     keywordsNormText = com.example.data.local.keywordsToText(qaNorm),
@@ -1724,9 +1775,11 @@ object LocalDataSync {
                     // source/language comparisons downstream.
                     source = obj.strOr("source", "drive").trim().lowercase()
                         .ifBlank { "drive" },
-                    driveUrl = obj.strOr("driveUrl", ""),
-                    downloadUrl = obj.strOr("downloadUrl", ""),
-                    coverUrl = obj.strOr("coverUrl", ""),
+                    driveUrl = boundedDataUrl(obj.strOr("driveUrl", "")),
+                    downloadUrl = boundedDataUrl(
+                        obj.strOr("downloadUrl", "")
+                    ),
+                    coverUrl = boundedDataUrl(obj.strOr("coverUrl", "")),
                     // Round 31 Area C (P4): bookName/topic
                     // trimmed at import — padded values
                     // missed exact name/topic matches and

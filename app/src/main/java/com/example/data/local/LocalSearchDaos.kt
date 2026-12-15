@@ -9,6 +9,15 @@ import androidx.room.Transaction
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteQuery
 
+// Round 36 Area C (C1): every TRIM below carries the
+// explicit char set char(9,10,13,32) (tab/LF/CR/space).
+// SQLite's bare TRIM removes ONLY spaces, while the
+// Kotlin side trims all whitespace — a stored
+// "\tDurood\n" category passed every Kotlin compare
+// yet missed getByCategory, so the starter import's
+// preserve read never saw it and replaceAll wiped it.
+// Same for type/darja/bookName identity compares.
+//
 // Fix 303 (local search): the Room side of Book Finder + Ask. The
 // keyword fetch is a whole-word LIKE over the space-padded keyword
 // text — the Room equivalent of Firestore's array-contains-any
@@ -84,7 +93,7 @@ fun buildTokenQueryForType(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE LOWER(TRIM(type)) = ? AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE LOWER(TRIM(type, char(9,10,13,32))) = ? AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -121,7 +130,7 @@ fun buildTokenQueryForCategory(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE LOWER(TRIM(category)) = LOWER(TRIM(?)) AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE LOWER(TRIM(category, char(9,10,13,32))) = LOWER(TRIM(?, char(9,10,13,32))) AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -136,8 +145,8 @@ interface LocalBookDao {
     // " Notes ", and the exact equality fetch missed them
     // until the next data file landed.
     @Query(
-        "SELECT * FROM local_books WHERE TRIM(darja) = :darja " +
-            "AND (:type IS NULL OR LOWER(TRIM(type)) = :type) " +
+        "SELECT * FROM local_books WHERE TRIM(darja, char(9,10,13,32)) = :darja " +
+            "AND (:type IS NULL OR LOWER(TRIM(type, char(9,10,13,32))) = :type) " +
             // Round 14 Area C (P3-5): an out-of-window stored
             // stamp (Long.MAX_VALUE from a broken file, imported
             // before the import clamp) sorts as "no date", not
@@ -161,13 +170,13 @@ interface LocalBookDao {
     // Fix 303: the books file holds every non-notes book; the notes
     // live in the starter file. The merge keeps the starter's notes
     // and swaps the rest (see LocalDataSync.mergeBooks).
-    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type)) = :type")
+    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type, char(9,10,13,32))) = :type")
     suspend fun getByType(type: String): List<LocalBookEntity>
 
     // Fix 303 (bundled starter, owner spec 15:06): the starter import
     // must NOT wipe the books catalog — it keeps every non-notes book
     // and swaps only the notes (see LocalDataSync.mergeNotes).
-    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type)) != 'notes'")
+    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type, char(9,10,13,32))) != 'notes'")
     suspend fun getNonNotes(): List<LocalBookEntity>
 
     @Query("SELECT COUNT(*) FROM local_books")
@@ -175,10 +184,10 @@ interface LocalBookDao {
 
     // Round 2 Area C: per-category readiness counts — a table with
     // only notes (or only books) is not a complete catalog.
-    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type)) = :type")
+    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type, char(9,10,13,32))) = :type")
     suspend fun countByType(type: String): Int
 
-    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type)) != 'notes'")
+    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type, char(9,10,13,32))) != 'notes'")
     suspend fun countNonNotes(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -215,7 +224,7 @@ interface LocalQaDao {
     // name, so its topic list came back empty.
     @Query(
         "SELECT * FROM local_qa " +
-            "WHERE LOWER(TRIM(bookName)) = LOWER(TRIM(:bookName)) " +
+            "WHERE LOWER(TRIM(bookName, char(9,10,13,32))) = LOWER(TRIM(:bookName, char(9,10,13,32))) " +
             "ORDER BY id"
     )
     suspend fun getByBookName(bookName: String): List<LocalQaEntity>
@@ -235,13 +244,13 @@ interface LocalQaDao {
     // already compares category ignoreCase.
     @Query(
         "SELECT * FROM local_qa " +
-            "WHERE LOWER(TRIM(category)) = LOWER(TRIM(:category))"
+            "WHERE LOWER(TRIM(category, char(9,10,13,32))) = LOWER(TRIM(:category, char(9,10,13,32)))"
     )
     suspend fun getByCategory(category: String): List<LocalQaEntity>
 
     @Query(
         "DELETE FROM local_qa " +
-            "WHERE LOWER(TRIM(category)) = LOWER(TRIM(:category))"
+            "WHERE LOWER(TRIM(category, char(9,10,13,32))) = LOWER(TRIM(:category, char(9,10,13,32)))"
     )
     suspend fun deleteByCategory(category: String)
 
@@ -253,7 +262,7 @@ interface LocalQaDao {
 
     @Query(
         "SELECT COUNT(*) FROM local_qa " +
-            "WHERE LOWER(TRIM(category)) = LOWER(TRIM(:category))"
+            "WHERE LOWER(TRIM(category, char(9,10,13,32))) = LOWER(TRIM(:category, char(9,10,13,32)))"
     )
     suspend fun countByCategory(category: String): Int
 
@@ -261,7 +270,7 @@ interface LocalQaDao {
     // share this table — durood alone must not read as starter-ready.
     @Query(
         "SELECT COUNT(*) FROM local_qa " +
-            "WHERE LOWER(TRIM(category)) != LOWER(TRIM(:category))"
+            "WHERE LOWER(TRIM(category, char(9,10,13,32))) != LOWER(TRIM(:category, char(9,10,13,32)))"
     )
     suspend fun countExcludingCategory(category: String): Int
 

@@ -2,6 +2,7 @@ package com.example.announcements
 
 import android.content.Context
 import com.example.safeGetString
+import com.example.preserveCorruptRaw
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -31,6 +32,81 @@ object AnnouncementHistoryStore {
     // "received", not "shown" — nothing renders status text today, but the
     // data must not claim a show that never happened.
     const val STATUS_RECEIVED = "received"
+
+    // Round 36 Area C (C6): history fields are validated
+    // on read (and normalized before re-serialize). A
+    // corrupt recordedAtMillis (future / Long.MAX_VALUE)
+    // pinned its entry at the top of history forever;
+    // a huge/unknown status re-serialized whole on
+    // every write. Recorded-at is an arrival stamp: it
+    // clamps to [0, now]. Status is the closed set this
+    // store writes; anything else reads as RECEIVED
+    // (never a show that may not have happened).
+    internal fun boundedRecordedAtMillis(
+        recordedAtMillis: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Long = recordedAtMillis.coerceIn(0L, nowMillis)
+
+    internal fun boundedHistoryStatus(status: String?): String =
+        when (status?.trim()?.lowercase()) {
+            STATUS_SHOWN -> STATUS_SHOWN
+            STATUS_DISMISSED -> STATUS_DISMISSED
+            STATUS_ACTED -> STATUS_ACTED
+            STATUS_PUSHED -> STATUS_PUSHED
+            STATUS_RECEIVED -> STATUS_RECEIVED
+            else -> STATUS_RECEIVED
+        }
+
+    private fun AnnouncementHistoryEntry.bounded(
+        nowMillis: Long = System.currentTimeMillis()
+    ): AnnouncementHistoryEntry = copy(
+        recordedAtMillis = boundedRecordedAtMillis(
+            recordedAtMillis, nowMillis
+        ),
+        status = boundedHistoryStatus(status)
+    )
+
+    // Round 36 Area C (C6): absent vs present-corrupt
+    // for a history slot. Before any overwrite, a
+    // corrupt raw (wrong type, unparseable JSON) is
+    // preserved aside — read-empty-then-write used to
+    // destroy the only copy of the history.
+    private fun preserveCorruptHistoryRaw(
+        prefs: android.content.SharedPreferences,
+        key: String
+    ) {
+        val raw = runCatching { prefs.all[key] }
+            .getOrNull() ?: return
+        val corrupt = when (raw) {
+            is String -> raw.isNotBlank() && try {
+                JSONArray(raw)
+                false
+            } catch (_: Exception) {
+                true
+            }
+            else -> true
+        }
+        if (corrupt) prefs.preserveCorruptRaw(key, raw)
+    }
+
+    private fun putHistory(
+        editor: android.content.SharedPreferences.Editor,
+        prefs: android.content.SharedPreferences,
+        key: String,
+        entries: List<AnnouncementHistoryEntry>
+    ) {
+        preserveCorruptHistoryRaw(prefs, key)
+        val arr = JSONArray()
+        entries.forEach { entry ->
+            val bounded = entry.bounded()
+            arr.put(JSONObject().apply {
+                put("announcement", bounded.announcement.toJsonObject())
+                put("recordedAtMillis", bounded.recordedAtMillis)
+                put("status", bounded.status)
+            })
+        }
+        editor.putString(key, arr.toString())
+    }
 
     private val _historyUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val historyUpdates: SharedFlow<String> = _historyUpdates.asSharedFlow()
@@ -85,7 +161,7 @@ object AnnouncementHistoryStore {
      * expired copy — Round 6 Area C P3). */
     fun getTombstonedIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId)))
+        return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId), MAX_TOMBSTONES))
     }
 
     // Round 13 Area C (P3-11): last-colon parse — an id with
@@ -168,10 +244,14 @@ object AnnouncementHistoryStore {
                         }
                     } catch (_: Exception) {
                         // Corrupted list: no ids to derive.
+                        // Round 36 Area C (C6): preserve
+                        // the raw before a later write
+                        // overwrites the slot.
+                        prefs.preserveCorruptRaw(key, raw)
                     }
                 }
                 key.startsWith("history_tombstones_") ->
-                    runCatching { OrderedIdListStore.read(prefs, key) }
+                    runCatching { OrderedIdListStore.read(prefs, key, MAX_TOMBSTONES) }
                         .getOrDefault(emptyList())
                         .map { tombstoneEntryId(it) }
                         .filter { it.isNotBlank() }
@@ -311,8 +391,15 @@ object AnnouncementHistoryStore {
         }
         val newEntry = AnnouncementHistoryEntry(
             announcement = mergedItem,
-            recordedAtMillis = effectiveTimestamp,
-            status = if (isStale) previous!!.status else status
+            // Round 36 Area C (C6): validated like the
+            // read — a future/huge stamp or status
+            // never lands in the store.
+            recordedAtMillis = boundedRecordedAtMillis(
+                effectiveTimestamp
+            ),
+            status = boundedHistoryStatus(
+                if (isStale) previous!!.status else status
+            )
         )
 
         val updated = (listOf(newEntry) + existing.filterNot { it.announcement.id == announcement.id })
@@ -322,16 +409,9 @@ object AnnouncementHistoryStore {
             )
             .take(MAX_HISTORY_ITEMS)
 
-        val arr = JSONArray()
-        updated.forEach { entry ->
-            val obj = JSONObject().apply {
-                put("announcement", entry.announcement.toJsonObject())
-                put("recordedAtMillis", entry.recordedAtMillis)
-                put("status", entry.status)
-            }
-            arr.put(obj)
-        }
-        prefs.edit().putString(historyKey(userId), arr.toString()).apply()
+        val editor = prefs.edit()
+        putHistory(editor, prefs, historyKey(userId), updated)
+        editor.apply()
         _historyUpdates.tryEmit(userId)
         }
     }
@@ -374,17 +454,11 @@ object AnnouncementHistoryStore {
         val current = getHistoryNewestFirst(context, userId)
         val kept = current.filterNot { it.announcement.id == announcementId }
         if (kept.size == current.size) return
-        val arr = JSONArray()
-        kept.forEach { entry ->
-            val obj = JSONObject().apply {
-                put("announcement", entry.announcement.toJsonObject())
-                put("recordedAtMillis", entry.recordedAtMillis)
-                put("status", entry.status)
-            }
-            arr.put(obj)
-        }
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putString(historyKey(userId), arr.toString()).apply()
+        val historyPrefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = historyPrefs.edit()
+        putHistory(editor, historyPrefs, historyKey(userId), kept)
+        editor.apply()
         _historyUpdates.tryEmit(userId)
         }
     }
@@ -397,9 +471,25 @@ object AnnouncementHistoryStore {
         // Round 31 Area C (P3-4): getString itself throws
         // ClassCastException on a corrupt-typed value —
         // guard the read, not only the parse below.
-        val raw = runCatching {
-            prefs.safeGetString(historyKey(userId), null)
-        }.getOrNull() ?: return emptyList()
+        // Round 36 Area C (C6): absent vs present-corrupt
+        // distinguished and the corrupt raw preserved
+        // aside before any later overwrite; the read is
+        // capped at MAX_HISTORY_ITEMS like the write (an
+        // oversized stored list returned whole and
+        // re-serialized on every read-modify-write), and
+        // recordedAtMillis/status are validated (a
+        // future/Long.MAX stamp pinned its entry on top
+        // forever; a huge status rode every write).
+        val key = historyKey(userId)
+        val rawValue = runCatching { prefs.all[key] }
+            .getOrNull() ?: return emptyList()
+        val raw = rawValue as? String
+        if (raw == null) {
+            prefs.preserveCorruptRaw(key, rawValue)
+            return emptyList()
+        }
+        if (raw.isBlank()) return emptyList()
+        val nowMillis = System.currentTimeMillis()
         return try {
             val arr = JSONArray(raw)
             buildList {
@@ -407,13 +497,25 @@ object AnnouncementHistoryStore {
                     val obj = arr.optJSONObject(i) ?: continue
                     val annObj = obj.optJSONObject("announcement") ?: continue
                     val item = AnnouncementItem.fromJsonObject(annObj) ?: continue
-                    val recordedAt = obj.optLong("recordedAtMillis", 0L)
-                    val status = obj.optString("status", STATUS_SHOWN)
                     add(
                         AnnouncementHistoryEntry(
                             announcement = item,
-                            recordedAtMillis = recordedAt,
-                            status = status
+                            recordedAtMillis =
+                                boundedRecordedAtMillis(
+                                    obj.optLong(
+                                        "recordedAtMillis", 0L
+                                    ),
+                                    nowMillis
+                                ),
+                            status = boundedHistoryStatus(
+                                if (obj.has("status") &&
+                                    !obj.isNull("status")
+                                ) {
+                                    obj.opt("status") as? String
+                                } else {
+                                    STATUS_SHOWN
+                                }
+                            )
                         )
                     )
                 }
@@ -426,7 +528,9 @@ object AnnouncementHistoryStore {
                 // history LazyColumn keys by id and crashes on
                 // duplicate keys. Newest copy wins.
                 .distinctBy { it.announcement.id }
+                .take(MAX_HISTORY_ITEMS)
         } catch (_: Exception) {
+            prefs.preserveCorruptRaw(key, raw)
             emptyList()
         }
     }
@@ -455,6 +559,9 @@ object AnnouncementHistoryStore {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
         entries
+            // Round 36 Area C (C6): never re-serialize an
+            // unvalidated stamp/status (see bounded()).
+            .map { it.bounded() }
             .sortedWith(
                 compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
                     .thenBy { it.announcement.id }
@@ -479,6 +586,9 @@ object AnnouncementHistoryStore {
             prefs.safeGetString(historyKey(userId), null)
         }.getOrNull()
         if (storedRaw == newRaw) return
+        // Round 36 Area C (C6): a present-corrupt slot
+        // is preserved aside before this overwrite.
+        preserveCorruptHistoryRaw(prefs, historyKey(userId))
         prefs.edit().putString(historyKey(userId), newRaw).apply()
         _historyUpdates.tryEmit(userId)
         }

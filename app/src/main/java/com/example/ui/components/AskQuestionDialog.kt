@@ -315,7 +315,13 @@ internal object AskHistoryStore {
 // control characters.
 internal fun isAllowedAskLink(url: String): Boolean {
     val clean = url.trim()
-    if (clean.isEmpty() || clean.any { it.isWhitespace() || it.isISOControl() }) {
+    // Round 36 Area C (C5): the same 2048 cap the
+    // announcement/QaConfig URLs carry — a data-file
+    // URL of any length reached ACTION_VIEW whole.
+    // Rejected, never truncated (a cut URL is wrong).
+    if (clean.isEmpty() || clean.length > 2_048 ||
+        clean.any { it.isWhitespace() || it.isISOControl() }
+    ) {
         return false
     }
     // Round 4 Area C (P3): strict host parse. The old substring
