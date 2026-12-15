@@ -1515,6 +1515,32 @@ service cloud.firestore {
                existingRemovedIds().toSet().union(
                  [existing().memberIds
                    .removeAll(incoming().memberIds)[0]].toSet()) ||
+              // Round 31 Area B F2 (DEPLOY PENDING): at
+              // the 1000 cap the client evicts the
+              // OLDEST revocation so the newest removal
+              // survives (the exact-union pin above
+              // denied that write, and the old client
+              // truncation silently dropped the newest
+              // instead — the just-removed member could
+              // rejoin). An owner may already clear or
+              // amend the list on the owner-update arm,
+              // so allowing the at-cap eviction here
+              // grants no new authority: incoming stays
+              // a deduped 1000-subset of existing plus
+              // exactly the removed target, who must be
+              // present.
+              (existingRemovedIds().size() >= 1000 &&
+               incomingRemovedIds().size() == 1000 &&
+               existing().memberIds
+                 .removeAll(incoming().memberIds).size() >= 1 &&
+               existing().memberIds
+                 .removeAll(incoming().memberIds)[0] in
+                 incomingRemovedIds() &&
+               incomingRemovedIds().toSet().difference(
+                 existingRemovedIds().toSet().union(
+                   [existing().memberIds
+                     .removeAll(incoming().memberIds)[0]].toSet())
+               ).size() == 0) ||
               // Round 21 F3: owner-remove over a poisoned
               // list heals it in the same write (canonical
               // entries + the removed target).

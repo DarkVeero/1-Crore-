@@ -191,7 +191,7 @@ fun HomeMyGroupsCard(
                             .border(1.dp, palette.hairline, RoundedCornerShape(999.dp))
                     ) {
                         Text(
-                            text = "$slotCount / ${GroupLogic.MAX_GROUPS_PER_USER}",
+                            text = groupSlotBadgeText(slotCount),
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.onCard,
                             fontWeight = FontWeight.SemiBold,
@@ -257,6 +257,60 @@ internal fun hubJoinEnabled(
  * count with no way to even attempt.
  */
 internal fun hubCreateEnabled(slotCount: Int): Boolean = true
+
+/**
+ * Round 31 Area B F6: slot-count labels stay honest
+ * past the max. A user can legitimately hold 6+
+ * groups (joined before the cap, restored, another
+ * device), and "$slotCount of 5" / "6 / 5" read as
+ * a contradiction. At or under the max the familiar
+ * fraction stands; past it the actual count leads
+ * with the max beside it.
+ */
+internal fun groupSlotCountText(slotCount: Int): String =
+    if (slotCount <= GroupLogic.MAX_GROUPS_PER_USER) {
+        "$slotCount of ${GroupLogic.MAX_GROUPS_PER_USER} group slots used"
+    } else {
+        "$slotCount groups (max ${GroupLogic.MAX_GROUPS_PER_USER})"
+    }
+
+internal fun groupSlotBadgeText(slotCount: Int): String =
+    if (slotCount <= GroupLogic.MAX_GROUPS_PER_USER) {
+        "$slotCount / ${GroupLogic.MAX_GROUPS_PER_USER}"
+    } else {
+        "$slotCount groups (max ${GroupLogic.MAX_GROUPS_PER_USER})"
+    }
+
+/**
+ * Round 31 Area B F6: the limit notice names the
+ * ACTUAL count — it always said "You are in 5
+ * groups (max)" even at 6+, contradicting the
+ * header above it.
+ */
+internal fun groupLimitNoticeText(slotCount: Int): String =
+    "You are in $slotCount groups " +
+        "(max ${GroupLogic.MAX_GROUPS_PER_USER}). " +
+        "Open a group and tap Leave Group to free a slot."
+
+/**
+ * Round 31 Area B F6: the create dialog's target
+ * heading / amount label follow the SELECTED
+ * period — they always said WEEKLY / "Weekly target
+ * amount" even with Monthly or Custom chosen.
+ */
+internal fun periodTargetHeading(kind: GroupPeriodKind): String =
+    when (kind) {
+        GroupPeriodKind.WEEK -> "WEEKLY TARGET"
+        GroupPeriodKind.MONTH -> "MONTHLY TARGET"
+        GroupPeriodKind.CUSTOM -> "CUSTOM TARGET"
+    }
+
+internal fun periodTargetAmountLabel(kind: GroupPeriodKind): String =
+    when (kind) {
+        GroupPeriodKind.WEEK -> "Weekly target amount"
+        GroupPeriodKind.MONTH -> "Monthly target amount"
+        GroupPeriodKind.CUSTOM -> "Custom target amount"
+    }
 
 /**
  * Round 30 Area B F2: the clear-removed-members result
@@ -416,7 +470,7 @@ fun GroupsHubScreen(
                         color = palette.onCanvas
                     )
                     Text(
-                        text = "$slotCount of ${GroupLogic.MAX_GROUPS_PER_USER} group slots used",
+                        text = groupSlotCountText(slotCount),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext
                     )
@@ -503,7 +557,7 @@ fun GroupsHubScreen(
                         !hubJoinCodeAlreadyMember(joinCodeInput, groups)
                     ) {
                         Text(
-                            text = "You are in ${GroupLogic.MAX_GROUPS_PER_USER} groups (max). Open a group and tap Leave Group to free a slot.",
+                            text = groupLimitNoticeText(slotCount),
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.onCardSubtext,
                             modifier = Modifier.testTag("groups_limit_notice")
@@ -2793,7 +2847,7 @@ fun CreateGroupDialog(
                 // target only, so this section is hidden for them.
                 if (selectedType == GroupType.MAIN_DUROOD) {
                     Text(
-                        text = "WEEKLY TARGET",
+                        text = periodTargetHeading(selectedPeriodKind),
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.onCardSubtext
                     )
@@ -2802,7 +2856,9 @@ fun CreateGroupDialog(
                         onKindChange = { selectedPeriodKind = it },
                         amountInput = weeklyTargetInput,
                         onAmountChange = { weeklyTargetInput = it },
-                        amountLabel = "Weekly target amount",
+                        amountLabel = periodTargetAmountLabel(
+                            selectedPeriodKind
+                        ),
                         amountTestTag = "create_group_weekly_target_input",
                         periodTestTagPrefix = "create_group_period",
                         customStart = customStart,
