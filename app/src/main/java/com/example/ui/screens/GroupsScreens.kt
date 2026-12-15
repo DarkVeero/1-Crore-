@@ -2921,9 +2921,15 @@ fun GroupCelebrationPopupDialog(
  * nothing and the caller shows the honest message.
  * Publication itself is verified by
  * GroupRepository.prepareInviteLinkCopy before this runs.
+ * Round 22 Area B P3: exact only, NO trim — the helper
+ * used to trim a padded code into a link while this
+ * contract (and the publish exact-compare) says a
+ * padded stored code's normalized link can be dead.
+ * The prepared code handed here is already exact, so
+ * the owner full-link copy is unchanged.
  */
 internal fun extractCopyableInviteLink(inviteCode: String): String? =
-    inviteCode.trim()
+    inviteCode
         .takeIf { InviteLink.isExactInviteCode(it) }
         ?.let { InviteLink.buildInviteLink(it) }
 

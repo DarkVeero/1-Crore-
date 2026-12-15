@@ -1502,10 +1502,11 @@ test("Groups R21 F3: removedUserIds poison shape denied, heal lands", async () =
     aliceRef.update({ removedUserIds: ["dave_uid"], updatedAtMillis: 2000 })
   );
 
-  // Existing poison [" carol ", 42]: Carol is not actually
-  // revoked (padded entry), a non-owner stats write heals
-  // the list to the canonical ["carol..."] form. Use a
-  // removed uid that is not a member here.
+  // Existing poison [" dave_uid ", 42]: the padded entry
+  // IS a revocation of dave_uid (client parse trims; R22
+  // gates match trimmed), and a non-owner stats write
+  // heals the list to the canonical ["dave_uid"] form —
+  // never to [] (pinned in the R22 test below).
   await seedGroup(
     twoMemberGroup({ removedUserIds: [" dave_uid ", 42] })
   );
@@ -1598,4 +1599,238 @@ test("Groups R21 F4: float scalars heal canonically", async () => {
   await seedGroup(twoMemberGroup({ weeklyTargetCount: 999.5 }));
   await assertFails(statsWrite({ weeklyTargetCount: 999 }));
   await assertSucceeds(statsWrite({ weeklyTargetCount: 0 }));
+});
+
+// ---------------------------------------------------------------------------
+// Round 22 Area B: padded revocation is a real revocation
+// (P2 poison-heal retention + get/join trimmed gates),
+// duplicate-row drop requires a same-uid row remaining
+// incoming (P2 manufactured slot fill).
+// ---------------------------------------------------------------------------
+
+test("Groups R22 P2: padded revocation cannot heal away; get/join match trimmed", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const daveDb = testEnv.authenticatedContext("dave_uid").firestore();
+  const aliceRef = aliceDb.collection("groups").doc(GROUP_ID);
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const carolRef = carolDb.collection("groups").doc(GROUP_ID);
+  const daveRef = daveDb.collection("groups").doc(GROUP_ID);
+  const poisoned = () =>
+    seedGroup(twoMemberGroup({ removedUserIds: [" dave_uid ", 42] }));
+  const bobStats = (removedUserIds) =>
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      removedUserIds,
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    });
+
+  // Non-owner heal to [] drops the padded revocation:
+  // denied. Heal to the canonical trimmed form: lands.
+  await poisoned();
+  await assertFails(bobStats([]));
+  await assertSucceeds(bobStats(["dave_uid"]));
+
+  // Before any heal, dave is already revoked: get and
+  // self-join match the trimmed entry (join carrying
+  // either the canonical list or [] both fail).
+  await poisoned();
+  await assertFails(daveRef.get());
+  await assertFails(
+    daveRef.update({
+      memberIds: [ALICE_UID, BOB_UID, "dave_uid"],
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(BOB_UID),
+        memberRow("dave_uid"),
+      ],
+      removedUserIds: ["dave_uid"],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertFails(
+    daveRef.update({
+      memberIds: [ALICE_UID, BOB_UID, "dave_uid"],
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(BOB_UID),
+        memberRow("dave_uid"),
+      ],
+      removedUserIds: [],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // A never-removed joiner heals the list canonically;
+  // joining while dropping the padded revocation fails.
+  await poisoned();
+  await assertFails(
+    carolRef.update({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(BOB_UID),
+        memberRow(CAROL_UID),
+      ],
+      removedUserIds: [],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    carolRef.update({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(BOB_UID),
+        memberRow(CAROL_UID),
+      ],
+      removedUserIds: ["dave_uid"],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Leave heals canonically, never by dropping it.
+  await poisoned();
+  await assertFails(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      removedUserIds: [],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      removedUserIds: ["dave_uid"],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Owner clear is the re-invite escape; dave reads again.
+  await poisoned();
+  await assertSucceeds(
+    aliceRef.update({ removedUserIds: [], updatedAtMillis: 2000 })
+  );
+  await assertSucceeds(daveRef.get());
+});
+
+test("Groups R22 P2: manufactured duplicate fill cannot drop a member's only row", async () => {
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const carolRef = carolDb.collection("groups").doc(GROUP_ID);
+  const carolVariant = {
+    ...memberRow(CAROL_UID, 501),
+    updatedAtMillis: 1001,
+  };
+  const cleanThree = () =>
+    seedGroup(
+      validGroup({
+        memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+        members: [
+          memberRow(ALICE_UID),
+          memberRow(BOB_UID),
+          memberRow(CAROL_UID),
+        ],
+      })
+    );
+
+  // Clean [a,b,c]: carol fills bob's slot with a second
+  // carol row and drops bob's ONLY row. Denied.
+  await cleanThree();
+  await assertFails(
+    carolRef.update({
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID), carolVariant],
+      serverTotalCount: 501,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Leave arm twin: departing carol row fills bob's slot
+  // over memberIds [a,b]. Denied; honest leave lands.
+  await cleanThree();
+  await assertFails(
+    carolRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    carolRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // A padded only-row (" bob ") is bob's row, not a
+  // ghost: the manufactured fill still fails.
+  const paddedBob = { ...memberRow(BOB_UID), userId: " " + BOB_UID + " " };
+  await seedGroup(
+    validGroup({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), paddedBob, memberRow(CAROL_UID)],
+    })
+  );
+  await assertFails(
+    carolRef.update({
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID), carolVariant],
+      serverTotalCount: 501,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Legit duplicate extra still drops on materialize and
+  // leave: bob's other row remains incoming (proof).
+  const duplicateBob = { ...memberRow(BOB_UID, 7), updatedAtMillis: 900 };
+  const seedDuplicate = () =>
+    seedGroup(
+      validGroup({
+        memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+        members: [memberRow(ALICE_UID), memberRow(BOB_UID), duplicateBob],
+      })
+    );
+  await seedDuplicate();
+  await assertSucceeds(
+    carolRef.update({
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(BOB_UID),
+        memberRow(CAROL_UID, 500),
+      ],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+  await seedDuplicate();
+  await assertSucceeds(
+    carolRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Padded winner row remaining incoming is the same
+  // proof (trimmed compare, matching the client parse).
+  await seedGroup(
+    validGroup({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), paddedBob, duplicateBob],
+    })
+  );
+  await assertSucceeds(
+    carolRef.update({
+      members: [
+        memberRow(ALICE_UID),
+        paddedBob,
+        memberRow(CAROL_UID, 500),
+      ],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
 });

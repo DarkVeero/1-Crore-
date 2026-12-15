@@ -106,10 +106,10 @@ class GroupRound21AreaBTest {
             "https://gen-lang-client-0318050933.firebaseapp.com/join/ABC234",
             extractCopyableInviteLink("ABC234")
         )
-        assertEquals(
-            "https://gen-lang-client-0318050933.firebaseapp.com/join/ABC234",
-            extractCopyableInviteLink("  ABC234 \n")
-        )
+        // Round 22 Area B P3: exact only, no trim — a
+        // padded code copies nothing (its normalized link
+        // can be dead; publish compares exact).
+        assertNull(extractCopyableInviteLink("  ABC234 \n"))
         assertNull(extractCopyableInviteLink("abc234"))
         assertNull(extractCopyableInviteLink("ABC-234"))
         assertNull(extractCopyableInviteLink(""))

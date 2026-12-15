@@ -13379,11 +13379,67 @@ object GroupRepository {
         // synthesized ZERO row is omitted from members[]
         // (memberIds still lists the member; rules allow
         // members.size() <= memberIds.size()).
-        val writtenMembers = group.members.filterNot { member ->
+        val filteredMembers = group.members.filterNot { member ->
             member.statsRowSynthesized &&
                 member.lifetimeTotalCount <= 0L &&
                 member.todayCount <= 0L &&
                 member.weeklyCount <= 0L
+        }
+        // Round 20 Area B P2 / Round 21 Area B F2: the
+        // extras preservation queue (see below) — computed
+        // here because the winner ordering needs to know
+        // which extras this write drops.
+        val memberIdSet = group.members.mapTo(mutableSetOf()) {
+            it.userId
+        }
+        val extraCapacity = (group.members.size - filteredMembers.size)
+            .coerceAtLeast(0)
+        val orderedExtras = group.rawExtraMemberRows.sortedBy { extra ->
+            val uid = (extra as? Map<*, *>)?.get("userId") as? String
+            if (uid != null && uid.trim() in memberIdSet) 1 else 0
+        }
+        fun duplicateExtraUid(extra: Any?): String? =
+            ((extra as? Map<*, *>)?.get("userId") as? String)
+                ?.trim()
+                ?.takeIf { it in memberIdSet }
+        // Round 22 Area B P2: duplicate-extra WINNER rows
+        // ride FIRST in members[] — winners of extras this
+        // write DROPS first of all. The rules duplicate-
+        // drop allowance now requires proof another row of
+        // the dropped extra's uid remains incoming, via an
+        // unrolled scan of the first 32 incoming rows
+        // (rules cannot project rows to uids) — a winner
+        // deep in a large group would fall outside the
+        // scan and the synthesized member's materialize/
+        // leave would deny. memberIds order is untouched
+        // (join order); members[] order is not join order
+        // (extras already ride at the tail) and the parse
+        // reconciles rows against memberIds. Stable sort:
+        // relative order inside each tier is preserved, so
+        // duplicate winner selection (newest, then
+        // strongest, then earliest) is unchanged.
+        val droppedDuplicateUids = if (preserveRawRows) {
+            orderedExtras.drop(extraCapacity)
+                .mapNotNull { duplicateExtraUid(it) }.toSet()
+        } else {
+            emptySet()
+        }
+        val duplicateExtraUids = if (preserveRawRows) {
+            group.rawExtraMemberRows
+                .mapNotNull { duplicateExtraUid(it) }.toSet()
+        } else {
+            emptySet()
+        }
+        val writtenMembers = if (duplicateExtraUids.isEmpty()) {
+            filteredMembers
+        } else {
+            filteredMembers.sortedBy { member ->
+                when (member.userId) {
+                    in droppedDuplicateUids -> 0
+                    in duplicateExtraUids -> 1
+                    else -> 2
+                }
+            }
         }
         val memberRows: List<Any?> = writtenMembers.map { member ->
             // Round 20 Area B P2: unchanged rows ride
@@ -13415,15 +13471,6 @@ object GroupRepository {
         // ghost, then the synthesized member's own
         // materialize/leave dropped the duplicate and the
         // guard denied it forever.
-        val memberIdSet = group.members.mapTo(mutableSetOf()) {
-            it.userId
-        }
-        val extraCapacity = (group.members.size - memberRows.size)
-            .coerceAtLeast(0)
-        val orderedExtras = group.rawExtraMemberRows.sortedBy { extra ->
-            val uid = (extra as? Map<*, *>)?.get("userId") as? String
-            if (uid != null && uid.trim() in memberIdSet) 1 else 0
-        }
         val extraRows = if (preserveRawRows) {
             orderedExtras.take(extraCapacity)
         } else {

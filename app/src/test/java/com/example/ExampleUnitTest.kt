@@ -2460,8 +2460,10 @@ class ExampleUnitTest {
         // exact code only; invalid copies nothing.
         assertEquals(
             "https://gen-lang-client-0318050933.firebaseapp.com/join/QG25JU",
-            com.example.ui.screens.extractCopyableInviteLink("  QG25JU \n")
+            com.example.ui.screens.extractCopyableInviteLink("QG25JU")
         )
+        // Round 22 Area B P3: exact only, no trim.
+        assertEquals(null, com.example.ui.screens.extractCopyableInviteLink("  QG25JU \n"))
         assertEquals(null, com.example.ui.screens.extractCopyableInviteLink("   "))
         assertEquals(null, com.example.ui.screens.extractCopyableInviteLink("qg25ju"))
         assertEquals(null, com.example.ui.screens.extractCopyableInviteLink("QG-25JU"))

@@ -346,6 +346,29 @@ fun mergeSelfGroupDays(
 }
 
 /**
+ * Round 22 Area B P3: the self-history DISPLAY merge —
+ * fresh ledger + doc days, capped to the member row.
+ * The caller MUST pass the FRESH member row re-read
+ * after the doc fetch, never the row captured when the
+ * screen opened: taps landed during the fetch raise
+ * the aggregates, and sanitizing against the captured
+ * (stale) row capped the merged days to the pre-tap
+ * today/lifetime, cutting those taps out of the
+ * displayed history until the screen was reopened.
+ */
+fun sanitizedSelfGroupDaysMerge(
+    freshLedgerDays: Map<String, Long>,
+    docDays: Map<String, Long>,
+    explicitReduceDays: Map<String, Long> = emptyMap(),
+    freshMember: GroupMemberProgress,
+    today: LocalDate = LocalDate.now()
+): Map<String, Long> = sanitizeGroupMemberDays(
+    mergeSelfGroupDays(freshLedgerDays, docDays, explicitReduceDays),
+    freshMember,
+    today
+)
+
+/**
  * Round 1 Area B P1-1 + P2-9: the days a member_history mirror push
  * may write. The old push preserved only doc days BEFORE this phone's
  * ledger cutover date and took everything on/after it from the local

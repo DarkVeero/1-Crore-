@@ -48,6 +48,7 @@ import com.example.groups.dropFutureGroupDays
 import com.example.groups.filterDaysFromGroupAndJoin
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
+import com.example.groups.sanitizedSelfGroupDaysMerge
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.notifications.ReminderScheduler
 import com.example.qa.runCatchingCancellable
@@ -5720,31 +5721,58 @@ class MainViewModel(
         group: com.example.groups.GroupItem,
         groupId: String
     ): Pair<Map<String, Long>, Boolean> {
+        val docResult = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId)
+        // Round 22 Area B P3: re-read the FRESH group/member
+        // and ledger AFTER the fetch. The captured group row
+        // predates any taps landed during the fetch, and
+        // sanitizing the merge against its stale aggregates
+        // capped today/lifetime to the pre-tap values,
+        // cutting those taps from the displayed history.
+        // A fresh group that no longer lists the viewer
+        // (left/removed during the fetch) shows nothing;
+        // no fresh group at all falls back to the captured
+        // copy the caller validated.
+        val freshGroup = userGroupsFlow.value.firstOrNull { it.id == groupId }
+        val effectiveGroup = freshGroup ?: group
+        val selfMember = effectiveGroup.members
+            .firstOrNull { it.userId == currentUserId }
+        if (freshGroup != null && selfMember == null) {
+            return emptyMap<String, Long>() to docResult.isSuccess
+        }
         // P2-10: days before this member JOINED never show either —
         // group history starts at joining, not at group creation.
-        val selfJoinedAt = group.members.firstOrNull { it.userId == currentUserId }?.joinedAtMillis ?: 0L
+        val selfJoinedAt = selfMember?.joinedAtMillis ?: 0L
         val ledgerDays = filterDaysFromGroupAndJoin(
             GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-            group.createdAtMillis, selfJoinedAt
+            effectiveGroup.createdAtMillis, selfJoinedAt
         )
-        val docResult = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId)
         val docDays = docResult.getOrNull()
-            ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, selfJoinedAt) } ?: emptyMap()
+            ?.let {
+                filterDaysFromGroupAndJoin(
+                    it.days, effectiveGroup.createdAtMillis, selfJoinedAt
+                )
+            } ?: emptyMap()
         // Round 15 P2-4: max per day; an explicit-reduce
         // marker is the only day allowed below the max.
-        val merged = mergeSelfGroupDays(
-            ledgerDays, docDays,
-            GroupRepository.readPendingHistoryReduceDays(
-                appContext, groupId, currentUserId
-            )
-        )
-        val selfMember = group.members.firstOrNull { it.userId == currentUserId }
         // P3-15: future days drop even with no member row
         // to sanitize against.
         val days = if (selfMember != null) {
-            sanitizeGroupMemberDays(merged, selfMember)
+            sanitizedSelfGroupDaysMerge(
+                ledgerDays, docDays,
+                GroupRepository.readPendingHistoryReduceDays(
+                    appContext, groupId, currentUserId
+                ),
+                selfMember
+            )
         } else {
-            dropFutureGroupDays(merged)
+            dropFutureGroupDays(
+                mergeSelfGroupDays(
+                    ledgerDays, docDays,
+                    GroupRepository.readPendingHistoryReduceDays(
+                        appContext, groupId, currentUserId
+                    )
+                )
+            )
         }
         return days to docResult.isSuccess
     }
@@ -5821,18 +5849,40 @@ class MainViewModel(
                 // days — the doc may still hold legit pre-cutover
                 // days. Fetch and merge in the background (max
                 // per day, Round 15 P2-4); the state updates only if the
-                // merge adds anything, and only while this history
+                // merge differs from the displayed days, and only
+                // while this history
                 // is still open — the instant ledger render above
                 // stays the first paint. The ledger is re-read here
                 // (not the captured copy): the viewer may have tapped
                 // since this screen opened, and the merged state must
                 // never overwrite fresh ledger days with stale ones.
                 launchTracked(onAborted = { /* instant ledger render stands */ }) {
-                    val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
-                        ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, member.joinedAtMillis) } ?: emptyMap()
+                    val rawDocDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
+                        ?.days ?: emptyMap()
+                    // Round 22 Area B P3: re-read the FRESH
+                    // group/member after the fetch, not only
+                    // the fresh ledger. Sanitizing against
+                    // the member row captured at open capped
+                    // the merge to pre-tap aggregates, so
+                    // taps landed during the fetch were cut
+                    // from the displayed history. A fresh
+                    // group that no longer lists the viewer
+                    // (left/removed mid-fetch) never gets
+                    // overwritten by this merge.
+                    val freshGroup = userGroupsFlow.value
+                        .firstOrNull { it.id == groupId }
+                    val effectiveGroup = freshGroup ?: group
+                    val freshMember = effectiveGroup.members
+                        .firstOrNull { it.userId == currentUserId }
+                    if (freshMember == null) return@launchTracked
+                    val docDays = filterDaysFromGroupAndJoin(
+                        rawDocDays, effectiveGroup.createdAtMillis,
+                        freshMember.joinedAtMillis
+                    )
                     val freshLedgerDays = filterDaysFromGroupAndJoin(
                         GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-                        group.createdAtMillis, member.joinedAtMillis
+                        effectiveGroup.createdAtMillis,
+                        freshMember.joinedAtMillis
                     )
                     // Round 7 P3: generation guard — a close /
                     // reopen (even of the same member) or an
@@ -5840,29 +5890,33 @@ class MainViewModel(
                     // group/member equality alone let the stale
                     // merge overwrite the fresh screen.
                     if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
-                    val merged = sanitizeGroupMemberDays(
-                        mergeSelfGroupDays(
-                            freshLedgerDays, docDays,
-                            GroupRepository.readPendingHistoryReduceDays(
-                                appContext, groupId, currentUserId
-                            )
+                    val merged = sanitizedSelfGroupDaysMerge(
+                        freshLedgerDays, docDays,
+                        GroupRepository.readPendingHistoryReduceDays(
+                            appContext, groupId, currentUserId
                         ),
-                        member
+                        freshMember
                     )
-                    if (merged != freshLedgerDays) {
-                        val current = memberHistoryStateFlow.value
-                        if (current != null && current.groupId == groupId && current.memberId == memberId) {
-                            val mergedDays = merged.entries.map { (dateKey, count) ->
-                                DailyCountEntity(
-                                    userId = memberId,
-                                    dateKey = dateKey,
-                                    count = count,
-                                    pendingSync = false,
-                                    dailyTarget = uiState.value.dailyTarget
-                                )
-                            }.sortedByDescending { it.dateKey }
-                            memberHistoryStateFlow.value = current.copy(days = mergedDays)
-                        }
+                    // Round 22 Area B P3: compare against the
+                    // DISPLAYED days, not the fresh ledger —
+                    // taps during the fetch change the ledger
+                    // without the doc adding anything, and
+                    // the old merged != freshLedger check then
+                    // left the stale instant render on screen.
+                    val current = memberHistoryStateFlow.value
+                    if (current != null && current.groupId == groupId && current.memberId == memberId &&
+                        merged != current.days.associate { it.dateKey to it.count }
+                    ) {
+                        val mergedDays = merged.entries.map { (dateKey, count) ->
+                            DailyCountEntity(
+                                userId = memberId,
+                                dateKey = dateKey,
+                                count = count,
+                                pendingSync = false,
+                                dailyTarget = uiState.value.dailyTarget
+                            )
+                        }.sortedByDescending { it.dateKey }
+                        memberHistoryStateFlow.value = current.copy(days = mergedDays)
                     }
                 }
                 return
