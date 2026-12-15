@@ -5,6 +5,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.MAX_BOOK_VOLUME
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
+import com.example.data.local.calendarYearKeywordParts
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeUrduDigits
 import com.example.data.local.splitGluedCalendarYearToken
@@ -1797,18 +1798,20 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // punctuated whole zero even after the fetch
             // text carried the parts. (normalizeKeywords
             // folds airaab first, so no shattering.)
+            // Round 22 Area C (P3): separator-joined years
+            // score as parts too (پیپر-2023 / پیپر،2023 /
+            // (پیپر)2023 / پیپر_2023 judged zero before,
+            // while containsCalendarYear accepted them) —
+            // the one calendarYearKeywordParts rule the
+            // fetch text uses. A space-joined year phrase
+            // ("قطبی پیپر 2023") scores its parts as well,
+            // so the same phrase counts the same however
+            // it was joined (glued / separator / space);
+            // a keyword with no year word (faizan-e-madina,
+            // a plain phrase) scores exactly as before.
             val matched = normalizeKeywords(entry.keywords)
                 .flatMap { kw ->
-                    // Only a keyword actually carrying a
-                    // glued year expands; every other keyword
-                    // (phrases included) scores exactly as
-                    // before.
-                    val words = kw.split(Regex("[^\\p{L}\\p{N}]+"))
-                        .filter { it.isNotEmpty() }
-                    val parts = words.flatMap {
-                        splitGluedCalendarYear(it)
-                    }
-                    if (parts == words) listOf(kw) else parts
+                    calendarYearKeywordParts(kw) ?: listOf(kw)
                 }
                 .distinct()
                 .count { kw ->

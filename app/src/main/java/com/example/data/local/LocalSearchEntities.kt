@@ -138,6 +138,38 @@ internal fun splitGluedCalendarYearToken(token: String): List<String> {
     return listOf(token)
 }
 
+private val CALENDAR_YEAR_WORD = Regex("^(?:19|20)\\d\\d$")
+
+/**
+ * Round 22 Area C (P3): the parts of a NORMALIZED keyword
+ * carrying a calendar year, or null when it carries none.
+ * Round 20/21 expanded only the GLUED form (پیپر2023,
+ * "(پیپر2023)"): a separator-joined keyword (پیپر-2023,
+ * پیپر،2023, (پیپر)2023, پیپر_2023) split into words
+ * that needed no glued split, so parts == words read as
+ * "no expansion" and only the whole sat in the fetch text
+ * — the whole-word LIKE for " 2023 " / " پیپر " missed
+ * and the book scorer judged the whole zero, while
+ * containsCalendarYear (which splits on separators)
+ * accepted the same keyword for the year filter. The
+ * trigger is now the year itself: any word that IS a
+ * calendar year (separator-joined, space-joined phrase,
+ * or split out of a glued word) expands the keyword to
+ * its parts. A keyword with no year word never expands,
+ * so hyphenated names (faizan-e-madina) keep scoring and
+ * fetching exactly as before, and Latin-glued / longer
+ * numbers (paper2023, پیپر-12023, پیپر-20230) stay whole
+ * — codes, not years.
+ */
+internal fun calendarYearKeywordParts(keyword: String): List<String>? {
+    val parts = keyword.split(Regex("[^\\p{L}\\p{N}]+"))
+        .filter { it.isNotEmpty() }
+        .flatMap { word -> splitGluedCalendarYearToken(word) }
+    return parts.takeIf { list ->
+        list.any { CALENDAR_YEAR_WORD.matches(it) }
+    }
+}
+
 private fun normSingles(texts: List<String>): List<String> =
     // Round 19 Area C (P3-4): strip airaab BEFORE the split —
     // the marks are Mn, so splitting first shatters a
@@ -262,18 +294,24 @@ internal fun keywordsToText(keywords: List<String>): String =
     // the parts never reached the fetch text. (Airaab is
     // already folded by normalizeKeywords, so the split
     // cannot shatter a vocalised word.)
+    // Round 22 Area C (P3): separator-joined years expand
+    // too (پیپر-2023 / پیپر،2023 / (پیپر)2023 /
+    // پیپر_2023) — see calendarYearKeywordParts. A phrase
+    // already space-joined ("قطبی پیپر 2023") exposes
+    // every part as a whole word in the padded text, so
+    // its text stays exactly as before; only a keyword
+    // whose parts are not already space-separated gains
+    // them beside the whole.
     normalizeKeywords(keywords)
         .flatMap { keyword ->
-            val words = keyword.split(Regex("[^\\p{L}\\p{N}]+"))
-                .filter { it.isNotEmpty() }
-            val parts = words.flatMap { word ->
-                splitGluedCalendarYearToken(word)
+            val parts = calendarYearKeywordParts(keyword)
+            if (parts == null ||
+                keyword == parts.joinToString(" ")
+            ) {
+                listOf(keyword)
+            } else {
+                listOf(keyword) + parts
             }
-            // Only a keyword actually carrying a glued year
-            // expands; every other keyword's text is exactly
-            // as before.
-            if (parts == words) listOf(keyword)
-            else listOf(keyword) + parts
         }
         .distinct()
         .joinToString(" ")
