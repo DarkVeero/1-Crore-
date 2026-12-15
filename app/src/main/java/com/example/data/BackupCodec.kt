@@ -608,6 +608,13 @@ object BackupCodec {
         // counted) rather than failing the whole restore.
         val ledgerObj = root.optJSONObject("groupDailyLedger")
         var droppedLedgerDays = 0
+        // Round 14 Area A P3-3: a present-but-non-object
+        // ledger is dropped work, counted — not silence.
+        if (root.has("groupDailyLedger") &&
+            !root.isNull("groupDailyLedger") && ledgerObj == null
+        ) {
+            droppedLedgerDays++
+        }
         val groupDailyLedger = buildMap {
             if (ledgerObj != null) {
                 val groupIds = ledgerObj.keys()
@@ -616,12 +623,18 @@ object BackupCodec {
                     val gid = groupIds.next()
                     ledgerGroupsSeen++
                     if (ledgerGroupsSeen > MAX_BACKUP_LEDGER_GROUPS) {
-                        droppedLedgerDays++
+                        // P3-3: count the excess group's DAYS,
+                        // not 1 per group — a 500-day excess
+                        // group reported as 1 skipped entry.
+                        droppedLedgerDays += ledgerObj
+                            .optJSONObject(gid)?.length()
+                            ?.coerceAtLeast(1) ?: 1
                         continue
                     }
                     val daysObj = ledgerObj.optJSONObject(gid)
                     if (!isValidId(gid) || daysObj == null) {
-                        droppedLedgerDays++
+                        droppedLedgerDays += daysObj?.length()
+                            ?.coerceAtLeast(1) ?: 1
                         continue
                     }
                     val daysMap = buildMap {
@@ -648,59 +661,166 @@ object BackupCodec {
                 }
             }
         }
-        // P3-9: same rule for the profile display name — an
-        // over-long name is dropped and counted, never
-        // silently truncated to a different name.
-        val rawDisplayName = profileObj?.optString("displayName")
-            ?.trim()?.takeIf { it.isNotBlank() }
-        val displayNameInvalid = rawDisplayName != null &&
-            rawDisplayName.length > MAX_DISPLAY_NAME_LENGTH
-        return BackupPayload(
-            displayName = rawDisplayName?.takeIf { !displayNameInvalid },
-            droppedProfileFields = if (displayNameInvalid) 1 else 0,
-            // Round 9 Area A P3: bounded reads — optInt wrapped
-            // crafted >2^31 values back into these ranges.
-            dailyTarget = profileObj?.let { boundedInt(it, "dailyTarget", 1..10_000_000) },
-            reminder1Hour = profileObj?.let { boundedInt(it, "reminder1Hour", 0..23) },
-            reminder1Minute = profileObj?.let { boundedInt(it, "reminder1Minute", 0..59) },
-            reminder2Hour = profileObj?.let { boundedInt(it, "reminder2Hour", 0..23) },
-            reminder2Minute = profileObj?.let { boundedInt(it, "reminder2Minute", 0..59) },
-            remindersEnabled = if (profileObj?.has("remindersEnabled") == true) {
-                profileObj.optBoolean("remindersEnabled")
-            } else {
+        // Round 14 Area A P3-3: profile fields are strict-
+        // typed and every present-but-invalid one is
+        // COUNTED in droppedProfileFields. Before, only an
+        // over-long name counted: a string dailyTarget /
+        // reminder time / startedAtMillis silently became
+        // null, remindersEnabled "yes"/1 coerced through
+        // optBoolean, and a numeric themeMode coerced
+        // through optString into a theme the backup never
+        // held — restore reported plain success while
+        // profile fields were dropped or invented. Encode
+        // writes exact JSON types, so anything else did
+        // not come from the app. Absent fields (old
+        // backups) stay null and uncounted; startedAtMillis
+        // 0 is encode's "unknown" and also uncounted.
+        var droppedProfileFields = 0
+        if (root.has("profile") && !root.isNull("profile") &&
+            profileObj == null
+        ) {
+            droppedProfileFields++
+        }
+        fun strictProfileLong(key: String, range: LongRange): Long? {
+            val obj = profileObj ?: return null
+            if (!obj.has(key) || obj.isNull(key)) return null
+            val raw = obj.opt(key)
+            val value = (raw as? Number)?.let { number ->
+                val asDouble = number.toDouble()
+                if (!asDouble.isFinite() ||
+                    asDouble % 1.0 != 0.0 ||
+                    asDouble < range.first.toDouble() ||
+                    asDouble > range.last.toDouble()
+                ) {
+                    null
+                } else {
+                    number.toLong()
+                }
+            }
+            if (value == null) droppedProfileFields++
+            return value
+        }
+        fun strictProfileInt(key: String, range: IntRange): Int? =
+            strictProfileLong(
+                key, range.first.toLong()..range.last.toLong()
+            )?.toInt()
+        val profileDisplayName: String? = run {
+            val obj = profileObj ?: return@run null
+            if (!obj.has("displayName") ||
+                obj.isNull("displayName")
+            ) {
+                return@run null
+            }
+            val raw = obj.opt("displayName") as? String
+            val trimmed = raw?.trim()
+            // P3-9: an over-long name is dropped and
+            // counted, never silently truncated.
+            if (trimmed.isNullOrBlank() ||
+                trimmed.length > MAX_DISPLAY_NAME_LENGTH
+            ) {
+                droppedProfileFields++
                 null
-            },
-            // Round 1 Area A: a future start time is not a start time.
-            startedAtMillis = profileObj?.let {
-                boundedLong(it, "startedAtMillis", MIN_MILLIS..maxAllowedMillis())
-            },
+            } else {
+                trimmed
+            }
+        }
+        val profileDailyTarget =
+            strictProfileInt("dailyTarget", 1..10_000_000)
+        val profileReminder1Hour =
+            strictProfileInt("reminder1Hour", 0..23)
+        val profileReminder1Minute =
+            strictProfileInt("reminder1Minute", 0..59)
+        val profileReminder2Hour =
+            strictProfileInt("reminder2Hour", 0..23)
+        val profileReminder2Minute =
+            strictProfileInt("reminder2Minute", 0..59)
+        val profileRemindersEnabled: Boolean? = run {
+            val obj = profileObj ?: return@run null
+            if (!obj.has("remindersEnabled") ||
+                obj.isNull("remindersEnabled")
+            ) {
+                return@run null
+            }
+            val raw = obj.opt("remindersEnabled") as? Boolean
+            if (raw == null) droppedProfileFields++
+            raw
+        }
+        val profileStartedAtMillis: Long? = run {
+            val obj = profileObj ?: return@run null
+            if (!obj.has("startedAtMillis") ||
+                obj.isNull("startedAtMillis")
+            ) {
+                return@run null
+            }
+            // 0 = unknown (encode writes it); not a drop.
+            val raw = obj.opt("startedAtMillis")
+            if (raw is Number && raw.toDouble() == 0.0) {
+                return@run null
+            }
+            strictProfileLong(
+                "startedAtMillis", MIN_MILLIS..maxAllowedMillis()
+            )
+        }
+        val profileThemeMode: String? = run {
+            val obj = profileObj ?: return@run null
+            if (!obj.has("themeMode") || obj.isNull("themeMode")) {
+                return@run null
+            }
+            val raw = (obj.opt("themeMode") as? String)
+                ?.takeIf { it.isNotBlank() }
+            if (raw == null) {
+                droppedProfileFields++
+                null
+            } else {
+                // A legacy string key (e.g. "red") still
+                // normalizes to B&W, as before.
+                com.example.ui.theme.AppThemeMode
+                    .fromStorageKey(raw).storageKey
+            }
+        }
+        val profileNameStamp = strictProfileLong(
+            "displayNameUpdatedAtMillis",
+            MIN_MILLIS..maxAllowedMillis()
+        ) ?: 0L
+        val profileTargetStamp = strictProfileLong(
+            "dailyTargetUpdatedAtMillis",
+            MIN_MILLIS..maxAllowedMillis()
+        ) ?: 0L
+        val profileRemindersStamp = strictProfileLong(
+            "remindersUpdatedAtMillis",
+            MIN_MILLIS..maxAllowedMillis()
+        ) ?: 0L
+        val profileThemeStamp = strictProfileLong(
+            "themeUpdatedAtMillis",
+            MIN_MILLIS..maxAllowedMillis()
+        ) ?: 0L
+        return BackupPayload(
+            displayName = profileDisplayName,
+            droppedProfileFields = droppedProfileFields,
+            dailyTarget = profileDailyTarget,
+            reminder1Hour = profileReminder1Hour,
+            reminder1Minute = profileReminder1Minute,
+            reminder2Hour = profileReminder2Hour,
+            reminder2Minute = profileReminder2Minute,
+            remindersEnabled = profileRemindersEnabled,
+            startedAtMillis = profileStartedAtMillis,
             days = days,
             customCounters = counters,
         droppedDays = invalidDays,
         droppedCounters = invalidCounters,
         groups = groups,
         droppedGroups = invalidGroups,
-            themeMode = profileObj?.optString("themeMode")?.takeIf { it.isNotBlank() }?.let {
-                com.example.ui.theme.AppThemeMode.fromStorageKey(it).storageKey
-            },
+            themeMode = profileThemeMode,
             dayUpdatedAtMillis = dayUpdatedAtMillisMap,
             dayDailyTargets = dayDailyTargetsMap,
             groupDailyLedger = groupDailyLedger,
             droppedLedgerDays = droppedLedgerDays,
             exportedAtMillis = exportedAtMillis,
             dayLastSyncedCounts = dayLastSyncedCountsMap,
-            displayNameUpdatedAtMillis = profileObj?.let {
-                boundedLong(it, "displayNameUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
-            } ?: 0L,
-            dailyTargetUpdatedAtMillis = profileObj?.let {
-                boundedLong(it, "dailyTargetUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
-            } ?: 0L,
-            remindersUpdatedAtMillis = profileObj?.let {
-                boundedLong(it, "remindersUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
-            } ?: 0L,
-            themeUpdatedAtMillis = profileObj?.let {
-                boundedLong(it, "themeUpdatedAtMillis", MIN_MILLIS..maxAllowedMillis())
-            } ?: 0L
+            displayNameUpdatedAtMillis = profileNameStamp,
+            dailyTargetUpdatedAtMillis = profileTargetStamp,
+            remindersUpdatedAtMillis = profileRemindersStamp,
+            themeUpdatedAtMillis = profileThemeStamp
         )
     }
 

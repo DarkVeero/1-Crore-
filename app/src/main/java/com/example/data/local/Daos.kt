@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.example.qa.truncateSurrogateSafe
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -149,6 +150,14 @@ interface DailyCountDao {
 
     @Query("SELECT * FROM daily_counts WHERE userId = :userId ORDER BY dateKey DESC")
     suspend fun getAllDays(userId: String): List<DailyCountEntity>
+
+    // Round 14 Area A P3-9: existence checks must not load the
+    // whole history just to test isNotEmpty().
+    @Query("SELECT EXISTS(SELECT 1 FROM daily_counts WHERE userId = :userId)")
+    suspend fun hasAnyDay(userId: String): Boolean
+
+    @Query("SELECT MIN(dateKey) FROM daily_counts WHERE userId = :userId")
+    suspend fun getEarliestDateKey(userId: String): String?
 
     // S-P3-2: audience resolution only needs three aggregates, not the whole
     // history — the old getAllDays() load grew with every counted day.
@@ -404,6 +413,13 @@ interface CustomCounterDao {
     @Query("SELECT COUNT(*) FROM custom_counters WHERE userId = :userId AND isDeleted = 0")
     suspend fun countActiveCounters(userId: String): Int
 
+    // Round 14 Area A P3-9: see hasAnyDay.
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM custom_counters " +
+            "WHERE userId = :userId AND isDeleted = 0)"
+    )
+    suspend fun hasAnyActiveCounter(userId: String): Boolean
+
     @Query("SELECT * FROM custom_counters WHERE userId = :userId AND pendingSync = 1")
     suspend fun getPendingCounters(userId: String): List<CustomCounterEntity>
 
@@ -463,7 +479,9 @@ interface CustomCounterDao {
     suspend fun updateCounterMeta(userId: String, counterId: String, name: String, targetCount: Long, nowMillis: Long) {
         val existing = getCounter(counterId) ?: return
         if (existing.userId != userId || existing.isDeleted) return
-        val cleanName = name.trim().ifBlank { existing.name }.take(80)
+        val cleanName = name.trim().ifBlank { existing.name }
+            .truncateSurrogateSafe(80).trimEnd()
+            .ifBlank { existing.name.truncateSurrogateSafe(80) }
         upsertCounter(
             existing.copy(
                 name = cleanName,
@@ -489,7 +507,9 @@ interface CustomCounterDao {
     suspend fun updateCounterDetails(userId: String, counterId: String, name: String, targetCount: Long, currentCount: Long, nowMillis: Long) {
         val existing = getCounter(counterId) ?: return
         if (existing.userId != userId || existing.isDeleted) return
-        val cleanName = name.trim().ifBlank { existing.name }.take(80)
+        val cleanName = name.trim().ifBlank { existing.name }
+            .truncateSurrogateSafe(80).trimEnd()
+            .ifBlank { existing.name.truncateSurrogateSafe(80) }
         upsertCounter(
             existing.copy(
                 name = cleanName,

@@ -215,6 +215,35 @@ object GlobalStatsCache {
         }
     }
 
+    /**
+     * Round 14 Area A P3-4: monotonic acceptance — a stale
+     * fetch (started before a listener update landed, its
+     * fetchedAt stamped at fetch START) completing late
+     * used to regress the displayed total and overwrite
+     * the cache with the older copy. An incoming copy is
+     * accepted only when it is not older than the current
+     * one: fetchedAt must not go backwards, and at equal
+     * fetchedAt the server version must not go backwards
+     * either. An unknown fetchedAt (0, cache-source with
+     * no prior cache) never replaces a known one.
+     */
+    internal fun shouldAcceptStats(
+        current: GlobalCounterStats?,
+        incoming: GlobalCounterStats
+    ): Boolean {
+        if (current == null) return true
+        if (incoming.fetchedAtMillis < current.fetchedAtMillis) {
+            return false
+        }
+        if (incoming.fetchedAtMillis == current.fetchedAtMillis &&
+            incoming.serverUpdatedAtMillis <
+                current.serverUpdatedAtMillis
+        ) {
+            return false
+        }
+        return true
+    }
+
     fun getCached(context: Context): GlobalCounterStats? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_HAS_VALUE, false)) return null
@@ -258,6 +287,10 @@ object GlobalStatsCache {
             // P3-6: never persist an implausible fetch time.
             !isPlausibleFetchedAt(stats.fetchedAtMillis)
         ) return
+        // Round 14 Area A P3-4: never persist a copy older
+        // than the cached one (stale fetch landing after a
+        // listener update regressed the cache too).
+        if (!shouldAcceptStats(getCached(context), stats)) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()

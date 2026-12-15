@@ -579,8 +579,19 @@ object ReminderScheduler {
         // schedule before it is torn down here, a schedule
         // after it is a fresh arm (and still refuses for the
         // deleting uid via the guard check).
+        // Round 14 Area A P3-6: CancellationException was
+        // swallowed by the bare catch — a cancelled
+        // sign-out/delete kept tearing down (and reported
+        // success to a caller that had already been
+        // cancelled). The synchronous teardown still runs
+        // (alarms must not resurrect for a signed-out /
+        // deleted account), then cancellation propagates.
+        var cancellation: kotlinx.coroutines.CancellationException? =
+            null
         try {
             context.applicationContext.reminderPrefs.edit { it.clear() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancellation = e
         } catch (_: Exception) {
         }
         WidgetAndFloatingBridge.withDeletionGuardLock {
@@ -598,6 +609,7 @@ object ReminderScheduler {
             }
             cancelReminderWork(context)
         }
+        cancellation?.let { throw it }
     }
 
     private fun cancelReminderWork(context: Context) {
@@ -761,7 +773,16 @@ object ReminderScheduler {
         // and it can fail part-way (or a run can already be in flight), so
         // the reminder itself checks the signed-in account matches the
         // resolved uid before doing anything.
-        if (Firebase.auth.currentUser?.uid != uid) return false
+        // Round 14 Area A P3-6: auth guard — direct
+        // Firebase.auth throws when auth is not initialized
+        // yet (boot/worker window); every other check in
+        // this file already reads it guarded. Unavailable
+        // auth means do not notify.
+        if (runCatching { Firebase.auth.currentUser?.uid }
+                .getOrNull() != uid
+        ) {
+            return false
+        }
         val profile = db.userProfileDao().getProfile(uid)
         val savedCfg = getSavedScheduleConfig(appContext)
 

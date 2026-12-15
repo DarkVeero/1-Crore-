@@ -87,9 +87,34 @@ class SyncWorker(
         // CancellationException — a cancelled worker ran the
         // group half anyway and reported retry/success
         // instead of stopping. Every half rethrows CE.
-        val hasPendingWork = runCatchingCancellable {
+        // Round 14 Area A P3-5: a pending-check DB failure
+        // was getOrDefault(false) — with no group ops the
+        // worker reported SUCCESS and the pending rows
+        // waited for the next periodic run (or forever, if
+        // the DB kept failing at this exact read). Classify
+        // it like the group-ops read above: transient ->
+        // retry. When group ops ARE pending the run
+        // proceeds (the group half can still land) and the
+        // error rides into the final classification below.
+        val pendingWorkResult = runCatchingCancellable {
             repository.observeHasPendingSync(currentUser.uid).first()
-        }.getOrDefault(false) || hasPendingGroupOps
+        }
+        val pendingWorkError = pendingWorkResult.exceptionOrNull()
+        if (pendingWorkError != null && !hasPendingGroupOps) {
+            return if (shouldRetrySyncWork(
+                    syncError = pendingWorkError,
+                    groupError = null,
+                    isNonRetryable = { isNonRetryableFailure(it) },
+                    isAlreadyInProgress = { isAlreadyInProgressSync(it) }
+                )
+            ) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        }
+        val hasPendingWork =
+            pendingWorkResult.getOrDefault(false) || hasPendingGroupOps
         if (!hasPendingWork) return Result.success()
 
         val syncResult: kotlin.Result<Unit> = runCatchingCancellable {
@@ -164,6 +189,7 @@ class SyncWorker(
         return if (shouldRetrySyncWork(
                 syncError = syncError,
                 groupError = groupError,
+                pendingError = pendingWorkError,
                 isNonRetryable = { isNonRetryableFailure(it) },
                 isAlreadyInProgress = { isAlreadyInProgressSync(it) }
             )
@@ -240,8 +266,13 @@ class SyncWorker(
             syncError: Throwable?,
             groupError: Throwable?,
             isNonRetryable: (Throwable) -> Boolean,
-            isAlreadyInProgress: (Throwable) -> Boolean
-        ): Boolean = listOfNotNull(syncError, groupError).any { error ->
+            isAlreadyInProgress: (Throwable) -> Boolean,
+            // Round 14 Area A P3-5: the pending-check DB
+            // failure, when the run proceeded for group ops.
+            pendingError: Throwable? = null
+        ): Boolean = listOfNotNull(
+            syncError, groupError, pendingError
+        ).any { error ->
             !isNonRetryable(error) && !isAlreadyInProgress(error)
         }
 

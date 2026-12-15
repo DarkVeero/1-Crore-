@@ -16,6 +16,7 @@ import com.example.data.remote.FirestoreDailyCount
 import com.example.data.remote.FirestoreUserProfile
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
+import com.example.qa.truncateSurrogateSafe
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -217,6 +218,78 @@ class DuroodRepository(
         if (gone) throw deletedAccountException()
     }
 
+    /**
+     * Round 14 Area A P2-1: heal a malformed / no-setup
+     * cloud profile inside ONE transaction against the
+     * FRESH cloud doc. The old heal computed a whole-row
+     * payload from the sync-start snapshots and pushed it
+     * through a tombstone-only transaction — a newer
+     * field written by another phone between the fetch
+     * and the heal (or already sitting salvageable in the
+     * damaged doc) was overwritten by this phone's stale
+     * row. Here the salvage + per-field stamp merge
+     * (mergeMalformedProfileHeal) runs on the
+     * in-transaction snapshot, so a concurrent write
+     * retries the transaction and is merged, not
+     * clobbered. Returns the merged profile that was
+     * written. A vanished / tombstoned doc throws the
+     * deleted-account refusal, like updateProfileGuarded.
+     */
+    private suspend fun healMalformedProfileGuarded(
+        uid: String,
+        local: UserProfileEntity
+    ): UserProfileEntity {
+        val profileRef = firestore.collection("users").document(uid)
+        var gone = false
+        var merged: UserProfileEntity? = null
+        firestore.runTransaction { tx ->
+            val snap = tx.get(profileRef)
+            gone = !snap.exists() || isTombstoneSnap(snap)
+            if (!gone) {
+                val heal = mergeMalformedProfileHeal(
+                    local = local,
+                    cloud = salvageCloudProfile(snap.data)
+                )
+                merged = heal
+                val payload = mutableMapOf<String, Any>(
+                    "userId" to uid,
+                    "startedAtMillis" to heal.startedAtMillis,
+                    "displayName" to heal.displayName,
+                    "dailyTarget" to heal.dailyTarget.toLong(),
+                    "setupCompleted" to true,
+                    "reminder1Hour" to heal.reminder1Hour.toLong(),
+                    "reminder1Minute" to heal.reminder1Minute.toLong(),
+                    "reminder2Hour" to heal.reminder2Hour.toLong(),
+                    "reminder2Minute" to heal.reminder2Minute.toLong(),
+                    "remindersEnabled" to heal.remindersEnabled,
+                    "themeMode" to heal.themeMode,
+                    "displayNameUpdatedAtMillis" to
+                        heal.displayNameUpdatedAtMillis,
+                    "dailyTargetUpdatedAtMillis" to
+                        heal.dailyTargetUpdatedAtMillis,
+                    "remindersUpdatedAtMillis" to
+                        heal.remindersUpdatedAtMillis,
+                    "themeUpdatedAtMillis" to
+                        heal.themeUpdatedAtMillis,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                // A missing / malformed createdAt is
+                // re-stamped — otherwise the doc stayed
+                // unparseable after the "heal".
+                if (snap.data?.get("createdAt") !is
+                    com.google.firebase.Timestamp
+                ) {
+                    payload["createdAt"] =
+                        FieldValue.serverTimestamp()
+                }
+                tx.update(profileRef, payload)
+            }
+            null
+        }.await()
+        if (gone) throw deletedAccountException()
+        return merged ?: local
+    }
+
     fun observeProfile(userId: String): Flow<UserProfileEntity?> = profileDao.observeProfile(userId)
 
     fun observeAllDays(userId: String): Flow<List<DailyCountEntity>> = dailyDao.observeAllDays(userId)
@@ -246,8 +319,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     suspend fun hasLocalExistingData(userId: String): Boolean {
         val profile = profileDao.getProfile(userId)
         if (profile != null && profile.setupCompleted) return true
-        if (dailyDao.getAllDays(userId).isNotEmpty()) return true
-        if (customDao.getActiveCounters(userId).isNotEmpty()) return true
+        if (dailyDao.hasAnyDay(userId)) return true
+        if (customDao.hasAnyActiveCounter(userId)) return true
         return false
     }
 
@@ -256,7 +329,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Round 5 Area A P2: insert-if-absent in one statement —
         // the read-then-upsert could overwrite a profile created
         // (and edited) between the check and the write.
-        val cleanName = fallbackName.trim().ifBlank { "Friend" }.take(80)
+        val cleanName = cleanProfileName(fallbackName)
         profileDao.insertProfileIfAbsent(
             UserProfileEntity(
                 userId = userId,
@@ -304,8 +377,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             profileDao.updateStartedAtIfEarlier(userId, preservedStartedAt)
             return@withTransaction
         }
-        val cleanName = freshExisting?.displayName?.takeIf { it.isNotBlank() && it != "Friend" }
-            ?: fallbackName.trim().ifBlank { freshExisting?.displayName ?: "Friend" }.ifBlank { "Friend" }.take(80)
+        val cleanName = cleanProfileName(
+            freshExisting?.displayName
+                ?.takeIf { it.isNotBlank() && it != "Friend" }
+                ?: fallbackName.trim()
+                    .ifBlank { freshExisting?.displayName ?: "Friend" }
+        )
         val target = freshExisting?.dailyTarget?.takeIf { it > 0 } ?: DEFAULT_DAILY_TARGET
 
         val updated = (freshExisting ?: UserProfileEntity(userId = userId, displayName = cleanName)).copy(
@@ -344,10 +421,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // (see ensureExistingAccountSetupCompleted).
         localDb.withTransaction {
         val existing = profileDao.getProfile(userId)
-        val cleanName = displayName.trim()
-            .ifBlank { existing?.displayName.orEmpty() }
-            .ifBlank { "Friend" }
-            .take(80)
+        val cleanName = cleanProfileName(
+            displayName.trim().ifBlank { existing?.displayName.orEmpty() }
+        )
         val clampedTarget = dailyTarget.coerceIn(1, ONE_CRORE.toInt())
         val earliestDayMillis = getEarliestLocalDayMillis(userId)
         val now = System.currentTimeMillis()
@@ -379,7 +455,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     private suspend fun getEarliestLocalDayMillis(userId: String): Long? {
-        return dailyDao.getAllDays(userId).minOfOrNull { it.dateKey }?.let { key ->
+        return dailyDao.getEarliestDateKey(userId)?.let { key ->
             try {
                 LocalDate.parse(key)
                     .atStartOfDay(java.time.ZoneId.systemDefault())
@@ -402,7 +478,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun updateDisplayName(userId: String, displayName: String) {
         checkNotDeleting(userId)
-        val cleanName = displayName.trim().ifBlank { return }.take(80)
+        val cleanName = displayName.trim().ifBlank { return }
+            .truncateSurrogateSafe(80).trimEnd()
+            .ifBlank { return }
         profileDao.updateDisplayNameField(userId, cleanName, System.currentTimeMillis())
     }
 
@@ -458,8 +536,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun createCustomCounter(userId: String, name: String, targetCount: Long): String {
         checkNotDeleting(userId)
-        val cleanName = name.trim().take(80)
-        require(cleanName.isNotEmpty()) { "Counter name cannot be empty." }
+        val cleanName = name.trim().truncateSurrogateSafe(80).trimEnd()
+        require(cleanName.isNotBlank()) { "Counter name cannot be empty." }
         val clampedTarget = targetCount.coerceIn(1L, 100_000_000L)
         val id = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
@@ -999,7 +1077,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // export then hard-failed. New ids past the cap are
             // skipped and reported; updates to existing rows
             // never increase the count and always apply.
-            var activeCounterCount = customDao.getActiveCounters(userId).size
+            var activeCounterCount = customDao.countActiveCounters(userId)
             for (counter in payload.customCounters) {
                 val localExisting = customDao.getCounter(counter.id)
                 if (localExisting?.isDeleted == true) {
@@ -1498,13 +1576,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     profileSnapshotBeforePush = createProfile
                     val createPayload = mapOf(
                         "userId" to uid,
-                        "displayName" to createProfile.displayName.ifBlank { "Friend" }.take(80),
-                        "dailyTarget" to createProfile.dailyTarget.toLong(),
+                        "displayName" to cleanProfileName(createProfile.displayName),
+                        "dailyTarget" to createProfile.dailyTarget
+                                .coerceIn(1, ONE_CRORE.toInt()).toLong(),
                         "setupCompleted" to true,
-                        "reminder1Hour" to createProfile.reminder1Hour.toLong(),
-                        "reminder1Minute" to createProfile.reminder1Minute.toLong(),
-                        "reminder2Hour" to createProfile.reminder2Hour.toLong(),
-                        "reminder2Minute" to createProfile.reminder2Minute.toLong(),
+                        "reminder1Hour" to createProfile.reminder1Hour.coerceIn(0, 23).toLong(),
+                        "reminder1Minute" to createProfile.reminder1Minute.coerceIn(0, 59).toLong(),
+                        "reminder2Hour" to createProfile.reminder2Hour.coerceIn(0, 23).toLong(),
+                        "reminder2Minute" to createProfile.reminder2Minute.coerceIn(0, 59).toLong(),
                         "remindersEnabled" to createProfile.remindersEnabled,
                         "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(createProfile.themeMode).storageKey,
                         "createdAt" to FieldValue.serverTimestamp(),
@@ -1635,7 +1714,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 val merged = UserProfileEntity(
                     userId = uid,
                     displayName = if (nameLocalWins) {
-                        local!!.displayName.ifBlank { "Friend" }.take(80)
+                        cleanProfileName(local!!.displayName)
                     } else {
                         cloudName
                     },
@@ -1687,7 +1766,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     displayNameUpdatedAtMillis = mergedProfileStamp(
                         localWins = nameLocalWins,
                         valuesEqual = local != null &&
-                            local.displayName.ifBlank { "Friend" }.take(80) == cloudName,
+                            cleanProfileName(local.displayName) == cloudName,
                         localStamp = local?.displayNameUpdatedAtMillis ?: 0L,
                         cloudStamp = cloudNameStamp
                     ),
@@ -1788,65 +1867,63 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             } else if (cloudProfileSnap != null && freshLocalProfile != null &&
                 freshLocalProfile.setupCompleted
             ) {
-                // Cloud doc exists without setup (or unparseable):
-                // push the fresh local row whole, as before.
-                // Round 13 Area A P2-1: REGARDLESS of pendingSync
-                // — a malformed cloud profile with a synced
-                // (non-pending) local row fell through every
-                // branch and sync reported plain success while
-                // the damaged doc stayed unhealed forever.
-                var pushProfile = freshLocalProfile
-                val cloudStarted = cloudStartedMillis.takeIf { it > 0L }
-                if (cloudStarted != null && (pushProfile.startedAtMillis <= 0L || cloudStarted < pushProfile.startedAtMillis)) {
-                    val adjusted = pushProfile.copy(startedAtMillis = cloudStarted)
-                    if (profileDao.upsertProfileIfUnchanged(
-                            expected = pushProfile, entity = adjusted
+                // Cloud doc exists without setup (or unparseable).
+                // Round 13 Area A P2-1: heal REGARDLESS of
+                // pendingSync — a malformed cloud profile with
+                // a synced (non-pending) local row fell through
+                // every branch and sync reported plain success
+                // while the damaged doc stayed unhealed forever.
+                // Round 14 Area A P2-1: the heal no longer
+                // pushes the local row WHOLE. Re-read the
+                // local row fresh, then merge per-field by
+                // stamp against the FRESH cloud doc inside
+                // one transaction (healMalformedProfileGuarded)
+                // — salvageable newer cloud fields survive,
+                // unreadable / unstamped fields heal from
+                // local, target/reminders coerced.
+                val healLocal = profileDao.getProfile(uid)
+                    ?.takeIf { it.setupCompleted }
+                if (healLocal == null) {
+                    malformedCloudProfileWarning(
+                        cloudDocExists = true,
+                        cloudProfileParsed = cloudProfile != null,
+                        localSetupCompleted = false
+                    )?.let { syncWarnings.add(it) }
+                } else {
+                    profileSnapshotBeforePush = healLocal
+                    try {
+                        val healed = healMalformedProfileGuarded(
+                            uid, healLocal
                         )
-                    ) {
-                        pushProfile = adjusted
-                    } else {
-                        pushProfile = profileDao.getProfile(uid) ?: adjusted
+                        // Land the merged row locally only if
+                        // no edit landed during the heal — a
+                        // mid-heal edit stays pending (its
+                        // stamp is newer and the next sync
+                        // pushes it) instead of being
+                        // overwritten by the merge.
+                        val healedSynced =
+                            healed.copy(pendingSync = false)
+                        if (profileDao.upsertProfileIfUnchanged(
+                                expected = healLocal,
+                                entity = healedSynced
+                            )
+                        ) {
+                            profileSnapshotBeforePush = healedSynced
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) != true
+                        ) {
+                            handleFirestoreError(
+                                e, OperationType.UPDATE,
+                                profileRef.path, auth
+                            )
+                        }
+                        throw e
                     }
-                }
-                profileSnapshotBeforePush = pushProfile
-                // P2-1: userId rides along (a malformed userId
-                // field was never overwritten), and a missing /
-                // malformed createdAt is re-stamped — otherwise
-                // the doc stayed unparseable after the "heal".
-                val updatePayload = mutableMapOf<String, Any>(
-                    "userId" to uid,
-                    "startedAtMillis" to pushProfile.startedAtMillis,
-                    "displayName" to pushProfile.displayName.ifBlank { "Friend" }.take(80),
-                    "dailyTarget" to pushProfile.dailyTarget.toLong(),
-                    "setupCompleted" to true,
-                    "reminder1Hour" to pushProfile.reminder1Hour.toLong(),
-                    "reminder1Minute" to pushProfile.reminder1Minute.toLong(),
-                    "reminder2Hour" to pushProfile.reminder2Hour.toLong(),
-                    "reminder2Minute" to pushProfile.reminder2Minute.toLong(),
-                    "remindersEnabled" to pushProfile.remindersEnabled,
-                    "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(pushProfile.themeMode).storageKey,
-                    "displayNameUpdatedAtMillis" to pushProfile.displayNameUpdatedAtMillis,
-                    "dailyTargetUpdatedAtMillis" to pushProfile.dailyTargetUpdatedAtMillis,
-                    "remindersUpdatedAtMillis" to pushProfile.remindersUpdatedAtMillis,
-                    "themeUpdatedAtMillis" to pushProfile.themeUpdatedAtMillis,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (rawCreatedAtMillis <= 0L) {
-                    updatePayload["createdAt"] =
-                        FieldValue.serverTimestamp()
-                }
-                try {
-                    updateProfileGuarded(uid, updatePayload)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (e.message?.contains(
-                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                        ) != true
-                    ) {
-                        handleFirestoreError(e, OperationType.UPDATE, profileRef.path, auth)
-                    }
-                    throw e
                 }
             } else {
                 // P2-1: no local row to heal from — report the
@@ -2588,8 +2665,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // If existing counts or custom counters were found in Firestore (or locally), ensure setupCompleted is true
             val hasAnyCountsOrCounters = cloudByDate.isNotEmpty() ||
                 cloudCustomById.isNotEmpty() ||
-                dailyDao.getAllDays(uid).isNotEmpty() ||
-                customDao.getActiveCounters(uid).isNotEmpty()
+                dailyDao.hasAnyDay(uid) ||
+                customDao.hasAnyActiveCounter(uid)
             val profileAfterCounts = profileDao.getProfile(uid)
             if (hasAnyCountsOrCounters && (profileAfterCounts == null || !profileAfterCounts.setupCompleted)) {
                 val fallbackName = profileAfterCounts?.displayName?.takeIf { it.isNotBlank() }
@@ -2612,14 +2689,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     if (cloudProfileSnap != null && !cloudProfileSnap.exists()) {
                         val createPayload = mapOf(
                             "userId" to uid,
-                            "displayName" to healedLocal.displayName.ifBlank { "Friend" }.take(80),
+                            "displayName" to cleanProfileName(healedLocal.displayName),
                             "startedAtMillis" to healedLocal.startedAtMillis,
-                            "dailyTarget" to healedLocal.dailyTarget.toLong(),
+                            "dailyTarget" to healedLocal.dailyTarget.coerceIn(1, ONE_CRORE.toInt()).toLong(),
                             "setupCompleted" to true,
-                            "reminder1Hour" to healedLocal.reminder1Hour.toLong(),
-                            "reminder1Minute" to healedLocal.reminder1Minute.toLong(),
-                            "reminder2Hour" to healedLocal.reminder2Hour.toLong(),
-                            "reminder2Minute" to healedLocal.reminder2Minute.toLong(),
+                            "reminder1Hour" to healedLocal.reminder1Hour.coerceIn(0, 23).toLong(),
+                            "reminder1Minute" to healedLocal.reminder1Minute.coerceIn(0, 59).toLong(),
+                            "reminder2Hour" to healedLocal.reminder2Hour.coerceIn(0, 23).toLong(),
+                            "reminder2Minute" to healedLocal.reminder2Minute.coerceIn(0, 59).toLong(),
                             "remindersEnabled" to healedLocal.remindersEnabled,
                             "displayNameUpdatedAtMillis" to healedLocal.displayNameUpdatedAtMillis,
                             "dailyTargetUpdatedAtMillis" to healedLocal.dailyTargetUpdatedAtMillis,
@@ -2641,24 +2718,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             ) throw e
                         }
                     } else if (cloudProfileSnap != null && (!cloudDocHasSetup || cloudProfile?.setupCompleted != true)) {
-                        val updatePayload = mapOf(
-                            "displayName" to healedLocal.displayName.ifBlank { "Friend" }.take(80),
-                            "startedAtMillis" to healedLocal.startedAtMillis,
-                            "dailyTarget" to healedLocal.dailyTarget.toLong(),
-                            "setupCompleted" to true,
-                            "reminder1Hour" to healedLocal.reminder1Hour.toLong(),
-                            "reminder1Minute" to healedLocal.reminder1Minute.toLong(),
-                            "reminder2Hour" to healedLocal.reminder2Hour.toLong(),
-                            "reminder2Minute" to healedLocal.reminder2Minute.toLong(),
-                            "remindersEnabled" to healedLocal.remindersEnabled,
-                            "displayNameUpdatedAtMillis" to healedLocal.displayNameUpdatedAtMillis,
-                            "dailyTargetUpdatedAtMillis" to healedLocal.dailyTargetUpdatedAtMillis,
-                            "remindersUpdatedAtMillis" to healedLocal.remindersUpdatedAtMillis,
-                            "themeUpdatedAtMillis" to healedLocal.themeUpdatedAtMillis,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                        // Round 14 Area A P2-1: same fresh-tx
+                        // salvage merge as step 1 — this path
+                        // also pushed the healed local row
+                        // whole over salvageable cloud fields.
                         try {
-                            updateProfileGuarded(uid, updatePayload)
+                            val healed = healMalformedProfileGuarded(
+                                uid, healedLocal
+                            )
+                            profileDao.upsertProfileIfUnchanged(
+                                expected = healedLocal,
+                                entity = healed.copy(
+                                    pendingSync = false
+                                )
+                            )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -5946,6 +6019,232 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
 
         /**
+         * Round 14 Area A P2-1: per-field salvage of a
+         * malformed / no-setup cloud profile. Null = the
+         * field cannot be read exactly (wrong type,
+         * fractional, blank) and the heal must take it from
+         * the local row instead of guessing. Numeric
+         * strings salvage exactly (salvageCloudLong);
+         * target / reminder values are coerced into the
+         * ranges the app itself enforces, so a healed doc
+         * never carries an out-of-range plan or time.
+         */
+        data class SalvagedCloudProfile(
+            val displayName: String? = null,
+            val dailyTarget: Int? = null,
+            val reminder1Hour: Int? = null,
+            val reminder1Minute: Int? = null,
+            val reminder2Hour: Int? = null,
+            val reminder2Minute: Int? = null,
+            val remindersEnabled: Boolean? = null,
+            val themeMode: String? = null,
+            val startedAtMillis: Long = 0L,
+            val displayNameStamp: Long? = null,
+            val dailyTargetStamp: Long? = null,
+            val remindersStamp: Long? = null,
+            val themeStamp: Long? = null,
+            val updatedAtMillis: Long = 0L
+        )
+
+        internal fun salvageCloudProfile(
+            data: Map<String, Any?>?
+        ): SalvagedCloudProfile {
+            if (data == null) return SalvagedCloudProfile()
+            fun stamp(key: String): Long? = boundedCloudMillis(
+                salvageCloudLong(data[key]) ?: 0L
+            ).takeIf { it > 0L }
+            fun millis(raw: Any?): Long = boundedCloudMillis(
+                when (raw) {
+                    is com.google.firebase.Timestamp ->
+                        raw.toDate().time
+                    else -> salvageCloudLong(raw) ?: 0L
+                }
+            )
+            val started = listOf(
+                millis(data["startedAtMillis"]),
+                millis(data["startDate"]),
+                millis(data["createdAt"])
+            ).filter { it > 0L }.minOrNull() ?: 0L
+            return SalvagedCloudProfile(
+                displayName = (data["displayName"] as? String)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { cleanProfileName(it) },
+                dailyTarget = salvageCloudLong(data["dailyTarget"])
+                    ?.coerceIn(1L, ONE_CRORE)?.toInt(),
+                reminder1Hour = salvageCloudLong(data["reminder1Hour"])
+                    ?.coerceIn(0L, 23L)?.toInt(),
+                reminder1Minute =
+                    salvageCloudLong(data["reminder1Minute"])
+                        ?.coerceIn(0L, 59L)?.toInt(),
+                reminder2Hour = salvageCloudLong(data["reminder2Hour"])
+                    ?.coerceIn(0L, 23L)?.toInt(),
+                reminder2Minute =
+                    salvageCloudLong(data["reminder2Minute"])
+                        ?.coerceIn(0L, 59L)?.toInt(),
+                remindersEnabled = when (val raw =
+                    data["remindersEnabled"]) {
+                    is Boolean -> raw
+                    is String -> when (raw.trim().lowercase()) {
+                        "true" -> true
+                        "false" -> false
+                        else -> null
+                    }
+                    else -> null
+                },
+                themeMode = (data["themeMode"] as? String)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let {
+                        com.example.ui.theme.AppThemeMode
+                            .fromStorageKey(it).storageKey
+                    },
+                startedAtMillis = started,
+                displayNameStamp = stamp("displayNameUpdatedAtMillis"),
+                dailyTargetStamp = stamp("dailyTargetUpdatedAtMillis"),
+                remindersStamp = stamp("remindersUpdatedAtMillis"),
+                themeStamp = stamp("themeUpdatedAtMillis"),
+                updatedAtMillis = millis(data["updatedAt"])
+            )
+        }
+
+        /**
+         * Round 14 Area A P2-1: heal merge for a malformed
+         * cloud profile. The old heal pushed the local row
+         * WHOLE, reverting every newer field another phone
+         * had written into the damaged doc (only one field
+         * needed the wrong type for the whole doc to parse
+         * as malformed). Now each field group resolves by
+         * its stamp: a salvageable cloud field carrying a
+         * stamp NEWER than the local field's stamp wins;
+         * anything unstamped, older, or unreadable heals
+         * from the local row (an unstamped cloud stub with
+         * defaults must never revert a setup-complete
+         * local profile). Local target / reminder values
+         * are coerced too — the heal payload used to push
+         * them raw. Started keeps the earliest evidence.
+         */
+        internal fun mergeMalformedProfileHeal(
+            local: UserProfileEntity,
+            cloud: SalvagedCloudProfile
+        ): UserProfileEntity {
+            fun cloudWins(
+                cloudStamp: Long?,
+                localStamp: Long
+            ): Boolean = cloudStamp != null &&
+                cloudStamp > localStamp
+            val nameFromCloud = cloud.displayName != null &&
+                cloudWins(
+                    cloud.displayNameStamp,
+                    local.displayNameUpdatedAtMillis
+                )
+            val targetFromCloud = cloud.dailyTarget != null &&
+                cloudWins(
+                    cloud.dailyTargetStamp,
+                    local.dailyTargetUpdatedAtMillis
+                )
+            val remindersFromCloud = cloudWins(
+                cloud.remindersStamp,
+                local.remindersUpdatedAtMillis
+            )
+            val themeFromCloud = cloud.themeMode != null &&
+                cloudWins(
+                    cloud.themeStamp,
+                    local.themeUpdatedAtMillis
+                )
+            val localName = cleanProfileName(local.displayName)
+            val localTarget =
+                local.dailyTarget.coerceIn(1, ONE_CRORE.toInt())
+            val localTheme = com.example.ui.theme.AppThemeMode
+                .fromStorageKey(local.themeMode).storageKey
+            return local.copy(
+                displayName = if (nameFromCloud) {
+                    cloud.displayName!!
+                } else {
+                    localName
+                },
+                dailyTarget = if (targetFromCloud) {
+                    cloud.dailyTarget!!
+                } else {
+                    localTarget
+                },
+                setupCompleted = true,
+                reminder1Hour = if (remindersFromCloud) {
+                    cloud.reminder1Hour
+                        ?: local.reminder1Hour.coerceIn(0, 23)
+                } else {
+                    local.reminder1Hour.coerceIn(0, 23)
+                },
+                reminder1Minute = if (remindersFromCloud) {
+                    cloud.reminder1Minute
+                        ?: local.reminder1Minute.coerceIn(0, 59)
+                } else {
+                    local.reminder1Minute.coerceIn(0, 59)
+                },
+                reminder2Hour = if (remindersFromCloud) {
+                    cloud.reminder2Hour
+                        ?: local.reminder2Hour.coerceIn(0, 23)
+                } else {
+                    local.reminder2Hour.coerceIn(0, 23)
+                },
+                reminder2Minute = if (remindersFromCloud) {
+                    cloud.reminder2Minute
+                        ?: local.reminder2Minute.coerceIn(0, 59)
+                } else {
+                    local.reminder2Minute.coerceIn(0, 59)
+                },
+                remindersEnabled = if (remindersFromCloud) {
+                    cloud.remindersEnabled ?: local.remindersEnabled
+                } else {
+                    local.remindersEnabled
+                },
+                startedAtMillis = listOf(
+                    local.startedAtMillis, cloud.startedAtMillis
+                ).filter { it > 0L }.minOrNull() ?: 0L,
+                updatedAtMillis = maxOf(
+                    local.updatedAtMillis, cloud.updatedAtMillis
+                ),
+                themeMode = if (themeFromCloud) {
+                    cloud.themeMode!!
+                } else {
+                    localTheme
+                },
+                displayNameUpdatedAtMillis = mergedProfileStamp(
+                    localWins = !nameFromCloud,
+                    valuesEqual = cloud.displayName == localName,
+                    localStamp = local.displayNameUpdatedAtMillis,
+                    cloudStamp = cloud.displayNameStamp
+                ),
+                dailyTargetUpdatedAtMillis = mergedProfileStamp(
+                    localWins = !targetFromCloud,
+                    valuesEqual = cloud.dailyTarget == localTarget,
+                    localStamp = local.dailyTargetUpdatedAtMillis,
+                    cloudStamp = cloud.dailyTargetStamp
+                ),
+                remindersUpdatedAtMillis = mergedProfileStamp(
+                    localWins = !remindersFromCloud,
+                    valuesEqual =
+                        cloud.reminder1Hour ==
+                            local.reminder1Hour.coerceIn(0, 23) &&
+                            cloud.reminder1Minute ==
+                                local.reminder1Minute.coerceIn(0, 59) &&
+                            cloud.reminder2Hour ==
+                                local.reminder2Hour.coerceIn(0, 23) &&
+                            cloud.reminder2Minute ==
+                                local.reminder2Minute.coerceIn(0, 59) &&
+                            cloud.remindersEnabled ==
+                                local.remindersEnabled,
+                    localStamp = local.remindersUpdatedAtMillis,
+                    cloudStamp = cloud.remindersStamp
+                ),
+                themeUpdatedAtMillis = mergedProfileStamp(
+                    localWins = !themeFromCloud,
+                    valuesEqual = cloud.themeMode == localTheme,
+                    localStamp = local.themeUpdatedAtMillis,
+                    cloudStamp = cloud.themeStamp
+                )
+            )
+        }
+
+        /**
          * Round 12 Area A P2-2: canonical heal payload for a
          * day doc, built ONLY from the fresh in-transaction
          * salvage. Count capped, stamps bounded (a far-future
@@ -6239,8 +6538,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             return minOf(millis, nowMillis + 7L * 24L * 60L * 60L * 1000L)
         }
 
+        /**
+         * Round 14 Area A P3-8: profile-name cleaning in one
+         * place — trim, surrogate-safe 80-char cap (a plain
+         * take(80) split an emoji pair at the boundary and
+         * stored a lone high surrogate), trim again (the cut
+         * can expose trailing spaces), never blank.
+         */
+        internal fun cleanProfileName(
+            raw: String,
+            fallback: String = "Friend"
+        ): String = raw.trim().truncateSurrogateSafe(80).trimEnd()
+            .ifBlank {
+                fallback.trim().truncateSurrogateSafe(80).trimEnd()
+                    .ifBlank { "Friend" }
+            }
+
         internal fun sanitizeCloudName(name: String, fallback: String): String =
-            name.trim().take(80).trimEnd().ifBlank { fallback }
+            cleanProfileName(name, fallback)
 
         internal fun sanitizeCloudTarget(target: Long): Long =
             target.coerceIn(1L, MAX_COUNT)

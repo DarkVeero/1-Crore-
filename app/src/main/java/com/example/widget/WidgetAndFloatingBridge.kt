@@ -16,6 +16,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDate
 
+/** Round 14 Area A P3-1: unsynced-tap counter snapshot —
+ *  the count plus the epoch it belongs to. A threshold
+ *  reset (or an explicit reset / account switch) bumps
+ *  the epoch, so a sync finishing afterwards cannot
+ *  subtract its pre-reset snapshot from the NEW epoch's
+ *  taps (the double-clear). */
+data class UnsyncedTapSnapshot(
+    val count: Long,
+    val epoch: Long
+)
+
 data class WidgetCountsSnapshot(
     val userId: String,
     val todayCount: Long,
@@ -43,6 +54,7 @@ object WidgetAndFloatingBridge {
     private const val KEY_CACHED_USER_ID = "cached_user_id"
     private const val KEY_SIGNED_OUT = "signed_out"
     private const val KEY_UNSYNCED_TAP_COUNT = "unsynced_tap_count"
+    private const val KEY_UNSYNCED_TAP_EPOCH = "unsynced_tap_epoch"
     // Round 6 Area A P1: persisted account-deletion guard. The
     // ViewModel's in-memory flag never reached the widget /
     // floating pill / reminders — a widget tap during delete
@@ -271,7 +283,7 @@ object WidgetAndFloatingBridge {
         if (userId.isNullOrBlank()) {
             editor.remove(KEY_ACTIVE_USER_ID)
             editor.putBoolean(KEY_SIGNED_OUT, true)
-            clearCachedCounts(editor)
+            clearCachedCounts(prefs, editor)
         } else {
             val trimmed = userId.trim()
             editor.putString(KEY_ACTIVE_USER_ID, trimmed)
@@ -285,18 +297,29 @@ object WidgetAndFloatingBridge {
             if ((previousUserId != null && previousUserId != trimmed) ||
                 (cachedOwner != null && cachedOwner != trimmed)
             ) {
-                clearCachedCounts(editor)
+                clearCachedCounts(prefs, editor)
             }
         }
         editor.apply()
     }
 
-    private fun clearCachedCounts(editor: android.content.SharedPreferences.Editor) {
+    private fun clearCachedCounts(
+        prefs: android.content.SharedPreferences,
+        editor: android.content.SharedPreferences.Editor
+    ) {
         editor.remove(KEY_CACHED_TODAY_COUNT)
         editor.remove(KEY_CACHED_TOTAL_COUNT)
         editor.remove(KEY_CACHED_DATE_KEY)
         editor.remove(KEY_CACHED_USER_ID)
         editor.putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+        // P3-1: a new epoch — a sync snapshot from before
+        // the account switch must not subtract from the
+        // next account's taps.
+        editor.putLong(
+            KEY_UNSYNCED_TAP_EPOCH,
+            prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                .coerceAtLeast(0L) + 1L
+        )
     }
 
     fun getStoredActiveUserId(context: Context): String? {
@@ -322,19 +345,33 @@ object WidgetAndFloatingBridge {
     // writer could resurrect the count after a threshold
     // reset, delaying/duplicating the batch sync.
     fun getUnsyncedTapCount(context: Context): Long =
+        unsyncedTapSnapshot(context).count
+
+    /** P3-1: count + epoch, read atomically under the lock. */
+    fun unsyncedTapSnapshot(context: Context): UnsyncedTapSnapshot =
         synchronized(deletionGuardLock) {
-            context.applicationContext
+            val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
-                .coerceAtLeast(0L)
+            UnsyncedTapSnapshot(
+                count = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                    .coerceAtLeast(0L),
+                epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                    .coerceAtLeast(0L)
+            )
         }
 
     fun resetUnsyncedTapCount(context: Context) {
         synchronized(deletionGuardLock) {
-            context.applicationContext
+            val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
+            prefs.edit()
                 .putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                // P3-1: new epoch (see UnsyncedTapSnapshot).
+                .putLong(
+                    KEY_UNSYNCED_TAP_EPOCH,
+                    prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                        .coerceAtLeast(0L) + 1L
+                )
                 .apply()
         }
     }
@@ -343,43 +380,90 @@ object WidgetAndFloatingBridge {
      * Round 13 Area A P3-2: a successful sync clears only the
      * taps that were in its snapshot. Zeroing the counter
      * also wiped taps that landed DURING the sync, delaying
-     * their batch flush by a full threshold. Subtract the
-     * snapshot atomically (floor 0 — a threshold reset during
-     * the sync may already have cleared part of it).
+     * their batch flush by a full threshold.
+     * Round 14 Area A P3-1: subtract only within the
+     * snapshot's epoch. If the threshold reset fired during
+     * the sync, it already cleared the snapshot's taps and
+     * the counter now holds post-reset taps — subtracting
+     * the snapshot again (double-clear) wiped those too,
+     * delaying their batch by a full threshold.
      */
-    internal fun subtractUnsyncedTaps(context: Context, amount: Long) {
-        if (amount <= 0L) return
+    internal fun subtractUnsyncedTaps(
+        context: Context,
+        snapshot: UnsyncedTapSnapshot
+    ) {
+        if (snapshot.count <= 0L) return
         synchronized(deletionGuardLock) {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                .coerceAtLeast(0L)
+            if (epoch != snapshot.epoch) return
             val current = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
                 .coerceAtLeast(0L)
             prefs.edit()
                 .putLong(
                     KEY_UNSYNCED_TAP_COUNT,
-                    (current - amount).coerceAtLeast(0L)
+                    (current - snapshot.count).coerceAtLeast(0L)
                 )
                 .apply()
         }
     }
 
+    /** Legacy amount-only subtract (current epoch). New
+     *  callers snapshot first and use the epoch form. */
+    internal fun subtractUnsyncedTaps(context: Context, amount: Long) {
+        if (amount <= 0L) return
+        val epoch = unsyncedTapSnapshot(context).epoch
+        subtractUnsyncedTaps(
+            context, UnsyncedTapSnapshot(amount, epoch)
+        )
+    }
+
+    /**
+     * P3-1: next counter state for one tap. A negative
+     * stored value (corrupt prefs) coerces to 0 first —
+     * the old raw +1 kept the counter negative and the
+     * threshold (and its batch sync) receded by that
+     * many taps. An over-threshold stored value reaches
+     * the threshold on this tap instead of overflowing
+     * or counting past it forever.
+     * Returns (newCount, thresholdReached).
+     */
+    internal fun nextUnsyncedTapState(
+        current: Long
+    ): Pair<Long, Boolean> {
+        val next = current.coerceIn(0L, BATCH_SYNC_TAP_THRESHOLD - 1L) + 1L
+        return if (next >= BATCH_SYNC_TAP_THRESHOLD) {
+            0L to true
+        } else {
+            next to false
+        }
+    }
+
     /**
      * Atomically count one unsynced tap. Returns true when
-     * the batch threshold was reached (counter reset to 0,
-     * caller should sync now).
+     * the batch threshold was reached (counter reset to 0
+     * in a new epoch, caller should sync now).
      */
     internal fun recordUnsyncedTap(context: Context): Boolean =
         synchronized(deletionGuardLock) {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val next = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L) + 1L
-            if (next >= BATCH_SYNC_TAP_THRESHOLD) {
-                prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, 0L).apply()
-                true
-            } else {
-                prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, next).apply()
-                false
+            val (next, reached) = nextUnsyncedTapState(
+                prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+            )
+            val editor = prefs.edit()
+                .putLong(KEY_UNSYNCED_TAP_COUNT, next)
+            if (reached) {
+                editor.putLong(
+                    KEY_UNSYNCED_TAP_EPOCH,
+                    prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                        .coerceAtLeast(0L) + 1L
+                )
             }
+            editor.apply()
+            reached
         }
 
     fun cacheLatestCounts(

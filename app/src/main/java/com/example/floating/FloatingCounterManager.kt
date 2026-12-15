@@ -336,12 +336,34 @@ object FloatingCounterManager {
         }
     }
 
+    /**
+     * Round 14 Area A P3-7: an overlay recheck is current
+     * only for the pill generation that scheduled it.
+     */
+    internal fun overlayRecheckStillCurrent(
+        capturedGeneration: Long,
+        currentGeneration: Long,
+        persistedRunning: Boolean
+    ): Boolean = capturedGeneration == currentGeneration &&
+        persistedRunning
+
     private fun scheduleOverlayRecheck(context: Context) {
         val appContext = context.applicationContext
+        // Round 14 Area A P3-7: capture the pill generation.
+        // The delayed rechecks judged only the persisted
+        // running flag, which a stop+restart (or a
+        // main<->group switch) sets true again — the OLD
+        // pill's second recheck then stopped the NEW pill
+        // whose overlay was still attaching.
+        val capturedGeneration = generation
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.postDelayed({
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getBoolean(KEY_IS_RUNNING, false) && !FloatingOverlayController.isOverlayShowing()) {
+            if (overlayRecheckStillCurrent(
+                    capturedGeneration, generation,
+                    prefs.getBoolean(KEY_IS_RUNNING, false)
+                ) && !FloatingOverlayController.isOverlayShowing()
+            ) {
                 FloatingOverlayController.showOverlayViewsIfNeeded(appContext)
                 // Round 3 Area A P3: if the overlay still is not
                 // showing after the retry, this is an orphan — a
@@ -349,7 +371,10 @@ object FloatingCounterManager {
                 // Tear it down instead of leaving it running forever.
                 handler.postDelayed({
                     val prefs2 = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    if (prefs2.getBoolean(KEY_IS_RUNNING, false) &&
+                    if (overlayRecheckStillCurrent(
+                            capturedGeneration, generation,
+                            prefs2.getBoolean(KEY_IS_RUNNING, false)
+                        ) &&
                         _state.value.isRunning &&
                         !FloatingOverlayController.isOverlayShowing()
                     ) {

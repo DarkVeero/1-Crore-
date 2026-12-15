@@ -70,7 +70,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +77,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -708,14 +710,64 @@ class MainViewModel(
     // cloud read is the same story: retry/offline, never "new account".
     private val databaseErrorFlow = MutableStateFlow(false)
 
-    private fun <T> Flow<T>.catchDatabaseError(fallback: T): Flow<T> =
-        catch { e ->
-            // Round 3 Area A P3: cancellation is not a database error.
-            if (e is CancellationException) throw e
-            Log.e("MainViewModel", "Local database read failed", e)
-            databaseErrorFlow.value = true
-            emit(fallback)
+    // Round 14 Area A P3-2: how many database flows are
+    // currently in their retry loop. The error flag is
+    // count > 0, so one flow recovering does not clear
+    // the error screen while another is still failing.
+    private val databaseErrorFlowCount = AtomicLong(0L)
+
+    /**
+     * Round 14 Area A P3-2: retry, never die. The old
+     * catch{ emit(fallback) } COMPLETED the flow after one
+     * database error — every collector (UI state, widget
+     * counts, history) froze on the fallback for the rest
+     * of the process, even after the database recovered,
+     * and the widget collector cached the fallback 0/0
+     * over the real counts. Now: emit the fallback (UI
+     * flows only), back off, and resubscribe; a real
+     * emission clears this flow's error contribution.
+     * [emitFallbackOnError] = false for the widget counts:
+     * on error they emit NOTHING, so the last real counts
+     * stay cached/rendered instead of 0/0.
+     */
+    private fun <T> Flow<T>.catchDatabaseError(
+        fallback: T,
+        emitFallbackOnError: Boolean = true
+    ): Flow<T> {
+        val failing = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun clearFailing() {
+            if (failing.compareAndSet(true, false)) {
+                databaseErrorFlow.value =
+                    databaseErrorFlowCount.decrementAndGet() > 0L
+            }
         }
+        return onEach {
+            // A real emission means the database answered.
+            clearFailing()
+        }.retryWhen { e, attempt ->
+            // Round 3 Area A P3: cancellation is not a
+            // database error.
+            if (e is CancellationException) {
+                false
+            } else {
+                Log.e(
+                    "MainViewModel",
+                    "Local database read failed", e
+                )
+                if (failing.compareAndSet(false, true)) {
+                    databaseErrorFlowCount.incrementAndGet()
+                }
+                databaseErrorFlow.value = true
+                if (emitFallbackOnError) emit(fallback)
+                delay(databaseRetryDelayMillis(attempt))
+                true
+            }
+        }.onCompletion {
+            // Collector gone (cancelled / completed): this
+            // flow's error contribution must not stick.
+            clearFailing()
+        }
+    }
 
     private val updateStateFlow = MutableStateFlow(UpdateUiState())
     private val globalStatsFlow = MutableStateFlow(GlobalStatsCache.getCached(appContext))
@@ -889,6 +941,23 @@ class MainViewModel(
             .catchDatabaseError(0L)
             .map { count -> date to count }
     }
+
+    // Round 14 Area A P3-2: widget counts use no-emit-on-
+    // error variants — a database failure must not push
+    // (and cache) 0/0 over the real widget counts, and
+    // the collector must survive to push the recovered
+    // counts. See catchDatabaseError.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val widgetTodayStateFlow: Flow<Pair<LocalDate, Long>> =
+        currentDateFlow.flatMapLatest { date ->
+            repository.observeDayCount(currentUserId, date.toString())
+                .catchDatabaseError(0L, emitFallbackOnError = false)
+                .map { count -> date to count }
+        }
+
+    private val widgetTotalFlow: Flow<Long> =
+        repository.observeTotalCount(currentUserId)
+            .catchDatabaseError(0L, emitFallbackOnError = false)
 
     private val pendingSummaryFlow = combine(
         repository.observeHasPendingSync(currentUserId).catchDatabaseError(false),
@@ -1357,8 +1426,8 @@ class MainViewModel(
         // database failure must not crash this background launch.
         viewModelScope.launch {
             combine(
-                todayStateFlow,
-                repository.observeTotalCount(currentUserId).catchDatabaseError(0L)
+                widgetTodayStateFlow,
+                widgetTotalFlow
             ) { todayPair, total ->
                 todayPair.second to total
             }.collect { (today, total) ->
@@ -1865,6 +1934,12 @@ class MainViewModel(
     }
 
     fun onCompleteSetup(displayName: String, dailyTarget: Int) {
+        // Round 14 Area A P2-2: capture the reminder-edit
+        // generation at entry — the defaults fallback below
+        // may only arm when no reminder edit landed during
+        // setup (an edit's own latest-profile schedule is
+        // the authority then).
+        val reminderGenerationAtSetup = reminderEditGeneration.get()
         launchSafe {
             repository.completeSetup(
                 userId = currentUserId,
@@ -1874,22 +1949,34 @@ class MainViewModel(
             )
             AuthFlowStore.clearNewEmailSignup(appContext, currentUserId)
             initialLoadOfflineErrorFlow.value = false
-            val profile = repository.getProfileOnce(currentUserId)
-            // Round 6 Area C (P3): setup just completed, so reminders
-            // arm NOW — a null profile read here (race / Room blip)
-            // used to skip scheduling entirely and the new user got
-            // no reminders until a later app open re-armed them.
-            // Fall back to the entity defaults (18:00 / 21:00, on);
-            // the next profile-driven schedule overwrites them.
-            ReminderScheduler.scheduleReminders(
-                context = appContext,
-                enabled = profile?.remindersEnabled ?: true,
-                r1Hour = profile?.reminder1Hour ?: 18,
-                r1Minute = profile?.reminder1Minute ?: 0,
-                r2Hour = profile?.reminder2Hour ?: 21,
-                r2Minute = profile?.reminder2Minute ?: 0,
-                userId = currentUserId
-            )
+            // Round 14 Area A P2-2: arm via the generation-
+            // guarded latest-profile path — the direct
+            // schedule from a snapshot taken here overwrote
+            // a reminder edit landing during setup.
+            val scheduled = scheduleRemindersFromLatestProfile()
+            if (scheduled == null &&
+                reminderGenerationAtSetup ==
+                    reminderEditGeneration.get()
+            ) {
+                // Round 6 Area C (P3): setup just completed,
+                // so reminders arm NOW — a null profile read
+                // (race / Room blip) used to skip scheduling
+                // entirely and the new user got no reminders
+                // until a later app open. Fall back to the
+                // entity defaults (18:00 / 21:00, on), but
+                // only when no reminder edit superseded
+                // setup; the next profile-driven schedule
+                // overwrites them.
+                ReminderScheduler.scheduleReminders(
+                    context = appContext,
+                    enabled = true,
+                    r1Hour = 18,
+                    r1Minute = 0,
+                    r2Hour = 21,
+                    r2Minute = 0,
+                    userId = currentUserId
+                )
+            }
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
@@ -2205,8 +2292,15 @@ class MainViewModel(
                 // counter this sync covers — on success only
                 // these taps are cleared (subtract), never
                 // taps that land during the sync.
+                // Round 14 Area A P3-1: snapshot count AND
+                // epoch — if the 100-tap threshold reset
+                // fires during this sync, the success
+                // subtract must not clear the new epoch's
+                // taps a second time.
                 val unsyncedTapsAtSyncStart =
-                    getPersistedUnsyncedTapCount().toLong()
+                    WidgetAndFloatingBridge.unsyncedTapSnapshot(
+                        appContext
+                    )
                 isSyncingFlow.value = true
                 // Fix R5-S-P3-4 (Round 5): syncWithCloud already applies
                 // the same 10s timeout internally — the outer wrapper
@@ -2524,18 +2618,11 @@ class MainViewModel(
                     groupRestoreFailed = true
                 }
                 try {
-                    val profile = repository.getProfileOnce(currentUserId)
-                    if (profile != null && profile.setupCompleted) {
-                        ReminderScheduler.scheduleReminders(
-                            context = appContext,
-                            enabled = profile.remindersEnabled,
-                            r1Hour = profile.reminder1Hour,
-                            r1Minute = profile.reminder1Minute,
-                            r2Hour = profile.reminder2Hour,
-                            r2Minute = profile.reminder2Minute,
-                            userId = currentUserId
-                        )
-                    }
+                    // Round 14 Area A P2-2: generation-guarded
+                    // latest-profile arm — a reminder edit
+                    // landing during the restore must not be
+                    // overwritten by the restored snapshot.
+                    scheduleRemindersFromLatestProfile()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -2674,6 +2761,15 @@ class MainViewModel(
     }
 
     private fun onGlobalStatsUpdated(stats: GlobalCounterStats) {
+        // Round 14 Area A P3-4: monotonic guard — a stale
+        // fetch completing after a newer listener update
+        // regressed the Home total to the older copy.
+        if (!GlobalStatsCache.shouldAcceptStats(
+                globalStatsFlow.value, stats
+            )
+        ) {
+            return
+        }
         globalStatsFlow.value = stats
         if (MilestoneAnnouncementManager.getEligibleMilestoneCandidates(
                 context = appContext,
@@ -6786,18 +6882,10 @@ class MainViewModel(
                 }
                 if (remindersCancelled) {
                     try {
-                        val profile = repository.getProfileOnce(currentUserId)
-                        if (profile != null && profile.setupCompleted) {
-                            ReminderScheduler.scheduleReminders(
-                                context = appContext,
-                                enabled = profile.remindersEnabled,
-                                r1Hour = profile.reminder1Hour,
-                                r1Minute = profile.reminder1Minute,
-                                r2Hour = profile.reminder2Hour,
-                                r2Minute = profile.reminder2Minute,
-                                userId = currentUserId
-                            )
-                        }
+                        // Round 14 Area A P2-2: generation-
+                        // guarded latest-profile arm, like
+                        // every other re-arm path.
+                        scheduleRemindersFromLatestProfile()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -7118,6 +7206,16 @@ class MainViewModel(
 
     companion object {
         const val BATCH_SYNC_TAP_THRESHOLD = 100
+
+        /**
+         * Round 14 Area A P3-2: database-flow retry backoff
+         * (1s doubling, capped at 30s) — a permanently
+         * broken database retries gently instead of
+         * spinning, and a transient failure recovers fast.
+         */
+        internal fun databaseRetryDelayMillis(attempt: Long): Long =
+            (1_000L shl attempt.coerceIn(0L, 5L).toInt())
+                .coerceAtMost(30_000L)
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
         // Round 6 Area A P2: delete bounds (well under the
