@@ -39,6 +39,7 @@ import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.filterDaysFromGroupCreation
 import com.example.groups.mergeSelfGroupDays
+import com.example.groups.sanitizeGroupMemberDays
 import com.example.notifications.ReminderScheduler
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
@@ -3643,7 +3644,9 @@ class MainViewModel(
         )
         val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
             ?.let { filterDaysFromGroupCreation(it.days, group.createdAtMillis) } ?: emptyMap()
-        return mergeSelfGroupDays(ledgerDays, docDays)
+        val merged = mergeSelfGroupDays(ledgerDays, docDays)
+        val selfMember = group.members.firstOrNull { it.userId == currentUserId }
+        return if (selfMember != null) sanitizeGroupMemberDays(merged, selfMember) else merged
     }
 
     fun openMemberHistory(groupId: String, memberId: String) {
@@ -3673,9 +3676,12 @@ class MainViewModel(
             // Fix 322 Step 5: seed today's missing delta first, so
             // your own history shows the counts added on the old build.
             GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
-            val ledgerDays = filterDaysFromGroupCreation(
-                GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
-                group.createdAtMillis
+            val ledgerDays = sanitizeGroupMemberDays(
+                filterDaysFromGroupCreation(
+                    GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
+                    group.createdAtMillis
+                ),
+                member
             )
             if (ledgerDays.isNotEmpty()) {
                 val days = ledgerDays.entries.map { (dateKey, count) ->
@@ -3713,7 +3719,7 @@ class MainViewModel(
                         GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
                         group.createdAtMillis
                     )
-                    val merged = mergeSelfGroupDays(freshLedgerDays, docDays)
+                    val merged = sanitizeGroupMemberDays(mergeSelfGroupDays(freshLedgerDays, docDays), member)
                     if (merged != freshLedgerDays) {
                         val current = memberHistoryStateFlow.value
                         if (current != null && current.groupId == groupId && current.memberId == memberId) {
@@ -3784,7 +3790,7 @@ class MainViewModel(
                     // Fix 321: same creation-date guard — a doc written
                     // by the member's OLD app carries personal days from
                     // before the group existed; they never show here.
-                    val days = filterDaysFromGroupCreation(doc.days, group.createdAtMillis).entries.map { (dateKey, count) ->
+                    val days = sanitizeGroupMemberDays(filterDaysFromGroupCreation(doc.days, group.createdAtMillis), member).entries.map { (dateKey, count) ->
                         DailyCountEntity(
                             userId = memberId,
                             dateKey = dateKey,
@@ -3868,12 +3874,23 @@ class MainViewModel(
             if (count > 0L) daysToPush[dateKey] = count
         }
         if (daysToPush.isEmpty()) return
+        // Owner bug 15 Dec 2026: never re-push leaked personal days
+        // preserved from a pre-cutover doc — cap to members[]
+        // aggregates, so updating the app cleans the cloud doc too.
+        val selfMember = group.members.firstOrNull { it.userId == currentUserId }
+        val cleanDaysToPush = if (selfMember != null) {
+            sanitizeGroupMemberDays(daysToPush, selfMember)
+        } else {
+            daysToPush
+        }
+        // Even when clean is empty the push runs: it overwrites a
+        // polluted doc with empty days instead of leaving the leak.
         GroupRepository.pushMemberHistoryToCloud(
             context = appContext,
             userId = currentUserId,
             displayName = displayName,
             groupId = groupId,
-            days = daysToPush,
+            days = cleanDaysToPush,
             dailyTarget = profile.dailyTarget
         )
     }
@@ -3942,7 +3959,13 @@ class MainViewModel(
                     // Fix 321: creation-date guard — a member's OLD app
                     // mirrored personal days from before the group
                     // existed; they never reach the totals.
-                    onSuccess = { doc -> histories[userId] = doc.copy(days = filterDaysFromGroupCreation(doc.days, group.createdAtMillis)) },
+                    onSuccess = { doc ->
+                        val memberProgress = group.members.firstOrNull { it.userId == userId }
+                        val cleanDays = filterDaysFromGroupCreation(doc.days, group.createdAtMillis)
+                        histories[userId] = doc.copy(
+                            days = if (memberProgress != null) sanitizeGroupMemberDays(cleanDays, memberProgress) else cleanDays
+                        )
+                    },
                     onFailure = { failures++ }
                 )
             }

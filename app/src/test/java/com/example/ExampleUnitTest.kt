@@ -27,6 +27,34 @@ import java.time.LocalDate
 
 class ExampleUnitTest {
 
+    // Owner bug 15 Dec 2026 (JNDDR6): old-build member mirrored 106
+    // personal today into member_history while members[] group counts
+    // were 0 — ranking/history must sanitize to group-only numbers.
+    @Test
+    fun sanitizeGroupMemberDays_capsLeakedPersonalDaysToGroupAggregates() {
+        val today = LocalDate.of(2026, 12, 15) // Tuesday
+        val hafiz = com.example.groups.GroupMemberProgress(
+            userId = "hafiz", displayName = "Hafiz",
+            todayCount = 0L, todayDateKey = "2026-12-15",
+            lifetimeTotalCount = 0L,
+            weeklyCount = 0L,
+            weeklyDateKey = com.example.groups.GroupLogic.currentIsoWeekKey(today)
+        )
+        assertEquals(
+            emptyMap<String, Long>(),
+            com.example.groups.sanitizeGroupMemberDays(mapOf("2026-12-15" to 106L), hafiz, today)
+        )
+        // Clean data untouched; partial leak trimmed to aggregates.
+        val member = hafiz.copy(todayCount = 10L, weeklyCount = 25L, lifetimeTotalCount = 40L)
+        val clean = mapOf("2026-12-14" to 15L, "2026-12-15" to 10L)
+        assertEquals(clean, com.example.groups.sanitizeGroupMemberDays(clean, member, today))
+        val leaked = mapOf("2026-12-08" to 100L, "2026-12-14" to 15L, "2026-12-15" to 106L)
+        val sanitized = com.example.groups.sanitizeGroupMemberDays(leaked, member, today)
+        assertEquals(10L, sanitized["2026-12-15"])
+        assertEquals(25L, (sanitized["2026-12-14"] ?: 0L) + (sanitized["2026-12-15"] ?: 0L))
+        assertEquals(40L, sanitized.values.sum())
+    }
+
     @Test
     fun mainUiState_calculatesProgressStreakAndMetricsCorrectly() {
         val today = LocalDate.of(2026, 11, 15)

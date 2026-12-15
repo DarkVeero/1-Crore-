@@ -24,6 +24,7 @@ import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.filterDaysFromGroupCreation
+import com.example.groups.sanitizeGroupMemberDays
 import com.example.groups.isoWeekRangeForKey
 import com.example.groups.sumDaysInRange
 import com.google.firebase.Firebase
@@ -122,7 +123,7 @@ class GroupWeeklyTop3Worker(
                 val doc = GroupRepository.fetchMemberHistory(context, group.id, member.userId).getOrThrow()
                 filterDaysFromGroupCreation(doc.days, group.createdAtMillis)
             }
-            totals += member.displayName to sumDaysInRange(days, weekStart, weekEnd)
+            totals += member.displayName to sumDaysInRange(sanitizeGroupMemberDays(days, member), weekStart, weekEnd)
         }
         val topThree = rankClosedWeekTopThree(totals)
         if (topThree.isEmpty()) return false

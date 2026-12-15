@@ -129,6 +129,60 @@ fun filterDaysFromGroupCreation(
 }
 
 /**
+ * Owner bug 15 Dec 2026 (group JNDDR6): a member on an OLD build
+ * mirrors PERSONAL days into member_history (pre-Fix-320 mirror).
+ * filterDaysFromGroupCreation cannot catch same-day personal counts
+ * in a group created today, so the ranking showed Today: 0 / total 0
+ * while This week and the member history showed 106 personal.
+ * members[] (today / weekly / lifetime) is the group-only source of
+ * truth — it only moves on taps INSIDE the group. Display days are
+ * therefore capped to those aggregates: today <= effective today,
+ * current ISO week <= effective weekly, all days <= lifetime.
+ * Excess (leaked personal) is trimmed oldest-first, so today's and this week's real group counts survive. Clean data is
+ * untouched: on clean data the doc never exceeds the aggregates
+ * (Fix 324 Item 3 invariant). Every group consumer (ranking period,
+ * member history, group history, weekly top-3) sanitizes through
+ * here so all numbers inside a group agree.
+ */
+fun sanitizeGroupMemberDays(
+    days: Map<String, Long>,
+    member: GroupMemberProgress,
+    today: LocalDate = LocalDate.now()
+): Map<String, Long> {
+    val result = days
+        .filterValues { it > 0L }
+        .toMutableMap()
+    fun trimOldestFirst(excess: Long, keys: Collection<String>) {
+        var remaining = excess
+        for (key in keys.sorted()) {
+            if (remaining <= 0L) break
+            val current = result[key] ?: continue
+            val cut = minOf(current, remaining)
+            if (cut >= current) result.remove(key) else result[key] = current - cut
+            remaining -= cut
+        }
+    }
+    val todayKey = today.toString()
+    val todayCap = member.effectiveTodayCount(todayKey)
+    val todayValue = result[todayKey] ?: 0L
+    if (todayValue > todayCap) {
+        if (todayCap <= 0L) result.remove(todayKey) else result[todayKey] = todayCap
+    }
+    val (weekStart, weekEnd) = isoWeekRange(today)
+    val weekKeys = result.keys.filter { key ->
+        val date = runCatching { LocalDate.parse(key) }.getOrNull()
+        date != null && !date.isBefore(weekStart) && !date.isAfter(weekEnd)
+    }
+    val weekSum = weekKeys.sumOf { result[it] ?: 0L }
+    val weekCap = member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today))
+    if (weekSum > weekCap) trimOldestFirst(weekSum - weekCap, weekKeys)
+    val totalSum = result.values.sum()
+    val lifetimeCap = member.lifetimeTotalCount.coerceAtLeast(0L)
+    if (totalSum > lifetimeCap) trimOldestFirst(totalSum - lifetimeCap, result.keys.toList())
+    return result
+}
+
+/**
  * Fix 326 F1: merge the viewer's own per-group days from the two
  * sources that can hold them. The 144 migration dropped the legacy
  * (shared) ledger, so pre-cutover days live ONLY in the
