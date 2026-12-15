@@ -126,18 +126,26 @@ private fun computeCurrentStreak(
     profile: UserProfileEntity?,
     currentDate: LocalDate
 ): Int {
-    val target = (profile?.dailyTarget?.coerceAtLeast(1)
+    val profileTarget = (profile?.dailyTarget?.coerceAtLeast(1)
         ?: DuroodRepository.DEFAULT_DAILY_TARGET).toLong()
     val byDate = days.associateBy { it.dateKey }
+    // Round 2 Area A P3-11: judge each day by the target recorded
+    // FOR THAT DAY (R4-C9), like History — raising today's target
+    // used to retroactively break a streak earned at the old
+    // target, and lowering it invented one. Days with no recorded
+    // target fall back to the profile target.
+    fun targetFor(entry: DailyCountEntity?): Long =
+        entry?.dailyTarget?.takeIf { it > 0 }?.toLong() ?: profileTarget
     var cursor = currentDate
-    val todayDone = (byDate[cursor.toString()]?.count ?: 0L) >= target
+    val todayEntry = byDate[cursor.toString()]
+    val todayDone = (todayEntry?.count ?: 0L) >= targetFor(todayEntry)
     if (!todayDone) {
         cursor = cursor.minusDays(1)
     }
     var streak = 0
     while (true) {
         val entry = byDate[cursor.toString()]
-        if (entry != null && entry.count >= target) {
+        if (entry != null && entry.count >= targetFor(entry)) {
             streak++
             cursor = cursor.minusDays(1)
         } else {
@@ -946,7 +954,11 @@ class MainViewModel(
                 OneCroreWidgetProvider.updateAllWidgetsWithCounts(
                     context = appContext,
                     todayCount = today,
-                    totalCount = total
+                    totalCount = total,
+                    // Round 2 Area A P2-6: keyed to this VM's user —
+                    // a stale collector after an account switch must
+                    // not push the previous user's counts.
+                    userId = currentUserId
                 )
             }
         }
@@ -1464,6 +1476,13 @@ class MainViewModel(
     internal fun mapSyncErrorMessage(error: Throwable?): String {
         val raw = error?.message.orEmpty()
         return when {
+            // Round 2 Area A P3-12: the deleted-account message must
+            // survive mapping verbatim — the generic branch prefixed
+            // "Sync failed: ", so the equality check in triggerSync
+            // never matched and the user was promised a retry for an
+            // account that can never sync again.
+            raw.contains(DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) ->
+                DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
             raw.contains("PERMISSION_DENIED", ignoreCase = true) ||
                 raw.contains("permission", ignoreCase = true) ->
                 "Sync failed: server refused the write (permissions)"
@@ -1603,7 +1622,7 @@ class MainViewModel(
                             ?: "Group sync failed — will retry"
                     } else if (result.isSuccess) {
                         "Synced with cloud"
-                    } else if (mappedError == DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) {
+                    } else if (mappedError?.contains(DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) == true) {
                         // Fix 120 (Round 7 S-P3-1): a deleted account can
                         // never sync again — do not promise a retry.
                         mappedError
@@ -4729,6 +4748,24 @@ class MainViewModel(
                 GroupRepository.restoreLocalGroupsSnapshot(appContext, groupsSnapshot)
                 runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
                 runCatching { com.example.floating.FloatingCounterManager.startFloatingButton(appContext) }
+                // Round 2 Area A P3-13: reminders were cancelled
+                // above before the delete — a failed delete left the
+                // signed-in user with no reminders until restart.
+                // Reschedule from the surviving profile.
+                runCatching {
+                    val profile = repository.getProfileOnce(currentUserId)
+                    if (profile != null && profile.setupCompleted) {
+                        ReminderScheduler.scheduleReminders(
+                            context = appContext,
+                            enabled = profile.remindersEnabled,
+                            r1Hour = profile.reminder1Hour,
+                            r1Minute = profile.reminder1Minute,
+                            r2Hour = profile.reminder2Hour,
+                            r2Minute = profile.reminder2Minute,
+                            userId = currentUserId
+                        )
+                    }
+                }
                 statusMessageFlow.value = result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                 return@launch
             }

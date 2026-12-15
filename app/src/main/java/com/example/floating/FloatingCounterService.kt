@@ -484,7 +484,9 @@ internal object FloatingOverlayController {
     }
 
     private fun handleBubbleTap(appContext: Context, bubble: OneCroreFloatingBubbleView) {
-        vibrateTick(appContext, strong = false)
+        // Round 2 Area A P2-5: vibrate only once the tap is ACCEPTED
+        // (below) — a refused/failed tap buzzed exactly like a
+        // counted one.
         val hadPendingFlash = flashClearRunnable != null || FloatingCounterManager.state.value.flashingNumber != null
         flashClearRunnable?.let { mainHandler.removeCallbacks(it) }
         flashClearRunnable = null
@@ -502,6 +504,7 @@ internal object FloatingOverlayController {
                 if (!snapshot.accepted) {
                     return@launch
                 }
+                vibrateTick(appContext, strong = false)
                 val latestState = FloatingCounterManager.state.value
                 if (!latestState.isRunning) {
                     removeOverlayViews()

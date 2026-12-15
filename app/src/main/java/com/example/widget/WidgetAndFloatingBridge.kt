@@ -62,7 +62,15 @@ object WidgetAndFloatingBridge {
             val trimmed = userId.trim()
             editor.putString(KEY_ACTIVE_USER_ID, trimmed)
             editor.remove(KEY_SIGNED_OUT)
-            if (previousUserId != null && previousUserId != trimmed) {
+            // Round 2 Area A P2-6: also clear when there was no stored
+            // active user but a cache owned by someone else exists
+            // (sign-out cleared the active id in an older build, or
+            // the cache outlived it) — getCachedCounts already hid
+            // it, but it must not survive to be re-attributed.
+            val cachedOwner = prefs.getString(KEY_CACHED_USER_ID, null)
+            if ((previousUserId != null && previousUserId != trimmed) ||
+                (cachedOwner != null && cachedOwner != trimmed)
+            ) {
                 clearCachedCounts(editor)
             }
         }
@@ -107,9 +115,15 @@ object WidgetAndFloatingBridge {
         userId: String? = null
     ) {
         if (userId?.trim() == FALLBACK_USER_ID) return
-        val ownerId = userId?.trim()?.takeIf { it.isNotBlank() }
-            ?: getStoredActiveUserId(context)
-            ?: return
+        val explicitOwner = userId?.trim()?.takeIf { it.isNotBlank() }
+        val activeUserId = getStoredActiveUserId(context)
+        // Round 2 Area A P2-6: counts resolved for a user who is no
+        // longer the active user (account switched / signed out
+        // while the read was in flight) must not be cached — they
+        // rendered as the new user's counts. Signed-out (no active
+        // user) caches nothing either.
+        if (explicitOwner != null && explicitOwner != activeUserId) return
+        val ownerId = explicitOwner ?: activeUserId ?: return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -233,7 +247,7 @@ object WidgetAndFloatingBridge {
         val todayCount = dailyDao.getDay(userId, todayKey)?.count ?: 0L
         val totalCount = dailyDao.getTotalCountOnce(userId)
         cacheLatestCounts(appContext, todayCount, totalCount, todayKey, userId = userId)
-        OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount)
+        OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount, userId = userId)
 
         // Queue background WorkManager outbox sync (NO cloud write per single tap)
         SyncWorker.enqueueWhenOnline(appContext)
@@ -263,12 +277,18 @@ object WidgetAndFloatingBridge {
     fun refreshWidgetsFromDatabaseAsync(
         context: Context,
         todayCountHint: Long? = null,
-        totalCountHint: Long? = null
+        totalCountHint: Long? = null,
+        // Round 2 Area A P2-6: hint counts are keyed to their owner;
+        // without an owner they are attributed to the active user
+        // only at call time (legacy callers), never across a switch.
+        userId: String? = null
     ) {
         val appContext = context.applicationContext
         if (todayCountHint != null && totalCountHint != null) {
-            cacheLatestCounts(appContext, todayCountHint, totalCountHint)
-            OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCountHint, totalCountHint)
+            cacheLatestCounts(appContext, todayCountHint, totalCountHint, userId = userId)
+            OneCroreWidgetProvider.updateAllWidgetsWithCounts(
+                appContext, todayCountHint, totalCountHint, userId = userId
+            )
             return
         }
         bridgeScope.launch {
@@ -276,7 +296,8 @@ object WidgetAndFloatingBridge {
             OneCroreWidgetProvider.updateAllWidgetsWithCounts(
                 context = appContext,
                 todayCount = snap.todayCount,
-                totalCount = snap.totalCount
+                totalCount = snap.totalCount,
+                userId = snap.userId
             )
         }
     }

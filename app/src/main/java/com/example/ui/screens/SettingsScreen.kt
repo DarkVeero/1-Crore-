@@ -93,9 +93,11 @@ import com.example.update.AppUpdateManager
 import com.google.firebase.Firebase
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.tasks.await
 import java.time.LocalDate
 import java.util.Locale
@@ -192,14 +194,22 @@ fun SettingsScreen(
         if (uri != null) {
             scope.launch {
                 try {
-                    val json = onExportBackupJson()
-                    // Round 1 Area A: a null stream is a failure, not a
-                    // success — the old ?.use skipped the write and
-                    // still announced "Backup saved successfully."
-                    val out = context.contentResolver.openOutputStream(uri)
-                        ?: throw IllegalStateException("Could not open the selected file.")
-                    out.use { stream ->
-                        stream.write(json.toByteArray(Charsets.UTF_8))
+                    // Round 2 Area A P2-8: generate + validate the
+                    // bytes fully BEFORE opening the destination —
+                    // opening truncates an existing backup file, so
+                    // nothing may fail after that point except the
+                    // write itself. File IO runs off Main.
+                    val bytes = onExportBackupJson().toByteArray(Charsets.UTF_8)
+                    require(bytes.isNotEmpty()) { "Backup was empty." }
+                    withContext(Dispatchers.IO) {
+                        // Round 1 Area A: a null stream is a failure,
+                        // not a success.
+                        val out = context.contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Could not open the selected file.")
+                        out.use { stream ->
+                            stream.write(bytes)
+                            stream.flush()
+                        }
                     }
                     localNotice = "Backup saved successfully."
                 } catch (e: Exception) {
@@ -215,10 +225,17 @@ fun SettingsScreen(
         if (uri != null) {
             scope.launch {
                 try {
-                    val content = context.contentResolver.openInputStream(uri)?.use {
-                        it.bufferedReader(Charsets.UTF_8).readText()
+                    // Round 2 Area A P2-8: read off Main, size-capped,
+                    // and a null stream says so (it used to read as
+                    // "Selected file is empty.").
+                    val content = withContext(Dispatchers.IO) {
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: throw IllegalStateException("Could not open the selected file.")
+                        input.use {
+                            com.example.data.BackupCodec.readBackupTextBounded(it)
+                        }
                     }
-                    if (!content.isNullOrBlank()) {
+                    if (content.isNotBlank()) {
                         pendingRestoreJson = content
                     } else {
                         localNotice = "Selected file is empty."
@@ -252,11 +269,20 @@ fun SettingsScreen(
             )
 
             val bannerText = localNotice ?: uiState.statusMessage
-            LaunchedEffect(bannerText) {
+            // Round 2 Area A P3-15: the timer used to clear BOTH the
+            // local notice and the status message whichever was
+            // showing — a status arriving under a local notice (or
+            // vice versa) was wiped unseen. Clear only the source
+            // that was shown, and restart when the source changes.
+            LaunchedEffect(bannerText, localNotice != null) {
                 if (bannerText != null) {
+                    val wasLocalNotice = localNotice != null
                     delay(4000L)
-                    localNotice = null
-                    onClearStatusMessage()
+                    if (wasLocalNotice) {
+                        if (localNotice == bannerText) localNotice = null
+                    } else {
+                        onClearStatusMessage()
+                    }
                 }
             }
             if (bannerText != null) {
@@ -1312,6 +1338,10 @@ private fun EditPlanDialog(
     // C-P3-2: typed 0 must stay 0 (Save disabled) — the old coerceIn
     // turned 0 into 1 and enabled Save with a 1/day plan.
     val parsedDaily = dailyInput.toIntOrNull()?.takeIf { it > 0 }?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
+    // Round 2 Area A P3-15: typing over 10,000,000 silently clamped
+    // on Save (field showed 99,999,999, plan became 10,000,000).
+    // Say so and block Save until it is in range.
+    val dailyOverMax = (dailyInput.toLongOrNull() ?: 0L) > DuroodRepository.ONE_CRORE
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1353,6 +1383,12 @@ private fun EditPlanDialog(
                         }
                     },
                     label = { Text("Daily Target") },
+                    supportingText = if (dailyOverMax) {
+                        { Text("Maximum is 10,000,000 per day.", color = palette.onCardSubtext) }
+                    } else {
+                        null
+                    },
+                    isError = dailyOverMax,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = appOutlinedTextFieldColors(),
@@ -1367,7 +1403,7 @@ private fun EditPlanDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = parsedDaily > 0,
+                    enabled = parsedDaily > 0 && !dailyOverMax,
                     onClick = { onSave(parsedDaily) }
                 )
             }

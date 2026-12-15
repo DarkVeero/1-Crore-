@@ -107,7 +107,10 @@ interface DailyCountDao {
     suspend fun incrementDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0) {
         if (delta <= 0L) return
         val existing = getDay(userId, dateKey)
-        val newCount = ((existing?.count ?: 0L) + delta).coerceIn(0L, 100_000_000L)
+        // Round 2 Area A P3-9: a tap never lowers the count — a row
+        // already above the 100M cap (poisoned cloud value) used to be
+        // clamped DOWN to the cap by the next tap.
+        val newCount = maxOf(existing?.count ?: 0L, ((existing?.count ?: 0L) + delta).coerceIn(0L, 100_000_000L))
         // R4-C9: stamp the day with the target in force when it is first created;
         // later increments keep the recorded target (never overwrite it with
         // today's target, or History would re-judge old days).
@@ -215,6 +218,22 @@ interface DailyCountDao {
     @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
     suspend fun markDaySyncedIfUnchangedWithBaseline(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, baseline: Long): Int
 
+    // Round 2 Area A P3-10: compare-and-clear for the post-push
+    // reconciliation — same atomic guard as
+    // markDaySyncedIfUnchangedWithBaseline but WITHOUT the
+    // isManualEdit = 0 condition: a manual row just absolute-pushed
+    // must clear only if it is still exactly the pushed row, and an
+    // edit landing between the reconcile read and the clear must
+    // stay pending (the old unconditional mark cleared it unpushed).
+    @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis")
+    suspend fun markDaySyncedIfUnchangedAnyManual(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, baseline: Long): Int
+
+    // Round 2 Area A P3-10: atomic adopt-cloud-count for reconcile —
+    // the upsert-from-read could overwrite an edit landing between
+    // the read and the write.
+    @Query("UPDATE daily_counts SET count = :finalCount, pendingSync = 0, isManualEdit = 0, lastSyncedCount = :finalCount, updatedAtMillis = MAX(updatedAtMillis, :nowMillis) WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
+    suspend fun adoptCloudDayCountIfUnchanged(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, finalCount: Long, nowMillis: Long): Int
+
     @Query("UPDATE daily_counts SET pendingSync = 1 WHERE userId = :userId")
     suspend fun markAllDaysPendingSync(userId: String)
 
@@ -252,7 +271,7 @@ interface CustomCounterDao {
         if (existing.userId != userId || existing.isDeleted) return
         upsertCounter(
             existing.copy(
-                currentCount = (existing.currentCount + delta).coerceIn(0L, 100_000_000L),
+                currentCount = maxOf(existing.currentCount, (existing.currentCount + delta).coerceIn(0L, 100_000_000L)),
                 pendingSync = true,
                 updatedAtMillis = nowMillis
             )
@@ -296,7 +315,12 @@ interface CustomCounterDao {
                 name = cleanName,
                 targetCount = targetCount.coerceIn(1L, 100_000_000L),
                 pendingSync = true,
-                isManualEdit = true,
+                // Round 2 Area A P1-1: a rename/target-only edit is NOT
+                // a manual count edit — marking it manual made the next
+                // sync absolute-push the count and overwrite another
+                // phone's taps. Preserve a manual flag already pending
+                // from a real count edit; never set it here.
+                isManualEdit = existing.isManualEdit,
                 updatedAtMillis = nowMillis
             )
         )
@@ -313,7 +337,7 @@ interface CustomCounterDao {
                 targetCount = targetCount.coerceIn(1L, 100_000_000L),
                 currentCount = currentCount.coerceIn(0L, 100_000_000L),
                 pendingSync = true,
-                isManualEdit = currentCount != existing.currentCount,
+                isManualEdit = existing.isManualEdit || currentCount.coerceIn(0L, 100_000_000L) != existing.currentCount,
                 updatedAtMillis = nowMillis
             )
         )
@@ -354,6 +378,13 @@ interface CustomCounterDao {
     // the baseline — mirroring markDaySyncedIfUnchangedWithBaseline.
     @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
     suspend fun markCounterSyncedIfUnchangedWithBaseline(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long): Int
+
+    // Round 2 Area A P3-10: counter twins of the day queries above.
+    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis")
+    suspend fun markCounterSyncedIfUnchangedAnyManual(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long): Int
+
+    @Query("UPDATE custom_counters SET currentCount = :finalCount, pendingSync = 0, isManualEdit = 0, lastSyncedCount = :finalCount, updatedAtMillis = MAX(updatedAtMillis, :nowMillis) WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
+    suspend fun adoptCloudCounterCountIfUnchanged(id: String, currentCount: Long, updatedAtMillis: Long, finalCount: Long, nowMillis: Long): Int
 
     @Query("DELETE FROM custom_counters WHERE id = :id")
     suspend fun hardDeleteCounter(id: String)

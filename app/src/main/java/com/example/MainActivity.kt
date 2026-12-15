@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ThemePreferenceStore.reloadFromDevicePrefs(this)
         pendingVerificationCode = extractVerificationOobCode(intent?.data)
-        pendingWidgetAction = intent?.getStringExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
+        pendingWidgetAction = OneCroreWidgetProvider.sanitizeWidgetAction(
+            intent?.getStringExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
+        )
         pendingAnnouncementRequest = AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)
         pendingOpenUpdateInstall = intent?.getBooleanExtra(
             UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
@@ -111,7 +113,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingVerificationCode = extractVerificationOobCode(intent.data)
-        intent.getStringExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)?.let { action ->
+        OneCroreWidgetProvider.sanitizeWidgetAction(
+            intent.getStringExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
+        )?.let { action ->
             pendingWidgetAction = action
         }
         AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)?.let { request ->

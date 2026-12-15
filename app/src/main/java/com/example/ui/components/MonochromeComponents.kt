@@ -115,13 +115,19 @@ fun rememberReduceMotion(): Boolean {
 
 // Fix 122 (Round 7 U-P3-4/U-P3-5): these formatters were allocated on
 // every call — formatNumber runs on every counter/Home recomposition.
-// Cached at file level; all callers are on the main thread, and neither
-// formatter is shared across threads.
-private val cachedNumberFormat: NumberFormat = NumberFormat.getNumberInstance(Locale.US)
-private val cachedSyncTimeFormat: SimpleDateFormat =
+// Round 2 Area A P3-14: NumberFormat/SimpleDateFormat are NOT
+// thread-safe and formatNumber is called off Main too (widget
+// provider binder thread, floating service, background sync
+// messages) — a shared instance corrupts output under concurrency.
+// One instance per thread instead.
+private val cachedNumberFormat = ThreadLocal.withInitial<NumberFormat> {
+    NumberFormat.getNumberInstance(Locale.US)
+}
+private val cachedSyncTimeFormat = ThreadLocal.withInitial<SimpleDateFormat> {
     SimpleDateFormat("dd MMM, h:mm a", Locale.getDefault())
+}
 
-fun formatNumber(value: Long): String = cachedNumberFormat.format(value)
+fun formatNumber(value: Long): String = cachedNumberFormat.get()!!.format(value)
 
 fun formatSyncTime(millis: Long): String {
     if (millis <= 0L) return "Not synced yet"
@@ -129,7 +135,7 @@ fun formatSyncTime(millis: Long): String {
     return when {
         diff < 60_000L -> "Just now"
         diff < 3_600_000L -> "${diff / 60_000L}m ago"
-        else -> cachedSyncTimeFormat.format(Date(millis))
+        else -> cachedSyncTimeFormat.get()!!.format(Date(millis))
     }
 }
 

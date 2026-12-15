@@ -31,6 +31,17 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
+        // Round 2 Area A P3-15: this receiver is exported (the
+        // system sends APPWIDGET_UPDATE), so any app could broadcast
+        // the custom actions and toggle the floating pill. Custom
+        // actions are honoured only with the per-install token our
+        // own PendingIntent carries.
+        if (intent.action == ACTION_WIDGET_ENABLE_FLOATING_BROADCAST ||
+            intent.action == ACTION_WIDGET_REFRESH
+        ) {
+            val expected = widgetActionToken(context)
+            if (intent.getStringExtra(EXTRA_WIDGET_TOKEN) != expected) return
+        }
         when (intent.action) {
             ACTION_WIDGET_ENABLE_FLOATING_BROADCAST -> {
                 handleFloatingButtonFromWidget(context)
@@ -45,6 +56,31 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         private var lastPushedToday: Long? = null
         private var lastPushedTotal: Long? = null
         private var lastPushedFloating: Boolean? = null
+        // Round 2 Area A P2-6: the dedup is keyed by owner too — the
+        // same numbers for a different user are a different push
+        // (and a stale push for the previous user is dropped below).
+        private var lastPushedUserId: String? = null
+        const val EXTRA_WIDGET_TOKEN = "extra_one_crore_widget_token"
+        private const val TOKEN_PREFS_NAME = "one_crore_widget_token_prefs"
+        private const val KEY_WIDGET_TOKEN = "widget_action_token"
+
+        internal fun widgetActionToken(context: Context): String {
+            val prefs = context.applicationContext
+                .getSharedPreferences(TOKEN_PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getString(KEY_WIDGET_TOKEN, null)?.takeIf { it.isNotBlank() }?.let { return it }
+            val token = java.util.UUID.randomUUID().toString()
+            prefs.edit().putString(KEY_WIDGET_TOKEN, token).apply()
+            return token
+        }
+
+        // Round 2 Area A P3-15: MainActivity is exported; only the
+        // three known widget actions may ride its intent extra.
+        fun sanitizeWidgetAction(action: String?): String? =
+            action?.takeIf {
+                it == ACTION_WIDGET_ADD_CUSTOM ||
+                    it == ACTION_WIDGET_OPEN_COUNTER ||
+                    it == ACTION_WIDGET_ENABLE_FLOATING
+            }
         const val EXTRA_WIDGET_ACTION = "extra_one_crore_widget_action"
         const val ACTION_WIDGET_ADD_CUSTOM = "widget_action_add_custom"
         const val ACTION_WIDGET_OPEN_COUNTER = "widget_action_open_counter"
@@ -169,6 +205,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             }
             val floatingBroadcastIntent = Intent(appContext, OneCroreWidgetProvider::class.java).apply {
                 action = ACTION_WIDGET_ENABLE_FLOATING_BROADCAST
+                putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
             }
             val floatingPendingIntent = PendingIntent.getBroadcast(
                 appContext,
@@ -193,13 +230,24 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         fun updateAllWidgetsWithCounts(
             context: Context,
             todayCount: Long,
-            totalCount: Long
+            totalCount: Long,
+            // Round 2 Area A P2-6: owner of these counts. A push for
+            // a user who is no longer active (switch/sign-out raced
+            // the collector) is dropped instead of rendering the
+            // previous user's numbers on the widget.
+            userId: String? = null
         ) {
             val appContext = context.applicationContext
-            WidgetAndFloatingBridge.cacheLatestCounts(appContext, todayCount, totalCount)
+            val activeUserId = WidgetAndFloatingBridge.getStoredActiveUserId(appContext)
+            val ownerId = userId?.trim()?.takeIf { it.isNotBlank() }
+            if (ownerId != null && ownerId != activeUserId) return
+            val effectiveUserId = ownerId ?: activeUserId
+            WidgetAndFloatingBridge.cacheLatestCounts(
+                appContext, todayCount, totalCount, userId = effectiveUserId
+            )
             // R3-P2-16: same as buildRemoteViews — ON whenever any pill runs.
             val isFloatingRunning = FloatingCounterManager.isRunning(appContext)
-        if (lastPushedToday == todayCount && lastPushedTotal == totalCount && lastPushedFloating == isFloatingRunning) return
+        if (lastPushedToday == todayCount && lastPushedTotal == totalCount && lastPushedFloating == isFloatingRunning && lastPushedUserId == effectiveUserId) return
             runCatching {
                 val manager = AppWidgetManager.getInstance(appContext) ?: return
                 val component = ComponentName(appContext, OneCroreWidgetProvider::class.java)
@@ -224,6 +272,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 lastPushedToday = todayCount
                 lastPushedTotal = totalCount
                 lastPushedFloating = isFloatingRunning
+                lastPushedUserId = effectiveUserId
             }
         }
     }

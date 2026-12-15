@@ -263,6 +263,18 @@ object FloatingCounterManager {
         }, 500L)
     }
 
+    // Round 2 Area A P2-7: a half-started pill must leave nothing
+    // behind — overlay attached but service failed (orphan bubble
+    // with no foreground service), or service started but overlay
+    // failed (foreground notification with no bubble). Tear down
+    // both, whichever half succeeded.
+    private fun cleanupFailedStart(appContext: Context) {
+        runCatching { FloatingOverlayController.removeOverlayViews() }
+        runCatching {
+            appContext.stopService(Intent(appContext, FloatingCounterService::class.java))
+        }
+    }
+
     fun startFloatingButton(context: Context): Boolean {
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -305,6 +317,7 @@ object FloatingCounterManager {
         if (!overlayAttached || !serviceStarted) {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_IS_RUNNING, false).remove(KEY_TARGET_MODE).remove(KEY_TARGET_GROUP_ID).apply()
             _state.value = FloatingBubbleUiState()
+            cleanupFailedStart(appContext)
             runCatching { OneCroreWidgetProvider.updateAllWidgetsState(appContext) }
             return false
         } else {
@@ -357,6 +370,7 @@ object FloatingCounterManager {
         if (!overlayAttached || !serviceStarted) {
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_IS_RUNNING, false).remove(KEY_TARGET_MODE).remove(KEY_TARGET_GROUP_ID).apply()
             _state.value = FloatingBubbleUiState()
+            cleanupFailedStart(appContext)
             runCatching { OneCroreWidgetProvider.updateAllWidgetsState(appContext) }
             return false
         } else {
@@ -508,19 +522,30 @@ object FloatingCounterManager {
     ): Pair<Long, WidgetCountsSnapshot> {
         val appContext = context.applicationContext
         val current = _state.value
+        // Round 2 Area A P3-15: a tap landing after stop (queued
+        // overlay event, stale compose bubble) must not count — the
+        // MAIN path incremented with no pill running.
+        if (!current.isRunning) {
+            return current.sessionCount to WidgetCountsSnapshot(
+                userId = userIdOverride?.trim().orEmpty(),
+                todayCount = 0L, totalCount = 0L, accepted = false
+            )
+        }
         if (current.mode == FloatingTargetMode.GROUP && !current.activeGroupId.isNullOrBlank()) {
             val groupId = current.activeGroupId
             val userId = WidgetAndFloatingBridge.resolveUserId(appContext, db, userIdOverride)
             val existingGroup = GroupRepository.getGroupById(appContext, groupId)
             if (existingGroup == null) {
                 stopFloatingButton(appContext)
+                // Round 2 Area A P2-5: accepted=false so the service
+                // does not pulse/vibrate for a tap that never counted.
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(appContext, db, userIdOverride, todayKey)
-                return 0L to snap
+                return 0L to snap.copy(accepted = false)
             }
             if (existingGroup.members.none { it.userId == userId }) {
                 stopFloatingButton(appContext)
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(appContext, db, userIdOverride, todayKey)
-                return 0L to snap
+                return 0L to snap.copy(accepted = false)
             }
             val profileName = runCatching {
                 db.userProfileDao().getProfile(userId)?.displayName
@@ -564,7 +589,9 @@ object FloatingCounterManager {
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(
                     appContext, db, userIdOverride, todayKey
                 )
-                return existingGroup.effectiveGroupTotal to snap
+                // Round 2 Area A P2-5: accepted=false — no pulse, no
+                // vibrate for a failed group tap.
+                return existingGroup.effectiveGroupTotal to snap.copy(accepted = false)
             }
 
             val updatedGroup = adjustResult.getOrNull() ?: existingGroup
