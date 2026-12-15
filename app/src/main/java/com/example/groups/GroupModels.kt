@@ -1,6 +1,8 @@
 package com.example.groups
 
+import com.example.MAX_PADDED_WIRE_CHARS
 import com.example.boundedNameForDisplay
+import com.example.boundedTrimmedOrNull
 import com.example.capErrorDetailText
 import com.example.data.DuroodRepository
 import java.text.NumberFormat
@@ -27,7 +29,14 @@ enum class GroupType(val wireValue: String, val displayLabel: String) {
 
     companion object {
         fun fromWire(raw: String?): GroupType {
-            return when (raw?.trim()?.lowercase()) {
+            // Round 42 Area B N1: raw length before
+            // trim/lowercase — a mega wire value reads
+            // as the default, never scanned whole.
+            // Padded-short values trim as before.
+            return when (
+                boundedTrimmedOrNull(raw, MAX_PADDED_WIRE_CHARS)
+                    ?.lowercase()
+            ) {
                 "custom_zikr", "zikr" -> CUSTOM_ZIKR
                 else -> MAIN_DUROOD
             }
@@ -50,7 +59,13 @@ enum class GroupCelebrationType(val wireValue: String) {
 
     companion object {
         fun fromWire(raw: String?): GroupCelebrationType {
-            return entries.firstOrNull { it.wireValue == raw?.trim()?.lowercase() } ?: WEEKLY_TOP_3_GROUP
+            // Round 42 Area B N1: see GroupType.fromWire.
+            val clean = boundedTrimmedOrNull(
+                raw, MAX_PADDED_WIRE_CHARS
+            )?.lowercase()
+            return entries.firstOrNull {
+                it.wireValue == clean
+            } ?: WEEKLY_TOP_3_GROUP
         }
     }
 }
@@ -321,30 +336,58 @@ data class GroupItem(
         get() = String.format(Locale.US, "%.2f%%", progressFraction * 100f)
 
     fun rankedMembers(currentDateKey: String = LocalDate.now().toString()): List<GroupMemberProgress> {
-        return members.sortedWith(
-            compareByDescending<GroupMemberProgress> { it.lifetimeTotalCount.coerceAtLeast(0L) }
-                .thenByDescending { it.effectiveTodayCount(currentDateKey) }
-                // Round 41 Area B F1 (audit): bounded
-                // sort key — lowercasing a corrupt
-                // mega name whole per comparison;
-                // legit <=80 key byte-identical.
-                .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
-                .thenBy { it.userId }
+        // Round 42 Area B N6: sort keys precomputed
+        // ONCE per member — the selector form
+        // recomputed the bounded name key (and the
+        // today count) on every comparison.
+        data class Ranked(
+            val member: GroupMemberProgress,
+            val lifetime: Long,
+            val today: Long,
+            val nameKey: String
         )
+        return members.map { member ->
+            Ranked(
+                member,
+                member.lifetimeTotalCount.coerceAtLeast(0L),
+                member.effectiveTodayCount(currentDateKey),
+                boundedNameForDisplay(member.displayName, "")
+                    .lowercase(Locale.US)
+            )
+        }.sortedWith(
+            compareByDescending<Ranked> { it.lifetime }
+                .thenByDescending { it.today }
+                .thenBy { it.nameKey }
+                .thenBy { it.member.userId }
+        ).map { it.member }
     }
 
     fun weeklyTopThree(): List<GroupMemberProgress> {
+        // Round 42 Area B N6: keys precomputed once
+        // (see rankedMembers).
+        data class Ranked(
+            val member: GroupMemberProgress,
+            val weekly: Long,
+            val nameKey: String
+        )
         return members
-            .filter { it.effectiveWeeklyCount() > 0L }
+            .map { member ->
+                Ranked(
+                    member,
+                    member.effectiveWeeklyCount(),
+                    boundedNameForDisplay(member.displayName, "")
+                        .lowercase(Locale.US)
+                )
+            }
+            .filter { it.weekly > 0L }
             .sortedWith(
-                compareByDescending<GroupMemberProgress> { it.effectiveWeeklyCount() }
-                    .thenByDescending { it.lifetimeTotalCount }
-                    // Round 41 Area B F1 (audit): bounded
-                    // sort key (see rankedMembers).
-                    .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
-                    .thenBy { it.userId }
+                compareByDescending<Ranked> { it.weekly }
+                    .thenByDescending { it.member.lifetimeTotalCount }
+                    .thenBy { it.nameKey }
+                    .thenBy { it.member.userId }
             )
             .take(3)
+            .map { it.member }
     }
 }
 
@@ -439,7 +482,16 @@ object GroupLogic {
     private val INVITE_CODE_LABEL =
         Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%])""")
 
+    // Round 42 Area B N1/N3: a real code is 6 chars;
+    // padded/hyphenated-short forms stay well inside
+    // this. A mega raw value is rejected on length
+    // BEFORE trim/regex/uppercase scan it whole, and
+    // reads as "" — never a bounded prefix, which
+    // could alias a different group's code.
+    internal const val MAX_NORMALIZE_CODE_CHARS = 512
+
     fun normalizeInviteCode(raw: String): String {
+        if (raw.length > MAX_NORMALIZE_CODE_CHARS) return ""
         // Round 17 Area B P3-11: strip to ASCII BEFORE
         // uppercasing. Uppercase first manufactures code
         // characters from non-ASCII letters (ß -> SS,
@@ -497,7 +549,18 @@ object GroupLogic {
     fun parseDigitInput(raw: String): Long? =
         normalizeDigitInput(raw).trim().toLongOrNull()
 
+    // Round 42 Area B N1: the pasted share message /
+    // link / bare code is a few hundred chars. A mega
+    // paste is rejected on length before trim and the
+    // link/label regexes scan it whole; searching
+    // only a prefix could extract an early fake link
+    // ahead of a genuine one past the cut.
+    internal const val MAX_EXTRACT_CODE_INPUT_CHARS = 4_096
+
     fun extractInviteCodeInput(raw: String): String {
+        if (raw.length > MAX_EXTRACT_CODE_INPUT_CHARS) {
+            return ""
+        }
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         // Invite link pasted into the manual join box (or anywhere in a
@@ -722,6 +785,15 @@ object GroupLogic {
         group: GroupItem,
         downloadUrl: String? = null
     ): String {
+        // Round 42 Area B N3: judge the code BEFORE
+        // building — a corrupt mega code was
+        // normalize-scanned whole and emitted TWICE
+        // (link + code line). normalizeInviteCode now
+        // length-judges first and reads mega as ""
+        // (non-aliasing: no prefix of it can pose as
+        // another group's code), so the message stays
+        // bounded. Production share passes the bound
+        // exact code, byte-identical to before.
         val code = normalizeInviteCode(group.inviteCode)
         val cleanGroupName = sanitizeShareGroupName(group.name)
         return buildString {

@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.boundedNameForDisplay
+import com.example.parseDateKeyOrNull
 import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
@@ -112,7 +113,7 @@ fun buildCombinedGroupDays(
     }
     return days.entries
         .mapNotNull { (dateKey, count) ->
-            val date = runCatching { LocalDate.parse(dateKey) }.getOrNull() ?: return@mapNotNull null
+            val date = parseDateKeyOrNull(dateKey) ?: return@mapNotNull null
             if (date.isAfter(currentDate)) return@mapNotNull null
             DailyCountEntity(
                 userId = "",
@@ -566,7 +567,7 @@ fun GroupHistoryScreen(
     }
     val visibleDays = remember(sortedDays, tabStart, tabEnd) {
         sortedDays.filter { day ->
-            val date = runCatching { LocalDate.parse(day.dateKey) }.getOrNull() ?: return@filter false
+            val date = parseDateKeyOrNull(day.dateKey) ?: return@filter false
             !date.isBefore(tabStart) && !date.isAfter(tabEnd)
         }
     }
@@ -596,7 +597,7 @@ fun GroupHistoryScreen(
         if (weekFloor <= 0L || selectedTab == GroupHistoryTab.CUSTOM) return@remember built
         val (isoWeekStart, isoWeekEnd) = isoWeekRange(currentDate)
         val isoWeekDaySum = sortedDays.sumOf { day ->
-            val date = runCatching { LocalDate.parse(day.dateKey) }.getOrNull()
+            val date = parseDateKeyOrNull(day.dateKey)
             if (date != null && !date.isBefore(isoWeekStart) && !date.isAfter(isoWeekEnd)) {
                 day.count.coerceAtLeast(0L)
             } else {
@@ -611,8 +612,8 @@ fun GroupHistoryScreen(
         // today's month. Round 15 P2-5 header creation for
         // today's partition lives in the shares apply.
         val partitionDaySums = sortedDays.mapNotNull { day ->
-            val date = runCatching { LocalDate.parse(day.dateKey) }
-                .getOrNull() ?: return@mapNotNull null
+            val date = parseDateKeyOrNull(day.dateKey)
+                ?: return@mapNotNull null
             if (date.isBefore(isoWeekStart) || date.isAfter(isoWeekEnd)) {
                 return@mapNotNull null
             }

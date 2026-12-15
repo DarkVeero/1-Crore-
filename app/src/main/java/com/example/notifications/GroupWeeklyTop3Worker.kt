@@ -21,6 +21,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.CORRUPT_RAW_SUFFIX
 import com.example.boundedNameForDisplay
+import com.example.boundedTrimmedOrNull
 import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
 import com.example.safeGetBooleanPreserving
@@ -30,9 +31,10 @@ import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
+import com.example.groups.cachedSanitizeGroupMemberDays
 import com.example.groups.filterDaysFromGroupAndJoin
+import com.example.groups.groupDateKeyOfMillis
 import com.example.groups.mergeSelfGroupDays
-import com.example.groups.sanitizeGroupMemberDays
 import com.example.groups.isoWeekRangeForKey
 import com.example.groups.sumDaysInRange
 import com.google.firebase.Firebase
@@ -137,28 +139,100 @@ fun rankClosedWeekTopThree(totals: List<Pair<String, Long>>): List<Pair<String, 
  */
 fun rankClosedWeekTopThreeByMember(
     totals: List<Triple<String, String, Long>>
-): List<Triple<String, String, Long>> =
-    totals
+): List<Triple<String, String, Long>> {
+    // Round 42 Area B N6: sanitize + lowercase key
+    // precomputed ONCE per member — the selector
+    // form lowercased on every comparison.
+    data class Ranked(
+        val uid: String,
+        val name: String,
+        val nameKey: String,
+        val count: Long
+    )
+    return totals
         .map { (uid, name, count) ->
             // Round 17 Area B P3-5: member names are
             // user-controlled text in a structured ranked
             // list — a newline/bidi name could inject a
             // fake "2. Evil (9999)" line or reorder the
             // message. One line, always.
-            Triple(
-                uid,
-                GroupLogic.sanitizeNameForMessage(name, "Member"),
-                count
-            )
+            val clean =
+                GroupLogic.sanitizeNameForMessage(name, "Member")
+            Ranked(uid, clean, clean.lowercase(Locale.US), count)
         }
-        .filter { it.third > 0 }
+        .filter { it.count > 0 }
         .sortedWith(
-            compareByDescending<Triple<String, String, Long>> { it.third }
-                .thenBy { it.second.lowercase(Locale.US) }
-                .thenBy { it.second }
-                .thenBy { it.first }
+            compareByDescending<Ranked> { it.count }
+                .thenBy { it.nameKey }
+                .thenBy { it.name }
+                .thenBy { it.uid }
         )
         .take(3)
+        .map { Triple(it.uid, it.name, it.count) }
+}
+
+/**
+ * Round 42 Area B N6: sanitize-once week totals
+ * per fetched doc. The batch proof re-sanitized
+ * EVERY fetched doc after EVERY batch (cumulative
+ * 64+128+...+512 docs x 4,000 days), then the
+ * fresh ranking and the final fence each
+ * re-sanitized all of them again. Totals are
+ * cached by the raw days map's identity + the
+ * member-aggregate signature that determines the
+ * sanitize caps: a batch only sanitizes its NEW
+ * docs, and fresh/final hit whenever the fresh
+ * row's aggregates are unchanged (the normal
+ * case); a moved aggregate re-sanitizes exactly
+ * that member. Bounded by a clear past 1,024 docs.
+ */
+internal class Top3WeekTotalCache {
+    private val byDays =
+        java.util.IdentityHashMap<
+            Map<String, Long>,
+            MutableMap<String, Long>
+            >()
+
+    fun total(
+        member: com.example.groups.GroupMemberProgress,
+        rawDays: Map<String, Long>,
+        groupCreatedAtMillis: Long,
+        weekStart: LocalDate,
+        weekEnd: LocalDate
+    ): Long {
+        val today = LocalDate.now()
+        val signature = listOf(
+            member.userId, member.joinedAtMillis,
+            member.todayCount, member.todayDateKey.take(16),
+            member.weeklyCount, member.weeklyDateKey.take(16),
+            member.lifetimeTotalCount,
+            groupCreatedAtMillis, weekStart, weekEnd, today
+        ).joinToString("|")
+        synchronized(byDays) {
+            byDays[rawDays]?.get(signature)?.let { return it }
+        }
+        val total = sumDaysInRange(
+            cachedSanitizeGroupMemberDays(
+                rawDays,
+                member,
+                today,
+                minDateKey = groupDateKeyOfMillis(
+                    maxOf(
+                        groupCreatedAtMillis,
+                        member.joinedAtMillis
+                    )
+                )
+            ),
+            weekStart, weekEnd
+        )
+        synchronized(byDays) {
+            if (byDays.size >= 1_024) byDays.clear()
+            byDays.getOrPut(rawDays) { mutableMapOf() }[signature] =
+                total
+        }
+        return total
+    }
+}
 
 /**
  * Round 15 Area B P3-4: re-rank a closed week against the
@@ -186,7 +260,9 @@ fun top3FreshRanking(
     // are already gone from the fetch, so a createdAt that
     // moved earlier mid-run silently undercounted instead
     // of retrying. Any move = unprovable = null (retry).
-    fetchedGroupCreatedAtMillis: Long = groupCreatedAtMillis
+    fetchedGroupCreatedAtMillis: Long = groupCreatedAtMillis,
+    // Round 42 Area B N6: shared sanitize-once cache.
+    totalCache: Top3WeekTotalCache? = null
 ): List<Triple<String, String, Long>>? {
     if (fetchedGroupCreatedAtMillis != groupCreatedAtMillis) {
         return null
@@ -211,16 +287,26 @@ fun top3FreshRanking(
         }
         val (fetchedJoinedAt, rawDays) = fetched
         if (fetchedJoinedAt != member.joinedAtMillis) return null
-        val days = sanitizeGroupMemberDays(
-            filterDaysFromGroupAndJoin(
-                rawDays, groupCreatedAtMillis, member.joinedAtMillis
+        val weekTotal = totalCache?.total(
+            member, rawDays, groupCreatedAtMillis,
+            weekStart, weekEnd
+        ) ?: sumDaysInRange(
+            cachedSanitizeGroupMemberDays(
+                rawDays,
+                member,
+                minDateKey = groupDateKeyOfMillis(
+                    maxOf(
+                        groupCreatedAtMillis,
+                        member.joinedAtMillis
+                    )
+                )
             ),
-            member
+            weekStart, weekEnd
         )
         totals += Triple(
             member.userId,
             member.displayName,
-            sumDaysInRange(days, weekStart, weekEnd)
+            weekTotal
         )
     }
     val ranked = rankClosedWeekTopThreeByMember(totals)
@@ -274,24 +360,36 @@ fun top3FetchOrder(
     members: List<com.example.groups.GroupMemberProgress>,
     currentUserId: String,
     latestWeekEnd: LocalDate
-): List<com.example.groups.GroupMemberProgress> =
-    members.distinctBy { it.userId }
-        .filter { member ->
-            member.userId == currentUserId ||
-                top3MemberWeekUpperBound(member, latestWeekEnd) > 0L
+): List<com.example.groups.GroupMemberProgress> {
+    // Round 42 Area B N6: bound + name keys
+    // precomputed once per member (the upper-bound
+    // selector recomputed the join date per
+    // comparison).
+    data class Ranked(
+        val member: com.example.groups.GroupMemberProgress,
+        val isSelf: Boolean,
+        val bound: Long,
+        val nameKey: String
+    )
+    return members.distinctBy { it.userId }
+        .map { member ->
+            Ranked(
+                member,
+                member.userId == currentUserId,
+                top3MemberWeekUpperBound(member, latestWeekEnd),
+                boundedNameForDisplay(member.displayName, "")
+                    .lowercase(Locale.US)
+            )
         }
+        .filter { it.isSelf || it.bound > 0L }
         .sortedWith(
-            compareByDescending<com.example.groups.GroupMemberProgress> {
-                it.userId == currentUserId
-            }.thenByDescending {
-                top3MemberWeekUpperBound(it, latestWeekEnd)
-            }
-            // Round 41 Area B F2 (audit): bounded fetch-order
-            // sort key — lowercasing every member's corrupt
-            // mega name whole; legit <=80 key identical.
-            .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
-            .thenBy { it.userId }
+            compareByDescending<Ranked> { it.isSelf }
+                .thenByDescending { it.bound }
+                .thenBy { it.nameKey }
+                .thenBy { it.member.userId }
         )
+        .map { it.member }
+}
 
 /**
  * Round 38 Area B F5: is one week's ranking proven
@@ -338,7 +436,8 @@ fun top3FinalRankingStillCurrent(
     groupCreatedAtMillis: Long,
     weekStart: LocalDate,
     weekEnd: LocalDate,
-    fetchedGroupCreatedAtMillis: Long = groupCreatedAtMillis
+    fetchedGroupCreatedAtMillis: Long = groupCreatedAtMillis,
+    totalCache: Top3WeekTotalCache? = null
 ): Boolean =
     top3FreshRanking(
         freshMembers = freshMembers,
@@ -346,7 +445,8 @@ fun top3FinalRankingStillCurrent(
         groupCreatedAtMillis = groupCreatedAtMillis,
         weekStart = weekStart,
         weekEnd = weekEnd,
-        fetchedGroupCreatedAtMillis = fetchedGroupCreatedAtMillis
+        fetchedGroupCreatedAtMillis = fetchedGroupCreatedAtMillis,
+        totalCache = totalCache
     ) == ranked
 
 /**
@@ -401,15 +501,33 @@ fun formatTopThreeMessage(topThree: List<Pair<String, Long>>): String {
 // week old item. A mapping is one small int per
 // user+group+week (~52/year/group) — keeping them is
 // the least-risk bound; the fired keys still prune.
+// Round 42 Area B N4: prefs-scan bounds. A real
+// fired/mapping key is prefix + uid(<=128) +
+// groupId(<=128) + week(8) — well inside 512.
+// Corrupt mega keys are length-judged before any
+// substring/suffix scan, and every prefs.all walk
+// is examined-bounded: entries past the bound are
+// preserved untouched (prune/cancel defer), never
+// erased by a whole-write. (prefs.all itself
+// materializes the map — that copy is the API's;
+// our scan/allocation after it is bounded.)
+internal const val MAX_TOP3_PREF_KEY_CHARS = 512
+internal const val MAX_TOP3_PREF_EXAMINED = 262_144
+
 internal fun pruneTop3FiredKeys(context: Context, prefsName: String, keepFromWeekKey: String) {
     val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
     val editor = prefs.edit()
     var changed = false
+    var examined = 0
     for (key in prefs.all.keys) {
-        val weekKey = key.substringAfterLast('_')
-        if (key.startsWith("group_top3_notified_") &&
-            weekKey < keepFromWeekKey
+        if (++examined > MAX_TOP3_PREF_EXAMINED) break
+        if (key.length > MAX_TOP3_PREF_KEY_CHARS ||
+            !key.startsWith("group_top3_notified_")
         ) {
+            continue
+        }
+        val weekKey = key.substringAfterLast('_')
+        if (weekKey.length == 8 && weekKey < keepFromWeekKey) {
             editor.remove(key)
             changed = true
         }
@@ -684,6 +802,9 @@ class GroupWeeklyTop3Worker(
                 // fresh rows at post time.
                 member.userId to (member.joinedAtMillis to days)
             }
+        // Round 42 Area B N6: one totals cache for
+        // batch proof + fresh ranking + final fence.
+        val totalCache = Top3WeekTotalCache()
         var candidateIndex = 0
         var proven = candidates.isEmpty()
         while (!proven && candidateIndex < candidates.size &&
@@ -710,20 +831,17 @@ class GroupWeeklyTop3Worker(
                     top3MemberWeekUpperBound(it, latestWeekEnd)
                 } ?: 0L
             proven = unfiredWeeks.all { (_, weekRange) ->
+                // Round 42 Area B N6: cached totals —
+                // only this batch's new docs sanitize;
+                // earlier batches are not re-walked.
                 val totals = fetchedDays.entries.map { (uid, fetched) ->
                     val member = memberById[uid]
                     if (member == null) {
                         0L
                     } else {
-                        sumDaysInRange(
-                            sanitizeGroupMemberDays(
-                                filterDaysFromGroupAndJoin(
-                                    fetched.second,
-                                    group.createdAtMillis,
-                                    member.joinedAtMillis
-                                ),
-                                member
-                            ),
+                        totalCache.total(
+                            member, fetched.second,
+                            group.createdAtMillis,
                             weekRange.first, weekRange.second
                         )
                     }
@@ -815,7 +933,8 @@ class GroupWeeklyTop3Worker(
                 groupCreatedAtMillis = freshGroup.createdAtMillis,
                 weekStart = weekStart,
                 weekEnd = weekEnd,
-                fetchedGroupCreatedAtMillis = group.createdAtMillis
+                fetchedGroupCreatedAtMillis = group.createdAtMillis,
+                totalCache = totalCache
             ) ?: throw IllegalStateException(
                 "Top 3 roster changed during fetch for ${group.id}"
             )
@@ -875,7 +994,8 @@ class GroupWeeklyTop3Worker(
                         weekStart = weekStart,
                         weekEnd = weekEnd,
                         fetchedGroupCreatedAtMillis =
-                            group.createdAtMillis
+                            group.createdAtMillis,
+                        totalCache = totalCache
                     )
                 }
             } catch (err: Exception) {
@@ -1084,7 +1204,11 @@ class GroupWeeklyTop3Worker(
                     ?.takeIf {
                         it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()
                     }?.toInt()
-                is String -> raw.trim().toIntOrNull()
+                // Round 42 Area B N4: length before
+                // trim/parse — a mega string mapping
+                // recovers as null, never scanned.
+                is String -> boundedTrimmedOrNull(raw, 32)
+                    ?.toIntOrNull()
                 else -> null
             }
 
@@ -1177,17 +1301,38 @@ class GroupWeeklyTop3Worker(
             // corrupt counter at Int.MAX_VALUE or a
             // negative/duplicate mapping can never hand
             // out a negative or another item's id.
-            val otherIds = prefs.all.entries
-                .filter { (k, _) ->
-                    k.startsWith("group_top3_notification_id_") &&
-                        k != key &&
-                        // Preserved corrupt copies of a
-                        // mapping are not live mappings.
-                        CORRUPT_RAW_SUFFIX !in k
+            // Round 42 Area B N4: examined-bounded,
+            // key-prefix + length judged before the
+            // corrupt-suffix scan / id recovery. If
+            // the scan cannot complete, allocation
+            // could collide with an unseen mapping —
+            // fall back to the hash id (the existing
+            // commit-failure fallback) instead of
+            // allocating or honouring blind.
+            val otherIds = mutableListOf<Int>()
+            var examined = 0
+            var scanComplete = true
+            for ((k, v) in prefs.all.entries) {
+                if (++examined > MAX_TOP3_PREF_EXAMINED) {
+                    scanComplete = false
+                    break
                 }
-                .mapNotNull { (_, v) ->
-                    recoveredTop3MappingId(v)
+                if (k.length > MAX_TOP3_PREF_KEY_CHARS ||
+                    !k.startsWith("group_top3_notification_id_") ||
+                    k == key ||
+                    // Preserved corrupt copies of a
+                    // mapping are not live mappings.
+                    CORRUPT_RAW_SUFFIX in k
+                ) {
+                    continue
                 }
+                recoveredTop3MappingId(v)?.let { otherIds += it }
+            }
+            if (!scanComplete) {
+                return@synchronized top3NotificationId(
+                    groupId, closedWeekKey, userId
+                )
+            }
             val existingRaw = prefs.rawPrefValue(key)
             val existing = prefs.safeGetIntPreserving(key, 0)
             if (isValidTop3AllocatedId(existing, otherIds)) {
@@ -1268,7 +1413,14 @@ class GroupWeeklyTop3Worker(
                 val prefs = appContext.getSharedPreferences(
                     PREFS_NAME, Context.MODE_PRIVATE
                 )
+                var examined = 0
                 for ((key, value) in prefs.all) {
+                    // Round 42 Area B N4: examined cap +
+                    // key length before prefix/suffix
+                    // scans; past the bound the channel
+                    // sweep above already covered API
+                    // 26+, and mappings stay preserved.
+                    if (++examined > MAX_TOP3_PREF_EXAMINED) break
                     // Round 36 Area B F4: cancel the
                     // RECOVERED id (String/Long/Float
                     // mappings included) — value-is-Int
@@ -1278,7 +1430,8 @@ class GroupWeeklyTop3Worker(
                     // live mappings (their id may have
                     // been reallocated), so they never
                     // cancel here.
-                    if (!key.startsWith(
+                    if (key.length > MAX_TOP3_PREF_KEY_CHARS ||
+                        !key.startsWith(
                             "group_top3_notification_id_"
                         ) || CORRUPT_RAW_SUFFIX in key
                     ) {
@@ -1313,7 +1466,12 @@ class GroupWeeklyTop3Worker(
             groupId: String,
             userId: String
         ) {
-            if (groupId.isBlank() || userId.isBlank()) return
+            // Round 42 Area B N4: length before blank.
+            if (groupId.length > 128 || userId.length > 128 ||
+                groupId.isBlank() || userId.isBlank()
+            ) {
+                return
+            }
             runCatching {
                 val appContext = context.applicationContext
                 val nm = appContext
@@ -1324,11 +1482,16 @@ class GroupWeeklyTop3Worker(
                 val prefs = appContext.getSharedPreferences(
                     PREFS_NAME, Context.MODE_PRIVATE
                 )
+                var examined = 0
                 for ((key, value) in prefs.all) {
+                    if (++examined > MAX_TOP3_PREF_EXAMINED) break
                     // Round 36 Area B F4: recovered id,
                     // preserved copies excluded — see
                     // cancelAllTrayNotifications.
-                    if (!key.startsWith(prefix) ||
+                    // Round 42 Area B N4: key length
+                    // judged before prefix/suffix scans.
+                    if (key.length > MAX_TOP3_PREF_KEY_CHARS ||
+                        !key.startsWith(prefix) ||
                         CORRUPT_RAW_SUFFIX in key
                     ) {
                         continue

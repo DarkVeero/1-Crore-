@@ -230,3 +230,75 @@ internal fun parseDateKeyOrNull(raw: String?): LocalDate? {
         null
     }
 }
+
+/**
+ * Round 42 Area B N1/N2/N5: shared raw-length-first
+ * judges for corrupt mega strings. Every writer caps
+ * the real fields far below these bounds (names 80,
+ * uids 128, codes 6, wire values ~21, date/week keys
+ * 10/8), but parse / status / pending paths used to
+ * trim / lowercase / isNotBlank-scan a mega value
+ * WHOLE before any length check rejected it. The raw
+ * length is judged first: at or under [maxRawChars]
+ * the old trim/blank semantics run verbatim, so a
+ * legit value and a padded-short value (padding
+ * inside the bound) behave byte-identically; past
+ * the bound the value is rejected / falls back
+ * WITHOUT scanning it — text buried past mega
+ * padding is never recovered, and a bounded prefix
+ * is never aliased into a different valid value.
+ * Pure for tests.
+ */
+internal const val MAX_PADDED_NAME_CHARS = 512
+internal const val MAX_PADDED_ID_CHARS = 256
+internal const val MAX_PADDED_WIRE_CHARS = 64
+
+/** Trimmed value, or null when raw is past the bound. */
+internal fun boundedTrimmedOrNull(
+    raw: String?,
+    maxRawChars: Int
+): String? {
+    if (raw == null || raw.length > maxRawChars) return null
+    return raw.trim()
+}
+
+/**
+ * The raw value verbatim when it is within the bound
+ * and not blank; null otherwise (blank, or mega —
+ * judged on length before any blank scan). Callers
+ * keep their existing fallback; a legit padded name
+ * rides verbatim exactly as the old takeIf did.
+ */
+internal fun boundedNonBlankOrNull(
+    raw: String?,
+    maxRawChars: Int = MAX_PADDED_NAME_CHARS
+): String? {
+    if (raw == null || raw.length > maxRawChars) return null
+    return raw.takeIf { it.isNotBlank() }
+}
+
+/** Bounded blank judge: mega reads NOT blank (present
+ *  corrupt bulk), never scanned whole. */
+internal fun boundedIsBlank(raw: String?): Boolean =
+    raw == null ||
+        (raw.length <= MAX_PADDED_NAME_CHARS && raw.isBlank())
+
+/**
+ * A name for state/status composition: within the
+ * padded bound the old trim-then-fallback runs
+ * verbatim (legit <=80 and padded-short names
+ * unchanged); a mega name caps through
+ * [boundedNameForDisplay] (blank mega = fallback,
+ * mega text = 80-char ellipsis form) instead of
+ * being trim-copied whole into state. Pure.
+ */
+internal fun boundedTrimmedName(
+    raw: String?,
+    fallback: String
+): String {
+    if (raw == null) return fallback
+    if (raw.length > MAX_PADDED_NAME_CHARS) {
+        return boundedNameForDisplay(raw, fallback)
+    }
+    return raw.trim().ifBlank { fallback }
+}

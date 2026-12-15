@@ -1,5 +1,7 @@
 package com.example.floating
 
+import com.example.boundedNameForDisplay
+import com.example.boundedNonBlankOrNull
 import com.example.safeGetBoolean
 import com.example.safeGetString
 
@@ -656,7 +658,10 @@ object FloatingCounterManager {
             isRunning = true,
             mode = FloatingTargetMode.GROUP,
             activeGroupId = group.id,
-            activeGroupName = group.name,
+            // Round 42 Area B N5: bounded name form
+            // stored — refresh compares bounded to
+            // bounded, never mega equality.
+            activeGroupName = boundedNameForDisplay(group.name, ""),
             activeGroupTotal = group.effectiveGroupTotal,
             sessionCount = 0L,
             flashingNumber = null,
@@ -917,7 +922,11 @@ object FloatingCounterManager {
             return
         }
         val latestTotal = group.effectiveGroupTotal
-        if (latestTotal != current.activeGroupTotal || group.name != current.activeGroupName) {
+        val boundedGroupName =
+            boundedNameForDisplay(group.name, "")
+        if (latestTotal != current.activeGroupTotal ||
+            boundedGroupName != current.activeGroupName
+        ) {
             _state.update {
                 // P3-1: same-group restart since the capture
                 // is a different pill — do not stamp the old
@@ -926,7 +935,7 @@ object FloatingCounterManager {
                     it.isRunning && it.mode == FloatingTargetMode.GROUP &&
                     it.activeGroupId == groupId
                 ) {
-                    it.copy(activeGroupName = group.name, activeGroupTotal = latestTotal)
+                    it.copy(activeGroupName = boundedGroupName, activeGroupTotal = latestTotal)
                 } else {
                     it
                 }
@@ -1048,8 +1057,9 @@ object FloatingCounterManager {
                 db.userProfileDao().getProfile(userId)?.displayName
             }.getOrNull()
             val memberName = existingGroup.members.firstOrNull { it.userId == userId }?.displayName
-            val displayName = profileName?.takeIf { it.isNotBlank() }
-                ?: memberName?.takeIf { it.isNotBlank() }
+            // Round 42 Area B N5: length before blank.
+            val displayName = boundedNonBlankOrNull(profileName)
+                ?: boundedNonBlankOrNull(memberName)
                 ?: "Friend"
 
             // Round 17 Area A P2: the group tap's check+write
@@ -1237,7 +1247,9 @@ object FloatingCounterManager {
                         it
                     } else {
                         it.copy(
-                            activeGroupName = updatedGroup.name,
+                            activeGroupName = boundedNameForDisplay(
+                                updatedGroup.name, ""
+                            ),
                             activeGroupTotal = updatedTotal,
                             sessionCount = it.sessionCount + 1L,
                             flashingNumber = null,

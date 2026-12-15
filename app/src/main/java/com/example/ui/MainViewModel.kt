@@ -5,6 +5,8 @@ import com.example.boundedDisplayCount
 import com.example.boundedDisplayDailyTarget
 import com.example.boundedDisplayTotal
 import com.example.boundedNameForDisplay
+import com.example.boundedNonBlankOrNull
+import com.example.boundedTrimmedName
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
@@ -56,10 +58,13 @@ import com.example.groups.MemberHistoryDoc
 import com.example.groups.GroupJoinException
 import com.example.groups.GroupJoinFailureKind
 import com.example.groups.PendingInviteStore
+import com.example.groups.cachedSanitizeGroupMemberDays
 import com.example.groups.dropFutureGroupDays
 import com.example.groups.filterDaysFromGroupAndJoin
 import com.example.groups.freshOtherMemberHistoryDays
 import com.example.groups.freshPeriodHistories
+import com.example.groups.groupDateKeyOfMillis
+import com.example.groups.periodTotals
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.PeriodTargetProof
@@ -6856,7 +6861,7 @@ class MainViewModel(
             showMembersOnly()
             return
         }
-        val displayName = member.displayName.trim().ifBlank { "Friend" }
+        val displayName = boundedTrimmedName(member.displayName, "Friend")
         if (memberId == actorUserId) {
             // Fix 320: own GROUP history only — this group's daily
             // ledger, never the local Room personal rows.
@@ -7002,8 +7007,9 @@ class MainViewModel(
                             days = mergedDays,
                             // Fresh row name, never the
                             // captured-at-open name.
-                            displayName = freshMember.displayName.trim()
-                                .ifBlank { "Friend" }
+                            displayName = boundedTrimmedName(
+                                freshMember.displayName, "Friend"
+                            )
                         )
                     }
                 }
@@ -7071,8 +7077,9 @@ class MainViewModel(
                 memberHistoryStateFlow.value = MemberHistoryUiState(
                     groupId = groupId,
                     memberId = memberId,
-                    displayName = freshMember.displayName.trim()
-                        .ifBlank { "Friend" },
+                    displayName = boundedTrimmedName(
+                        freshMember.displayName, "Friend"
+                    ),
                     days = days,
                     dailyTarget = uiState.value.dailyTarget,
                     isLoading = false,
@@ -7161,8 +7168,9 @@ class MainViewModel(
                             // Round 25: fresh roster name
                             // only — the doc/captured name
                             // is stale after a rename.
-                            displayName = freshMember.displayName.trim()
-                                .ifBlank { "Friend" },
+                            displayName = boundedTrimmedName(
+                                freshMember.displayName, "Friend"
+                            ),
                             days = days,
                             dailyTarget = doc.dailyTarget,
                             isLoading = false,
@@ -7174,8 +7182,9 @@ class MainViewModel(
                     memberHistoryStateFlow.value = MemberHistoryUiState(
                         groupId = groupId,
                         memberId = memberId,
-                        displayName = freshMember.displayName.trim()
-                            .ifBlank { "Friend" },
+                        displayName = boundedTrimmedName(
+                            freshMember.displayName, "Friend"
+                        ),
                         days = emptyList(),
                         dailyTarget = 0,
                         isLoading = false,
@@ -7415,7 +7424,7 @@ class MainViewModel(
                 }
                 histories[actorUserId] = MemberHistoryDoc(
                     userId = actorUserId,
-                    displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
+                    displayName = boundedNonBlankOrNull(profile?.displayName) ?: fallbackDisplayName,
                     dailyTarget = profile?.dailyTarget ?: 0,
                     // Fix 321: creation-date guard (see openMemberHistory).
                     // Fix 324 Item 2: self-doc fallback — if the ledger is
@@ -7465,12 +7474,32 @@ class MainViewModel(
                         // existed; they never reach the totals.
                         onSuccess = { doc ->
                             val memberProgress = group.members.firstOrNull { it.userId == userId }
-                            val cleanDays = filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, memberProgress?.joinedAtMillis ?: 0L)
+                            // Round 42 Area B N6: floor
+                            // folded into the cached
+                            // single-pass sanitize — the
+                            // fresh judge below hits the
+                            // cache instead of
+                            // re-sanitizing every doc.
                             histories[userId] = doc.copy(
                                 days = if (memberProgress != null) {
-                                    sanitizeGroupMemberDays(cleanDays, memberProgress)
+                                    cachedSanitizeGroupMemberDays(
+                                        doc.days,
+                                        memberProgress,
+                                        minDateKey = groupDateKeyOfMillis(
+                                            maxOf(
+                                                group.createdAtMillis,
+                                                memberProgress.joinedAtMillis
+                                            )
+                                        )
+                                    )
                                 } else {
-                                    dropFutureGroupDays(cleanDays)
+                                    dropFutureGroupDays(
+                                        filterDaysFromGroupAndJoin(
+                                            doc.days,
+                                            group.createdAtMillis,
+                                            0L
+                                        )
+                                    )
                                 }
                             )
                         },
@@ -7531,11 +7560,17 @@ class MainViewModel(
                 // Round 39 N3: deferred members are not
                 // failures — only genuinely missing
                 // (failed fetch / fresh joiner) count.
-                val freshDeferredIds = deferredIds.intersect(
-                    freshGroup.members.mapTo(mutableSetOf()) {
-                        it.userId
-                    }
-                )
+                val freshMemberIds = freshGroup.members
+                    .mapTo(mutableSetOf()) { it.userId }
+                // Round 42 Area B N6: a fetched doc the
+                // fresh judge omitted past the total
+                // day-entry budget is DEFERRED (honest
+                // partial note + proof bound), not a
+                // failure and not a silent truncation.
+                val freshDeferredIds = deferredIds
+                    .intersect(freshMemberIds) +
+                    (histories.keys.intersect(freshMemberIds) -
+                        freshHistories.keys)
                 failures += (freshGroup.members
                     .distinctBy { it.userId }.size -
                     freshHistories.size -
@@ -7570,18 +7605,15 @@ class MainViewModel(
                 if (groupActorStillCurrent(actorUserId) &&
                     freshGroup.targetPeriodKind != GroupPeriodKind.WEEK) {
                     val (periodStart, periodEnd, _) = targetPeriodRange(freshGroup)
-                    val periodTotal = histories.values.sumOf { doc ->
-                        doc.days.entries.sumOf { (dateKey, count) ->
-                            val date = runCatching { java.time.LocalDate.parse(dateKey) }.getOrNull()
-                            if (date != null && !date.isBefore(periodStart) && !date.isAfter(periodEnd)) {
-                                count.coerceAtLeast(0L)
-                            } else {
-                                0L
-                            }
-                        }
-                    }
-                    val deferredBound = fetchPlan
-                        .deferredMembers
+                    // Round 42 Area B N6: single-pass
+                    // totals, no per-entry parse.
+                    val periodTotal = periodTotals(
+                        histories,
+                        histories.keys.toList(),
+                        periodStart, periodEnd
+                    ).first
+                    val deferredBound = freshGroup.members
+                        .distinctBy { it.userId }
                         .filter { it.userId in freshDeferredIds }
                         .sumOf {
                             com.example.groups
@@ -8011,7 +8043,7 @@ class MainViewModel(
             val today = refreshCurrentDate()
             val todayKey = today.toString()
             val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
-            val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+            val displayName = boundedNonBlankOrNull(profile?.displayName) ?: fallbackDisplayName
 
             val result = GroupRepository.createGroup(
                 context = appContext,
@@ -8233,7 +8265,7 @@ class MainViewModel(
                         val today = refreshCurrentDate()
                         val todayKey = today.toString()
                         val profile = runCatching { repository.getProfileOnce(request.userId) }.getOrNull()
-                        val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+                        val displayName = boundedNonBlankOrNull(profile?.displayName) ?: fallbackDisplayName
                         if (!groupActorStillCurrent(request.userId)) {
                             fireJoinCallbacks(
                                 request, joined = null,
@@ -8472,7 +8504,12 @@ class MainViewModel(
                     // of leaving silently.
                     statusMessageFlow.value = if (leftGroup != null && before?.creatorUserId != leftGroup.creatorUserId) {
                         val newOwner = leftGroup.members.firstOrNull { it.userId == leftGroup.creatorUserId }
-                        "Left group — ${newOwner?.displayName?.takeIf { it.isNotBlank() } ?: "a member"} is now the group owner"
+                        // Round 42 Area B N5: bounded
+                        // name — blank mega reads "a
+                        // member", mega text caps, legit
+                        // verbatim; no whole-mega scan or
+                        // compose into the status.
+                        "Left group — ${boundedNameForDisplay(newOwner?.displayName, "a member")} is now the group owner"
                     } else {
                         "Left group"
                     }
@@ -8621,7 +8658,7 @@ class MainViewModel(
             val todayKey = today.toString()
             val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
-            val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+            val displayName = boundedNonBlankOrNull(profile?.displayName) ?: fallbackDisplayName
             val result = GroupRepository.adjustMainGroupCount(
                 context = appContext,
                 userId = actorUserId,
@@ -8672,7 +8709,7 @@ class MainViewModel(
             val todayKey = today.toString()
             val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
-            val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+            val displayName = boundedNonBlankOrNull(profile?.displayName) ?: fallbackDisplayName
             val result = GroupRepository.incrementCustomZikrGroup(
                 context = appContext,
                 userId = actorUserId,

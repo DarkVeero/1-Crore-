@@ -1,6 +1,9 @@
 package com.example.groups
 
+import com.example.MAX_PADDED_WIRE_CHARS
 import com.example.boundedNameForDisplay
+import com.example.boundedTrimmedOrNull
+import com.example.parseDateKeyOrNull
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -31,7 +34,14 @@ enum class GroupPeriodKind(val wireValue: String) {
         // Fix 324 Item 5: unknown / missing wire values default to WEEK
         // (old groups predate the field entirely).
         fun fromWire(raw: String?): GroupPeriodKind {
-            return entries.firstOrNull { it.wireValue == raw?.trim()?.lowercase() } ?: WEEK
+            // Round 42 Area B N1: raw length before
+            // trim/lowercase (see GroupType.fromWire).
+            val clean = boundedTrimmedOrNull(
+                raw, MAX_PADDED_WIRE_CHARS
+            )?.lowercase()
+            return entries.firstOrNull {
+                it.wireValue == clean
+            } ?: WEEK
         }
     }
 }
@@ -116,8 +126,8 @@ fun targetPeriodRange(group: GroupItem, today: LocalDate = LocalDate.now()): Tri
             Triple(yearMonth.atDay(1), yearMonth.atEndOfMonth(), "This month")
         }
         GroupPeriodKind.CUSTOM -> {
-            val start = runCatching { LocalDate.parse(group.targetPeriodStartDateKey) }.getOrNull()
-            val end = runCatching { LocalDate.parse(group.targetPeriodEndDateKey) }.getOrNull()
+            val start = parseDateKeyOrNull(group.targetPeriodStartDateKey)
+            val end = parseDateKeyOrNull(group.targetPeriodEndDateKey)
             if (start != null && end != null && !start.isAfter(end)) {
                 Triple(start, end, "Custom")
             } else {
@@ -182,16 +192,66 @@ fun isoWeekRangeForKey(weekKey: String): Pair<LocalDate, LocalDate>? {
  * (legacy, createdAtMillis == 0) keep all days. Unparseable keys are
  * dropped too — the sums skip them anyway.
  */
+/**
+ * Round 42 Area B N6: canonical yyyy-MM-dd judge
+ * without LocalDate.parse. The period paths ran
+ * parse (exception machinery included) on every
+ * day entry of every doc, repeatedly — 512 fetched
+ * docs x 4,000 days = 2M entries re-parsed at
+ * fetch, fresh-judge, render and judgement. Real
+ * keys are canonical (boundedHistoryDays enforces
+ * exactly this shape at fetch; every writer emits
+ * LocalDate.toString()), and canonical keys compare
+ * chronologically as strings, so range checks need
+ * no date objects at all. A non-canonical corrupt
+ * key (signed year, unpadded) now drops here just
+ * as it already dropped at the fetch bound.
+ * Pure for tests.
+ */
+internal fun isCanonicalGroupDateKey(key: String): Boolean {
+    if (key.length != 10 || key[4] != '-' || key[7] != '-') {
+        return false
+    }
+    for (i in key.indices) {
+        if (i != 4 && i != 7 && key[i] !in '0'..'9') {
+            return false
+        }
+    }
+    val year = (key[0] - '0') * 1000 + (key[1] - '0') * 100 +
+        (key[2] - '0') * 10 + (key[3] - '0')
+    val month = (key[5] - '0') * 10 + (key[6] - '0')
+    val day = (key[8] - '0') * 10 + (key[9] - '0')
+    if (month !in 1..12 || day < 1) return false
+    val leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    val daysInMonth = when (month) {
+        2 -> if (leap) 29 else 28
+        4, 6, 9, 11 -> 30
+        else -> 31
+    }
+    return day <= daysInMonth
+}
+
+/** Date key (yyyy-MM-dd) of a millis stamp, or null. */
+internal fun groupDateKeyOfMillis(millis: Long): String? =
+    if (millis <= 0L) {
+        null
+    } else {
+        Instant.ofEpochMilli(millis)
+            .atZone(ZoneId.systemDefault())
+            .toLocalDate().toString()
+    }
+
 fun filterDaysFromGroupCreation(
     days: Map<String, Long>,
     createdAtMillis: Long
 ): Map<String, Long> {
     if (createdAtMillis <= 0L) return days
-    val creationDate = Instant.ofEpochMilli(createdAtMillis)
-        .atZone(ZoneId.systemDefault()).toLocalDate()
+    val creationKey = groupDateKeyOfMillis(createdAtMillis)
+        ?: return days
+    // Round 42 Area B N6: canonical + string compare,
+    // no per-entry parse (see isCanonicalGroupDateKey).
     return days.filterKeys { dateKey ->
-        runCatching { LocalDate.parse(dateKey) }.getOrNull()
-            ?.let { !it.isBefore(creationDate) } ?: false
+        isCanonicalGroupDateKey(dateKey) && dateKey >= creationKey
     }
 }
 
@@ -224,7 +284,7 @@ fun dropFutureGroupDays(
     val todayKey = today.toString()
     return days.filter { (dateKey, count) ->
         count > 0L && dateKey <= todayKey &&
-            runCatching { LocalDate.parse(dateKey) }.isSuccess
+            isCanonicalGroupDateKey(dateKey)
     }
 }
 
@@ -248,103 +308,212 @@ fun sanitizeGroupMemberDays(
     days: Map<String, Long>,
     member: GroupMemberProgress,
     today: LocalDate = LocalDate.now()
+): Map<String, Long> = sanitizeGroupMemberDaysFrom(
+    days, member, today, minDateKey = null
+)
+
+/**
+ * Round 42 Area B N6: [sanitizeGroupMemberDays] with
+ * the creation/join floor folded into the SAME
+ * single pass — callers used to filterDaysFromGroup-
+ * AndJoin (one full pass + parse per entry) and then
+ * sanitize (several more passes, a parse per entry
+ * per pass, and a sort selector re-parsing per
+ * comparison). Here each entry is judged once with
+ * canonical string compares, week/total sums
+ * accumulate in that pass, and the trim order is
+ * sorted once from precomputed tier keys. Caps and
+ * trim semantics are unchanged (today, then current
+ * week, then lifetime; excess oldest-first by
+ * join tier). [minDateKey] is the creation/join
+ * floor the old filter applied before sanitize.
+ */
+internal fun sanitizeGroupMemberDaysFrom(
+    days: Map<String, Long>,
+    member: GroupMemberProgress,
+    today: LocalDate = LocalDate.now(),
+    minDateKey: String? = null
 ): Map<String, Long> {
-    // Round 21 Area B F6: a SYNTHESIZED row (memberIds
-    // without a members[] row) no longer displays
-    // UNCAPPED. The Round 6 uncapped arm let a leaked
-    // personal history (JNDDR6: 106 same-day personal
-    // counts, group total 0) display in full and rank in
-    // the Top 3, and the materialize-skip for a
-    // Friend/zero row prolonged it forever — the row
-    // never landed, so the leak never capped. Display
-    // now caps to the KNOWN aggregates the synthesized
-    // row carries (local taps/identity merged in; zero
-    // when nothing is known) and drops pre-join days
-    // below, so unconfirmed history is excluded from
-    // period totals / Top 3 until a real row confirms
-    // it. The history DOC is not wiped: the mirror push
-    // caps against doc-implied aggregates
-    // (mergeMemberHistoryDaysForPush), so preserved days
-    // survive in the doc and display once the member's
-    // real row lands.
-    val result = dropFutureGroupDays(days, today)
-        .toMutableMap()
-    // Round 15 Area B P3-8: excess is trimmed from the
-    // least-attributable days first. Days BEFORE the member
-    // joined cannot be this membership's group reading at
-    // all (leaked personal / previous membership), and the
-    // join day itself is mixed attribution (personal counts
-    // from earlier that day vs group taps after joining are
-    // indistinguishable in a day total) — both go before
-    // plain post-join days. Within a tier, oldest first, so
-    // recent real counts survive. What the data cannot tell
-    // us: a leak on an ordinary post-join day vs legit old
-    // history — there the oldest-first order stands and a
-    // recent leak can still eat old legit days (documented
-    // limit; the aggregates caps keep every total honest).
-    // Unknown join date (0, legacy rows) = no tiering.
-    val joinedDate = member.joinedAtMillis.takeIf { it > 0L }?.let {
-        Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
-    }
-    // Round 21 F6: known joinedAt bounds the display
-    // outright — pre-join days are never this
-    // membership's history, synthesized row or not
-    // (callers filter too; sanitize is the last gate
-    // every period/Top-3 consumer passes through).
-    if (joinedDate != null) {
-        result.keys.removeAll { key ->
-            val date = runCatching { LocalDate.parse(key) }.getOrNull()
-            date == null || date.isBefore(joinedDate)
-        }
-    }
-    fun trimTier(key: String): Int {
-        if (joinedDate == null) return 2
-        val date = runCatching { LocalDate.parse(key) }.getOrNull()
-            ?: return 0
-        return when {
-            date.isBefore(joinedDate) -> 0
-            date == joinedDate -> 1
-            else -> 2
-        }
-    }
-    fun trimOldestFirst(excess: Long, keys: Collection<String>) {
-        var remaining = excess
-        for (key in keys.sortedWith(compareBy({ trimTier(it) }, { it }))) {
-            if (remaining <= 0L) break
-            val current = result[key] ?: continue
-            val cut = minOf(current, remaining)
-            if (cut >= current) result.remove(key) else result[key] = current - cut
-            remaining -= cut
-        }
-    }
+    // Round 21 Area B F6: a SYNTHESIZED row caps to
+    // its KNOWN aggregates and drops pre-join days
+    // (see the history in git blame / Round 21) —
+    // unconfirmed history stays excluded until a
+    // real row confirms it; the doc itself is never
+    // wiped by display sanitize.
     val todayKey = today.toString()
+    val joinedKey = groupDateKeyOfMillis(member.joinedAtMillis)
+    val floorKey = when {
+        minDateKey == null -> joinedKey
+        joinedKey == null -> minDateKey
+        else -> maxOf(minDateKey, joinedKey)
+    }
+    val (weekStart, weekEnd) = isoWeekRange(today)
+    val weekStartKey = weekStart.toString()
+    val weekEndKey = weekEnd.toString()
+    val result = LinkedHashMap<String, Long>()
+    var weekSum = 0L
+    var totalSum = 0L
+    for ((dateKey, count) in days) {
+        if (count <= 0L || dateKey > todayKey ||
+            !isCanonicalGroupDateKey(dateKey)
+        ) {
+            continue
+        }
+        if (floorKey != null && dateKey < floorKey) continue
+        result[dateKey] = count
+        totalSum += count
+        if (dateKey in weekStartKey..weekEndKey) {
+            weekSum += count
+        }
+    }
+    if (result.isEmpty()) return result
+    // Today cap first (the week sum below is judged
+    // after it, as before).
     val todayCap = member.effectiveTodayCount(todayKey)
     val todayValue = result[todayKey] ?: 0L
     if (todayValue > todayCap) {
-        if (todayCap <= 0L) result.remove(todayKey) else result[todayKey] = todayCap
+        val cut = todayValue - todayCap
+        if (todayCap <= 0L) {
+            result.remove(todayKey)
+        } else {
+            result[todayKey] = todayCap
+        }
+        totalSum -= cut
+        weekSum -= cut
     }
-    val (weekStart, weekEnd) = isoWeekRange(today)
-    val weekKeys = result.keys.filter { key ->
-        val date = runCatching { LocalDate.parse(key) }.getOrNull()
-        date != null && !date.isBefore(weekStart) && !date.isAfter(weekEnd)
-    }
-    val weekSum = weekKeys.sumOf { result[it] ?: 0L }
-    // Round 18 Area B P3-5: today is inside the current
-    // week, so the week cap can never be below today's
-    // own cap. A stale weeklyDateKey read effectiveWeekly
-    // as 0 while today's row was fresh, and the week trim
-    // erased today itself. Excess above the raised cap
-    // still trims oldest-first, so leaked earlier days go
-    // before today.
+    // Round 18 Area B P3-5: the week cap never sits
+    // below today's own cap (stale weeklyDateKey).
     val weekCap = maxOf(
-        member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today)),
+        member.effectiveWeeklyCount(
+            GroupLogic.currentIsoWeekKey(today)
+        ),
         todayCap
     )
-    if (weekSum > weekCap) trimOldestFirst(weekSum - weekCap, weekKeys)
-    val totalSum = result.values.sum()
     val lifetimeCap = member.lifetimeTotalCount.coerceAtLeast(0L)
-    if (totalSum > lifetimeCap) trimOldestFirst(totalSum - lifetimeCap, result.keys.toList())
+    if (weekSum <= weekCap && totalSum <= lifetimeCap) {
+        return result
+    }
+    // Trim order precomputed once: join tier
+    // (pre-join 0 — already floored out when known —
+    // join day 1, later 2), then oldest first.
+    fun trimTier(key: String): Int = when {
+        joinedKey == null -> 2
+        key < joinedKey -> 0
+        key == joinedKey -> 1
+        else -> 2
+    }
+    val trimOrder = result.keys
+        .map { key -> trimTier(key) to key }
+        .sortedWith(compareBy({ it.first }, { it.second }))
+        .map { it.second }
+    fun trimOldestFirst(
+        excess: Long,
+        onlyWeek: Boolean
+    ): Long {
+        var remaining = excess
+        var trimmed = 0L
+        for (key in trimOrder) {
+            if (remaining <= 0L) break
+            if (onlyWeek && key !in weekStartKey..weekEndKey) {
+                continue
+            }
+            val current = result[key] ?: continue
+            val cut = minOf(current, remaining)
+            if (cut >= current) {
+                result.remove(key)
+            } else {
+                result[key] = current - cut
+            }
+            remaining -= cut
+            trimmed += cut
+        }
+        return trimmed
+    }
+    if (weekSum > weekCap) {
+        val trimmed = trimOldestFirst(weekSum - weekCap, true)
+        weekSum -= trimmed
+        totalSum -= trimmed
+    }
+    if (totalSum > lifetimeCap) {
+        trimOldestFirst(totalSum - lifetimeCap, false)
+    }
     return result
+}
+
+/**
+ * Round 42 Area B N6: sanitize-once cache per doc.
+ * The same fetched doc was re-sanitized at fetch,
+ * at the fresh-roster judge, at render and at
+ * settle — each a full pass over up to 4,000 days,
+ * x512 docs. Keyed by the days map's IDENTITY
+ * (a re-fetched doc is a new map and re-sanitizes;
+ * the same instance with the same member-aggregate
+ * signature / floor / today is the same sanitize),
+ * bounded by a clear past [MAX_CACHED_SANITIZED_DOCS]
+ * docs. The result instance is registered too, so
+ * the fresh judge over the fetch-sanitized map
+ * hits instead of re-running. Callers get a copy —
+ * nobody mutates the cached form. Synchronized:
+ * fetch/judge/render run on different threads.
+ */
+internal const val MAX_CACHED_SANITIZED_DOCS = 1_024
+
+private val sanitizedDaysCache =
+    java.util.IdentityHashMap<
+        Map<String, Long>,
+        MutableMap<String, Map<String, Long>>
+    >()
+
+internal fun cachedSanitizeGroupMemberDays(
+    days: Map<String, Long>,
+    member: GroupMemberProgress,
+    today: LocalDate = LocalDate.now(),
+    minDateKey: String? = null
+): Map<String, Long> {
+    val signature = listOf(
+        member.userId, member.joinedAtMillis,
+        member.todayCount, member.todayDateKey.take(16),
+        member.weeklyCount, member.weeklyDateKey.take(16),
+        member.lifetimeTotalCount, today.toString(),
+        minDateKey ?: ""
+    ).joinToString("|")
+    synchronized(sanitizedDaysCache) {
+        sanitizedDaysCache[days]?.get(signature)?.let { cached ->
+            // Register the copy too — the next pass
+            // (fresh judge / render) holds the copy,
+            // and must hit rather than re-sanitize.
+            val copy = LinkedHashMap(cached)
+            if (sanitizedDaysCache.size >=
+                MAX_CACHED_SANITIZED_DOCS
+            ) {
+                sanitizedDaysCache.clear()
+            }
+            sanitizedDaysCache[copy] =
+                mutableMapOf(signature to cached)
+            return copy
+        }
+    }
+    val sanitized = sanitizeGroupMemberDaysFrom(
+        days, member, today, minDateKey
+    )
+    synchronized(sanitizedDaysCache) {
+        if (sanitizedDaysCache.size >= MAX_CACHED_SANITIZED_DOCS) {
+            sanitizedDaysCache.clear()
+        }
+        sanitizedDaysCache.getOrPut(days) { mutableMapOf() }[signature] =
+            sanitized
+        // Register the result instance under the same
+        // signature: sanitizing it again with the same
+        // caps is idempotent, and the fresh judge /
+        // render passes hold exactly this instance.
+        sanitizedDaysCache.getOrPut(sanitized) {
+            mutableMapOf()
+        }[signature] = sanitized
+        val copy = LinkedHashMap(sanitized)
+        sanitizedDaysCache[copy] =
+            mutableMapOf(signature to sanitized)
+        return copy
+    }
 }
 
 /**
@@ -465,12 +634,15 @@ fun freshOtherMemberHistoryDays(
     }
     val freshMember = group.members
         .firstOrNull { it.userId == memberId } ?: return null
-    return sanitizeGroupMemberDays(
-        filterDaysFromGroupAndJoin(
-            docDays, group.createdAtMillis, freshMember.joinedAtMillis
-        ),
+    // Round 42 Area B N6: floor folded into the
+    // cached single-pass sanitize.
+    return cachedSanitizeGroupMemberDays(
+        docDays,
         freshMember,
-        today
+        today,
+        minDateKey = groupDateKeyOfMillis(
+            maxOf(group.createdAtMillis, freshMember.joinedAtMillis)
+        )
     )
 }
 
@@ -528,20 +700,35 @@ fun freshPeriodHistories(
     }
     val freshMembers = group.members.distinctBy { it.userId }
     val result = LinkedHashMap<String, MemberHistoryDoc>()
+    // Round 42 Area B N6: total day-entry budget.
+    // 512 fetched docs x 4,000 days = 2M entries
+    // re-sanitized at every judge/render. Docs past
+    // the budget are DEFERRED (omitted) — the load
+    // path counts a fetched-but-omitted doc as
+    // deferred, so totals say partial honestly
+    // instead of silently truncating days inside a
+    // doc. Normal groups (a few hundred days per
+    // member) never reach it.
+    var entryBudget = MAX_PERIOD_TOTAL_DAY_ENTRIES
     for (member in freshMembers) {
         val doc = histories[member.userId] ?: continue
         // mergedDays sums doc VALUES, so a doc parked
         // under a current member's key but naming a
         // removed/other user must not ride in either.
         if (doc.userId != member.userId) continue
+        if (doc.days.size > entryBudget) continue
+        entryBudget -= doc.days.size
         result[member.userId] = doc.copy(
-            days = sanitizeGroupMemberDays(
-                filterDaysFromGroupAndJoin(
-                    doc.days, group.createdAtMillis,
-                    member.joinedAtMillis
-                ),
+            days = cachedSanitizeGroupMemberDays(
+                doc.days,
                 member,
-                today
+                today,
+                minDateKey = groupDateKeyOfMillis(
+                    maxOf(
+                        group.createdAtMillis,
+                        member.joinedAtMillis
+                    )
+                )
             )
         )
     }
@@ -620,9 +807,22 @@ fun mergeMemberHistoryDaysForPush(
     // so leaked personal days stay hidden on screen even while the
     // push refuses to destroy days it cannot prove are leaks.
     val (weekStart, weekEnd) = isoWeekRange(today)
+    // Round 42 Area B N6: doc-implied aggregates in
+    // ONE pass (was today lookup + range sum + total
+    // sum, each re-walking/re-parsing the doc).
+    val weekStartKey = weekStart.toString()
+    val weekEndKey = weekEnd.toString()
+    var docImpliedWeekly = 0L
+    var docImpliedLifetime = 0L
+    for ((dateKey, count) in cleanDocDays) {
+        docImpliedLifetime += count
+        if (dateKey in weekStartKey..weekEndKey &&
+            isCanonicalGroupDateKey(dateKey)
+        ) {
+            docImpliedWeekly += count.coerceAtLeast(0L)
+        }
+    }
     val docImpliedToday = cleanDocDays[today.toString()] ?: 0L
-    val docImpliedWeekly = sumDaysInRange(cleanDocDays, weekStart, weekEnd)
-    val docImpliedLifetime = cleanDocDays.values.sum()
     // Round 5 Area B P1: a synthesized zero row (memberIds
     // without a members[] row) proves nothing about the
     // member's real aggregates — confirming against it capped
@@ -684,14 +884,15 @@ fun sumDaysInRange(
     start: LocalDate,
     endInclusive: LocalDate
 ): Long {
+    // Round 42 Area B N6: canonical string range,
+    // no per-entry LocalDate.parse.
+    val startKey = start.toString()
+    val endKey = endInclusive.toString()
     var total = 0L
     for ((dateKey, count) in days) {
-        val date = try {
-            LocalDate.parse(dateKey)
-        } catch (_: Exception) {
-            continue
-        }
-        if (!date.isBefore(start) && !date.isAfter(endInclusive)) {
+        if (dateKey in startKey..endKey &&
+            isCanonicalGroupDateKey(dateKey)
+        ) {
             total += count.coerceAtLeast(0L)
         }
     }
@@ -710,12 +911,32 @@ fun periodTotals(
     start: LocalDate,
     endInclusive: LocalDate
 ): Pair<Long, Map<String, Long>> {
+    // Round 42 Area B N6: each distinct doc summed
+    // ONCE in a single pass (the old form re-walked
+    // and re-parsed a doc per memberIds occurrence);
+    // a duplicated memberId still adds its total to
+    // the group sum per occurrence, as before.
+    val startKey = start.toString()
+    val endKey = endInclusive.toString()
     val perMember = LinkedHashMap<String, Long>()
+    for (userId in memberIds) {
+        if (userId in perMember) continue
+        var total = 0L
+        val days = histories[userId]?.days
+        if (days != null) {
+            for ((dateKey, count) in days) {
+                if (dateKey in startKey..endKey &&
+                    isCanonicalGroupDateKey(dateKey)
+                ) {
+                    total += count.coerceAtLeast(0L)
+                }
+            }
+        }
+        perMember[userId] = total
+    }
     var groupTotal = 0L
     for (userId in memberIds) {
-        val total = sumDaysInRange(histories[userId]?.days ?: emptyMap(), start, endInclusive)
-        perMember[userId] = total
-        groupTotal += total
+        groupTotal += perMember[userId] ?: 0L
     }
     return groupTotal to perMember
 }
@@ -737,6 +958,13 @@ fun periodTotals(
  * [periodTargetProof]).
  */
 const val MAX_PERIOD_HISTORY_FETCHES = 512
+
+/**
+ * Round 42 Area B N6: total day entries one period
+ * judge/render pass will sanitize (see
+ * freshPeriodHistories). 512 members x 512 days.
+ */
+const val MAX_PERIOD_TOTAL_DAY_ENTRIES = 262_144
 
 /** Upper bound on a member's period total (sanitize caps days at lifetime). */
 fun memberPeriodUpperBound(
@@ -776,17 +1004,29 @@ fun periodHistoryFetchPlan(
     periodEnd: LocalDate,
     cap: Int = MAX_PERIOD_HISTORY_FETCHES
 ): PeriodHistoryFetchPlan {
+    // Round 42 Area B N6: sort keys precomputed once
+    // per member, not per comparison.
+    data class Ranked(
+        val member: GroupMemberProgress,
+        val lifetime: Long,
+        val nameKey: String
+    )
     val ranked = members.distinctBy { it.userId }
         .filter { it.userId != currentUserId }
+        .map { member ->
+            Ranked(
+                member,
+                member.lifetimeTotalCount.coerceAtLeast(0L),
+                boundedNameForDisplay(member.displayName, "")
+                    .lowercase(Locale.US)
+            )
+        }
         .sortedWith(
-            compareByDescending<GroupMemberProgress> {
-                it.lifetimeTotalCount.coerceAtLeast(0L)
-            }
-            // Round 41 Area B F1 (audit): bounded sort key
-            // (see GroupItem.rankedMembers).
-            .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
-            .thenBy { it.userId }
+            compareByDescending<Ranked> { it.lifetime }
+                .thenBy { it.nameKey }
+                .thenBy { it.member.userId }
         )
+        .map { it.member }
     // Proven zero = lifetime zero only. A member who
     // joined after a past CUSTOM period end also has
     // a zero period bound, but their history doc may
@@ -882,11 +1122,7 @@ fun finishedIsoWeeks(
     val currentWeekKey = GroupLogic.currentIsoWeekKey(today)
     val byWeek = LinkedHashMap<String, MutableList<Pair<LocalDate, Long>>>()
     for ((dateKey, total) in mergedDays(histories)) {
-        val date = try {
-            LocalDate.parse(dateKey)
-        } catch (_: Exception) {
-            continue
-        }
+        val date = parseDateKeyOrNull(dateKey) ?: continue
         val weekKey = GroupLogic.currentIsoWeekKey(date)
         // Finished means strictly before the current week: a future-dated
         // day (wrong phone clock / corrupt record) must never show as a
@@ -925,11 +1161,7 @@ fun finishedMonths(
     val currentMonth = YearMonth.from(today)
     val byMonth = LinkedHashMap<YearMonth, MutableList<Pair<LocalDate, Long>>>()
     for ((dateKey, total) in mergedDays(histories)) {
-        val date = try {
-            LocalDate.parse(dateKey)
-        } catch (_: Exception) {
-            continue
-        }
+        val date = parseDateKeyOrNull(dateKey) ?: continue
         val yearMonth = YearMonth.from(date)
         // Finished means strictly before the current month: a future-dated
         // day must never show as a finished month.

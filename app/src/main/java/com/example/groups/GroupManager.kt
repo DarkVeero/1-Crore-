@@ -3,7 +3,13 @@ package com.example.groups
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.example.MAX_PADDED_ID_CHARS
+import com.example.MAX_PADDED_NAME_CHARS
 import com.example.R
+import com.example.boundedIsBlank
+import com.example.boundedNameForDisplay
+import com.example.boundedNonBlankOrNull
+import com.example.boundedTrimmedOrNull
 import com.example.removeCorruptRaw
 import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
@@ -3419,7 +3425,12 @@ object GroupRepository {
     internal fun pendingRenameReplayName(
         storedName: String?
     ): String? {
-        val clean = storedName?.trim().orEmpty()
+        // Round 42 Area B N1: length before trim — a
+        // mega stored rename is corrupt, never
+        // trim-scanned whole. Padded-short preserved.
+        val clean = boundedTrimmedOrNull(
+            storedName, MAX_PADDED_NAME_CHARS
+        ).orEmpty()
         if (clean.isEmpty() || clean.length > 80) return null
         if (clean.any { it.isISOControl() }) return null
         return clean
@@ -3442,7 +3453,11 @@ object GroupRepository {
         localName: String
     ): String? = pendingRenameReplayName(
         canonicalGroupName(
-            localName.filterNot { it.isISOControl() }, ""
+            // Round 42 Area B N1: bounded prefix
+            // before the control-char filter scan.
+            localName.take(MAX_PADDED_NAME_CHARS)
+                .filterNot { it.isISOControl() },
+            ""
         )
     )
 
@@ -5453,12 +5468,12 @@ object GroupRepository {
         // Round 17 P3-3: surrogate-safe name truncation
         // at every group/zikr/member name site (plain
         // take() split emoji pairs into lone surrogates).
-        val cleanName = name.trim().truncateSurrogateSafe(60)
+        val cleanName = name.take(MAX_PADDED_NAME_CHARS).trim().truncateSurrogateSafe(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
         }
         val cleanZikr = if (type == GroupType.CUSTOM_ZIKR) {
-            zikrName?.trim()?.let { it.truncateSurrogateSafe(60) }.orEmpty()
+            zikrName?.take(MAX_PADDED_NAME_CHARS)?.trim()?.let { it.truncateSurrogateSafe(60) }.orEmpty()
         } else {
             null
         }
@@ -5579,7 +5594,7 @@ object GroupRepository {
             )
         }
 
-        val cleanMemberName = creatorDisplayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
+        val cleanMemberName = canonicalGroupName(creatorDisplayName, "Friend")
         val initialMember = GroupMemberProgress(
             userId = creatorUserId,
             displayName = cleanMemberName,
@@ -6065,7 +6080,7 @@ object GroupRepository {
         // Round 14 P3-2: recheck after the max-5 cloud fetch,
         // before the join transaction writes this account's row.
         if (joinAccountSwitched()) return joinSwitchedFailure()
-        val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
+        val cleanName = canonicalGroupName(displayName, "Friend")
         val existingMember = targetGroup.members.firstOrNull { it.userId == userId }
         val memberPayload = joinMemberPayload(
             existingMember = existingMember,
@@ -6392,7 +6407,7 @@ object GroupRepository {
         if (!actorStillSignedIn(userId)) {
             return Result.failure(accountChangedFailure())
         }
-        val cleanName = newName.trim().truncateSurrogateSafe(60)
+        val cleanName = newName.take(MAX_PADDED_NAME_CHARS).trim().truncateSurrogateSafe(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
         }
@@ -7217,7 +7232,7 @@ object GroupRepository {
                     }
                     if (requireCloudLeave) {
                         return Result.failure(
-                            IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
+                            IllegalStateException("Could not remove you from group ${boundedNameForDisplay(group.name, "1 Crore Group")} — the server did not confirm. Please check your connection and retry delete.")
                         )
                     }
                     // Round 28 F1: the fetch awaited — a
@@ -7261,7 +7276,7 @@ object GroupRepository {
             )
             if (requireCloudLeave && !cloudDeleted) {
                 return Result.failure(
-                    IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
+                    IllegalStateException("Could not remove you from group ${boundedNameForDisplay(group.name, "1 Crore Group")} — the server did not confirm. Please check your connection and retry delete.")
                 )
             }
             return Result.success(null)
@@ -7298,7 +7313,7 @@ object GroupRepository {
             val cloudRemoved = removeMemberInFirestoreTransactionBestEffort(context, groupId, userId, updatedGroup.updatedAtMillis)
             if (cloudRemoved != MemberRemoveOutcome.Removed) {
                 return Result.failure(
-                    IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
+                    IllegalStateException("Could not remove you from group ${boundedNameForDisplay(group.name, "1 Crore Group")} — the server did not confirm. Please check your connection and retry delete.")
                 )
             }
         }
@@ -8517,7 +8532,7 @@ object GroupRepository {
         if (authUidMismatch(userId)) return false
         val db = firestoreOrNull(context) ?: return false
         return try {
-            val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
+            val cleanName = canonicalGroupName(displayName, "Friend")
             // Round 7 Area B P2 (history push bounds): only
             // valid, non-future date keys with bounded counts,
             // capped at the rules' 4000-day limit (newest
@@ -8953,10 +8968,12 @@ object GroupRepository {
             Result.success(
                 MemberHistoryDoc(
                     userId = memberId,
-                    displayName = (data["displayName"] as? String)
-                        ?.trim()
-                        ?.let { it.truncateSurrogateSafe(80) }
-                        .orEmpty(),
+                    // Round 42 Area B N1: canonical
+                    // bounded-prefix judge, never a
+                    // whole-mega trim.
+                    displayName = canonicalGroupName(
+                        data["displayName"] as? String, ""
+                    ),
                     // Round 37 Area B F2: integral only,
                     // as the days above — a float/string
                     // target or stamp reads absent (0),
@@ -9162,13 +9179,16 @@ object GroupRepository {
         val profile = runCatchingCancellable {
             DuroodRepository(context.applicationContext).getProfileOnce(userId)
         }.getOrNull()
-        val displayName = profile?.displayName?.takeIf { it.isNotBlank() }
-            ?: fallbackDisplayName.takeIf { it.isNotBlank() }
+        // Round 42 Area B N5: length before blank —
+        // a mega profile/fallback/doc name falls
+        // through instead of being scanned whole
+        // (and composed into the mirror write).
+        val displayName = boundedNonBlankOrNull(profile?.displayName)
+            ?: boundedNonBlankOrNull(fallbackDisplayName)
             // Round 20 Area B P3: a synthesized "Friend" row
             // must not overwrite the history doc's known name.
-            ?: existingDoc.displayName.takeIf {
-                it.isNotBlank() && it != "Friend"
-            }
+            ?: boundedNonBlankOrNull(existingDoc.displayName)
+                ?.takeIf { it != "Friend" }
             ?: group.members.firstOrNull { it.userId == userId }?.displayName
             ?: "Friend"
         val ledgerDays = readGroupDailyLedgerForGroup(context, groupId, userId)
@@ -9700,7 +9720,7 @@ object GroupRepository {
         if (group.type != GroupType.MAIN_DUROOD) {
             return Result.failure(IllegalStateException("Use the zikr counter for Other Zikr groups."))
         }
-        val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
+        val cleanName = canonicalGroupName(displayName, "Friend")
         val hasMember = group.members.any { it.userId == userId }
         // Round 11 Area B P2-2: seed today's ledger from the
         // member row BEFORE the delta, inside the lock. The
@@ -9940,7 +9960,7 @@ object GroupRepository {
         if (group.type != GroupType.CUSTOM_ZIKR) {
             return Result.failure(IllegalStateException("Use in-group + Custom for Main Durood groups."))
         }
-        val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
+        val cleanName = canonicalGroupName(displayName, "Friend")
         // R3-P2-21: a non-member must not be silently auto-added as a member
         // — that bypasses the 5-group cap and the code-only join, unlike
         // adjustMainGroupCount which fails for non-members. Fail the same way.
@@ -12577,7 +12597,9 @@ object GroupRepository {
      * document(groupId) throw the same way.
      */
     internal fun inviteGroupIdFromDoc(data: Map<String, Any?>?): String? {
-        val groupId = (data?.get("groupId") as? String)?.trim().orEmpty()
+        val groupId = boundedTrimmedOrNull(
+            data?.get("groupId") as? String, MAX_PADDED_ID_CHARS
+        ).orEmpty()
         // Round 16 P2-2: the one canonical id shape (the
         // old isLetterOrDigit check admitted unicode
         // letters the rules' isValidId rejects).
@@ -13509,13 +13531,12 @@ object GroupRepository {
 
     /** memberIds from a raw cloud doc (legacy code = unparseable). */
     internal fun rawGroupMemberIds(data: Map<String, Any?>?): List<String> =
-        (data?.get("memberIds") as? List<*>)
-            ?.mapNotNull { raw ->
-                (raw as? String)?.trim()
-                    ?.takeIf { isValidFirestoreId(it) }
-            }
-            ?.distinct()
-            .orEmpty()
+        // Round 42 Area B N1: examined-bounded
+        // distinct-valid scan, length before trim —
+        // the whole raw list was mapped/trimmed.
+        distinctValidIdsFromRaw(
+            data?.get("memberIds") as? List<*>, cap = 10_000
+        )
 
     /**
      * Effective owners from a raw cloud doc — the rules'
@@ -13527,14 +13548,12 @@ object GroupRepository {
     ): List<String> {
         val memberIds = rawGroupMemberIds(data)
         val memberIdSet = memberIds.toSet()
-        val stored = (data?.get("ownerUserIds") as? List<*>)
-            ?.mapNotNull { raw ->
-                (raw as? String)?.trim()
-                    ?.takeIf { isValidFirestoreId(it) && it in memberIdSet }
-            }
-            ?.distinct()
-            .orEmpty()
-        return stored.take(MAX_GROUP_OWNERS)
+        val stored = distinctValidIdsFromRaw(
+            data?.get("ownerUserIds") as? List<*>,
+            cap = MAX_GROUP_OWNERS,
+            includeOnly = memberIdSet
+        )
+        return stored
             .ifEmpty { listOfNotNull(memberIds.firstOrNull()) }
     }
 
@@ -13543,8 +13562,10 @@ object GroupRepository {
         data: Map<String, Any?>?
     ): String {
         val memberIds = rawGroupMemberIds(data)
-        val stored = (data?.get("creatorUserId") as? String)?.trim()
-            ?.takeIf { isValidFirestoreId(it) }.orEmpty()
+        val stored = boundedTrimmedOrNull(
+            data?.get("creatorUserId") as? String,
+            MAX_PADDED_ID_CHARS
+        )?.takeIf { isValidFirestoreId(it) }.orEmpty()
         return stored.takeIf { it in memberIds }
             ?: memberIds.firstOrNull()
             ?: stored
@@ -13800,18 +13821,17 @@ object GroupRepository {
                             rawGroupHealedCreatorId(data),
                         "ownerUserIds" to owners,
                         "updatedAtMillis" to updatedAt,
-                        "zikrName" to (data["zikrName"] as? String)
-                            ?.trim()?.truncateSurrogateSafe(80)
-                            .orEmpty(),
+                        "zikrName" to canonicalGroupName(
+                            data["zikrName"] as? String, ""
+                        ),
                         "createdAtMillis" to boundedTimestamp(
                             integralLongOrNull(
                                 data["createdAtMillis"]
                             ) ?: 0L
                         )
                     )
-                    (data["name"] as? String)?.trim()
-                        ?.truncateSurrogateSafe(80)
-                        ?.takeIf { it.isNotEmpty() }
+                    canonicalGroupName(data["name"] as? String, "")
+                        .takeIf { it.isNotEmpty() }
                         ?.let { healFields["name"] = it }
                     tx.update(docRef, healFields)
                     freshCode
@@ -15210,7 +15230,10 @@ object GroupRepository {
         for (entry in raw) {
             if (seen.size >= cap || scanned >= MAX_ID_LIST_SCAN) break
             scanned++
-            val uid = (entry as? String)?.trim() ?: continue
+            // Round 42 Area B N1: length before trim.
+            val uid = boundedTrimmedOrNull(
+                entry as? String, MAX_PADDED_ID_CHARS
+            ) ?: continue
             if (!isValidFirestoreId(uid)) continue
             if (includeOnly != null && uid !in includeOnly) continue
             if (uid in exclude) continue
@@ -15239,7 +15262,9 @@ object GroupRepository {
                 break
             }
             scanned++
-            val uid = (raw[i] as? String)?.trim() ?: continue
+            val uid = boundedTrimmedOrNull(
+                raw[i] as? String, MAX_PADDED_ID_CHARS
+            ) ?: continue
             if (!isValidFirestoreId(uid) || uid in exclude) continue
             seenNewestFirst += uid
         }
@@ -15287,8 +15312,9 @@ object GroupRepository {
         for (entry in raw.orEmpty()) {
             if (scanned >= MAX_ID_LIST_SCAN) break
             scanned++
-            val stamp = (entry as? String)?.trim()
-                ?.takeIf { it.isNotEmpty() && it.length <= 64 }
+            val stamp = boundedTrimmedOrNull(
+                entry as? String, MAX_PADDED_ID_CHARS
+            )?.takeIf { it.isNotEmpty() && it.length <= 64 }
                 ?: continue
             distinct += stamp
         }
@@ -16739,9 +16765,25 @@ object GroupRepository {
      * space at char 80, which the rules' trimmed check
      * denied on the actor's own row / group name).
      */
-    internal fun canonicalGroupName(raw: String?, fallback: String): String =
-        raw?.trim()?.truncateSurrogateSafe(80)?.trim()
-            ?.ifBlank { fallback } ?: fallback
+    internal fun canonicalGroupName(raw: String?, fallback: String): String {
+        // Round 42 Area B N1: raw length first. At or
+        // under the padded bound the old trim /
+        // truncate(80) / trim runs verbatim (legit
+        // <=80 and padded-short names unchanged).
+        // A mega name is judged on a bounded PREFIX
+        // only — the heal (first 80 trimmed chars)
+        // survives for mega text, a blank mega reads
+        // as the fallback, and text buried past mega
+        // padding is never scanned for.
+        if (raw == null) return fallback
+        val judged = if (raw.length <= MAX_PADDED_NAME_CHARS) {
+            raw
+        } else {
+            raw.take(MAX_PADDED_NAME_CHARS)
+        }
+        return judged.trim().truncateSurrogateSafe(80).trim()
+            .ifBlank { fallback }
+    }
 
     /** Canonical members[] row map for [member] (actor row). */
     internal fun canonicalMemberRowMap(
@@ -16838,14 +16880,20 @@ object GroupRepository {
         }
         val extraCapacity = (group.members.size - filteredMembers.size)
             .coerceAtLeast(0)
-        val orderedExtras = group.rawExtraMemberRows.sortedBy { extra ->
-            val uid = (extra as? Map<*, *>)?.get("userId") as? String
-            if (uid != null && uid.trim() in memberIdSet) 1 else 0
-        }
+        // Round 42 Area B N1/N6: extra-row uid judged
+        // ONCE per row (length before trim), never
+        // trim-scanned per sort comparison.
         fun duplicateExtraUid(extra: Any?): String? =
-            ((extra as? Map<*, *>)?.get("userId") as? String)
-                ?.trim()
-                ?.takeIf { it in memberIdSet }
+            boundedTrimmedOrNull(
+                (extra as? Map<*, *>)?.get("userId") as? String,
+                MAX_PADDED_ID_CHARS
+            )?.takeIf { it in memberIdSet }
+        val orderedExtras = group.rawExtraMemberRows
+            .map { extra ->
+                extra to if (duplicateExtraUid(extra) != null) 1 else 0
+            }
+            .sortedBy { it.second }
+            .map { it.first }
         // Round 22 Area B P2: duplicate-extra WINNER rows
         // ride FIRST in members[] — winners of extras this
         // write DROPS first of all. The rules duplicate-
@@ -16927,8 +16975,7 @@ object GroupRepository {
             "name" to canonicalGroupName(group.name, "1 Crore Group"),
             "inviteCode" to GroupLogic.normalizeInviteCode(group.inviteCode),
             "type" to group.type.wireValue,
-            "zikrName" to group.zikrName?.trim()
-                ?.truncateSurrogateSafe(80)?.trim().orEmpty(),
+            "zikrName" to canonicalGroupName(group.zikrName, ""),
             "targetCount" to group.targetCount,
             // Fix 314: 0 = no weekly target (rules validate int 0..100M).
             "weeklyTargetCount" to (group.weeklyTargetCount ?: 0L),
@@ -16963,8 +17010,8 @@ object GroupRepository {
         }
         val writePeriod = includeTargetPeriodKind
             ?: (group.targetPeriodKind != GroupPeriodKind.WEEK ||
-                group.targetPeriodStartDateKey.isNotBlank() ||
-                group.targetPeriodEndDateKey.isNotBlank())
+                !boundedIsBlank(group.targetPeriodStartDateKey) ||
+                !boundedIsBlank(group.targetPeriodEndDateKey))
         if (writePeriod) {
             map["targetPeriodKind"] = group.targetPeriodKind.wireValue
             map["targetPeriodStartDateKey"] = group.targetPeriodStartDateKey
@@ -17114,7 +17161,9 @@ object GroupRepository {
     }
 
     private fun boundedDateKey(raw: String?): String =
-        raw?.trim()?.takeIf { isValidGroupDateKey(it) }.orEmpty()
+        // Round 42 Area B N1: length before trim.
+        boundedTrimmedOrNull(raw, MAX_PADDED_ID_CHARS)
+            ?.takeIf { isValidGroupDateKey(it) }.orEmpty()
 
     /**
      * Round 7 Area B P1: weeklyDateKey is an ISO week key
@@ -17140,7 +17189,8 @@ object GroupRepository {
     }
 
     private fun boundedWeeklyKey(raw: String?): String =
-        raw?.trim()?.takeIf { isValidIsoWeekKey(it) }.orEmpty()
+        boundedTrimmedOrNull(raw, MAX_PADDED_ID_CHARS)
+            ?.takeIf { isValidIsoWeekKey(it) }.orEmpty()
 
     private fun boundedTimestamp(raw: Long): Long {
         val ceiling = System.currentTimeMillis() + 5 * 60_000L
@@ -17165,7 +17215,11 @@ object GroupRepository {
      */
     internal fun parseMemberRow(rawRow: Any?): GroupMemberProgress? {
         val m = rawRow as? Map<*, *> ?: return null
-        val uid = (m["userId"] as? String)?.trim().orEmpty()
+        // Round 42 Area B N1: length before trim —
+        // a mega uid rejects without scanning.
+        val uid = boundedTrimmedOrNull(
+            m["userId"] as? String, MAX_PADDED_ID_CHARS
+        ).orEmpty()
         if (!isValidFirestoreId(uid)) return null
         @Suppress("UNCHECKED_CAST")
         val rawMap = (m as Map<String, Any?>).toMap()
@@ -17230,9 +17284,9 @@ object GroupRepository {
         // re-written — refuse it instead of carrying it.
         if (inviteCode.length != 6) return null
         val type = GroupType.fromWire(data["type"] as? String)
-        val zikrName = (data["zikrName"] as? String)?.trim()
-            ?.truncateSurrogateSafe(80)?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        val zikrName = canonicalGroupName(
+            data["zikrName"] as? String, ""
+        ).takeIf { it.isNotEmpty() }
         // Round 21 F4: a float target parses to the
         // canonical default, matching the rules heal.
         val targetCount = (integralLongOrNull(data["targetCount"])
@@ -17256,8 +17310,9 @@ object GroupRepository {
         // (healedCreatorUserId installs the earliest member
         // on the next write); invalid owners/members/
         // memberIds drop.
-        val creatorUserId = (data["creatorUserId"] as? String)?.trim()
-            ?.takeIf { isValidFirestoreId(it) }.orEmpty()
+        val creatorUserId = boundedTrimmedOrNull(
+            data["creatorUserId"] as? String, MAX_PADDED_ID_CHARS
+        )?.takeIf { isValidFirestoreId(it) }.orEmpty()
         // Round 39 Area B N1: keep the raw owner list;
         // it is scanned AFTER membership is known, with
         // ghost/invalid/duplicate entries filtered
@@ -17447,8 +17502,8 @@ object GroupRepository {
             // Fix 324 Item 5: only written when non-default — old
             // clients keep working (missing = WEEK, no custom range).
             if (group.targetPeriodKind != GroupPeriodKind.WEEK) put("targetPeriodKind", group.targetPeriodKind.wireValue)
-            if (group.targetPeriodStartDateKey.isNotBlank()) put("targetPeriodStartDateKey", group.targetPeriodStartDateKey)
-            if (group.targetPeriodEndDateKey.isNotBlank()) put("targetPeriodEndDateKey", group.targetPeriodEndDateKey)
+            if (!boundedIsBlank(group.targetPeriodStartDateKey)) put("targetPeriodStartDateKey", group.targetPeriodStartDateKey)
+            if (!boundedIsBlank(group.targetPeriodEndDateKey)) put("targetPeriodEndDateKey", group.targetPeriodEndDateKey)
             put("creatorUserId", healedCreatorUserId(group))
             val ownersArr = JSONArray()
             group.effectiveOwnerUserIds().forEach { ownersArr.put(it) }
@@ -17499,7 +17554,9 @@ object GroupRepository {
         opt(index) as? String
 
     private fun decodeGroupJson(obj: JSONObject): GroupItem? {
-        val id = obj.strictString("id")?.trim().orEmpty()
+        val id = boundedTrimmedOrNull(
+            obj.strictString("id"), MAX_PADDED_ID_CHARS
+        ).orEmpty()
         val name = canonicalGroupName(obj.strictString("name"), "")
         val inviteCode = GroupLogic.normalizeInviteCode(
             obj.strictString("inviteCode").orEmpty()
@@ -17538,7 +17595,9 @@ object GroupRepository {
                 membersArr.length(), MAX_ID_LIST_SCAN
             )) {
                 val m = membersArr.optJSONObject(i) ?: continue
-                val uid = m.strictString("userId")?.trim().orEmpty()
+                val uid = boundedTrimmedOrNull(
+                    m.strictString("userId"), MAX_PADDED_ID_CHARS
+                ).orEmpty()
                 // Round 15 P3-2: member ids same shape check.
                 if (!isValidFirestoreId(uid)) continue
                 if (uid !in bestRowByUid &&
@@ -17621,7 +17680,9 @@ object GroupRepository {
                 ownersArr.length(), MAX_ID_LIST_SCAN
             )) {
                 if (size >= MAX_GROUP_OWNERS) break
-                val uid = ownersArr.strictStringAt(i)?.trim().orEmpty()
+                val uid = boundedTrimmedOrNull(
+                    ownersArr.strictStringAt(i), MAX_PADDED_ID_CHARS
+                ).orEmpty()
                 if (isValidFirestoreId(uid) &&
                     uid in memberIdSet && seenOwners.add(uid)
                 ) {
@@ -17645,8 +17706,10 @@ object GroupRepository {
             // into a different (aliasing) one — an invalid
             // shape blanks it and healedCreatorUserId
             // installs the earliest member instead.
-            creatorUserId = obj.strictString("creatorUserId")?.trim()
-                ?.takeIf { isValidFirestoreId(it) }.orEmpty(),
+            creatorUserId = boundedTrimmedOrNull(
+                obj.strictString("creatorUserId"),
+                MAX_PADDED_ID_CHARS
+            )?.takeIf { isValidFirestoreId(it) }.orEmpty(),
             // Round 6 P2: owners filtered to decoded members
             // BEFORE distinct/cap (ghost owners cannot crowd
             // out the real owner).
@@ -17669,9 +17732,10 @@ object GroupRepository {
             weeklyTargetCount = obj.strictLong("weeklyTargetCount")
                 ?.coerceIn(0L, 100_000_000L)?.takeIf { it > 0L },
             // Fix 324 Item 5: missing = WEEK (old local copies).
+            // Round 42 Area B N1: fromWire length-
+            // judges; no whole-mega isNotBlank scan.
             targetPeriodKind = GroupPeriodKind.fromWire(
                 obj.strictString("targetPeriodKind")
-                    ?.takeIf { it.isNotBlank() }
             ),
             targetPeriodStartDateKey = boundedDateKey(
                 obj.strictString("targetPeriodStartDateKey")
@@ -17711,7 +17775,10 @@ object GroupRepository {
                         keptNewestFirst.size < MAX_REMOVED_USER_IDS
                     ) {
                         scanned++
-                        val uid = arr.strictStringAt(i)?.trim()
+                        val uid = boundedTrimmedOrNull(
+                            arr.strictStringAt(i),
+                            MAX_PADDED_ID_CHARS
+                        )
                         if (uid != null &&
                             isValidFirestoreId(uid) &&
                             uid !in memberIdSet

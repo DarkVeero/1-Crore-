@@ -1,6 +1,9 @@
 package com.example.groups
 
 import android.content.Context
+import com.example.MAX_PADDED_ID_CHARS
+import com.example.boundedIsBlank
+import com.example.boundedTrimmedOrNull
 import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
 import com.example.removeCorruptRaw
@@ -25,6 +28,12 @@ object InviteLink {
     const val SCHEME = "onecrore"
 
     fun buildInviteLink(inviteCode: String): String =
+        // Round 42 Area B N3: normalizeInviteCode
+        // length-judges first — a mega code builds
+        // ".../join/" (non-aliasing), never a mega
+        // link or a prefix posing as another code.
+        // The exact/padded-short production code is
+        // byte-identical: the FULL link, always.
         "https://$HOST/join/${GroupLogic.normalizeInviteCode(inviteCode)}"
 
     // Round 6 Area B P3 (URI parse strict): a code is EXACTLY
@@ -33,8 +42,15 @@ object InviteLink {
     // 4..10 chars, so /join/ABC-234, /join/ABCD and a query
     // code buried in a malformed path all silently became a
     // different (or invented) code.
+    // Round 42 Area B N2: raw length before trim —
+    // a mega code/padding is rejected without
+    // scanning it; padded-short codes trim as before.
+    internal const val MAX_PADDED_CODE_CHARS = 64
+
     private fun validCode(raw: String?): String? {
-        val value = raw?.trim().orEmpty()
+        val value = boundedTrimmedOrNull(
+            raw, MAX_PADDED_CODE_CHARS
+        ).orEmpty()
         // Round 9 Area B P3: ASCII only — Char.isLetterOrDigit
         // accepted É/ß, which then failed the join (rules and
         // the landing page are [A-Za-z0-9]{6}).
@@ -69,8 +85,20 @@ object InviteLink {
      * a ?code=CODE query on those. Anything else (verify-email links,
      * foreign hosts) returns null so auth links are never hijacked.
      */
+    // Round 42 Area B N2: a real invite URI is ~61
+    // chars (query form a little more). A mega URI
+    // is rejected on raw length BEFORE trim /
+    // whitespace scan / substring / lowercase /
+    // split walk it whole.
+    internal const val MAX_INVITE_URI_CHARS = 512
+
     fun extractCodeFromUri(uriString: String?): String? {
-        val uri = uriString?.trim().orEmpty()
+        if (uriString == null ||
+            uriString.length > MAX_INVITE_URI_CHARS
+        ) {
+            return null
+        }
+        val uri = uriString.trim()
         if (uri.isEmpty() || uri.any { it.isWhitespace() }) return null
         // Strict shape (Round 6 P3): scheme + host exact, path
         // exactly /join/CODE (https) or /CODE under the join
@@ -199,6 +227,26 @@ fun shouldClearPendingInvite(error: Throwable?): Boolean =
                 error.kind == GroupJoinFailureKind.PERMANENT))
 
 /**
+ * Round 42 Area B N2: bounded uid judge for the
+ * pending-invite decisions. A real uid is <=128
+ * chars; padded-short trims as before. A mega
+ * BOUND uid reads as the corrupt-binding sentinel
+ * (bound to someone else, hidden until expiry —
+ * the Round 34 treatment); a mega ACTOR uid reads
+ * as blank (it is not a real account, so it can
+ * neither claim nor clear another account's code,
+ * and is never stored). Length judged before trim.
+ */
+internal const val MAX_DISMISSAL_EXAMINED = 262_144
+
+internal fun boundedPendingBoundUid(raw: String): String =
+    boundedTrimmedOrNull(raw, MAX_PADDED_ID_CHARS)
+        ?: " corrupt-bound"
+
+internal fun boundedPendingActorUid(raw: String): String =
+    boundedTrimmedOrNull(raw, MAX_PADDED_ID_CHARS).orEmpty()
+
+/**
  * Round 5 Area B P3: pending-invite decisions, pure for tests.
  * Peek/expiry/clear are all ACCOUNT-BOUND: a code bound to
  * account A is invisible to account B and to a signed-out peek
@@ -226,8 +274,8 @@ fun pendingInvitePeekDecision(
     ) {
         return PendingInvitePeekDecision.DROP_EXPIRED
     }
-    val bound = boundUserId.trim()
-    val uid = peekUserId.trim()
+    val bound = boundedPendingBoundUid(boundUserId)
+    val uid = boundedPendingActorUid(peekUserId)
     return when {
         bound.isNotEmpty() && bound != uid ->
             PendingInvitePeekDecision.KEEP_HIDDEN
@@ -248,11 +296,12 @@ fun shouldClearPendingInviteForAccount(
     ) {
         return false
     }
-    val bound = boundUserId.trim()
+    val bound = boundedPendingBoundUid(boundUserId)
     // Unbound (saved signed-out, never claimed) clears for
     // whoever completed the join; bound clears only for its
     // own account.
-    return bound.isEmpty() || bound == clearUserId.trim()
+    return bound.isEmpty() ||
+        bound == boundedPendingActorUid(clearUserId)
 }
 
 /**
@@ -272,15 +321,18 @@ fun shouldSavePendingInvite(
     newUserId: String,
     nowMillis: Long
 ): Boolean {
-    if (existingCode.isNullOrBlank()) return true
+    // Round 42 Area B N2: bounded blank — a mega
+    // stored code is present corrupt bulk, not blank.
+    if (boundedIsBlank(existingCode)) return true
     if (existingSavedAtMillis <= 0L ||
         existingSavedAtMillis > nowMillis ||
         nowMillis - existingSavedAtMillis > PendingInviteStore.PENDING_INVITE_TTL_MILLIS
     ) {
         return true
     }
-    val bound = existingBoundUserId.trim()
-    return bound.isEmpty() || bound == newUserId.trim()
+    val bound = boundedPendingBoundUid(existingBoundUserId)
+    return bound.isEmpty() ||
+        bound == boundedPendingActorUid(newUserId)
 }
 
 /**
@@ -315,7 +367,7 @@ fun pendingInviteSlotReapable(
             PendingInviteStore.PENDING_INVITE_TTL_MILLIS)
     if (stampProvesExpired) return true
     val codeUnrecoverable = codePresent &&
-        (existingCode.isNullOrBlank() ||
+        (boundedIsBlank(existingCode) ||
             !InviteLink.isValidInviteCode(existingCode))
     return codeUnrecoverable && existingSavedAtMillis <= 0L
 }
@@ -335,16 +387,33 @@ fun isClipboardDismissalActive(
     nowMillis: Long
 ): Boolean {
     val normalized = GroupLogic.normalizeInviteCode(code)
-    val uid = userId.trim()
-    return entries.any { entry ->
-        if (entry.length > 256) return@any false
-        val parts = entry.split("|")
-        if (parts.size != 3) return@any false
-        val dismissedAt = parts[2].toLongOrNull() ?: return@any false
-        parts[0] == normalized && parts[1] == uid &&
-            dismissedAt > 0L && dismissedAt <= nowMillis &&
-            nowMillis - dismissedAt <= PendingInviteStore.PENDING_INVITE_TTL_MILLIS
+    // Round 42 Area B N2/N4: mega code normalizes
+    // to "" (never matches a stored dismissal);
+    // a mega uid is not a real account. The set
+    // scan is examined-bounded — a dismissal past
+    // the bound simply re-asks, never erases.
+    if (normalized.isEmpty() ||
+        userId.length > MAX_PADDED_ID_CHARS
+    ) {
+        return false
     }
+    val uid = userId.trim()
+    var examined = 0
+    for (entry in entries) {
+        if (++examined > MAX_DISMISSAL_EXAMINED) break
+        if (entry.length > 256) continue
+        val parts = entry.split("|")
+        if (parts.size != 3) continue
+        val dismissedAt = parts[2].toLongOrNull() ?: continue
+        if (parts[0] == normalized && parts[1] == uid &&
+            dismissedAt > 0L && dismissedAt <= nowMillis &&
+            nowMillis - dismissedAt <=
+            PendingInviteStore.PENDING_INVITE_TTL_MILLIS
+        ) {
+            return true
+        }
+    }
+    return false
 }
 
 /**
@@ -502,16 +571,25 @@ object PendingInviteStore {
         if (legacyCode != null &&
             InviteLink.isValidInviteCode(legacyCode)
         ) {
-            val recoveredOwner = prefs
-                .safeGetStringPreserving(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
+            // Round 42 Area B N2: mega legacy owner
+            // length-judged before trim; it reads as
+            // the corrupt-owner sentinel below.
+            val recoveredOwnerRaw = prefs
+                .safeGetStringPreserving(KEY_KEPT_NOTICE_USER_ID, "")
+                .orEmpty()
+            val recoveredOwner = boundedTrimmedOrNull(
+                recoveredOwnerRaw, MAX_PADDED_ID_CHARS
+            ).orEmpty()
             // Round 35 Area B F4: a present-but-corrupt
             // owner is not a signed-out (unbound) notice
             // the next account may claim — hide it
             // behind a sentinel owner until it expires,
             // like the pending-invite binding.
             val rawOwner = prefs.rawPrefValue(KEY_KEPT_NOTICE_USER_ID)
-            val legacyOwner = if (rawOwner != null &&
-                rawOwner !is String && recoveredOwner.isBlank()
+            val legacyOwner = if ((rawOwner != null &&
+                    rawOwner !is String &&
+                    recoveredOwner.isBlank()) ||
+                recoveredOwnerRaw.length > MAX_PADDED_ID_CHARS
             ) {
                 " corrupt-owner"
             } else {
@@ -636,10 +714,16 @@ object PendingInviteStore {
         // Round 17 P3-11: validate the RAW shape first —
         // uppercasing first manufactured a valid code
         // from ß (-> SS: "ABC2ß" became "ABC2SS").
-        if (!InviteLink.isValidInviteCode(code.trim())) {
+        // Round 42 Area B N2: length-judged code/uid
+        // before any trim; a mega actor uid stores as
+        // unbound, never as a mega binding.
+        if (!InviteLink.isValidInviteCode(code)) {
             return PendingInviteSaveResult.INVALID
         }
-        val normalized = code.trim().uppercase(java.util.Locale.US)
+        val normalized = boundedTrimmedOrNull(
+            code, InviteLink.MAX_PADDED_CODE_CHARS
+        ).orEmpty().uppercase(java.util.Locale.US)
+        val actorUid = boundedPendingActorUid(userId)
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // Round 34 Area B F1: corrupt-typed existing
@@ -665,14 +749,14 @@ object PendingInviteStore {
         val rawCode = prefs.rawPrefValue(KEY_CODE)
         val existingUnrecoverable =
             (rawCode != null && rawCode !is String &&
-                existingCode.isNullOrBlank()) ||
-                (!existingCode.isNullOrBlank() &&
+                boundedIsBlank(existingCode)) ||
+                (!boundedIsBlank(existingCode) &&
                     ((prefs.rawPrefValue(KEY_SAVED_AT_MILLIS)
                         ?.let { it !is Long } == true &&
                         existingSavedAtMillis <= 0L) ||
                         (prefs.rawPrefValue(KEY_BOUND_USER_ID)
                             ?.let { it !is String } == true &&
-                            existingBoundUserId.isBlank())))
+                            boundedIsBlank(existingBoundUserId))))
         val slotReapable = pendingInviteSlotReapable(
             existingCode = existingCode,
             codePresent = rawCode != null,
@@ -696,8 +780,8 @@ object PendingInviteStore {
             // Per-account: replace only this account's own
             // notice; other accounts' notices survive.
             val notices = readKeptNotices(prefs, nowMillis)
-            notices.removeAll { it.owner == userId.trim() }
-            notices += KeptNotice(normalized, userId.trim(), nowMillis)
+            notices.removeAll { it.owner == actorUid }
+            notices += KeptNotice(normalized, actorUid, nowMillis)
             writeKeptNotices(prefs.edit(), notices).commit()
             return PendingInviteSaveResult.KEPT_OTHER_ACCOUNT
         }
@@ -707,13 +791,13 @@ object PendingInviteStore {
         val notices = readKeptNotices(prefs, nowMillis)
         notices.removeAll {
             it.code == normalized &&
-                (it.owner == userId.trim() || it.owner.isEmpty())
+                (it.owner == actorUid || it.owner.isEmpty())
         }
         writeKeptNotices(
             prefs.edit()
                 .putString(KEY_CODE, normalized)
                 .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
-                .putString(KEY_BOUND_USER_ID, userId.trim()),
+                .putString(KEY_BOUND_USER_ID, actorUid),
             notices
         ).commit()
         return PendingInviteSaveResult.SAVED
@@ -744,7 +828,7 @@ object PendingInviteStore {
             it.atMillis > 0L && it.atMillis <= nowMillis &&
                 nowMillis - it.atMillis <= PENDING_INVITE_TTL_MILLIS
         }.toMutableList()
-        val me = userId.trim()
+        val me = boundedPendingActorUid(userId)
         val mine = live.firstOrNull { it.owner == me && me.isNotEmpty() }
             ?: live.firstOrNull { it.owner.isEmpty() }
         if (mine != null) live.remove(mine)
@@ -770,14 +854,17 @@ object PendingInviteStore {
         code: String,
         userId: String = ""
     ) {
-        if (!InviteLink.isValidInviteCode(code.trim())) return
-        val normalized = code.trim().uppercase(java.util.Locale.US)
+        if (!InviteLink.isValidInviteCode(code)) return
+        val normalized = boundedTrimmedOrNull(
+            code, InviteLink.MAX_PADDED_CODE_CHARS
+        ).orEmpty().uppercase(java.util.Locale.US)
+        val actorUid = boundedPendingActorUid(userId)
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val notices = readKeptNotices(prefs)
         val kept = notices.filterNot {
             it.code == normalized &&
-                (it.owner == userId.trim() || it.owner.isEmpty())
+                (it.owner == actorUid || it.owner.isEmpty())
         }
         if (kept.size != notices.size ||
             prefs.contains(KEY_KEPT_NOTICE_CODE)
@@ -811,7 +898,7 @@ object PendingInviteStore {
         // (raw preserved aside), never crash the launch.
         val recoveredCode = prefs
             .safeGetStringPreserving(KEY_CODE, null)
-            ?.takeIf { it.isNotBlank() }
+            ?.takeIf { !boundedIsBlank(it) }
         if (recoveredCode == null) {
             // Round 35 Area B F2: a present-but-
             // unrecoverable code used to return null
@@ -871,7 +958,7 @@ object PendingInviteStore {
         // still judged first inside the decision.
         val rawBound = prefs.rawPrefValue(KEY_BOUND_USER_ID)
         val boundForDecision = if (rawBound != null &&
-            rawBound !is String && boundUserId.isBlank()
+            rawBound !is String && boundedIsBlank(boundUserId)
         ) {
             " corrupt-bound"
         } else {
@@ -886,7 +973,10 @@ object PendingInviteStore {
             }
             PendingInvitePeekDecision.KEEP_HIDDEN -> null
             PendingInvitePeekDecision.CLAIM_AND_RETURN -> {
-                prefs.edit().putString(KEY_BOUND_USER_ID, userId.trim()).commit()
+                prefs.edit().putString(
+                    KEY_BOUND_USER_ID,
+                    boundedPendingActorUid(userId)
+                ).commit()
                 code
             }
             PendingInvitePeekDecision.RETURN -> code
@@ -922,7 +1012,7 @@ object PendingInviteStore {
         // slot survives until expiry/reap.
         val rawBound = prefs.rawPrefValue(KEY_BOUND_USER_ID)
         val boundForDecision = if (rawBound != null &&
-            rawBound !is String && boundUserId.isBlank()
+            rawBound !is String && boundedIsBlank(boundUserId)
         ) {
             " corrupt-bound"
         } else {
@@ -943,6 +1033,14 @@ object PendingInviteStore {
     // was scanned whole on every cold start.
     internal const val MAX_CLIPBOARD_DISMISSALS = 256
 
+    // Round 42 Area B N4: examined/distinct scan caps
+    // (kept-notice pattern). The whole corrupt set
+    // was walked with no examined cap, and the
+    // whole-set write then erased anything a capped
+    // scan would not have reached.
+    internal const val MAX_DISMISSAL_SCAN = 65_536
+    internal const val MAX_DISMISSAL_EXAMINED = 262_144
+
     /**
      * Live, well-shaped dismissals only, deduped per
      * (code, uid) keeping the newest, capped newest-
@@ -951,9 +1049,41 @@ object PendingInviteStore {
     internal fun prunedClipboardDismissals(
         entries: Set<String>,
         nowMillis: Long
-    ): Set<String> {
-        val newestByKey = LinkedHashMap<Pair<String, String>, Pair<String, Long>>()
+    ): Set<String> =
+        prunedClipboardDismissalsWithOverflow(
+            entries, nowMillis
+        ).first
+
+    /**
+     * Round 42 Area B N4: [prunedClipboardDismissals]
+     * plus the beyond-scan entries preserved aside
+     * (bounded verbatim text, or null) so a caller's
+     * whole-set write cannot silently erase a live
+     * dismissal this scan never reached.
+     */
+    internal fun prunedClipboardDismissalsWithOverflow(
+        entries: Set<String>,
+        nowMillis: Long
+    ): Pair<Set<String>, String?> {
+        val newestByKey =
+            LinkedHashMap<Pair<String, String>, Pair<String, Long>>()
+        val beyondScan = mutableListOf<String>()
+        var beyondChars = 0
+        var beyondExamined = 0
+        var examined = 0
         for (entry in entries) {
+            if (++examined > MAX_DISMISSAL_EXAMINED ||
+                newestByKey.size >= MAX_DISMISSAL_SCAN
+            ) {
+                if (entry.length <= MAX_KEPT_NOTICE_ENTRY_CHARS &&
+                    beyondChars < 65_536
+                ) {
+                    beyondScan += entry
+                    beyondChars += entry.length + 1
+                }
+                if (++beyondExamined >= 1_024) break
+                continue
+            }
             if (entry.length > MAX_KEPT_NOTICE_ENTRY_CHARS) continue
             val parts = entry.split("|")
             if (parts.size != 3) continue
@@ -971,12 +1101,14 @@ object PendingInviteStore {
                 newestByKey[key] = entry to at
             }
         }
-        return newestByKey.values
+        val pruned = newestByKey.values
             .sortedByDescending { it.second }
             .take(MAX_CLIPBOARD_DISMISSALS)
             .mapTo(mutableSetOf()) { it.first }
+        return pruned to beyondScan
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString("\n")
     }
-
     fun markClipboardDismissed(
         context: Context,
         code: String,
@@ -985,16 +1117,35 @@ object PendingInviteStore {
     ) {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val normalized = GroupLogic.normalizeInviteCode(code)
+        // Round 42 Area B N2: only a well-formed code
+        // for a real (bounded) uid is ever stored —
+        // a mega code/uid stored garbage entries.
+        if (!InviteLink.isValidInviteCode(code) ||
+            userId.length > MAX_PADDED_ID_CHARS
+        ) {
+            return
+        }
+        val normalized = boundedTrimmedOrNull(
+            code, InviteLink.MAX_PADDED_CODE_CHARS
+        ).orEmpty().uppercase(java.util.Locale.US)
         val uid = userId.trim()
         // Prune expired/corrupt entries and cap on
         // write so the set stays bounded (N5).
-        val kept = prunedClipboardDismissals(
-            prefs.safeGetStringSetPreserving(
-                KEY_DISMISSED_CLIPBOARD_ENTRIES
-            ),
-            nowMillis
-        ).filterNot { entry ->
+        // Round 42 Area B N4: beyond-scan entries are
+        // preserved aside before the whole-set write.
+        val (pruned, overflow) =
+            prunedClipboardDismissalsWithOverflow(
+                prefs.safeGetStringSetPreserving(
+                    KEY_DISMISSED_CLIPBOARD_ENTRIES
+                ),
+                nowMillis
+            )
+        if (overflow != null) {
+            prefs.preserveCorruptRaw(
+                KEY_DISMISSED_CLIPBOARD_ENTRIES, overflow
+            )
+        }
+        val kept = pruned.filterNot { entry ->
             val parts = entry.split("|")
             parts.size == 3 && parts[0] == normalized &&
                 parts[1] == uid
@@ -1024,9 +1175,21 @@ object PendingInviteStore {
         // on the next mark — the cold-start check must
         // not scan it whole forever.
         val bounded = if (entries.size > MAX_CLIPBOARD_DISMISSALS) {
-            prunedClipboardDismissals(entries, nowMillis).also { pruned ->
+            val (pruned, overflow) =
+                prunedClipboardDismissalsWithOverflow(
+                    entries, nowMillis
+                )
+            // Round 42 Area B N4: preserve beyond-scan
+            // entries aside before the whole-set write
+            // erases them.
+            if (overflow != null) {
+                prefs.preserveCorruptRaw(
+                    KEY_DISMISSED_CLIPBOARD_ENTRIES, overflow
+                )
+            }
+            pruned.also {
                 prefs.edit()
-                    .putStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, pruned)
+                    .putStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, it)
                     .apply()
             }
         } else {
