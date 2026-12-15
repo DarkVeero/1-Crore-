@@ -6,6 +6,7 @@ import com.example.data.local.MAX_BOOK_VOLUME
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.normalizeKeywords
+import com.example.data.local.normalizeUrduDigits
 import com.example.data.local.buildTokenQueryForType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -441,9 +442,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     internal fun tokenize(query: String): List<String> {
-        return query.lowercase()
+        return normalizeUrduDigits(query.lowercase())
             .split(Regex("[^\\p{L}\\p{N}]+"))
-            .filter { it.length >= 2 && it !in STOPWORDS }
+            // Round 16 Area C (P3-3): a bare single digit IS a
+            // volume ("Bahar-e-Shariat 2") — the length>=2 rule
+            // dropped it, so every volume came back. Urdu
+            // digits fold to ASCII above, so "۲" meets "2".
+            .filter {
+                it.isNotEmpty() &&
+                    (it.length >= 2 || it.all { c -> c.isDigit() }) &&
+                    it !in STOPWORDS
+            }
             .distinct()
             .take(MAX_QUERY_TOKENS)
     }
@@ -513,7 +522,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             requestedType = requested,
             bookTokens = tokens.filter { tok ->
                 tok !in TYPE_WORDS && tok !in AUDIENCE_WORDS &&
-                    tok !in DARJA_TOKEN_WORDS && !isCalendarYearToken(tok)
+                    tok !in DARJA_TOKEN_WORDS && !isCalendarYearToken(tok) &&
+                    // Round 16 Area C (P3-3): a bare volume digit
+                    // is not a book-name word — keeping it in
+                    // bookTokens made the name gate demand a "2"
+                    // in every title/keyword ("Bahar notes 2"
+                    // returned nothing).
+                    !tok.all { c -> c.isDigit() }
             }
         )
     }
@@ -1325,15 +1340,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // (stopword) and "2" (1 char), so without this the volume was lost
     // entirely and every volume came back unordered. Latin + Urdu digits.
     internal fun requestedVolume(query: String): Int? {
-        val normalized = query.map { ch ->
-            when (ch) {
-                in '۰'..'۹' -> ('0' + (ch - '۰'))
-                in '٠'..'٩' -> ('0' + (ch - '٠'))
-                else -> ch
-            }
-        }.joinToString("")
+        val normalized = normalizeUrduDigits(query)
         val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)").find(normalized)
             ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
+            // Round 16 Area C (P3-3): bare trailing volume —
+            // "Bahar-e-Shariat 2" names jild 2 without the word
+            // jild. Only a trailing number after a real name,
+            // and never beside a darja/year word ("saal 3",
+            // "class 5", "2024" is out of the volume bound
+            // anyway), so a class/year number cannot narrow
+            // the results to one volume.
+            ?: bareTrailingVolumeMatch(normalized)
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
         // and "jild 0" filtered to a volume that cannot exist.
@@ -1346,6 +1363,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             ?.firstOrNull { it.isNotEmpty() && it.all { c -> c.isDigit() } }
         return digits?.toLongOrNull()
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
+    }
+
+    // Round 16 Area C (P3-3): the bare-volume match for
+    // requestedVolume — a trailing 1-4 digit number after a
+    // letter-bearing name, with no darja/year word in the
+    // query. Returns a match whose group 1 is the digits, the
+    // same shape requestedVolume already reads.
+    private fun bareTrailingVolumeMatch(normalizedQuery: String): MatchResult? {
+        val lower = normalizedQuery.lowercase()
+        val darjaOrYearWords = listOf(
+            "saal", "year", "darja", "class", "سال", "درجہ", "جماعت"
+        )
+        if (darjaOrYearWords.any { containsWordTrigger(lower, it) }) return null
+        val match = Regex("""(?:^|\s)(\d{1,4})\s*$""")
+            .find(normalizedQuery.trim()) ?: return null
+        val namePart = normalizedQuery.trim().substring(0, match.range.first)
+        if (namePart.none { it.isLetter() }) return null
+        return match
     }
 
     // Fix 277 (B-NEW-4): keep only the requested volume when at least
@@ -1381,13 +1416,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
 
     // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3; no number -> all.
     internal fun firstVolumesCount(query: String): Int? {
-        val normalized = query.map { ch ->
-            when (ch) {
-                in '۰'..'۹' -> ('0' + (ch - '۰'))
-                in '٠'..'٩' -> ('0' + (ch - '٠'))
-                else -> ch
-            }
-        }.joinToString("")
+        val normalized = normalizeUrduDigits(query)
         val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+)").find(normalized)
             ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"

@@ -132,13 +132,13 @@ class AreaCRound12Test {
         assertFalse(isCacheFresh(now + day, now, ttl))
     }
 
-    // Owner-decision text: isValidHttpUrl accepts http:// as
-    // well as https:// (the dialog message now says so; the
-    // policy itself is unchanged).
+    // Round 16 Area C (P3-6) supersedes the old http-accepting
+    // policy: announcement URLs are strict https, no userinfo.
     @Test
     fun httpUrlPolicyAcceptsHttpAndHttps() {
         assertTrue(isValidHttpUrl("https://example.com/x"))
-        assertTrue(isValidHttpUrl("http://example.com/x"))
+        assertFalse(isValidHttpUrl("http://example.com/x"))
+        assertFalse(isValidHttpUrl("https://trusted.example@evil.example/x"))
         assertFalse(isValidHttpUrl("ftp://example.com/x"))
         assertFalse(isValidHttpUrl(""))
     }

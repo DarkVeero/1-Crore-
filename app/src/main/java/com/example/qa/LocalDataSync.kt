@@ -1185,18 +1185,56 @@ object LocalDataSync {
             android.os.SystemClock.elapsedRealtime() < deadlineElapsedMillis
         ) {
             attempt++
+            // Round 16 Area C (P2-1): refresh the resume offset
+            // from the part file at EVERY attempt. `downloaded`
+            // was only set before the loop and after a clean
+            // stream end — an attempt that wrote bytes and then
+            // threw (net drop, deadline, oversize) left it stale,
+            // so the retry asked Range from the OLD offset and
+            // appended a duplicate/wrong tail onto the part
+            // (206 start mismatch loop, or a poisoned part the
+            // SHA check only caught at the end).
+            downloaded = resumeOffset(
+                partExists = partFile.exists(),
+                partLength = if (partFile.exists()) partFile.length() else 0L,
+                fileBytes = file.bytes.toLong()
+            )
+            if (downloaded == 0L && partFile.exists() &&
+                partFile.length() > file.bytes
+            ) {
+                partFile.delete()
+            }
             try {
                 val connection = (URL(file.url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 5_000
+                    // Round 16 Area C (P3-1): capped at the time
+                    // LEFT to the pass deadline, re-armed before
+                    // every blocking phase below. The fixed
+                    // 60s read window starting near the deadline
+                    // overshot the 3-minute pass by up to a
+                    // minute (the deadline check ran only AFTER
+                    // a read returned).
+                    connectTimeout = remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock.elapsedRealtime(), 5_000
+                    )
                     // A ~2 MB file on a slow connection needs longer
                     // than the 8s search budget — this runs in the
                     // background anyway.
-                    readTimeout = 60_000
+                    readTimeout = remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock.elapsedRealtime(), 60_000
+                    )
                     instanceFollowRedirects = true
                     if (downloaded > 0) setRequestProperty("Range", "bytes=$downloaded-")
                 }
                 try {
+                    // P3-1: responseCode blocks on connect +
+                    // headers — re-arm its read window first.
+                    connection.readTimeout = remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock.elapsedRealtime(), 60_000
+                    )
                     when (val code = connection.responseCode) {
                         HttpURLConnection.HTTP_PARTIAL -> {
                             // Round 11 Area C (P3-7): a 206 is only
@@ -1268,16 +1306,27 @@ object LocalDataSync {
                         connection.inputStream.use { input ->
                             val buffer = ByteArray(8192)
                             var total = downloaded
-                            var read: Int
-                            while (input.read(buffer).also { read = it } != -1) {
+                            while (true) {
+                                // P3-1: deadline checked BEFORE
+                                // the blocking read, and that
+                                // read is capped at the time
+                                // left — a trickling server can
+                                // no longer hold the pass a full
+                                // 60s past its deadline.
+                                if (android.os.SystemClock.elapsedRealtime() >= deadlineElapsedMillis) {
+                                    throw IllegalStateException(
+                                        "File $key download deadline exceeded"
+                                    )
+                                }
+                                connection.readTimeout = remainingTimeoutMillis(
+                                    deadlineElapsedMillis,
+                                    android.os.SystemClock.elapsedRealtime(), 60_000
+                                )
+                                val read = input.read(buffer)
+                                if (read == -1) break
                                 if (total + read > file.bytes) {
                                     throw IllegalStateException(
                                         "File $key exceeds manifest size ${file.bytes}"
-                                    )
-                                }
-                                if (android.os.SystemClock.elapsedRealtime() > deadlineElapsedMillis) {
-                                    throw IllegalStateException(
-                                        "File $key download deadline exceeded"
                                     )
                                 }
                                 out.write(buffer, 0, read)
@@ -1316,15 +1365,46 @@ object LocalDataSync {
             } catch (e: Exception) {
                 // The net dropped mid-download (or the server failed) —
                 // the part file keeps what arrived; the next attempt
-                // resumes from it.
+                // resumes from it. P2-1: refresh the offset NOW
+                // too, so the log/final state never reports the
+                // stale pre-attempt value.
+                downloaded = resumeOffset(
+                    partExists = partFile.exists(),
+                    partLength = if (partFile.exists()) partFile.length() else 0L,
+                    fileBytes = file.bytes.toLong()
+                )
                 Log.w(TAG, "File $key download attempt $attempt failed", e)
             }
             if (attempt < MAX_DOWNLOAD_ATTEMPTS_PER_PASS) {
-                delay(DOWNLOAD_RETRY_DELAY_MILLIS * attempt)
+                // P3-1: the retry pause never crosses the pass
+                // deadline either.
+                val remaining = deadlineElapsedMillis -
+                    android.os.SystemClock.elapsedRealtime()
+                if (remaining > 0L) {
+                    delay(minOf(DOWNLOAD_RETRY_DELAY_MILLIS * attempt, remaining))
+                }
             }
         }
         Log.w(TAG, "File $key still incomplete after $MAX_DOWNLOAD_ATTEMPTS_PER_PASS attempts ($downloaded/${file.bytes}) — will resume on the next trigger")
         return null
+    }
+
+    /**
+     * Round 16 Area C (P2-1): the resume offset for the next
+     * attempt, read fresh from the part file. A missing part
+     * resumes from 0; an over-long part (stale/shrunk file)
+     * also restarts from 0 (the caller deletes it); anything
+     * in between — including a complete part, which the 416
+     * branch then verifies — resumes exactly there.
+     */
+    internal fun resumeOffset(
+        partExists: Boolean,
+        partLength: Long,
+        fileBytes: Long
+    ): Long = when {
+        !partExists -> 0L
+        partLength < 0L || partLength > fileBytes -> 0L
+        else -> partLength
     }
 
     // Round 11 Area C (P3-7): the start offset of a 206

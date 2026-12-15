@@ -227,15 +227,78 @@ internal const val MAX_ANNOUNCEMENT_URL_LENGTH = 2_048
  * host. The old startsWith check accepted "https://" alone
  * and "https://exa mple" — dead buttons and broken banner
  * fetches. Scheme + parseable URI + non-blank host, bounded.
+ *
+ * Round 16 Area C (P3-6): STRICT https, and userinfo is
+ * rejected. http:// was accepted before (owner policy); a
+ * plain-http button/banner/body link is a downgrade and
+ * cleartext fetch, and "https://trusted.example@evil.example"
+ * displays as the trusted host while opening the evil one —
+ * URI.host already resolves past the userinfo, so it must be
+ * refused outright. Every announcement URL surface (parser
+ * button/image, owner form, tray intent, milestone, LINK
+ * execution, body linkify) routes through here.
  */
 internal fun isValidHttpUrlWithHost(url: String): Boolean {
     val clean = url.trim()
     if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
-    if (!clean.startsWith("https://", ignoreCase = true) &&
-        !clean.startsWith("http://", ignoreCase = true)
-    ) return false
-    val host = runCatching { java.net.URI(clean).host }.getOrNull()
-    return !host.isNullOrBlank()
+    if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
+    if (!clean.startsWith("https://", ignoreCase = true)) return false
+    val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return false
+    if (!uri.userInfo.isNullOrEmpty()) return false
+    return !uri.host.isNullOrBlank()
+}
+
+/**
+ * Round 16 Area C (P3-5): the first NON-BLANK string among
+ * alias fields. The old `a ?: b` chains let a present-but-
+ * blank primary ("title": "") shadow a real alias
+ * ("heading": "...") — the announcement parsed empty and
+ * vanished. Non-string values count as absent, as before.
+ */
+internal fun firstNonBlankString(vararg values: Any?): String? =
+    values.firstNotNullOfOrNull { (it as? String)?.trim()?.takeIf { v -> v.isNotEmpty() } }
+
+/**
+ * Round 16 Area C (P3-5): the first alias that is a VALID
+ * announcement URL — a blank or invalid primary (http,
+ * userinfo, no host) no longer shadows a good alias.
+ */
+internal fun firstValidAnnouncementUrl(vararg values: Any?): String? =
+    values.firstNotNullOfOrNull {
+        (it as? String)?.trim()?.takeIf { v -> isValidHttpUrlWithHost(v) }
+    }
+
+/**
+ * Round 16 Area C (P3-14): tray identity is the TAG, not a
+ * 32-bit hash. Two ids colliding in hashCode()+4000 used to
+ * overwrite/cancel each other's tray copy. The tag carries
+ * the full id; the numeric id is a constant. The legacy
+ * formula stays for cancelling tray copies an older build
+ * posted.
+ */
+internal const val ANNOUNCEMENT_TRAY_NOTIFICATION_ID = 4000
+
+internal fun announcementTrayTag(announcementId: String): String =
+    "announcement:$announcementId"
+
+internal fun legacyAnnouncementTrayNotificationId(announcementId: String): Int =
+    announcementId.hashCode() + 4000
+
+/**
+ * Round 16 Area C (P3-14): PendingIntent identity widened
+ * past the 32-bit request code. Intent.filterEquals ignores
+ * extras, so two announcements whose id hashes collided
+ * shared ONE launch/alarm PendingIntent (the second tap/
+ * alarm carried the first's extras). The data URI — part of
+ * filterEquals — now carries the full encoded id, so a
+ * request-code collision is harmless. The scheme is neither
+ * the invite-link scheme nor a verification link, so
+ * MainActivity's data handlers ignore it.
+ */
+internal fun announcementPendingIntentData(kind: String, seed: String): String {
+    val encoded = java.net.URLEncoder.encode(seed, "UTF-8")
+        .replace("+", "%20")
+    return "onecrore-announcement://$kind/$encoded"
 }
 
 /**
@@ -618,6 +681,44 @@ data class AnnouncementItem(
     }
 }
 
+/**
+ * Round 16 Area C (P3-7): an audience dateKey counts only
+ * when it is a REAL date not after today. String comparison
+ * alone let malformed keys ("2026-13-45", "abc", restored
+ * junk) through as "past days": their parse failed, the
+ * day-end cap fell back to Long.MAX_VALUE, and the row's
+ * updatedAt (stamped now by a History edit) became
+ * lastActive = now — the inactive-days audience could
+ * never match that user again.
+ */
+internal fun isValidAudienceDateKey(dateKey: String, todayKey: String): Boolean {
+    val parsed = runCatching { LocalDate.parse(dateKey) }.getOrNull()
+        ?: return false
+    // Canonical form only: "2026-1-5" parses but never
+    // string-compares like a real key.
+    if (parsed.toString() != dateKey) return false
+    return dateKey <= todayKey
+}
+
+/**
+ * Round 16 Area C (P3-7): one past day's activity stamp,
+ * capped at that day's end (Fix R2-S-P3-1), or null when
+ * the dateKey is malformed — never an uncapped updatedAt.
+ */
+internal fun cappedPastDayActivityMillis(
+    dateKey: String,
+    updatedAtMillis: Long,
+    zoneId: ZoneId
+): Long? {
+    val date = runCatching { LocalDate.parse(dateKey) }.getOrNull()
+        ?: return null
+    if (date.toString() != dateKey) return null
+    val dateStartMillis = date.atStartOfDay(zoneId).toInstant().toEpochMilli()
+    val dayEndMillis = date.plusDays(1).atStartOfDay(zoneId)
+        .toInstant().toEpochMilli() - 1L
+    return maxOf(minOf(updatedAtMillis, dayEndMillis), dateStartMillis)
+}
+
 object AnnouncementParser {
 
     // Fix 71: central tombstone check — a doc the owner deleted.
@@ -736,53 +837,42 @@ object AnnouncementParser {
         if (isExplicitlyInactive && !allowInactiveOrExpired) return null
 
         // Round 13 Area C (P3-2): bounded at parse (see caps).
-        val title = (data["title"] as? String ?: data["heading"] as? String)
-            ?.trim().orEmpty()
+        // Round 16 Area C (P3-5): first NON-BLANK / first VALID
+        // alias wins — a blank or invalid primary field used
+        // to shadow the real alias beside it.
+        val title = firstNonBlankString(data["title"], data["heading"])
+            .orEmpty()
             .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
-        val body = (
-            data["body"] as? String
-                ?: data["message"] as? String
-                ?: data["description"] as? String
-            )?.trim().orEmpty()
+        val body = firstNonBlankString(
+            data["body"], data["message"], data["description"]
+        ).orEmpty()
             .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         if (title.isEmpty() && body.isEmpty()) return null
 
-        val rawImageUrl = (data["imageUrl"] as? String)
-            ?: (data["image_url"] as? String)
-            ?: (data["pictureUrl"] as? String)
-            ?: (data["picture_url"] as? String)
-            ?: (data["bannerUrl"] as? String)
-            ?: (data["banner_url"] as? String)
-            ?: (data["image"] as? String)
-        val cleanImageUrl = rawImageUrl?.trim()?.takeIf {
-            isValidHttpUrlWithHost(it)
-        }
+        val cleanImageUrl = firstValidAnnouncementUrl(
+            data["imageUrl"], data["image_url"],
+            data["pictureUrl"], data["picture_url"],
+            data["bannerUrl"], data["banner_url"],
+            data["image"]
+        )
 
         val buttonMap = data["button"] as? Map<*, *>
-        val rawButtonText = (buttonMap?.get("text") as? String)
-            ?: (buttonMap?.get("label") as? String)
-            ?: (data["buttonText"] as? String)
-            ?: (data["button_text"] as? String)
-        val cleanButtonText = rawButtonText?.trim()
-            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
-            ?.takeIf { it.isNotEmpty() }
+        val cleanButtonText = firstNonBlankString(
+            buttonMap?.get("text"), buttonMap?.get("label"),
+            data["buttonText"], data["button_text"]
+        )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
 
-        val rawButtonAction = (buttonMap?.get("action") as? String)
-            ?: (buttonMap?.get("type") as? String)
-            ?: (data["buttonAction"] as? String)
-            ?: (data["button_action"] as? String)
-            ?: (data["action"] as? String)
+        val rawButtonAction = firstNonBlankString(
+            buttonMap?.get("action"), buttonMap?.get("type"),
+            data["buttonAction"], data["button_action"],
+            data["action"]
+        )
 
-        val rawButtonUrl = (buttonMap?.get("url") as? String)
-            ?: (buttonMap?.get("link") as? String)
-            ?: (data["buttonUrl"] as? String)
-            ?: (data["button_url"] as? String)
-            ?: (data["linkUrl"] as? String)
-            ?: (data["url"] as? String)
-            ?: (data["link"] as? String)
-        val cleanButtonUrl = rawButtonUrl?.trim()?.takeIf {
-            isValidHttpUrlWithHost(it)
-        }
+        val cleanButtonUrl = firstValidAnnouncementUrl(
+            buttonMap?.get("url"), buttonMap?.get("link"),
+            data["buttonUrl"], data["button_url"],
+            data["linkUrl"], data["url"], data["link"]
+        )
 
         val effectiveButtonText = when {
             cleanButtonText != null -> cleanButtonText
@@ -802,23 +892,22 @@ object AnnouncementParser {
             parsedAction
         }
 
-        val scheduledAtMillis = parseTimestampMillis(
-            data["scheduledAt"]
-                ?: data["scheduledAtMillis"]
-                ?: data["scheduled_at"]
-                ?: data["sendAt"]
-                ?: data["send_at"],
+        val scheduledAtMillis = parseTimestampAlias(
+            listOf(
+                data["scheduledAt"], data["scheduledAtMillis"],
+                data["scheduled_at"], data["sendAt"], data["send_at"]
+            ),
             defaultMillis = 0L
         )
-        val rawStartAtMillis = parseTimestampMillis(
-            data["startAt"] ?: data["startAtMillis"] ?: data["start_at"],
+        val rawStartAtMillis = parseTimestampAlias(
+            listOf(data["startAt"], data["startAtMillis"], data["start_at"]),
             defaultMillis = 0L
         )
         val startAtMillis = if (rawStartAtMillis > 0L) rawStartAtMillis else scheduledAtMillis
         val effectiveStartMillis = maxOf(startAtMillis, scheduledAtMillis)
 
-        val endAtMillis = parseTimestampMillis(
-            data["endAt"] ?: data["endAtMillis"] ?: data["end_at"],
+        val endAtMillis = parseTimestampAlias(
+            listOf(data["endAt"], data["endAtMillis"], data["end_at"]),
             defaultMillis = Long.MAX_VALUE,
             // Round 14 Area C (P3-1): ONLY the end keeps the
             // open-ended Long.MAX_VALUE sentinel.
@@ -826,8 +915,8 @@ object AnnouncementParser {
         )
         if (!allowInactiveOrExpired && endAtMillis < effectiveStartMillis) return null
 
-        val maxShowsPerDay = parseBoundedInt(
-            data["maxShowsPerDay"] ?: data["max_shows_per_day"],
+        val maxShowsPerDay = parseBoundedIntAlias(
+            listOf(data["maxShowsPerDay"], data["max_shows_per_day"]),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
             // Fix 167 (Round 10 L4-P3-1): the doc's cap is authoritative.
@@ -837,8 +926,8 @@ object AnnouncementParser {
             // gets the product default (3), never the local setting.
             defaultVal = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_DAY
         )
-        val maxShowsPerWeek = parseBoundedInt(
-            data["maxShowsPerWeek"] ?: data["max_shows_per_week"],
+        val maxShowsPerWeek = parseBoundedIntAlias(
+            listOf(data["maxShowsPerWeek"], data["max_shows_per_week"]),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
             defaultVal = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK
@@ -853,28 +942,29 @@ object AnnouncementParser {
         val targetMap = (data["targeting"] as? Map<*, *>) ?: (data["audience"] as? Map<*, *>)
         val targetAudience = parseTargetAudience(data)
 
-        val inactiveDaysThreshold = parseBoundedInt(
-            targetMap?.get("inactiveDays")
-                ?: targetMap?.get("inactiveDaysThreshold")
-                ?: targetMap?.get("days")
-                ?: data["inactiveDays"]
-                ?: data["inactive_days"]
-                ?: data["inactiveDaysThreshold"]
-                ?: data["inactive_days_threshold"],
+        val inactiveDaysThreshold = parseBoundedIntAlias(
+            listOf(
+                targetMap?.get("inactiveDays"),
+                targetMap?.get("inactiveDaysThreshold"),
+                targetMap?.get("days"),
+                data["inactiveDays"], data["inactive_days"],
+                data["inactiveDaysThreshold"],
+                data["inactive_days_threshold"]
+            ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD,
             defaultVal = AnnouncementItem.DEFAULT_INACTIVE_DAYS_THRESHOLD
         )
 
-        val isUrgent = parseBooleanFlag(
-            data["isUrgent"] ?: data["urgent"] ?: data["is_urgent"],
+        val isUrgent = parseBooleanFlagAlias(
+            listOf(data["isUrgent"], data["urgent"], data["is_urgent"]),
             defaultVal = false
         )
 
         // Fix 297 (owner order 4 Dec 2026): the "sirf ek martaba"
         // option — show only on the start day, only once.
-        val showOnce = parseBooleanFlag(
-            data["showOnce"] ?: data["show_once"],
+        val showOnce = parseBooleanFlagAlias(
+            listOf(data["showOnce"], data["show_once"]),
             defaultVal = false
         )
 
@@ -882,8 +972,8 @@ object AnnouncementParser {
         // by toFirestoreMap on every create/edit, and carried by the
         // poller's FCM data as updatedAtMillis. parseTimestampMillis
         // handles Timestamp, millis, seconds and numeric strings.
-        val updatedAtMillis = parseTimestampMillis(
-            data["updatedAt"] ?: data["updatedAtMillis"] ?: data["updated_at"],
+        val updatedAtMillis = parseTimestampAlias(
+            listOf(data["updatedAt"], data["updatedAtMillis"], data["updated_at"]),
             defaultMillis = 0L
         )
 
@@ -924,12 +1014,12 @@ object AnnouncementParser {
         notificationBody: String?,
         data: Map<String, String>
     ): AnnouncementItem? {
-        val id = (
-            data["announcementId"]
-                ?: data["id"]
-                ?: data["announcement_id"]
-                ?: messageId
-            )?.trim().orEmpty()
+        // Round 16 Area C (P3-5): a blank announcementId must
+        // not shadow a real id alias (or the message id).
+        val id = firstNonBlankString(
+            data["announcementId"], data["id"],
+            data["announcement_id"], messageId
+        ).orEmpty()
         // Fix 311 (owner 6 Dec 2026): DATA wins over the notification
         // payload — our sender is data-only, and a notification block
         // (e.g. a Firebase console test message) must never override
@@ -1083,47 +1173,104 @@ object AnnouncementParser {
     // for caps (a 0/negative cap still shows once, as the
     // old parsePositiveInt defaulting effectively allowed)
     // — except priority, whose range includes negatives.
+    private fun parseBoundedLongOrNull(raw: Any?): Long? = when (raw) {
+        is Number -> {
+            val d = raw.toDouble()
+            if (d.isFinite()) d.toLong() else null
+        }
+        is String -> {
+            val clean = raw.trim()
+            clean.toLongOrNull() ?: when {
+                clean.matches(Regex("-?\\d+")) ->
+                    if (clean.startsWith("-")) Long.MIN_VALUE
+                    else Long.MAX_VALUE
+                else -> null
+            }
+        }
+        else -> null
+    }
+
     internal fun parseBoundedInt(
         raw: Any?,
         minVal: Int,
         maxVal: Int,
         defaultVal: Int
     ): Int {
-        val parsed: Long? = when (raw) {
-            is Number -> {
-                val d = raw.toDouble()
-                if (d.isFinite()) d.toLong() else null
-            }
-            is String -> {
-                val clean = raw.trim()
-                clean.toLongOrNull() ?: when {
-                    clean.matches(Regex("-?\\d+")) ->
-                        if (clean.startsWith("-")) Long.MIN_VALUE
-                        else Long.MAX_VALUE
-                    else -> null
-                }
-            }
-            else -> null
-        }
-        if (parsed == null) return defaultVal.coerceIn(minVal, maxVal)
+        val parsed = parseBoundedLongOrNull(raw)
+            ?: return defaultVal.coerceIn(minVal, maxVal)
         return parsed.coerceIn(minVal.toLong(), maxVal.toLong()).toInt()
+    }
+
+    // Round 16 Area C (P3-5): first PARSEABLE alias wins — a
+    // blank/malformed primary cap no longer shadows the real
+    // value in its alias (the default silently replaced it).
+    internal fun parseBoundedIntAlias(
+        values: List<Any?>,
+        minVal: Int,
+        maxVal: Int,
+        defaultVal: Int
+    ): Int {
+        val parsed = values.firstNotNullOfOrNull { parseBoundedLongOrNull(it) }
+            ?: return defaultVal.coerceIn(minVal, maxVal)
+        return parsed.coerceIn(minVal.toLong(), maxVal.toLong()).toInt()
+    }
+
+    // Round 16 Area C (P3-5): first alias carrying a real
+    // timestamp wins. Blank/invalid/zero (unset) primaries
+    // shadowed valid aliases — a future announcement with
+    // scheduledAt="" + scheduledAtMillis=<future> parsed as
+    // due now. An explicit zero with NO valid alias keeps
+    // its old meaning (the first present candidate parses
+    // with the real default).
+    internal fun parseTimestampAlias(
+        values: List<Any?>,
+        defaultMillis: Long,
+        preserveOpenEnded: Boolean = false
+    ): Long {
+        val present = values.filter { raw ->
+            raw != null && !(raw is String && raw.isBlank())
+        }
+        for (raw in present) {
+            val parsed = parseTimestampMillis(
+                raw,
+                defaultMillis = Long.MIN_VALUE,
+                preserveOpenEnded = preserveOpenEnded
+            )
+            if (parsed != Long.MIN_VALUE && parsed > 0L) return parsed
+        }
+        val first = present.firstOrNull() ?: return defaultMillis
+        return parseTimestampMillis(first, defaultMillis, preserveOpenEnded)
     }
 
     // Round 14 Area C (P3-3): strict boolean — urgent bypasses
     // the caps, so isUrgent=2 / "maybe" must not read as true.
     // Only recognised true forms are true; malformed takes
     // the (false) default.
-    private fun parseBooleanFlag(raw: Any?, defaultVal: Boolean): Boolean {
-        return when (raw) {
-            is Boolean -> raw
-            is Number -> raw.toDouble() == 1.0
-            is String -> when (raw.trim().lowercase(Locale.US)) {
-                "true", "1", "yes", "on" -> true
-                "false", "0", "no", "off" -> false
-                else -> defaultVal
+    // Round 16 Area C (P3-5): first RECOGNISED boolean alias
+    // wins — isUrgent="" beside urgent=true read as not
+    // urgent. An explicit false is recognised and still
+    // shadows a later true, exactly as before.
+    internal fun parseBooleanFlagAlias(
+        values: List<Any?>,
+        defaultVal: Boolean
+    ): Boolean {
+        for (raw in values) {
+            when (raw) {
+                is Boolean -> return raw
+                is Number -> when (raw.toDouble()) {
+                    1.0 -> return true
+                    0.0 -> return false
+                    else -> Unit // malformed: try the alias
+                }
+                is String -> when (raw.trim().lowercase(Locale.US)) {
+                    "true", "1", "yes", "on" -> return true
+                    "false", "0", "no", "off" -> return false
+                    else -> Unit // blank/malformed: try the alias
+                }
+                else -> Unit
             }
-            else -> defaultVal
         }
+        return defaultVal
     }
 }
 

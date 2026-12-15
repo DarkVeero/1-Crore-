@@ -5,6 +5,7 @@ import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.normalizeKeywords
+import com.example.data.local.normalizeUrduDigits
 import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
@@ -224,10 +225,14 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                     (it.length >= 2 || it.all { c -> c.isDigit() }) &&
                     it !in STOPWORDS
             }
-            .distinct()
-            .take(MAX_QUERY_TOKENS)
+            // Round 16 Area C (P3-2): normalize BEFORE the cap.
+            // Distinct-then-take on the raw forms let synonyms
+            // ("paanch" + "five" + "۵", all -> "5") burn three
+            // of the 10 slots, dropping a real 11th word; the
+            // distinct that matters is the normalized one.
             .map { normalizeToken(it) }
             .distinct()
+            .take(MAX_QUERY_TOKENS)
     }
 
     // Fix 292 (owner 4 Dec 2026): Roman Urdu has no fixed spelling —
@@ -237,7 +242,11 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // Non-Latin tokens (Urdu script) pass through unchanged. The
     // original is kept when the stripped form would be under 2 chars.
     internal fun normalizeToken(token: String): String {
-        val lower = token.lowercase()
+        // Round 16 Area C (P3-2): Urdu/Arabic-Indic digits fold
+        // to ASCII first — "۵" / "۵۵" used to pass through
+        // unchanged (the Latin test below rejected them) and
+        // never met the stored "5" keyword.
+        val lower = normalizeUrduDigits(token.lowercase())
         // Fix 312: number words canonicalize to their digit — see
         // NUMBER_WORDS above.
         NUMBER_WORDS[lower]?.let { return it }

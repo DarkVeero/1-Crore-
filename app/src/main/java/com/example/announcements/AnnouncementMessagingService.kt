@@ -48,14 +48,10 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
     }
 
     // Fix 119 (Round 7 A-P2-2): cancel the posted tray notification for
-    // a paused/deleted announcement. Same id formula as the post path
-    // (AnnouncementNotificationHelper: hashCode + 4000).
+    // a paused/deleted announcement. Round 16 Area C (P3-14):
+    // the shared tag+legacy helper, same identity as post.
     private fun cancelTrayNotification(context: android.content.Context, announcementId: String) {
-        runCatching {
-            val nm = context.applicationContext
-                .getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            nm.cancel(announcementId.hashCode() + 4000)
-        }
+        AnnouncementNotificationHelper.cancelTrayNotification(context, announcementId)
     }
 
     // Round 9 Area C (P3-5): the same owner guard the parsed

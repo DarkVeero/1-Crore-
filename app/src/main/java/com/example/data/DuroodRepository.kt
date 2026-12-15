@@ -16,8 +16,10 @@ import com.example.data.remote.FirestoreDailyCount
 import com.example.data.remote.FirestoreUserProfile
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
+import com.example.qa.runCatchingCancellable
 import com.example.qa.truncateSurrogateSafe
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.CollectionReference
@@ -4641,7 +4643,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             return AnnouncementFetchResult(emptyList(), hadTransientError = true)
         }
 
-        runCatching {
+        runCatchingCancellable {
             withTimeoutOrNull(1_500L) {
                 currentUser.getIdToken(false).await()
             }
@@ -4678,10 +4680,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     //   purges its local copies (Fix 71/75).
     // - Docs without endAtMillis cannot exist from any writer: the app's
     //   toFirestoreMap has stamped endAtMillis since the first build,
-    //   and the server seed scripts stamp it too. A doc missing the
-    //   field would be dropped by the live query — same as an expired
-    //   doc — and its tombstone (if deleted) is still caught by the
-    //   second query.
+    //   and the server seed scripts stamp it too. Round 16 Area C
+    //   (P3-9): console-written docs carrying only a Timestamp
+    //   endAt/end_at, and truthy-form tombstones, are covered by
+    //   the widened queries in fetchScopedAnnouncementBatch.
     // A failure in EITHER query fails the whole fetch (coroutineScope
     // cancels the sibling and rethrows) so the retry wrapper retries —
     // a partial batch must never be treated as a complete poll.
@@ -4697,29 +4699,51 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         )
     }
 
+    // Round 16 Area C (P3-9): the scope must cover every doc
+    // the PARSER accepts as live/tombstoned. The parser reads
+    // endAt / end_at as Firestore Timestamps (console-written
+    // docs) and deleted as any truthy form (1, "yes", ... —
+    // isDeletedDocument fails closed), but the queries only
+    // asked endAtMillis>=now and deleted==true: a live
+    // timestamp-ended doc never arrived, and a truthy
+    // tombstone never purged the local copy. Widened queries:
+    // - endAtMillis >= now (app-written, as before)
+    // - endAt / end_at >= Timestamp(now), fenced below the
+    //   empty string so only Timestamp values match (Firestore
+    //   orders number < timestamp < string; an unfenced
+    //   >= Timestamp would also return every string value)
+    // - deleted in the recognised truthy forms (whereIn)
+    // A failure in ANY query fails the whole fetch, as before.
+    internal val announcementTombstoneTruthyValues: List<Any> = listOf(
+        true, 1L,
+        "true", "True", "TRUE", "yes", "Yes", "YES",
+        "on", "On", "ON", "1", "y", "t", "deleted"
+    )
+
     private suspend fun fetchScopedAnnouncementBatch(
         collectionRef: CollectionReference,
         nowMillis: Long,
         fetch: suspend (Query) -> QuerySnapshot
     ): AnnouncementSnapshotBatch = coroutineScope {
-        val live = async {
-            fetch(collectionRef.whereGreaterThanOrEqualTo("endAtMillis", nowMillis))
-        }
-        val tombstones = async {
-            fetch(collectionRef.whereEqualTo("deleted", true))
-        }
-        val liveSnap = live.await()
-        val tombSnap = tombstones.await()
-        mergeAnnouncementSnapshotBatches(
-            AnnouncementSnapshotBatch(
-                isFromCache = liveSnap.metadata.isFromCache,
-                docs = liveSnap.documents.map { it.id to it.data }
-            ),
-            AnnouncementSnapshotBatch(
-                isFromCache = tombSnap.metadata.isFromCache,
-                docs = tombSnap.documents.map { it.id to it.data }
-            )
+        val nowTimestamp = Timestamp(java.util.Date(nowMillis))
+        val queries = listOf(
+            collectionRef.whereGreaterThanOrEqualTo("endAtMillis", nowMillis),
+            collectionRef
+                .whereGreaterThanOrEqualTo("endAt", nowTimestamp)
+                .whereLessThan("endAt", ""),
+            collectionRef
+                .whereGreaterThanOrEqualTo("end_at", nowTimestamp)
+                .whereLessThan("end_at", ""),
+            collectionRef.whereIn("deleted", announcementTombstoneTruthyValues)
         )
+        val snaps = queries.map { query -> async { fetch(query) } }
+            .map { it.await() }
+        snaps.map { snap ->
+            AnnouncementSnapshotBatch(
+                isFromCache = snap.metadata.isFromCache,
+                docs = snap.documents.map { it.id to it.data }
+            )
+        }.reduce { acc, batch -> mergeAnnouncementSnapshotBatches(acc, batch) }
     }
 
     private suspend fun fetchAnnouncementsFromDb(
@@ -4765,7 +4789,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         timeoutMs: Long = ANNOUNCEMENT_FETCH_TIMEOUT_MS,
         backoffDelays: LongArray = longArrayOf(350L, 900L),
         refreshAuthToken: suspend () -> Unit = {
-            runCatching {
+            runCatchingCancellable {
                 withTimeoutOrNull(1_000L) {
                     auth.currentUser?.getIdToken(false)?.await()
                 }
@@ -4975,8 +4999,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
         // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
         // cache — a stale cached doc must never decide a re-push).
-        val snap = runCatching {
-            withTimeoutOrNull(timeoutMs) {
+        // Round 16 Area C (P1): timeoutMs was unresolved here
+        // (no such parameter) — the 4s budget every sibling
+        // announcement write uses. P3-11: runCatchingCancellable
+        // so a cancelled caller stops instead of reading a
+        // cancellation as FAILED and continuing.
+        val snap = runCatchingCancellable {
+            withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
                     .document(announcementId)
                     .get(Source.SERVER).await()
@@ -4985,7 +5014,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (snap == null || !snap.exists()) return PushMarkerClearResult.NO_MARKER
         // Fix R5-A-P3-6 (Round 5): the doc was deleted while the edit was
         // offline — the edit can never land.
-        if (snap.getBoolean("deleted") == true) return PushMarkerClearResult.DELETED
+        // P3-9 twin: truthy tombstone forms (1 / "yes") count,
+        // not only boolean true.
+        if (AnnouncementParser.isDeletedDocument(snap.data)) {
+            return PushMarkerClearResult.DELETED
+        }
         if (snap.getLong("pushSentAtMillis") == null) return PushMarkerClearResult.NO_MARKER
         val markerVersion = snap.getLong("pushSentVersion") ?: 0L
         val docVersion = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
@@ -4997,7 +5030,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (expectedUid != null && !authStillCurrent(expectedUid)) {
             return PushMarkerClearResult.FAILED
         }
-        val cleared = runCatching {
+        val cleared = runCatchingCancellable {
             withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
                     .document(announcementId)
@@ -5072,7 +5105,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // with its owner, and the call reports failure.
         val authReadyForWrite = authStillCurrent(startUid)
         val cloudWrite = if (isOnline && authReadyForWrite) {
-            runCatching {
+            // P3-11: cancellation is not a failed write.
+            runCatchingCancellable {
                 withTimeoutOrNull(4_000L) {
                     // Fix R2-A-P3-2: merge, not a full set — an edit of an
                     // existing announcement must NOT wipe the server-side
@@ -5358,7 +5392,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // If the doc already exists, re-write WITHOUT stamping so
                 // the landed version stands; stamp only a genuinely new
                 // doc. A failed read falls back to stamping (old behaviour).
-                val alreadyExists = runCatching {
+                val alreadyExists = runCatchingCancellable {
                     withTimeoutOrNull(4_000L) {
                         firestore.collection("announcements").document(item.id)
                             .get(Source.SERVER).await()
@@ -5379,7 +5413,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     Result.failure<Unit?>(
                         IllegalStateException("Account changed during announcement retry")
                     )
-                } else runCatching {
+                } else runCatchingCancellable {
                     withTimeoutOrNull(4_000L) {
                         // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
                         // publish path (Fix 81) uses merge precisely so a write
@@ -5660,7 +5694,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (timeoutMs <= 0L) {
             return Result.failure(TimeoutException("Announcement cloud delete timed out"))
         }
-        val cloudTombstone = runCatching {
+        val cloudTombstone = runCatchingCancellable {
             withTimeoutOrNull(timeoutMs) {
                 firestore.collection("announcements")
                     .document(announcementId)
@@ -5718,7 +5752,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             Log.w(ANNOUNCEMENT_LOG_TAG, "direct-detailed(id=$cleanId) skipped: auth.currentUser is null")
             return AnnouncementByIdResult.Unavailable
         }
-        runCatching {
+        runCatchingCancellable {
             withTimeoutOrNull(1_500L) {
                 auth.currentUser?.getIdToken(false)?.await()
             }
@@ -5771,7 +5805,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             return null
         }
 
-        runCatching {
+        runCatchingCancellable {
             withTimeoutOrNull(1_500L) {
                 currentUser.getIdToken(false).await()
             }
@@ -5820,7 +5854,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         timeoutMs: Long = ANNOUNCEMENT_FETCH_TIMEOUT_MS,
         backoffDelays: LongArray = longArrayOf(300L, 750L),
         refreshAuthToken: suspend () -> Unit = {
-            runCatching {
+            runCatchingCancellable {
                 withTimeoutOrNull(1_000L) {
                     auth.currentUser?.getIdToken(false)?.await()
                 }

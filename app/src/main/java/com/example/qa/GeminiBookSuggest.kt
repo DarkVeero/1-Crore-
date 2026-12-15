@@ -345,17 +345,34 @@ object GeminiBookSuggest {
                 }
                 out.toByteArray()
             }
-            val part = JSONObject(bytes.toString(Charsets.UTF_8))
+            val parts = JSONObject(bytes.toString(Charsets.UTF_8))
                 .optJSONArray("candidates")?.optJSONObject(0)
                 ?.optJSONObject("content")?.optJSONArray("parts")
-                ?.optJSONObject(0)
-            // Round 3 Area C: JSON null text reads as the literal
-            // "null" via optString — treat it as empty.
-            if (part == null || part.isNull("text")) return ""
-            return part.optString("text")
+            // Round 16 Area C (P3-13): concatenate EVERY part's
+            // text. Gemini splits long replies across parts —
+            // reading part 0 alone truncated the JSON mid-array
+            // and the whole suggestion pass silently failed.
+            return concatGeminiPartsText(parts)
         } finally {
             connection.disconnect()
         }
+    }
+
+    /**
+     * Round 16 Area C (P3-13): all parts' text joined, in
+     * order. A part with no text / JSON-null text contributes
+     * nothing (Round 3: optString reads JSON null as the
+     * literal "null").
+     */
+    internal fun concatGeminiPartsText(parts: org.json.JSONArray?): String {
+        if (parts == null) return ""
+        val out = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.isNull("text")) continue
+            out.append(part.optString("text"))
+        }
+        return out.toString()
     }
 
     // Pulls the JSON array out of Gemini's reply (it sometimes adds

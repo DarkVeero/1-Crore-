@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.util.Log
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,6 +16,10 @@ import com.example.announcements.AnnouncementHistoryEntry
 import com.example.announcements.AnnouncementHistoryStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementLaunchRequest
+import com.example.announcements.AnnouncementNotificationHelper
+import com.example.announcements.cappedPastDayActivityMillis
+import com.example.announcements.isValidAudienceDateKey
+import com.example.announcements.isValidHttpUrlWithHost
 import com.example.announcements.AnnouncementScheduleStore
 import com.example.announcements.AnnouncementScheduledDispatcher
 import com.example.announcements.MilestoneAnnouncementManager
@@ -47,6 +50,7 @@ import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.notifications.ReminderScheduler
+import com.example.qa.runCatchingCancellable
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
 import com.example.ui.auth.AuthFlowStore
@@ -126,6 +130,52 @@ internal fun shouldRecordAnnouncementShown(
     isLiveConfirmed: Boolean,
     alreadyRecorded: Boolean
 ): Boolean = !alreadyRecorded && (!isDirect || isLiveConfirmed)
+
+/**
+ * Round 16 Area C (P3-8): bootstrap-retry ownership. A retry
+ * job armed for an OLD refresh token breaks out on its
+ * token check — but startAnnouncementBootstrapRetry used to
+ * return early while ANY job was active, so the NEW token
+ * never got its retry and a transient first fetch stayed
+ * unretried until the next Home entry. Same token keeps
+ * the running job; a different token replaces it.
+ */
+internal enum class BootstrapRetryAction { KEEP, REPLACE, START }
+
+internal fun bootstrapRetryAction(
+    jobActive: Boolean,
+    activeToken: Long,
+    expectedToken: Long
+): BootstrapRetryAction = when {
+    !jobActive -> BootstrapRetryAction.START
+    activeToken == expectedToken -> BootstrapRetryAction.KEEP
+    else -> BootstrapRetryAction.REPLACE
+}
+
+/**
+ * Round 16 Area C (P3-10): direct-tap transient failure.
+ * The retry branch used to run only when there was no local
+ * copy, no fallback content AND nothing on screen — a tap
+ * whose local copy was refused (paused/expired) or which
+ * carried fallback extras got NO retry and, without a
+ * queued action, NO feedback either: the tap just died.
+ * Retry whenever the optimistic local copy is not already
+ * on screen; feedback is owed whenever nothing showable
+ * remains (or a queued action was dropped).
+ */
+internal fun directTapShouldRetry(optimisticShown: Boolean): Boolean =
+    !optimisticShown
+
+internal fun directTapFailureMessage(
+    optimisticShown: Boolean,
+    hasQueuedAction: Boolean
+): String? =
+    if (!optimisticShown || hasQueuedAction) {
+        "Internet is not available. Please tap again when online."
+    } else {
+        null
+    }
+
 
 fun resolvePostLoginDestination(
     isLoading: Boolean,
@@ -946,6 +996,9 @@ class MainViewModel(
     private var openGroupRefreshJob: Job? = null
     private val dirtyGroupSyncIds = mutableSetOf<String>()
     private var announcementRetryJob: Job? = null
+    // Round 16 Area C (P3-8): the refresh token the running
+    // bootstrap retry belongs to (see bootstrapRetryAction).
+    private var announcementRetryToken: Long = -1L
     private var announcementRefreshJob: Job? = null
     private var latestCloudAnnouncementsForHistory: List<AnnouncementItem>? = null
     private var lastHistoryCloudFetchMillis: Long = 0L
@@ -1499,7 +1552,7 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
-            val expired = runCatching { repository.retryPendingAnnouncementCloudWrites(appContext) }.getOrDefault(emptyList())
+            val expired = runCatchingCancellable { repository.retryPendingAnnouncementCloudWrites(appContext) }.getOrDefault(emptyList())
             if (expired.isNotEmpty()) {
                 statusMessageFlow.value = "Could not send — announcement expired"
             }
@@ -1511,7 +1564,7 @@ class MainViewModel(
             var wasOnline = NetworkMonitor.isCurrentlyOnline(appContext)
             NetworkMonitor.observeOnline(appContext).collect { online ->
                 if (online && !wasOnline) {
-                    val expired = runCatching { repository.retryPendingAnnouncementCloudWrites(appContext) }.getOrDefault(emptyList())
+                    val expired = runCatchingCancellable { repository.retryPendingAnnouncementCloudWrites(appContext) }.getOrDefault(emptyList())
                     if (expired.isNotEmpty()) {
                         statusMessageFlow.value = "Could not send — announcement expired"
                     }
@@ -1572,7 +1625,7 @@ class MainViewModel(
                 // not any counts are pending, and keep the Settings
                 // indicator true.
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
-                    val expired = runCatching { repository.retryPendingAnnouncementCloudWrites(appContext) }.getOrDefault(emptyList())
+                    val expired = runCatchingCancellable { repository.retryPendingAnnouncementCloudWrites(appContext) }.getOrDefault(emptyList())
                     if (expired.isNotEmpty()) {
                         statusMessageFlow.value = "Could not send — announcement expired"
                     }
@@ -3095,13 +3148,12 @@ class MainViewModel(
 
     // Fix 128 (Round 8 A-P3-2/A-P3-3): cancel a posted tray notification
     // when the owner deletes an announcement or a refresh finds it
-    // paused — otherwise the tray copy stays tappable. Same id formula
-    // as the post path (AnnouncementNotificationHelper: hashCode + 4000).
+    // paused — otherwise the tray copy stays tappable. Round 16
+    // Area C (P3-14): the shared tag+legacy helper.
     private fun cancelTrayNotification(announcementId: String) {
-        runCatching {
-            val nm = appContext.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            nm.cancel(announcementId.hashCode() + 4000)
-        }
+        AnnouncementNotificationHelper.cancelTrayNotification(
+            appContext, announcementId
+        )
     }
 
     // Round 9 Area C (P2-2): the stored copy is another
@@ -3225,25 +3277,25 @@ class MainViewModel(
         // lastActive in the future, so the inactive-days
         // audience could never match until that date passed.
         // Same rule in the dispatcher resolver + its DAO queries.
-        val activePastDays = allDays.filter { it.count > 0L && it.dateKey < todayKey }
+        // Round 16 Area C (P3-7): malformed dateKeys are
+        // skipped, not string-compared into "past days" with
+        // an uncapped updatedAt (see isValidAudienceDateKey).
+        val activePastDays = allDays.filter {
+            it.count > 0L && it.dateKey < todayKey &&
+                isValidAudienceDateKey(it.dateKey, todayKey)
+        }
         val latestActiveDay = allDays
-            .filter { it.count > 0L && it.dateKey <= todayKey }
+            .filter {
+                it.count > 0L &&
+                    isValidAudienceDateKey(it.dateKey, todayKey)
+            }
             .maxByOrNull { it.dateKey }
-        val latestPastDayMillis = activePastDays.maxOfOrNull { day ->
-            val dateStartMillis = runCatching {
-                LocalDate.parse(day.dateKey).atStartOfDay(zoneId).toInstant().toEpochMilli()
-            }.getOrDefault(0L)
-            // Fix R2-S-P3-1 (Round 2): cap the updatedAt contribution at
-            // this day's end. A History edit of an old day stamps
-            // updatedAtMillis = now on that row; without the cap the edit
-            // makes the user look active today even with zero counts for
-            // days. A legit same-day count is always inside its own day,
-            // so the cap never moves a real count.
-            val dayEndMillis = runCatching {
-                LocalDate.parse(day.dateKey).plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli() - 1L
-            }.getOrDefault(Long.MAX_VALUE)
-            maxOf(minOf(day.updatedAtMillis, dayEndMillis), dateStartMillis)
-        } ?: 0L
+        val latestPastDayMillis = activePastDays.mapNotNull { day ->
+            // Fix R2-S-P3-1 (Round 2): cap the updatedAt
+            // contribution at this day's end — see
+            // cappedPastDayActivityMillis.
+            cappedPastDayActivityMillis(day.dateKey, day.updatedAtMillis, zoneId)
+        }.maxOrNull() ?: 0L
 
         val cachedAudience = AnnouncementFrequencyStore.readCachedAudienceContext(appContext, currentUserId)
 
@@ -3267,7 +3319,7 @@ class MainViewModel(
             lastActiveAtMillis = resolvedLastActiveMillis,
             latestActiveDateKey = latestActiveDay?.dateKey
                 ?: cachedAudience?.latestActiveDateKey
-                    ?.takeIf { it <= todayKey }
+                    ?.takeIf { isValidAudienceDateKey(it, todayKey) }
         ).also {
             AnnouncementFrequencyStore.cacheAudienceContext(appContext, currentUserId, it)
         }
@@ -3835,7 +3887,22 @@ class MainViewModel(
 
     private fun startAnnouncementBootstrapRetry(expectedToken: Long) {
         if (deleteInFlight) return
-        if (announcementRetryJob?.isActive == true) return
+        when (bootstrapRetryAction(
+            jobActive = announcementRetryJob?.isActive == true,
+            activeToken = announcementRetryToken,
+            expectedToken = expectedToken
+        )) {
+            BootstrapRetryAction.KEEP -> return
+            BootstrapRetryAction.REPLACE -> {
+                // Stale-token job: it would only break out on
+                // its token check — cancel it now so this
+                // token's retry actually runs.
+                announcementRetryJob?.cancel()
+                announcementRetryJob = null
+            }
+            BootstrapRetryAction.START -> Unit
+        }
+        announcementRetryToken = expectedToken
         announcementRetryJob = viewModelScope.launch {
             val delays = longArrayOf(1_500L, 3_500L, 7_000L)
             for (waitMs in delays) {
@@ -4067,10 +4134,8 @@ class MainViewModel(
                     !MilestoneAnnouncementManager.isMilestoneAnnouncementId(item.id)
                 ) {
                     if (AnnouncementFrequencyStore.isShowOnceExpired(item)) {
-                        runCatching {
-                            NotificationManagerCompat.from(appContext)
-                                .cancel(item.id.hashCode() + 4000)
-                        }
+                        AnnouncementNotificationHelper
+                            .cancelTrayNotification(appContext, item.id)
                     }
                     if (!otherAccountPending) {
                         AnnouncementScheduleStore.removeAnnouncement(
@@ -4203,12 +4268,17 @@ class MainViewModel(
                         ?: GlobalStatsCache.getCached(appContext))?.totalCount,
                     hasStoredCopy = localSaved != null
                 )
+            // P3-10: did THIS tap put a showable copy on
+            // screen? That — not local/fallback presence —
+            // decides the retry + feedback below.
+            var optimisticDirectShown = false
             if (localSaved != null && milestoneTapValid &&
                 refusalFor(localSaved) ==
                 AnnouncementFrequencyStore.DirectTapRefusal.NONE
             ) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
+                optimisticDirectShown = true
             } else if (localSaved == null && hasFallbackContent) {
                 // Round 1 Area C (launch-extras spoof): MainActivity is
                 // exported, so ANY app can send these extras with a
@@ -4352,7 +4422,10 @@ class MainViewModel(
                     DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                     "Notification open Deleted on server: cleared local copy id=${request.announcementId}"
                 )
-            } else if (localSaved == null && !hasFallbackContent && activeAnnouncementFlow.value == null) {
+            } else if (directTapShouldRetry(optimisticDirectShown)) {
+                // P3-10: retry whenever nothing showable is on
+                // screen — refused local copy and fallback-only
+                // taps included.
                 // Retry once more briefly after Auth warmup in case notification launched from killed state
                 delay(1_200L)
                 // Fix 317 (code 137): a second single-doc read, NOT the
@@ -4386,11 +4459,28 @@ class MainViewModel(
                         executeQueuedActionIfSeen(retryFetched)
                     }
                 } else {
-                    // Round 4 Area C (P3): offline/unconfirmed — the
-                    // queued action cannot execute; say so.
-                    dropQueuedActionWithFeedback(
-                        "Internet is not available. Please tap again when online."
+                    // P3-10: nothing showable remains — the
+                    // user always hears why, queued action or
+                    // not. A stale same-id popup that this tap
+                    // did not show (refused local copy) clears.
+                    if (activeAnnouncementFlow.value?.id == request.announcementId) {
+                        isDirectAnnouncementFlow.value = false
+                        activeAnnouncementFlow.value = null
+                    }
+                    val failureMessage = directTapFailureMessage(
+                        optimisticShown = optimisticDirectShown,
+                        hasQueuedAction =
+                            pendingDirectAction?.announcementId ==
+                                request.announcementId
                     )
+                    if (pendingDirectAction?.announcementId ==
+                        request.announcementId
+                    ) {
+                        pendingDirectAction = null
+                    }
+                    if (failureMessage != null) {
+                        statusMessageFlow.value = failureMessage
+                    }
                     Log.w(
                         DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                         "Notification open Failed: could not load id=${request.announcementId}"
@@ -4690,9 +4780,10 @@ class MainViewModel(
 
             AnnouncementAction.LINK -> {
                 val url = announcement.buttonUrl?.trim().orEmpty()
-                if (url.startsWith("https://", ignoreCase = true) ||
-                    url.startsWith("http://", ignoreCase = true)
-                ) {
+                // Round 16 Area C (P3-6): strict https, no
+                // userinfo — a stored http/trusted@evil link
+                // from an older build never opens.
+                if (isValidHttpUrlWithHost(url)) {
                     runCatching {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

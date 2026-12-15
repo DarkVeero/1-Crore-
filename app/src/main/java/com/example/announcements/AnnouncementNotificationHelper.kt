@@ -297,52 +297,71 @@ object AnnouncementNotificationHelper {
             .apply()
     }
 
+    /**
+     * Round 16 Area C (P3-14): cancel an announcement's tray
+     * copy by its full-id tag, plus the legacy hash id an
+     * older build posted under. ONE helper for every cancel
+     * site (FCM retract, dispatcher purge/sign-out, owner
+     * delete) so the formulas can never drift apart again.
+     */
+    fun cancelTrayNotification(context: Context, announcementId: String) {
+        if (announcementId.isBlank()) return
+        runCatching {
+            val nm = context.applicationContext
+                .getSystemService(Context.NOTIFICATION_SERVICE)
+                as? NotificationManager ?: return
+            nm.cancel(
+                announcementTrayTag(announcementId),
+                ANNOUNCEMENT_TRAY_NOTIFICATION_ID
+            )
+            nm.cancel(legacyAnnouncementTrayNotificationId(announcementId))
+        }
+    }
+
     fun extractLaunchRequestFromIntent(intent: Intent?): AnnouncementLaunchRequest? {
         if (intent == null) return null
         val extras = intent.extras ?: return null
         val type = extras.getString("type")?.trim()
         val fromExtraFlag = extras.getBoolean(EXTRA_FROM_ANNOUNCEMENT_NOTIFICATION, false)
-        val rawId = (
-            extras.getString(EXTRA_ANNOUNCEMENT_ID)
-                ?: extras.getString("announcementId")
-                ?: extras.getString("announcement_id")
-                ?: extras.getString("id")
-            )?.trim()?.takeIf { it.isNotEmpty() }
+        // Round 16 Area C (P3-5): first NON-BLANK / first VALID
+        // alias — a blank primary extra shadowed the real one.
+        // P3-6: URLs go through the strict https/no-userinfo
+        // rule, not a scheme prefix check.
+        val rawId = firstNonBlankString(
+            extras.getString(EXTRA_ANNOUNCEMENT_ID),
+            extras.getString("announcementId"),
+            extras.getString("announcement_id"),
+            extras.getString("id")
+        )
 
-        val title = (
-            extras.getString(EXTRA_ANNOUNCEMENT_TITLE)
-                ?: extras.getString("title")
-                ?: extras.getString("gcm.notification.title")
-            )?.trim()?.takeIf { it.isNotEmpty() }
+        val title = firstNonBlankString(
+            extras.getString(EXTRA_ANNOUNCEMENT_TITLE),
+            extras.getString("title"),
+            extras.getString("gcm.notification.title")
+        )
 
-        val body = (
-            extras.getString(EXTRA_ANNOUNCEMENT_BODY)
-                ?: extras.getString("body")
-                ?: extras.getString("message")
-                ?: extras.getString("gcm.notification.body")
-            )?.trim()?.takeIf { it.isNotEmpty() }
+        val body = firstNonBlankString(
+            extras.getString(EXTRA_ANNOUNCEMENT_BODY),
+            extras.getString("body"),
+            extras.getString("message"),
+            extras.getString("gcm.notification.body")
+        )
 
-        val url = (
-            extras.getString(EXTRA_ANNOUNCEMENT_URL)
-                ?: extras.getString("buttonUrl")
-                ?: extras.getString("url")
-                ?: extras.getString("link")
-            )?.trim()?.takeIf {
-                it.startsWith("https://", ignoreCase = true) ||
-                    it.startsWith("http://", ignoreCase = true)
-            }
+        val url = firstValidAnnouncementUrl(
+            extras.getString(EXTRA_ANNOUNCEMENT_URL),
+            extras.getString("buttonUrl"),
+            extras.getString("url"),
+            extras.getString("link")
+        )
 
         val isUrgentRaw = extras.getBoolean(EXTRA_ANNOUNCEMENT_URGENT, false) ||
             extras.getString("isUrgent")?.trim()?.equals("true", ignoreCase = true) == true ||
             extras.getString("urgent")?.trim()?.equals("true", ignoreCase = true) == true
 
-        val imageUrl = (
-            extras.getString(EXTRA_ANNOUNCEMENT_IMAGE_URL)
-                ?: extras.getString("imageUrl")
-            )?.trim()?.takeIf {
-                it.startsWith("https://", ignoreCase = true) ||
-                    it.startsWith("http://", ignoreCase = true)
-            }
+        val imageUrl = firstValidAnnouncementUrl(
+            extras.getString(EXTRA_ANNOUNCEMENT_IMAGE_URL),
+            extras.getString("imageUrl")
+        )
 
         // Fix 298: show-once state for the stale-tap refusal (see the
         // tap path). Reads the tap-intent extras first, with the raw
@@ -408,6 +427,16 @@ object AnnouncementNotificationHelper {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
+            // Round 16 Area C (P3-14): data URI carries the
+            // full id into PendingIntent identity (filterEquals
+            // ignores extras) — a request-code hash collision
+            // no longer merges two announcements' taps.
+            data = android.net.Uri.parse(
+                announcementPendingIntentData(
+                    "launch",
+                    announcementId ?: "${title.orEmpty()}:${body.orEmpty()}"
+                )
+            )
             putExtra(EXTRA_FROM_ANNOUNCEMENT_NOTIFICATION, true)
             if (!announcementId.isNullOrBlank()) {
                 putExtra(EXTRA_ANNOUNCEMENT_ID, announcementId)
@@ -545,11 +574,13 @@ object AnnouncementNotificationHelper {
         }
         val notification = builder.build()
 
-        // Fix 117 (Round 6 A-P3-6): full hash, not the 28-bit mask — two
-        // announcements hashing to the same 28 bits overwrote each other
-        // in the tray. The +4000 offset is kept so announcement
-        // notifications stay clear of other notification ids.
-        val notificationId = (announcementId ?: "$cleanTitle:$cleanBody").hashCode() + 4000
+        // Round 16 Area C (P3-14): tray identity is the TAG
+        // (full id), not hashCode()+4000 — two ids colliding
+        // in 32 bits overwrote each other's tray copy. The
+        // legacy hash id is cancelled at post time below so
+        // an older build's copy does not duplicate.
+        val traySeed = announcementId ?: "$cleanTitle:$cleanBody"
+        val trayTag = announcementTrayTag(traySeed)
         // Round 8 Area C (P3): re-check sign-out at the notify()
         // itself. Every caller checked earlier, but the banner
         // download above can take seconds — a sign-out (or the
@@ -575,7 +606,9 @@ object AnnouncementNotificationHelper {
             return false
         }
         return try {
-            NotificationManagerCompat.from(context).notify(notificationId, notification)
+            val nm = NotificationManagerCompat.from(context)
+            nm.cancel(legacyAnnouncementTrayNotificationId(traySeed))
+            nm.notify(trayTag, ANNOUNCEMENT_TRAY_NOTIFICATION_ID, notification)
             true
         } catch (_: SecurityException) {
             false
@@ -589,9 +622,9 @@ object AnnouncementNotificationHelper {
     // URL, slow host, oversized) returns null and the notification
     // falls back to the text-only style.
     private fun downloadNotificationPicture(imageUrl: String?): android.graphics.Bitmap? {
+        // P3-6: strict https/no-userinfo via the shared rule.
         val url = imageUrl?.trim()?.takeIf {
-            it.startsWith("https://", ignoreCase = true) &&
-                isValidHttpUrlWithHost(it)
+            isValidHttpUrlWithHost(it)
         } ?: return null
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
         // Round 14 Area C (P2-3): monotonic total deadline.

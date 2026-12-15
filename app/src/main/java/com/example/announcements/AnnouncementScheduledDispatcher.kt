@@ -189,12 +189,9 @@ object AnnouncementScheduledDispatcher {
         // previous account's pending announcement. The tray
         // cannot be partitioned per account; clearing is the
         // partition.
-        if (allIds.isNotEmpty()) {
-            runCatching {
-                val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE)
-                    as? android.app.NotificationManager
-                allIds.forEach { nm?.cancel(it.hashCode() + 4000) }
-            }
+        // P3-14: tag identity + legacy hash id, via the helper.
+        allIds.forEach {
+            AnnouncementNotificationHelper.cancelTrayNotification(appContext, it)
         }
     }
 
@@ -564,11 +561,10 @@ object AnnouncementScheduledDispatcher {
             userId = userId,
             announcementId = announcementId
         )
-        runCatching {
-            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE)
-                as? android.app.NotificationManager
-            nm?.cancel(announcementId.hashCode() + 4000)
-        }
+        // P3-14: tag identity + legacy hash id, via the helper.
+        AnnouncementNotificationHelper.cancelTrayNotification(
+            appContext, announcementId
+        )
     }
 
     // Round 3 Area C (P1): the pause twin of
@@ -610,25 +606,40 @@ object AnnouncementScheduledDispatcher {
         if (announcementId.isBlank()) return
         val appContext = context.applicationContext
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val intent = Intent(appContext, ScheduledAnnouncementReceiver::class.java).apply {
-            action = ACTION_DISPATCH_SCHEDULED_ANNOUNCEMENT
-            putExtra(EXTRA_SCHEDULED_ANNOUNCEMENT_ID, announcementId)
+        // Round 16 Area C (P3-14): the alarm intent's data URI
+        // carries the full id, so a request-code hash
+        // collision cannot merge two announcements' alarms.
+        // Cancel tries the new data intent AND the legacy
+        // no-data intent, at both request codes, so an alarm
+        // armed by any older build is still cancelled.
+        val intents = listOf(true, false).map { withData ->
+            Intent(appContext, ScheduledAnnouncementReceiver::class.java).apply {
+                action = ACTION_DISPATCH_SCHEDULED_ANNOUNCEMENT
+                if (withData) {
+                    data = android.net.Uri.parse(
+                        announcementPendingIntentData("alarm", announcementId)
+                    )
+                }
+                putExtra(EXTRA_SCHEDULED_ANNOUNCEMENT_ID, announcementId)
+            }
         }
         // Fix R5-U-P3-2: cancel both the current code and the legacy
         // 28-bit code, so an alarm armed by an older build is still
         // cancelled after the update.
-        for (requestCode in listOf(
-            announcementRequestCode(announcementId),
-            legacyAnnouncementRequestCode(announcementId)
-        )) {
-            val pendingIntent = PendingIntent.getBroadcast(
-                appContext,
-                requestCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            runCatching { alarmManager.cancel(pendingIntent) }
-            runCatching { pendingIntent.cancel() }
+        for (intent in intents) {
+            for (requestCode in listOf(
+                announcementRequestCode(announcementId),
+                legacyAnnouncementRequestCode(announcementId)
+            )) {
+                val pendingIntent = PendingIntent.getBroadcast(
+                    appContext,
+                    requestCode,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                runCatching { alarmManager.cancel(pendingIntent) }
+                runCatching { pendingIntent.cancel() }
+            }
         }
     }
 
@@ -804,6 +815,10 @@ object AnnouncementScheduledDispatcher {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(context, ScheduledAnnouncementReceiver::class.java).apply {
             action = ACTION_DISPATCH_SCHEDULED_ANNOUNCEMENT
+            // P3-14: full-id data URI in PendingIntent identity.
+            data = android.net.Uri.parse(
+                announcementPendingIntentData("alarm", announcementId)
+            )
             putExtra(EXTRA_SCHEDULED_ANNOUNCEMENT_ID, announcementId)
         }
         val requestCode = announcementRequestCode(announcementId)
@@ -861,8 +876,13 @@ object AnnouncementScheduledDispatcher {
         // past dateKey. dateStart is monotonic in dateKey, so the max
         // dateStart is the latest key's start — maxOf over the set equals
         // max(max(updatedAt), dateStart(latest key)).
+        // Round 16 Area C (P3-7 twin): malformed dateKeys from
+        // the string-compare DAO aggregates never count as
+        // activity (same rule as the MainViewModel resolver).
         val latestActiveDateKey = runCatchingCancellable { db.dailyCountDao().getLatestActiveDateKey(userId, todayKey) }.getOrNull()
+            ?.takeIf { isValidAudienceDateKey(it, todayKey) }
         val latestPastDateKey = runCatchingCancellable { db.dailyCountDao().getLatestPastActiveDateKey(userId, todayKey) }.getOrNull()
+            ?.takeIf { isValidAudienceDateKey(it, todayKey) && it < todayKey }
         val maxPastUpdatedAtMillis = runCatchingCancellable { db.dailyCountDao().getMaxPastActiveUpdatedAtMillis(userId, todayKey) }.getOrNull() ?: 0L
         // Fix R2-S-P3-1 (Round 2): cap the updatedAt contribution at the
         // latest counted day's end. A History edit of an old day stamps
@@ -902,7 +922,7 @@ object AnnouncementScheduledDispatcher {
             lastActiveAtMillis = resolvedLastActiveMillis,
             latestActiveDateKey = latestActiveDateKey
                 ?: cachedAudience?.latestActiveDateKey
-                    ?.takeIf { it <= todayKey }
+                    ?.takeIf { isValidAudienceDateKey(it, todayKey) }
         )
         AnnouncementFrequencyStore.cacheAudienceContext(appContext, userId, resolvedContext)
         return userId to resolvedContext

@@ -753,22 +753,33 @@ fun ScheduleAnnouncementDialog(
                                 return@BlackPillButton
                             }
 
+                            // Round 16 Area C (P3-12): on EDIT the
+                            // link/image/audience controls are
+                            // hidden and their values preserved
+                            // verbatim (Fix 135) — validating
+                            // them blocked a message-only edit
+                            // whenever the preserved link/image
+                            // no longer passed today's rule
+                            // (e.g. an http link saved before
+                            // P3-6), with no visible field to
+                            // fix. Validate only what the form
+                            // actually shows: create mode.
                             val cleanLink = linkUrl.trim()
-                            if (isLinkType && !isValidHttpUrl(cleanLink)) {
-                                // Round 12 Area C: message matches
-                                // isValidHttpUrl — http:// is
-                                // accepted too (policy unchanged).
-                                validationError = "Link URL must start with https:// or http://."
-                                return@BlackPillButton
-                            }
-
                             val cleanImage = imageUrl.trim()
-                            if (cleanImage.isNotEmpty() && !isValidHttpUrl(cleanImage)) {
-                                validationError = "Banner image URL must start with https:// or http://."
+                            val urlError = announcementUrlFieldError(
+                                isEdit = existingItem != null,
+                                isLinkType = isLinkType,
+                                cleanLink = cleanLink,
+                                cleanImage = cleanImage
+                            )
+                            if (urlError != null) {
+                                validationError = urlError
                                 return@BlackPillButton
                             }
 
-                            val inactiveDays = if (selectedAudience == AnnouncementAudience.INACTIVE_DAYS) {
+                            val inactiveDays = if (existingItem == null &&
+                                selectedAudience == AnnouncementAudience.INACTIVE_DAYS
+                            ) {
                                 inactiveDaysInput.toIntOrNull()?.takeIf { it >= 1 } ?: run {
                                     validationError = "Inactive days must be at least 1."
                                     return@BlackPillButton
@@ -980,6 +991,31 @@ private fun MonochromeOptionChip(
             )
         }
     }
+}
+
+/**
+ * Round 16 Area C (P3-12): URL validation for the fields the
+ * form SHOWS. On edit the link/image controls are hidden and
+ * preserved verbatim (Fix 135), so they are never validated —
+ * a preserved http link (saved before the P3-6 https rule)
+ * must not block a message-only edit with no field to fix.
+ * Create mode validates link (when link type) and image
+ * (when present) under the strict https/no-userinfo rule.
+ */
+internal fun announcementUrlFieldError(
+    isEdit: Boolean,
+    isLinkType: Boolean,
+    cleanLink: String,
+    cleanImage: String
+): String? {
+    if (isEdit) return null
+    if (isLinkType && !isValidHttpUrl(cleanLink)) {
+        return "Link URL must be a valid https:// link."
+    }
+    if (cleanImage.isNotEmpty() && !isValidHttpUrl(cleanImage)) {
+        return "Banner image URL must be a valid https:// link."
+    }
+    return null
 }
 
 internal fun isValidHttpUrl(url: String): Boolean =

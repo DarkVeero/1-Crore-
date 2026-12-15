@@ -99,17 +99,28 @@ internal fun clampBookCreatedAtMillis(value: Long): Long =
 
 private val BOOK_VOLUME_PREFIX = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+)")
 
-/** The bounded volume number in [raw] (bare or jild/vol-prefixed,
- * Latin or Urdu digits), or null when absent/out of range. */
-internal fun boundedBookVolumeNumber(raw: String?): Int? {
-    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
-    val normalized = clean.map { ch ->
+/**
+ * Round 16 Area C (P3-2/P3-4): Urdu (۰-۹) and Arabic-Indic
+ * (٠-٩) digits fold to ASCII. Query tokens, stored volumes
+ * and the numeric-looking check must all meet on one digit
+ * form — a lone "۵" never equalled the stored "5", and an
+ * out-of-range "۹۹۹۹" slipped past looksNumeric (Java \\d is
+ * ASCII-only) and displayed as a raw volume label.
+ */
+internal fun normalizeUrduDigits(raw: String): String =
+    raw.map { ch ->
         when (ch) {
             in '۰'..'۹' -> ('0' + (ch - '۰'))
             in '٠'..'٩' -> ('0' + (ch - '٠'))
             else -> ch
         }
     }.joinToString("")
+
+/** The bounded volume number in [raw] (bare or jild/vol-prefixed,
+ * Latin or Urdu digits), or null when absent/out of range. */
+internal fun boundedBookVolumeNumber(raw: String?): Int? {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    val normalized = normalizeUrduDigits(clean)
     // A JSON numeric volume (2.0) arrives as the text "2.0".
     val decimal = normalized.toDoubleOrNull()
         ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
@@ -128,9 +139,13 @@ internal fun normalizeBookVolume(raw: String?): String? {
     boundedBookVolumeNumber(clean)?.let { return it.toString() }
     // Numeric-looking but out of range (bare or prefixed): drop
     // it rather than display/sort the raw mega/negative value.
-    val looksNumeric = clean.toLongOrNull() != null ||
-        clean.matches(Regex("-?\\d+(\\.\\d+)?")) ||
-        BOOK_VOLUME_PREFIX.containsMatchIn(clean)
+    // Round 16 Area C (P3-4): judge the DIGIT-NORMALIZED form —
+    // "۹۹۹۹" / "جلد ۹۹۹۹" are numeric too, but \\d never matched
+    // Urdu digits, so they survived as display labels.
+    val normalized = normalizeUrduDigits(clean)
+    val looksNumeric = normalized.toLongOrNull() != null ||
+        normalized.matches(Regex("-?\\d+(\\.\\d+)?")) ||
+        BOOK_VOLUME_PREFIX.containsMatchIn(normalized)
     if (looksNumeric) return null
     return clean.takeIf { it.length <= 32 }
 }

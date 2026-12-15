@@ -89,9 +89,10 @@ object MilestoneAnnouncementManager {
         // Round 4 Area C (P1): never build a milestone for a
         // threshold that does not exist (see isValidMilestoneTap).
         require(threshold in THRESHOLDS) { "Unknown milestone threshold: $threshold" }
+        // Round 16 Area C (P3-6): strict https/no-userinfo,
+        // the same rule as every announcement URL.
         val cleanUrl = linkUrl?.trim()?.takeIf {
-            it.startsWith("https://", ignoreCase = true) ||
-                it.startsWith("http://", ignoreCase = true)
+            isValidHttpUrlWithHost(it)
         }
         val effectiveButtonText = if (cleanUrl != null) {
             buttonText?.trim()?.ifBlank { "Join" } ?: "Join"

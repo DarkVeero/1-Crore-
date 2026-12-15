@@ -55,10 +55,15 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
 import com.example.announcements.AnnouncementItem
+import com.example.announcements.isValidHttpUrlWithHost
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.PureBlack
 
-private val URL_REGEX = Regex("""https?://[^\s<>()]+""")
+// Round 16 Area C (P3-6): https only, and each match must
+// pass the strict rule (real host, no userinfo) before it
+// becomes a tappable link — http and
+// https://trusted@evil body links stay plain text.
+private val URL_REGEX = Regex("""https://[^\s<>()]+""", RegexOption.IGNORE_CASE)
 
 internal fun buildLinkifiedAnnouncementBody(
     body: String,
@@ -69,7 +74,7 @@ internal fun buildLinkifiedAnnouncementBody(
         URL_REGEX.findAll(body).forEach { match ->
             val rawUrl = match.value
             val trimmedUrl = rawUrl.trimEnd('.', ',', ';', '!', '?', ')', ']', '}')
-            if (trimmedUrl.isNotEmpty()) {
+            if (trimmedUrl.isNotEmpty() && isValidHttpUrlWithHost(trimmedUrl)) {
                 val start = match.range.first
                 val end = start + trimmedUrl.length
                 addLink(
@@ -102,7 +107,10 @@ fun AnnouncementDialog(
     val linkifiedBody = remember(announcement.body, palette.accent) {
         buildLinkifiedAnnouncementBody(announcement.body, linkColor = palette.accent)
     }
-    val bannerUrl = announcement.imageUrl?.takeIf { it.isNotBlank() }
+    // P3-6: a stored http/userinfo banner (older build, cloud
+    // doc) never loads — same strict rule as the parser.
+    val bannerUrl = announcement.imageUrl?.trim()
+        ?.takeIf { isValidHttpUrlWithHost(it) }
     var imageLoadFailed by remember(bannerUrl) { mutableStateOf(false) }
     val showBanner = bannerUrl != null && !imageLoadFailed
 
