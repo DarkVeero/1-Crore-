@@ -73,11 +73,74 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
                 !generationCancelled &&
                 generationAtStart == currentGeneration
 
+        // Round 34 Area A F5: recheck+post and
+        // cancel-generation+cancel-notification
+        // share ONE lock. Before, the receiver
+        // rechecked generation/cancel, then posted
+        // — a cancel landing between the recheck
+        // and notify() cancelled a tray item that
+        // did not exist yet, and the post then
+        // resurrected 7001 for a cancelled
+        // download. Now either the cancel block
+        // runs first (recheck sees the cancelled
+        // generation, nothing posts) or the post
+        // runs first (the cancel block then
+        // removes the posted item). The lock is a
+        // plain monitor: cancelInstallNotification
+        // re-entering it from the cancel block is
+        // reentrant on the same thread.
+        private val installNotificationLock = Any()
+
         fun cancelInstallNotification(context: Context) {
-            runCatching {
-                NotificationManagerCompat
-                    .from(context.applicationContext)
-                    .cancel(NOTIFICATION_ID)
+            synchronized(installNotificationLock) {
+                runCatching {
+                    NotificationManagerCompat
+                        .from(context.applicationContext)
+                        .cancel(NOTIFICATION_ID)
+                }
+            }
+        }
+
+        /**
+         * Round 34 Area A F5: mark [generation]
+         * cancelled and retract 7001 atomically
+         * against the receiver's recheck+post.
+         * [cancelNotification] is a seam for tests;
+         * production passes the real retract.
+         */
+        internal fun cancelGenerationAndInstallNotification(
+            context: Context,
+            generation: Long,
+            cancelNotification: () -> Unit = {
+                cancelInstallNotification(context)
+            }
+        ) {
+            synchronized(installNotificationLock) {
+                AppUpdateManager
+                    .cancelDownloadGeneration(generation)
+                cancelNotification()
+            }
+        }
+
+        /**
+         * Round 34 Area A F5: evaluate [isCurrent]
+         * and [post] inside the same lock the
+         * cancel block takes, so no cancel can
+         * slip between the recheck and the post.
+         * Returns whether it posted. Internal for
+         * tests.
+         */
+        internal fun postInstallNotificationIfCurrent(
+            isCurrent: () -> Boolean,
+            post: () -> Unit
+        ): Boolean = synchronized(
+            installNotificationLock
+        ) {
+            if (!isCurrent()) {
+                false
+            } else {
+                post()
+                true
             }
         }
     }
@@ -118,28 +181,35 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
                 val expectedNow = runCatching {
                     AppUpdateManager.getCachedAvailableUpdate(appContext)
                 }.getOrNull()
-                if (!shouldPostInstallNotification(
-                        expectedVersionCode =
-                            expectedNow?.versionCode,
-                        installedVersionCode =
-                            BuildConfig.VERSION_CODE,
-                        generationAtStart =
-                            generationAtStart,
-                        currentGeneration =
-                            AppUpdateManager
-                                .currentDownloadGeneration(),
-                        generationCancelled =
-                            AppUpdateManager
-                                .isDownloadGenerationCancelled(
-                                    generationAtStart
-                                )
-                    ) ||
-                    expectedNow?.versionCode !=
-                    expected.versionCode
-                ) {
-                    return@launch
-                }
-                postInstallNotification(appContext)
+                // Round 34 Area A F5: recheck+post
+                // under the shared lock — a cancel
+                // between the recheck and notify()
+                // used to resurrect 7001.
+                postInstallNotificationIfCurrent(
+                    isCurrent = {
+                        shouldPostInstallNotification(
+                            expectedVersionCode =
+                                expectedNow?.versionCode,
+                            installedVersionCode =
+                                BuildConfig.VERSION_CODE,
+                            generationAtStart =
+                                generationAtStart,
+                            currentGeneration =
+                                AppUpdateManager
+                                    .currentDownloadGeneration(),
+                            generationCancelled =
+                                AppUpdateManager
+                                    .isDownloadGenerationCancelled(
+                                        generationAtStart
+                                    )
+                        ) &&
+                            expectedNow?.versionCode ==
+                            expected.versionCode
+                    },
+                    post = {
+                        postInstallNotification(appContext)
+                    }
+                )
             } finally {
                 pendingResult.finish()
             }

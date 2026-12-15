@@ -52,7 +52,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.data.DuroodRepository
 import com.example.ui.MainUiState
+import com.example.ui.capFeedbackMessage
 import com.example.groups.GroupLogic
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.DailyProgressRing
@@ -241,6 +243,22 @@ fun CounterScreen(
 
     if (showCustomDialog) {
         CustomAmountDialog(
+            // Round 34 Area A F3: at the permanent
+            // cap the refusal names the cap, like
+            // CustomCountersScreen — the generic
+            // "please wait" promised a retry that
+            // can never succeed, and the VM's cap
+            // message sat behind this modal.
+            refusalNotice = if (
+                uiState.todayCount >=
+                DuroodRepository.MAX_COUNT
+            ) {
+                capFeedbackMessage(
+                    requested = 1L, added = 0L
+                )
+            } else {
+                null
+            },
             onDismiss = { showCustomDialog = false },
             onConfirm = { amount ->
                 // Round 28 Area A F9: buzz on acceptance
@@ -257,6 +275,9 @@ fun CounterScreen(
 
 @Composable
 internal fun CustomAmountDialog(
+    // Round 34 Area A F3: specific refusal wording
+    // (the permanent cap); null = generic notice.
+    refusalNotice: String? = null,
     onDismiss: () -> Unit,
     // Round 32 Area A F10: Boolean accepted — the
     // dialog closes only on acceptance; a fence/cap
@@ -323,7 +344,8 @@ internal fun CustomAmountDialog(
                 )
                 if (refused) {
                     Text(
-                        text = "Could not add right now — please wait and try again.",
+                        text = refusalNotice
+                            ?: "Could not add right now — please wait and try again.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.error,
                         fontWeight = FontWeight.Medium,

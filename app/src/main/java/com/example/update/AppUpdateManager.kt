@@ -19,6 +19,7 @@ import android.os.Environment
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -41,6 +42,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -179,7 +181,19 @@ class DriveVersionJsonUpdateSource(
                 return null
             }
 
-            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            // Round 34 Area A F2: bounded read — an
+            // unbounded readText let a huge/hostile
+            // body OOM the check. Over-cap is a fetch
+            // failure (null here, fallback host next,
+            // FETCH_FAILED if both fail), never a
+            // proven no-update.
+            val body = connection.inputStream.use {
+                readBoundedUtf8(it)
+            }
+            if (body == null) {
+                Log.w("AppUpdate", "Version check failed: ${url.host} body over ${MAX_VERSION_JSON_BYTES} bytes")
+                return null
+            }
             if (body.isBlank() || !body.trimStart().startsWith("{")) {
                 Log.w("AppUpdate", "Version check failed: ${url.host} returned a non-JSON body")
                 return null
@@ -201,6 +215,38 @@ class DriveVersionJsonUpdateSource(
     }
 
     companion object {
+        // Round 34 Area A F2: version.json is a few
+        // hundred bytes; 256KB is generous headroom
+        // for a long changelog.
+        internal const val MAX_VERSION_JSON_BYTES =
+            256 * 1024
+
+        /**
+         * Read at most [maxBytes] of UTF-8 text;
+         * null when the stream holds more (the
+         * caller treats it as a fetch failure).
+         * Never buffers past maxBytes + 1. Pure for
+         * tests.
+         */
+        internal fun readBoundedUtf8(
+            input: InputStream,
+            maxBytes: Int = MAX_VERSION_JSON_BYTES
+        ): String? {
+            val buffer = ByteArray(8 * 1024)
+            val out = java.io.ByteArrayOutputStream()
+            while (true) {
+                val remaining = maxBytes + 1 - out.size()
+                if (remaining <= 0) return null
+                val read = input.read(
+                    buffer, 0, minOf(buffer.size, remaining)
+                )
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                if (out.size() > maxBytes) return null
+            }
+            return String(out.toByteArray(), Charsets.UTF_8)
+        }
+
         fun parseVersionJson(jsonText: String): AppUpdateInfo? {
             return try {
                 val obj = JSONObject(jsonText)
@@ -303,6 +349,39 @@ object AppUpdateManager {
     private val cancelledDownloadGeneration =
         java.util.concurrent.atomic.AtomicLong(-1L)
     private val downloadStateMutex = Mutex()
+
+    // Round 34 Area A F1: ONE guard for every
+    // updatePrefs DataStore touch. A corrupt store
+    // file throws on data.first()/edit; the guarded
+    // sites (saveCachedUpdate etc.) survived it, but
+    // markDismissedForLater ("Later" tap), the
+    // downloadApk persist edits ("Update now", after
+    // enqueue — orphan DownloadManager row) and
+    // cleanupStaleUpdateDownloads (a newer remote
+    // never surfaced) crashed/blocked. Reads fall
+    // back, edits are dropped; cancellation always
+    // propagates. Internal for tests.
+    internal suspend fun <T> guardUpdatePrefsRead(
+        fallback: T,
+        read: suspend () -> T
+    ): T = try {
+        read()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        fallback
+    }
+
+    internal suspend fun guardUpdatePrefsEdit(
+        edit: suspend () -> Unit
+    ) {
+        try {
+            edit()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
 
     /** Begin a download observation; returns its generation. */
     fun beginDownloadGeneration(): Long =
@@ -591,7 +670,12 @@ object AppUpdateManager {
         }
 
         try {
-            val prefs = context.updatePrefs.data.first()
+            val prefs = guardUpdatePrefsRead<Preferences?>(null) {
+                context.updatePrefs.data.first()
+            } ?: return@withContext ShareDownloadTarget(
+                downloadUrl = null,
+                versionName = BuildConfig.VERSION_NAME
+            )
             val savedUrl = prefs[KEY_LATEST_APK_URL]?.trim().orEmpty()
             val savedVersion = prefs[KEY_LATEST_APK_VERSION_NAME]?.trim()?.takeIf { it.isNotEmpty() }
             if (savedUrl.startsWith("https://")) {
@@ -613,6 +697,8 @@ object AppUpdateManager {
                     versionName = parsedVersion ?: BuildConfig.VERSION_NAME
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
         }
 
@@ -1057,7 +1143,9 @@ object AppUpdateManager {
         // throws on .data.first() — that used to escape the ViewModel-init
         // launch and crash the app on open. Return null (no cached update)
         // instead; every caller is safe.
-        val prefs = try { context.updatePrefs.data.first() } catch (_: Exception) { return null }
+        val prefs = guardUpdatePrefsRead<Preferences?>(null) {
+            context.updatePrefs.data.first()
+        } ?: return null
         val raw = prefs[KEY_CACHED_UPDATE_JSON] ?: return null
         val parsed = DriveVersionJsonUpdateSource.parseVersionJson(raw)
         if (parsed != null && parsed.downloadUrl.startsWith("https://")) {
@@ -1079,7 +1167,9 @@ object AppUpdateManager {
         if (update.isForced) return true
         // Fix 316: same DataStore-read guard as getCachedAvailableUpdate —
         // on a corrupt prefs file behave as "no dismissal recorded" (show).
-        val prefs = try { context.updatePrefs.data.first() } catch (_: Exception) { return true }
+        val prefs = guardUpdatePrefsRead<Preferences?>(null) {
+            context.updatePrefs.data.first()
+        } ?: return true
         val dismissedVersion = prefs[KEY_DISMISSED_VERSION] ?: 0
         val dismissedAtMillis = prefs[KEY_DISMISSED_AT_MILLIS] ?: 0L
         // Fix 298: the in-session flag must not outlive the 10-min
@@ -1107,7 +1197,7 @@ object AppUpdateManager {
         val dismissedDate = prefs[KEY_DISMISSED_DATE] ?: ""
         val today = LocalDate.now().toString()
         if (dismissedDate != today) return true
-        runCatching {
+        guardUpdatePrefsEdit {
             context.updatePrefs.edit { mutable ->
                 mutable[KEY_DISMISSED_AT_MILLIS] = nowMillis
             }
@@ -1125,10 +1215,16 @@ object AppUpdateManager {
         nowMillis: Long = System.currentTimeMillis()
     ) {
         dismissedVersionInSession = versionCode
-        context.updatePrefs.edit { mutable ->
-            mutable[KEY_DISMISSED_DATE] = LocalDate.now().toString()
-            mutable[KEY_DISMISSED_AT_MILLIS] = nowMillis
-            mutable[KEY_DISMISSED_VERSION] = versionCode
+        // Round 34 Area A F1: a corrupt store must
+        // not crash the "Later" tap — the in-session
+        // dismissal above still applies.
+        guardUpdatePrefsEdit {
+            context.updatePrefs.edit { mutable ->
+                mutable[KEY_DISMISSED_DATE] =
+                    LocalDate.now().toString()
+                mutable[KEY_DISMISSED_AT_MILLIS] = nowMillis
+                mutable[KEY_DISMISSED_VERSION] = versionCode
+            }
         }
     }
 
@@ -1146,7 +1242,7 @@ object AppUpdateManager {
     }
 
     private suspend fun saveLatestApkInfo(context: Context, apkUrl: String, versionName: String?) {
-        try {
+        guardUpdatePrefsEdit {
             context.updatePrefs.edit { mutable ->
                 mutable[KEY_LATEST_APK_URL] = apkUrl
                 val trimmedVersion = versionName?.trim().orEmpty()
@@ -1154,7 +1250,6 @@ object AppUpdateManager {
                     mutable[KEY_LATEST_APK_VERSION_NAME] = trimmedVersion
                 }
             }
-        } catch (_: Exception) {
         }
     }
 
@@ -1162,7 +1257,7 @@ object AppUpdateManager {
         // Bug-hunt 6 Dec 2026: guard the DataStore write like
         // saveLatestApkInfo above — a corrupt prefs file must never
         // throw out of the update check and crash the app.
-        try {
+        guardUpdatePrefsEdit {
             context.updatePrefs.edit { mutable ->
                 mutable[KEY_CACHED_UPDATE_JSON] = DriveVersionJsonUpdateSource.serialize(update)
                 if (update.downloadUrl.startsWith("https://")) {
@@ -1172,17 +1267,15 @@ object AppUpdateManager {
                     }
                 }
             }
-        } catch (_: Exception) {
         }
     }
 
     private suspend fun clearCachedUpdate(context: Context) {
         // Bug-hunt 6 Dec 2026: same guard as saveCachedUpdate.
-        try {
+        guardUpdatePrefsEdit {
             context.updatePrefs.edit { mutable ->
                 mutable.remove(KEY_CACHED_UPDATE_JSON)
             }
-        } catch (_: Exception) {
         }
     }
 
@@ -1208,7 +1301,7 @@ object AppUpdateManager {
         snapshotId: Long?
     ) {
         if (snapshotId == null) return
-        try {
+        guardUpdatePrefsEdit {
             context.applicationContext.updatePrefs.edit {
                 if (shouldClearPendingId(
                         it[KEY_PENDING_DOWNLOAD_ID],
@@ -1218,9 +1311,6 @@ object AppUpdateManager {
                     it.remove(KEY_PENDING_DOWNLOAD_ID)
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
         }
     }
 
@@ -1253,7 +1343,9 @@ object AppUpdateManager {
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return@withContext null
         // Fix 316 (BUG-8): guard the DataStore read — corrupt updatePrefs
         // must not crash the init launch that calls this.
-        val persistedId = try { appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID] } catch (_: Exception) { null } ?: return@withContext null
+        val persistedId = guardUpdatePrefsRead<Long?>(null) {
+            appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+        } ?: return@withContext null
         if (persistedId <= 0L) return@withContext null
 
         var status = -1
@@ -1313,7 +1405,9 @@ object AppUpdateManager {
         val dm = context.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return -1L
         // Fix 316 (BUG-9): guard the DataStore read — corrupt updatePrefs
         // must not crash the nested launch that calls this.
-        val persistedId = try { context.applicationContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID] } catch (_: Exception) { null } ?: return -1L
+        val persistedId = guardUpdatePrefsRead<Long?>(null) {
+            context.applicationContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+        } ?: return -1L
         if (persistedId <= 0L) return -1L
         var status = -1
         dm.query(DownloadManager.Query().setFilterById(persistedId))?.use { cursor ->
@@ -1420,14 +1514,25 @@ object AppUpdateManager {
                 return@flow
             }
             if (resumedId < 0L) {
-                appContext.updatePrefs.edit { it[KEY_PENDING_DOWNLOAD_ID] = id }
+                // Round 34 Area A F1: a corrupt store
+                // must not crash "Update now" after
+                // enqueue (orphan DM row, no observer).
+                // The download continues observed; only
+                // resume-after-kill loses the id.
+                guardUpdatePrefsEdit {
+                    appContext.updatePrefs.edit {
+                        it[KEY_PENDING_DOWNLOAD_ID] = id
+                    }
+                }
             }
             if (isDownloadGenerationCancelled(generation)) {
                 runCatching { dm.remove(id) }
                 runCatching { if (destFile.exists()) destFile.delete() }
-                appContext.updatePrefs.edit {
-                    if (it[KEY_PENDING_DOWNLOAD_ID] == id) {
-                        it.remove(KEY_PENDING_DOWNLOAD_ID)
+                guardUpdatePrefsEdit {
+                    appContext.updatePrefs.edit {
+                        if (it[KEY_PENDING_DOWNLOAD_ID] == id) {
+                            it.remove(KEY_PENDING_DOWNLOAD_ID)
+                        }
                     }
                 }
                 emit(ApkDownloadState.Failed("Download was cancelled."))
@@ -1574,7 +1679,14 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
         val appContext = context.applicationContext
         val keepName = keepVersionCode?.let { "1crore-update-$it.apk" }
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-        val persistedId = appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+        // Round 34 Area A F1: a corrupt store read
+        // as "no persisted id" — the stale-file
+        // sweep below still runs, and applyFetched-
+        // Release still surfaces the newer remote
+        // instead of throwing out of the check.
+        val persistedId = guardUpdatePrefsRead<Long?>(null) {
+            appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+        }
         if (dm != null && persistedId != null && persistedId > 0L) {
             var keepRow = false
             dm.query(DownloadManager.Query().setFilterById(persistedId))?.use { cursor ->
@@ -1659,7 +1771,7 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
             if (rowId != null && rowId > 0L) {
                 removeDownloadManagerRow(appContext, rowId)
             }
-            try {
+            guardUpdatePrefsEdit {
                 appContext.updatePrefs.edit {
                     // Clear only our snapshot; a failed
                     // snapshot read clears unconditionally
@@ -1671,9 +1783,6 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                         it.remove(KEY_PENDING_DOWNLOAD_ID)
                     }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
             }
         }
     }

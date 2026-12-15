@@ -189,15 +189,17 @@ class AreaARound33Test {
 
     // F2: one observation claim — the overlapping
     // resume/start is refused until release.
+    // (Round 34 Area A F4: owner-token API.)
     @Test
     fun downloadObservationClaimSingleOwner() {
         val claim = DownloadObservationClaim()
-        assertTrue(claim.tryClaim())
-        assertFalse(claim.tryClaim())
+        val token = claim.tryClaim()
+        assertNotNull(token)
+        assertNull(claim.tryClaim())
         assertTrue(claim.isClaimed())
-        claim.release()
+        assertTrue(claim.release(token!!))
         assertFalse(claim.isClaimed())
-        assertTrue(claim.tryClaim())
+        assertNotNull(claim.tryClaim())
     }
 
     // F3: pending-id clear is snapshot-fenced — a

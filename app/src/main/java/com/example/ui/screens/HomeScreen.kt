@@ -111,6 +111,7 @@ import com.example.data.local.CustomCounterEntity
 import com.example.floating.FloatingCounterManager
 import com.example.floating.SmallOneCroreLogoGlyph
 import com.example.ui.MainUiState
+import com.example.ui.capFeedbackMessage
 import com.example.ui.components.AnnouncementDialog
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
@@ -772,6 +773,18 @@ fun HomeScreen(
 
     if (showCustomDialog) {
         CustomAmountDialog(
+            // Round 34 Area A F3: cap refusal names
+            // the cap (see CounterScreen).
+            refusalNotice = if (
+                uiState.todayCount >=
+                DuroodRepository.MAX_COUNT
+            ) {
+                capFeedbackMessage(
+                    requested = 1L, added = 0L
+                )
+            } else {
+                null
+            },
             onDismiss = { showCustomDialog = false },
             onConfirm = { amount ->
                 // Round 28 Area A F9: buzz on acceptance

@@ -256,25 +256,48 @@ internal fun customCounterCapMessage(
  * caller's thread (Main): the first resume/start
  * wins, every overlapping one is refused until the
  * owner releases. Pure for tests.
+ *
+ * Round 34 Area A F4: owner token. Release used to
+ * be unconditional — a resume probe that missed
+ * released the claim a live observation (started
+ * during the probe) owned, and cancel released
+ * whoever's claim was current. Every claim now
+ * returns a token and release only frees the claim
+ * for its own token; a stale owner's release is a
+ * no-op.
  */
 internal class DownloadObservationClaim {
-    private var claimed = false
+    // Same atomic owner-token shape as
+    // AccountOperationClaim below.
+    private val owner =
+        java.util.concurrent.atomic
+            .AtomicReference<Long?>(null)
+    private val nextToken =
+        java.util.concurrent.atomic.AtomicLong(0L)
 
-    fun tryClaim(): Boolean {
-        if (claimed) return false
-        claimed = true
-        return true
+    /** Claim if free; the owner token, or null. */
+    fun tryClaim(): Long? {
+        val token = nextToken.incrementAndGet()
+        return if (owner.compareAndSet(null, token)) {
+            token
+        } else {
+            null
+        }
     }
 
-    fun claim() {
-        claimed = true
+    /** Force-claim (a start supersedes the previous
+     *  observation); returns the new owner token. */
+    fun claim(): Long {
+        val token = nextToken.incrementAndGet()
+        owner.set(token)
+        return token
     }
 
-    fun release() {
-        claimed = false
-    }
+    /** Free the claim only for its owner. */
+    fun release(token: Long): Boolean =
+        owner.compareAndSet(token, null)
 
-    fun isClaimed(): Boolean = claimed
+    fun isClaimed(): Boolean = owner.get() != null
 }
 
 /**
@@ -1372,6 +1395,11 @@ class MainViewModel(
     // the resume probe finds nothing to resume).
     private val downloadObservationClaim =
         DownloadObservationClaim()
+    // Round 34 Area A F4: token of the claim the
+    // current observation job owns, so cancel
+    // releases exactly that claim — never a resume
+    // probe's (the probe releases its own token).
+    private var activeDownloadClaimToken: Long? = null
     private var downloadedApkFile: File? = null
     // U-P3-2: consecutive failed download attempts for the CURRENT forced
     // update. At 2, the forced dialog gets an escape hatch (see the Failed
@@ -5948,14 +5976,21 @@ class MainViewModel(
         // emission) is then removed by downloadApk
         // itself instead of running to a 7001 post.
         val cancelledGeneration = activeDownloadGeneration
-        AppUpdateManager.cancelDownloadGeneration(
-            cancelledGeneration
-        )
+        // Round 34 Area A F5: generation mark +
+        // 7001 retract under the receiver's lock,
+        // atomic against its recheck+post.
+        UpdateDownloadCompleteReceiver
+            .cancelGenerationAndInstallNotification(
+                appContext, cancelledGeneration
+            )
         activeDownloadJob?.cancel()
         activeDownloadJob = null
-        // Round 33 Area A F2: release the observation
-        // claim with the job.
-        downloadObservationClaim.release()
+        // Round 34 Area A F4: release only the
+        // claim this observation owned.
+        activeDownloadClaimToken?.let {
+            downloadObservationClaim.release(it)
+        }
+        activeDownloadClaimToken = null
         // Round 30 Area A F4: no download, no tray item.
         UpdateDownloadCompleteReceiver
             .cancelInstallNotification(appContext)
@@ -6008,9 +6043,12 @@ class MainViewModel(
         // cancel — a still-collecting flow must not
         // resurrect the damaged download, and the late
         // clear must not kill a fresh one.
-        AppUpdateManager.cancelDownloadGeneration(
-            damagedGeneration
-        )
+        // Round 34 Area A F5: mark + retract atomic
+        // against the receiver's recheck+post.
+        UpdateDownloadCompleteReceiver
+            .cancelGenerationAndInstallNotification(
+                appContext, damagedGeneration
+            )
         activeDownloadId = null
         AppUpdateManager.cleanupPartialApkFiles(appContext, versionCode)
         viewModelScope.launch {
@@ -6167,7 +6205,11 @@ class MainViewModel(
         // orphaned collector kept running (installer
         // twice, its Failed handling lost).
         activeDownloadJob?.cancel()
-        downloadObservationClaim.claim()
+        // Round 34 Area A F4: this observation's
+        // owner token; the superseded job's
+        // completion release is then a no-op.
+        val claimToken = downloadObservationClaim.claim()
+        activeDownloadClaimToken = claimToken
         val observationJob = viewModelScope.launch {
             if (!isResume) {
                 updateStateFlow.value = updateStateFlow.value.copy(
@@ -6308,13 +6350,21 @@ class MainViewModel(
         }
         activeDownloadJob = observationJob
         observationJob.invokeOnCompletion {
-            // Round 33 Area A F2: release the claim
+            // Round 33 Area A F2: clear the job slot
             // only if this job is still the current
             // observation (a replacement owns it now).
             if (activeDownloadJob === observationJob) {
                 activeDownloadJob = null
-                downloadObservationClaim.release()
+                if (activeDownloadClaimToken ==
+                    claimToken
+                ) {
+                    activeDownloadClaimToken = null
+                }
             }
+            // Round 34 Area A F4: token release — a
+            // superseded job cannot free the live
+            // observation's claim.
+            downloadObservationClaim.release(claimToken)
         }
     }
 
@@ -6333,7 +6383,11 @@ class MainViewModel(
         // before the async probe — the check-then-
         // launch window let two resumes both start
         // collectors for the same download.
-        if (!downloadObservationClaim.tryClaim()) return
+        // Round 34 Area A F4: keep the probe's own
+        // token — its miss must not release a live
+        // observation started during the probe.
+        val probeToken =
+            downloadObservationClaim.tryClaim() ?: return
         viewModelScope.launch {
             // Fix 316 (BUG-9): the nested launch escapes the outer BUG-1 try
             // in checkForAppUpdate, so guard it here — a DataStore throw
@@ -6352,11 +6406,14 @@ class MainViewModel(
             }.getOrDefault(false)
             if (!resumed) {
                 // Nothing to resume (or the probe
-                // failed): release the claim so a
-                // later check can retry. A started
-                // observation owns the claim until its
-                // job completes.
-                downloadObservationClaim.release()
+                // failed): release the probe's claim
+                // so a later check can retry. Token-
+                // fenced: if a live observation took
+                // the claim during the probe, this is
+                // a no-op and its claim stands.
+                downloadObservationClaim.release(
+                    probeToken
+                )
             }
         }
     }
