@@ -169,7 +169,8 @@ class AreaARound44Test {
             val legit = DailyCountEntity(
                 userId = userId, dateKey = today,
                 count = 100_000_000L, pendingSync = false,
-                updatedAtMillis = 111L, dailyTarget = 2600,
+                // Round 45 F3: legit stamp (111 heals).
+                updatedAtMillis = now, dailyTarget = 2600,
                 lastSyncedCount = 100_000_000L
             )
             db.dailyCountDao().upsertDay(legit)
@@ -375,8 +376,12 @@ class AreaARound44Test {
         assertTrue(row.pendingSync)
 
         // Legit cap: refused, row untouched.
+        val legitStamp = System.currentTimeMillis()
         db.dailyCountDao().upsertDay(
-            row.copy(pendingSync = false, updatedAtMillis = 111L)
+            row.copy(
+                pendingSync = false,
+                updatedAtMillis = legitStamp
+            )
         )
         snap = WidgetAndFloatingBridge.incrementCountAndSync(
             context = context, db = db,
@@ -385,7 +390,7 @@ class AreaARound44Test {
         assertFalse(snap.accepted)
         row = db.dailyCountDao().getDay(userId, today.toString())!!
         assertFalse(row.pendingSync)
-        assertEquals(111L, row.updatedAtMillis)
+        assertEquals(legitStamp, row.updatedAtMillis)
     }
 
     // F4: exact-cap refusal needs the raw row in
@@ -403,10 +408,13 @@ class AreaARound44Test {
         )
         assertEquals(max, persistedAbsent)
         assertFalse(
-            exactCapRefusal(persistedAbsent, false, max)
+            exactCapRefusal(persistedAbsent, false, false, max)
         )
         // Raw row present at legit cap: refuse sync.
-        assertTrue(exactCapRefusal(max, true, max))
+        assertTrue(exactCapRefusal(max, true, false, max))
+        // Round 45 F2: raw at cap but heal-needing
+        // reaches the DAO instead of refusing.
+        assertFalse(exactCapRefusal(max, true, true, max))
         // Raw over-cap: persisted over MAX, reaches DAO.
         val persistedOver = persistedTodayForCap(
             tapDate = today, latestDate = today,
@@ -414,10 +422,10 @@ class AreaARound44Test {
             uiToday = max,
             allDaysCountForTapDate = Long.MAX_VALUE
         )
-        assertFalse(exactCapRefusal(persistedOver, true, max))
+        assertFalse(exactCapRefusal(persistedOver, true, true, max))
         // Under cap never refuses.
-        assertFalse(exactCapRefusal(max - 1L, true, max))
-        assertFalse(exactCapRefusal(0L, false, max))
+        assertFalse(exactCapRefusal(max - 1L, true, false, max))
+        assertFalse(exactCapRefusal(0L, false, false, max))
     }
 
     // F5: escaped base is injective — the old
@@ -505,8 +513,13 @@ class AreaARound44Test {
         assertEquals(
             42L, WidgetAndFloatingBridge.nextUnsyncedTapEpoch(41L)
         )
+        // Round 45 F4: negative epoch resets to the
+        // wall-clock seed, never colliding epoch 1.
         assertEquals(
-            1L, WidgetAndFloatingBridge.nextUnsyncedTapEpoch(-9L)
+            1_700_000_000_000L,
+            WidgetAndFloatingBridge.nextUnsyncedTapEpoch(
+                -9L, 1_700_000_000_000L
+            )
         )
         val reset = WidgetAndFloatingBridge
             .nextUnsyncedTapEpoch(Long.MAX_VALUE, 1_700_000_000_000L)

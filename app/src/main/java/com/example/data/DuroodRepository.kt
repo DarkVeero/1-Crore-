@@ -20,6 +20,13 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
 import com.example.data.local.IncrementResult
+import com.example.data.local.healedCounterForPush
+import com.example.data.local.healedCounterName
+import com.example.data.local.healedDayForPush
+import com.example.data.local.healedProfileForPush
+import com.example.data.local.healedWriteStamp
+import com.example.data.local.nameNeedsHeal
+import com.example.data.local.stampNeedsHeal
 import com.example.data.local.UserProfileEntity
 import com.example.data.remote.FirestoreCustomCounter
 import com.example.data.remote.FirestoreDailyCount
@@ -613,6 +620,65 @@ class DuroodRepository(
     private fun deletedAccountException() =
         IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
 
+    /**
+     * Round 45 Area A F1: persist the pre-push heal
+     * of one pending day/counter row BEFORE the
+     * push snapshot is taken, compare-and-upsert
+     * against the fresh row so a tap/edit landing
+     * in between (itself DAO-healed) is never
+     * overwritten. Returns the row to push.
+     */
+    private suspend fun healDayRowForPush(
+        day: DailyCountEntity
+    ): DailyCountEntity {
+        val fresh = dailyDao.getDay(day.userId, day.dateKey)
+            ?: return healedDayForPush(day)
+        val healed = healedDayForPush(fresh)
+        if (healed == fresh) return fresh
+        return if (dailyDao.upsertDayIfUnchanged(fresh, healed)) {
+            healed
+        } else {
+            dailyDao.getDay(day.userId, day.dateKey) ?: healed
+        }
+    }
+
+    private suspend fun healCounterRowForPush(
+        counter: CustomCounterEntity
+    ): CustomCounterEntity {
+        val fresh = customDao.getCounter(counter.id)
+            ?: return healedCounterForPush(counter)
+        if (fresh.userId != counter.userId) return fresh
+        val healed = healedCounterForPush(fresh)
+        if (healed == fresh) return fresh
+        return if (
+            customDao.upsertCounterIfUnchanged(fresh, healed)
+        ) {
+            healed
+        } else {
+            customDao.getCounter(counter.id) ?: healed
+        }
+    }
+
+    /** Heal every pending day before the manual /
+     *  merge / pending push phases read their
+     *  snapshots — a local-only pending row bypasses
+     *  the merge loop entirely and used to push its
+     *  raw corrupt fields straight into a rules
+     *  rejection that wedged the whole chunk. */
+    private suspend fun healPendingDaysForPush(uid: String) {
+        for (day in dailyDao.getPendingDays(uid)) {
+            healDayRowForPush(day)
+        }
+    }
+
+    private suspend fun healPendingCountersForPush(uid: String) {
+        for (counter in customDao.getPendingCounters(uid)) {
+            if (!counter.isDeleted) {
+                healCounterRowForPush(counter)
+            }
+        }
+    }
+
     private suspend fun assertProfileNotTombstoned(uid: String) {
         val profileRef = firestore.collection("users").document(uid)
         val snap = try {
@@ -697,30 +763,30 @@ class DuroodRepository(
             gone = !snap.exists() || isTombstoneSnap(snap)
             if (!gone) {
                 val heal = mergeMalformedProfileHeal(
-                    local = local,
+                    rawLocal = local,
                     cloud = salvageCloudProfile(snap.data)
                 )
                 merged = heal
                 val payload = mutableMapOf<String, Any>(
                     "userId" to uid,
-                    "startedAtMillis" to heal.startedAtMillis,
-                    "displayName" to heal.displayName,
-                    "dailyTarget" to heal.dailyTarget.toLong(),
+                    "startedAtMillis" to heal.startedAtMillis.coerceAtLeast(0L),
+                    "displayName" to cleanProfileName(heal.displayName),
+                    "dailyTarget" to heal.dailyTarget.coerceIn(1, 10_000_000).toLong(),
                     "setupCompleted" to true,
-                    "reminder1Hour" to heal.reminder1Hour.toLong(),
-                    "reminder1Minute" to heal.reminder1Minute.toLong(),
-                    "reminder2Hour" to heal.reminder2Hour.toLong(),
-                    "reminder2Minute" to heal.reminder2Minute.toLong(),
+                    "reminder1Hour" to heal.reminder1Hour.coerceIn(0, 23).toLong(),
+                    "reminder1Minute" to heal.reminder1Minute.coerceIn(0, 59).toLong(),
+                    "reminder2Hour" to heal.reminder2Hour.coerceIn(0, 23).toLong(),
+                    "reminder2Minute" to heal.reminder2Minute.coerceIn(0, 59).toLong(),
                     "remindersEnabled" to heal.remindersEnabled,
                     "themeMode" to heal.themeMode,
                     "displayNameUpdatedAtMillis" to
-                        heal.displayNameUpdatedAtMillis,
+                        heal.displayNameUpdatedAtMillis.coerceAtLeast(0L),
                     "dailyTargetUpdatedAtMillis" to
-                        heal.dailyTargetUpdatedAtMillis,
+                        heal.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
                     "remindersUpdatedAtMillis" to
-                        heal.remindersUpdatedAtMillis,
+                        heal.remindersUpdatedAtMillis.coerceAtLeast(0L),
                     "themeUpdatedAtMillis" to
-                        heal.themeUpdatedAtMillis,
+                        heal.themeUpdatedAtMillis.coerceAtLeast(0L),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 // A missing / malformed createdAt is
@@ -2102,7 +2168,29 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
         return try {
             // 1. Sync user profile
-            val localProfile = profileDao.getProfile(uid)
+            // Round 45 Area A F1: heal the local
+            // profile row persisted BEFORE any push
+            // snapshot — reminder 99 / negative field
+            // stamps rejected the profile push and
+            // aborted sync before days/counters ran.
+            // Compare-and-upsert: a Settings edit
+            // landing in between wins and is re-read.
+            val rawLocalProfile = profileDao.getProfile(uid)
+            val localProfile = rawLocalProfile?.let { raw ->
+                val healed = healedProfileForPush(raw)
+                when {
+                    healed == raw -> raw
+                    profileDao.upsertProfileIfUnchanged(
+                        expected = raw, entity = healed
+                    ) -> healed
+                    else -> profileDao.getProfile(uid)
+                }
+            }
+            // Round 45 Area A F1: a rules-denied
+            // profile push isolates (warning below,
+            // pending stays set) instead of aborting
+            // the day/counter pushes behind it.
+            var profilePushDenied = false
             // Fix 124 (Round 8 S-P2-3): snapshot the profile BEFORE step 1
             // — the values the push branches below actually send to the
             // cloud. Fix 120 took it AFTER the push, so an edit landing
@@ -2244,11 +2332,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         "remindersEnabled" to createProfile.remindersEnabled,
                         "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(createProfile.themeMode).storageKey,
                         "createdAt" to FieldValue.serverTimestamp(),
-                        "startedAtMillis" to createProfile.startedAtMillis,
-                        "displayNameUpdatedAtMillis" to createProfile.displayNameUpdatedAtMillis,
-                        "dailyTargetUpdatedAtMillis" to createProfile.dailyTargetUpdatedAtMillis,
-                        "remindersUpdatedAtMillis" to createProfile.remindersUpdatedAtMillis,
-                        "themeUpdatedAtMillis" to createProfile.themeUpdatedAtMillis,
+                        "startedAtMillis" to createProfile.startedAtMillis.coerceAtLeast(0L),
+                        "displayNameUpdatedAtMillis" to createProfile.displayNameUpdatedAtMillis.coerceAtLeast(0L),
+                        "dailyTargetUpdatedAtMillis" to createProfile.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
+                        "remindersUpdatedAtMillis" to createProfile.remindersUpdatedAtMillis.coerceAtLeast(0L),
+                        "themeUpdatedAtMillis" to createProfile.themeUpdatedAtMillis.coerceAtLeast(0L),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                     try {
@@ -2263,7 +2351,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         ) {
                             handleFirestoreError(e, OperationType.CREATE, profileRef.path, auth)
                         }
-                        throw e
+                        // Round 45 Area A F1: a rules-denied
+                        // profile push isolates with an honest
+                        // warning — days/counters still sync,
+                        // the profile stays pending. Tombstone
+                        // and transient failures still abort.
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) == true ||
+                            !isIsolatablePushFailure(e)
+                        ) throw e
+                        profilePushDenied = true
+                        syncWarnings.add(
+                            "Your profile could not be uploaded " +
+                                "— the server refused it, so it " +
+                                "stays pending on this phone. " +
+                                "Your counts still synced. " +
+                                "Please contact support if " +
+                                "this keeps happening."
+                        )
                     }
                 }
             } else if (cloudProfileSnap != null && cloudProfile != null && cloudDocHasSetup) {
@@ -2491,23 +2597,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     profileSnapshotBeforePush = mergedPending
                     if (mergedNeedsPush) {
                         val updatePayload = mapOf(
-                            "startedAtMillis" to merged.startedAtMillis,
-                            "displayName" to merged.displayName,
-                            "dailyTarget" to merged.dailyTarget.toLong(),
+                            "startedAtMillis" to merged.startedAtMillis.coerceAtLeast(0L),
+                            "displayName" to cleanProfileName(merged.displayName),
+                            "dailyTarget" to merged.dailyTarget.coerceIn(1, 10_000_000).toLong(),
                             "setupCompleted" to true,
-                            "reminder1Hour" to merged.reminder1Hour.toLong(),
-                            "reminder1Minute" to merged.reminder1Minute.toLong(),
-                            "reminder2Hour" to merged.reminder2Hour.toLong(),
-                            "reminder2Minute" to merged.reminder2Minute.toLong(),
+                            "reminder1Hour" to merged.reminder1Hour.coerceIn(0, 23).toLong(),
+                            "reminder1Minute" to merged.reminder1Minute.coerceIn(0, 59).toLong(),
+                            "reminder2Hour" to merged.reminder2Hour.coerceIn(0, 23).toLong(),
+                            "reminder2Minute" to merged.reminder2Minute.coerceIn(0, 59).toLong(),
                             "remindersEnabled" to merged.remindersEnabled,
                             "themeMode" to merged.themeMode,
                             "displayNameUpdatedAtMillis" to
-                                merged.displayNameUpdatedAtMillis,
+                                merged.displayNameUpdatedAtMillis.coerceAtLeast(0L),
                             "dailyTargetUpdatedAtMillis" to
-                                merged.dailyTargetUpdatedAtMillis,
+                                merged.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
                             "remindersUpdatedAtMillis" to
-                                merged.remindersUpdatedAtMillis,
-                            "themeUpdatedAtMillis" to merged.themeUpdatedAtMillis,
+                                merged.remindersUpdatedAtMillis.coerceAtLeast(0L),
+                            "themeUpdatedAtMillis" to merged.themeUpdatedAtMillis.coerceAtLeast(0L),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                         try {
@@ -2523,7 +2629,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     e, OperationType.UPDATE, profileRef.path, auth
                                 )
                             }
-                            throw e
+                            // Round 45 Area A F1: a rules-denied
+                            // profile push isolates with an honest
+                            // warning — days/counters still sync,
+                            // the profile stays pending. Tombstone
+                            // and transient failures still abort.
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) == true ||
+                                !isIsolatablePushFailure(e)
+                            ) throw e
+                            profilePushDenied = true
+                            syncWarnings.add(
+                                "Your profile could not be uploaded " +
+                                    "— the server refused it, so it " +
+                                    "stays pending on this phone. " +
+                                    "Your counts still synced. " +
+                                    "Please contact support if " +
+                                    "this keeps happening."
+                            )
                         }
                     }
                 }
@@ -2585,7 +2709,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 profileRef.path, auth
                             )
                         }
-                        throw e
+                        // Round 45 Area A F1: a rules-denied
+                        // profile push isolates with an honest
+                        // warning — days/counters still sync,
+                        // the profile stays pending. Tombstone
+                        // and transient failures still abort.
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) == true ||
+                            !isIsolatablePushFailure(e)
+                        ) throw e
+                        profilePushDenied = true
+                        syncWarnings.add(
+                            "Your profile could not be uploaded " +
+                                "— the server refused it, so it " +
+                                "stays pending on this phone. " +
+                                "Your counts still synced. " +
+                                "Please contact support if " +
+                                "this keeps happening."
+                        )
                     }
                 }
             } else {
@@ -2713,6 +2855,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // tx (see the helpers above), so no extra server
             // read is spent before each phase.
             assertProfileNotTombstoned(uid)
+            // Round 45 Area A F1: heal corrupt pending
+            // day rows persisted before any push
+            // snapshot (see healPendingDaysForPush).
+            healPendingDaysForPush(uid)
             val pushedManualDateKeys = mutableSetOf<String>()
             val localDaysBeforeMerge = dailyDao.getAllDays(uid)
             val manualEditDays = localDaysBeforeMerge.filter {
@@ -2720,7 +2866,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     it.dateKey !in malformedDayKeys
             }
             val conflictedManualDateKeys = pushManualDaysToCloudBatch(
-                uid, manualEditDays, countsCollection.path
+                uid, manualEditDays, countsCollection.path,
+                syncWarnings
             )
             for (local in manualEditDays) {
                 // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
@@ -2778,7 +2925,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     cloudDailyTarget = cloudDay.dailyTarget,
                     // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
                     cloudManualEditAtMillis = cloudDay.manualEditAtMillis
-                )
+                ).let { healedDayForPush(it) }
+                // Round 45 Area A F1: the resolved row is
+                // healed before landing — the resolver
+                // could carry a corrupt local target /
+                // stamp into a pending row that then
+                // pushed raw. Legit rows unchanged.
                 if (resolved != local) {
                     // Round 3 Area A P2-2: land only if the row is
                     // still the snapshot resolved from — a tap/edit in
@@ -2795,7 +2947,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val conflictedMergeManualDateKeys = pushManualDaysToCloudBatch(
                 uid,
                 manualDaysFromMerge.filter { it.dateKey !in malformedDayKeys },
-                countsCollection.path
+                countsCollection.path, syncWarnings
             )
             for (local in manualDaysFromMerge) {
                 // P3-7: a malformed cloud day was never pushed —
@@ -2826,7 +2978,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 uid,
                 dailyDao.getPendingDays(uid)
                     .filter { it.dateKey !in malformedDayKeys },
-                countsCollection.path
+                countsCollection.path, syncWarnings
             )
 
             // Ensure all daily counts matching or behind cloud are marked synced
@@ -2990,6 +3142,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // device deleted it. See both push loops below.
             val lastSyncedAtMillis = profileDao.getProfile(uid)?.lastSyncedAtMillis ?: 0L
             val pushedManualCustomIds = mutableSetOf<String>()
+            // Round 45 Area A F1: heal corrupt pending
+            // counters persisted before manual/merge
+            // snapshots (blank/mega name, target,
+            // current, stamp wedged every push).
+            healPendingCountersForPush(uid)
             val localCustomAll = customDao.getAllCountersIncludingDeleted(uid)
             for (local in localCustomAll) {
                 if (local.isDeleted) {
@@ -3001,6 +3158,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // resurrected the counter. Delete the doc
                     // first; only then drop the tombstone (a
                     // delete failure throws and keeps it).
+                    var deleteDenied = false
                     if (deletedCounterCloudDocPresent(
                             inCloudMap =
                                 cloudCustomById.containsKey(local.id),
@@ -3016,9 +3174,26 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             throw e
                         } catch (e: Exception) {
                             handleFirestoreError(e, OperationType.DELETE, docRef.path, auth)
-                            throw e
+                            // Round 45 Area A F1: a denied
+                            // delete isolates — the
+                            // tombstone stays for retry,
+                            // other counters still sync.
+                            if (!isIsolatablePushFailure(e)) {
+                                throw e
+                            }
+                            deleteDenied = true
+                            syncWarnings.add(
+                                "A deleted counter could not " +
+                                    "be removed from the " +
+                                    "server yet — it stays " +
+                                    "deleted on this phone " +
+                                    "and will retry. Please " +
+                                    "contact support if this " +
+                                    "keeps happening."
+                            )
                         }
                     }
+                    if (deleteDenied) continue
                     customDao.hardDeleteCounter(local.id)
                     clearManualEditConflict(uid, counterConflictKey(local.id))
                 } else if (local.id in malformedCounterIds) {
@@ -3040,7 +3215,37 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         customDao.hardDeleteCounter(local.id)
                         clearManualEditConflict(uid, counterConflictKey(local.id))
                     } else {
-                        val pushOutcome = pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
+                        val pushOutcome = try {
+                            pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Round 45 Area A F1: denied
+                            // counter isolates; the rest
+                            // still sync. It counts as
+                            // handled so the merge loop
+                            // cannot revert the edit.
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) == true ||
+                                !isIsolatablePushFailure(e)
+                            ) throw e
+                            syncWarnings.add(
+                                "The counter " +
+                                    capErrorDetailText(
+                                        healedCounterName(local.name),
+                                        80
+                                    ) +
+                                    " could not be uploaded — " +
+                                    "the server refused it, " +
+                                    "so it stays pending on " +
+                                    "this phone. Please " +
+                                    "contact support if this " +
+                                    "keeps happening."
+                            )
+                            pushedManualCustomIds.add(local.id)
+                            continue
+                        }
                         val finalCount = pushOutcome.finalCount
                         // Fix 186 (Lane B audit, 1 Dec): three-way
                         // reconciliation — a reduction landing during the
@@ -3187,8 +3392,30 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         cloudUpdatedMillis = cloudUpdatedMillis,
                         lastSyncedAtMillis = lastSyncedAtMillis
                     )
-                    val resolvedName = if (preferCloudMetadata) cloudName else local.name
-                    val resolvedTarget = if (preferCloudMetadata) cloudTarget else local.targetCount
+                    // Round 45 Area A F1: corrupt local
+                    // metadata with no pending intent
+                    // loses to the cloud value instead of
+                    // becoming a pending blank/mega push
+                    // that wedges; a metadata-pending
+                    // corrupt value heals bounded.
+                    val resolvedName = if (
+                        preferCloudMetadata ||
+                        (nameNeedsHeal(local.name) &&
+                            !local.metadataPendingSync)
+                    ) {
+                        cloudName
+                    } else {
+                        healedCounterName(local.name)
+                    }
+                    val resolvedTarget = if (
+                        preferCloudMetadata ||
+                        (local.targetCount !in 1L..MAX_COUNT &&
+                            !local.metadataPendingSync)
+                    ) {
+                        cloudTarget.coerceIn(1L, MAX_COUNT)
+                    } else {
+                        local.targetCount.coerceIn(1L, MAX_COUNT)
+                    }
                     // Fix 186 (Lane B audit, 1 Dec): count resolution
                     // lives in resolveCustomCounterCount (same three rules
                     // as days) — a manual correction on another phone wins
@@ -3204,7 +3431,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         cloudManualEditAtMillis = cloudCounter.manualEditAtMillis
                     )
                     val resolvedCount = resolved.count
-                    val resolvedUpdatedMillis = resolved.updatedAtMillis
+                    val resolvedUpdatedMillis = if (
+                        stampNeedsHeal(resolved.updatedAtMillis)
+                    ) {
+                        healedWriteStamp(
+                            System.currentTimeMillis()
+                        )
+                    } else {
+                        resolved.updatedAtMillis
+                    }
 
                     // Fix 186: the pending flag comes from the resolver,
                     // not from resolvedCount > cloudCount — a row holding
@@ -3222,7 +3457,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         resolvedTarget != local.targetCount ||
                         resolvedCount != local.currentCount
 
-                    if (localFieldsChanged || local.pendingSync != needsUploadToCloud || local.isManualEdit || resolved.lastSyncedCount != local.lastSyncedCount || local.metadataPendingSync != metadataNeedsUpload) {
+                    if (localFieldsChanged || local.pendingSync != needsUploadToCloud || local.isManualEdit || resolved.lastSyncedCount != local.lastSyncedCount || local.metadataPendingSync != metadataNeedsUpload || resolvedUpdatedMillis != local.updatedAtMillis) {
                         val updated = local.copy(
                             name = resolvedName,
                             targetCount = resolvedTarget,
@@ -3253,8 +3488,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             otherAccountCounterWarning(otherAccountCloudCounters)
                 ?.let { syncWarnings.add(it) }
 
+            // Round 45 Area A F1: heal rows the merge
+            // just made pending too, before their
+            // push snapshot.
             val pendingCustom = customDao.getPendingCounters(uid)
                 .filter { !it.isDeleted && it.id !in malformedCounterIds }
+                .map { healCounterRowForPush(it) }
             for (pending in pendingCustom) {
                 // Round 2 Area A P1-2: baseline -1 = never pushed, so
                 // cloud absence cannot mean deleted-elsewhere (e.g. it
@@ -3276,7 +3515,37 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // WITH the flag, or the other phone's merge reverts the
                 // reduction via maxOf. (The manual loop above already passes
                 // isManualEdit = true; this loop used to drop it.)
-                val pushOutcome = pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
+                val pushOutcome = try {
+                    pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Round 45 Area A F1: denied counter
+                    // isolates (see manual loop); it
+                    // counts as pushed-handled so the
+                    // deleted-elsewhere purge below
+                    // cannot drop it for cloud absence.
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) == true ||
+                        !isIsolatablePushFailure(e)
+                    ) throw e
+                    syncWarnings.add(
+                        "The counter " +
+                            capErrorDetailText(
+                                healedCounterName(pending.name),
+                                80
+                            ) +
+                            " could not be uploaded — " +
+                            "the server refused it, " +
+                            "so it stays pending on " +
+                            "this phone. Please " +
+                            "contact support if this " +
+                            "keeps happening."
+                    )
+                    pushedManualCustomIds.add(pending.id)
+                    continue
+                }
                 val finalCount = pushOutcome.finalCount
                 // Fix 186 (Lane B audit, 1 Dec): three-way
                 // reconciliation — an edit landing during the await stays
@@ -3385,7 +3654,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         val createPayload = mapOf(
                             "userId" to uid,
                             "displayName" to cleanProfileName(healedLocal.displayName),
-                            "startedAtMillis" to healedLocal.startedAtMillis,
+                            "startedAtMillis" to healedLocal.startedAtMillis.coerceAtLeast(0L),
                             "dailyTarget" to healedLocal.dailyTarget.coerceIn(1, ONE_CRORE.toInt()).toLong(),
                             "setupCompleted" to true,
                             "reminder1Hour" to healedLocal.reminder1Hour.coerceIn(0, 23).toLong(),
@@ -3393,10 +3662,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             "reminder2Hour" to healedLocal.reminder2Hour.coerceIn(0, 23).toLong(),
                             "reminder2Minute" to healedLocal.reminder2Minute.coerceIn(0, 59).toLong(),
                             "remindersEnabled" to healedLocal.remindersEnabled,
-                            "displayNameUpdatedAtMillis" to healedLocal.displayNameUpdatedAtMillis,
-                            "dailyTargetUpdatedAtMillis" to healedLocal.dailyTargetUpdatedAtMillis,
-                            "remindersUpdatedAtMillis" to healedLocal.remindersUpdatedAtMillis,
-                            "themeUpdatedAtMillis" to healedLocal.themeUpdatedAtMillis,
+                            "displayNameUpdatedAtMillis" to healedLocal.displayNameUpdatedAtMillis.coerceAtLeast(0L),
+                            "dailyTargetUpdatedAtMillis" to healedLocal.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
+                            "remindersUpdatedAtMillis" to healedLocal.remindersUpdatedAtMillis.coerceAtLeast(0L),
+                            "themeUpdatedAtMillis" to healedLocal.themeUpdatedAtMillis.coerceAtLeast(0L),
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
@@ -3415,9 +3684,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             // misread the missing profile as
                             // deleted-on-another-device
                             // (Fix 112) and refused forever.
-                            // Propagate: sync reports failure,
-                            // nothing is stamped, and the
-                            // retry creates the profile.
+                            // Round 45 F1: a rules denial
+                            // isolates below, but
+                            // cloudProfileConfirmed stays
+                            // false, so nothing is stamped
+                            // and the retry creates it.
                             if (e.message?.contains(
                                     ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
                                 ) != true
@@ -3427,7 +3698,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     profileRef.path, auth
                                 )
                             }
-                            throw e
+                            // Round 45 Area A F1: a rules-denied
+                            // profile push isolates with an honest
+                            // warning — days/counters still sync,
+                            // the profile stays pending. Tombstone
+                            // and transient failures still abort.
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) == true ||
+                                !isIsolatablePushFailure(e)
+                            ) throw e
+                            profilePushDenied = true
+                            syncWarnings.add(
+                                "Your profile could not be uploaded " +
+                                    "— the server refused it, so it " +
+                                    "stays pending on this phone. " +
+                                    "Your counts still synced. " +
+                                    "Please contact support if " +
+                                    "this keeps happening."
+                            )
                         }
                     } else if (cloudProfileSnap != null && (!cloudDocHasSetup || cloudProfile?.setupCompleted != true)) {
                         // Round 14 Area A P2-1: same fresh-tx
@@ -3447,12 +3736,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            // Round 15 Area A P2-3: propagate
-                            // like the create twin above — a
+                            // Round 15 Area A P2-3: like the
+                            // create twin above — a
                             // swallowed heal failure was
                             // stamped as synced, and the
                             // still-broken cloud profile was
                             // never retried as a heal.
+                            // Round 45 F1 isolation keeps
+                            // profilePushDenied set, so the
+                            // end-of-sync mark cannot clear
+                            // pending over the failure.
                             if (e.message?.contains(
                                     ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
                                 ) != true
@@ -3462,7 +3755,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     profileRef.path, auth
                                 )
                             }
-                            throw e
+                            // Round 45 Area A F1: a rules-denied
+                            // profile push isolates with an honest
+                            // warning — days/counters still sync,
+                            // the profile stays pending. Tombstone
+                            // and transient failures still abort.
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) == true ||
+                                !isIsolatablePushFailure(e)
+                            ) throw e
+                            profilePushDenied = true
+                            syncWarnings.add(
+                                "Your profile could not be uploaded " +
+                                    "— the server refused it, so it " +
+                                    "stays pending on this phone. " +
+                                    "Your counts still synced. " +
+                                    "Please contact support if " +
+                                    "this keeps happening."
+                            )
                         }
                     }
                 }
@@ -3501,7 +3812,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // (then an unconditional mark) cleared a
                 // same-millisecond edit that landed mid-push.
                 val snapshot = profileSnapshotBeforePush
-                val marked = snapshot != null && currentProfile == snapshot &&
+                // Round 45 Area A F1: a denied profile
+                // push never clears pending, even when
+                // the row is unchanged since the push.
+                val marked = !profilePushDenied &&
+                    snapshot != null && currentProfile == snapshot &&
                     profileDao.markProfileSyncedIfUnchanged(snapshot, syncedAt)
                 if (!marked) {
                     profileDao.stampLastSyncedAt(uid, syncedAt)
@@ -3816,10 +4131,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private suspend fun pushManualDaysToCloudBatch(
         uid: String,
         days: List<DailyCountEntity>,
-        collectionPath: String
-        // Returns the dateKeys whose write was rejected as conflicted, so
-        // callers never mark them synced — the edit stays pending until
-        // the user re-edits that day.
+        collectionPath: String,
+        syncWarnings: MutableList<String> = mutableListOf()
+        // Returns the dateKeys whose write was rejected as conflicted
+        // (or isolated as rules-denied, Round 45 F1), so callers never
+        // mark them synced — the edit stays pending until the user
+        // re-edits that day / the denial is repaired.
     ): List<String> {
         if (days.isEmpty()) return emptyList()
         val conflicted = mutableListOf<String>()
@@ -3835,7 +4152,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // the read (conflict, rejected) or forces the transaction
         // to retry against the new value. Chunked at 100 docs,
         // like the pending-days transaction.
-        for (chunk in days.chunked(100)) {
+        for (rawChunk in days.chunked(100)) {
+            // Round 45 Area A F1: push the healed row
+            // (persisted), never raw corrupt fields.
+            val chunk = rawChunk.map { healDayRowForPush(it) }
             // Conflicts recorded only after the transaction
             // commits (the lambda may retry/abort).
             val txConflicts = mutableListOf<ManualEditConflict>()
@@ -3874,10 +4194,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 )
                                 continue
                             }
+                            val pushStamp =
+                                pushClientStamp(day.updatedAtMillis)
                             val updatePayload = mutableMapOf<String, Any>(
-                                "count" to day.count,
-                                "clientUpdatedAt" to day.updatedAtMillis,
-                                "manualEditAtMillis" to day.updatedAtMillis,
+                                "count" to day.count
+                                    .coerceIn(0L, MAX_COUNT),
+                                "clientUpdatedAt" to pushStamp,
+                                "manualEditAtMillis" to pushStamp,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
                             // Round 6 Area A P2: target uploads only
@@ -3885,25 +4208,55 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             // has none) — a count-only manual edit
                             // must not revert a newer cloud target
                             // with this phone's stale stamp.
-                            if (day.dailyTarget > 0 &&
-                                (day.metadataPendingSync ||
-                                    (snap.getLong("dailyTarget") ?: 0L) <= 0L)
+                            // Round 45 Area A F1: an INVALID
+                            // cloud target (over 10M / wrong
+                            // shape) is repaired too — leaving
+                            // it in place rejected the whole
+                            // transaction under the rules.
+                            val cloudTargetRaw =
+                                snap.get("dailyTarget")
+                            val cloudTargetValid =
+                                (cloudTargetRaw as? Long)
+                                    ?.let { it in 1L..10_000_000L }
+                                    == true
+                            if (day.metadataPendingSync ||
+                                !cloudTargetValid
                             ) {
-                                updatePayload["dailyTarget"] = day.dailyTarget
+                                val healedTarget =
+                                    day.dailyTarget
+                                        .coerceIn(0, 10_000_000)
+                                if (healedTarget > 0) {
+                                    updatePayload["dailyTarget"] =
+                                        healedTarget
+                                } else if (
+                                    cloudTargetRaw != null &&
+                                    !cloudTargetValid
+                                ) {
+                                    updatePayload["dailyTarget"] =
+                                        FieldValue.delete()
+                                }
                             }
                             tx.update(docRef, updatePayload)
                         } else {
+                            val pushStamp =
+                                pushClientStamp(day.updatedAtMillis)
                             val createPayload = mutableMapOf<String, Any>(
                                 "userId" to uid,
                                 "dateKey" to day.dateKey,
-                                "count" to day.count,
-                                "clientUpdatedAt" to day.updatedAtMillis,
-                                "manualEditAtMillis" to day.updatedAtMillis,
+                                "count" to day.count
+                                    .coerceIn(0L, MAX_COUNT),
+                                "clientUpdatedAt" to pushStamp,
+                                "manualEditAtMillis" to pushStamp,
                                 "createdAt" to FieldValue.serverTimestamp(),
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
                             // R4-C9: a new cloud day carries the target recorded on the device.
-                            if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
+                            val healedTarget = day.dailyTarget
+                                .coerceIn(0, 10_000_000)
+                            if (healedTarget > 0) {
+                                createPayload["dailyTarget"] =
+                                    healedTarget
+                            }
                             tx.set(docRef, createPayload)
                         }
                     }
@@ -3913,7 +4266,36 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 throw e
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.WRITE, collectionPath, auth)
-                throw e
+                // Round 45 Area A F1: a rules-denied
+                // chunk retries per row so one corrupt
+                // row cannot block the other 99; a
+                // single denied row stays pending with
+                // an honest warning. Transient failures
+                // still abort for retry.
+                if (!isIsolatablePushFailure(e)) throw e
+                if (chunk.size > 1) {
+                    for (day in chunk) {
+                        conflicted.addAll(
+                            pushManualDaysToCloudBatch(
+                                uid, listOf(day),
+                                collectionPath, syncWarnings
+                            )
+                        )
+                    }
+                } else {
+                    val day = chunk.first()
+                    conflicted.add(day.dateKey)
+                    syncWarnings.add(
+                        "The day record for " +
+                            capErrorDetailText(day.dateKey, 40) +
+                            " could not be uploaded — the " +
+                            "server refused it, so it stays " +
+                            "pending on this phone. Please " +
+                            "contact support if this keeps " +
+                            "happening."
+                    )
+                }
+                continue
             }
             if (tombstoned) throw deletedAccountException()
             recordManualEditConflicts(txConflicts)
@@ -3962,11 +4344,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private suspend fun pushPendingDaysRaceSafeBatch(
         uid: String,
         pendingDays: List<DailyCountEntity>,
-        collectionPath: String
+        collectionPath: String,
+        syncWarnings: MutableList<String> = mutableListOf()
     ) {
         if (pendingDays.isEmpty()) return
         for (chunk in pendingDays.chunked(100)) {
-            val days = chunk.map { dailyDao.getDay(uid, it.dateKey) ?: it }
+            // Round 45 Area A F1: re-read AND heal
+            // persisted before the snapshot/claim —
+            // a local-only pending row bypasses the
+            // merge loop and pushed raw corrupt
+            // count/target/stamp into a rules
+            // rejection that wedged the whole chunk
+            // and every counter behind it.
+            val days = chunk.map { healDayRowForPush(it) }
             // Fix 120 (Round 7 S-P2-3): the pre-transaction snapshot — the
             // reconciliation below only clears rows unchanged since this
             // read, so an edit landing mid-push is never cleared unpushed.
@@ -4056,17 +4446,40 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 // flag even when the count is unchanged, so
                                 // the other phone adopts it.
                                 val targetCount = day.count
+                                    .coerceIn(0L, MAX_COUNT)
+                                val pushStamp =
+                                    pushClientStamp(day.updatedAtMillis)
                                 val updatePayload = mutableMapOf<String, Any>(
                                     "count" to targetCount,
-                                    "clientUpdatedAt" to day.updatedAtMillis,
+                                    "clientUpdatedAt" to pushStamp,
                                     "updatedAt" to FieldValue.serverTimestamp()
                                 )
-                                updatePayload["manualEditAtMillis"] = day.updatedAtMillis
-                                if (day.dailyTarget > 0 &&
-                                    (day.metadataPendingSync ||
-                                        (snap.getLong("dailyTarget") ?: 0L) <= 0L)
+                                updatePayload["manualEditAtMillis"] = pushStamp
+                                // Target repair: metadata-
+                                // pending or invalid cloud
+                                // target (see manual batch).
+                                val cloudTargetRaw =
+                                    snap.get("dailyTarget")
+                                val cloudTargetValid =
+                                    (cloudTargetRaw as? Long)
+                                        ?.let { it in 1L..10_000_000L }
+                                        == true
+                                if (day.metadataPendingSync ||
+                                    !cloudTargetValid
                                 ) {
-                                    updatePayload["dailyTarget"] = day.dailyTarget
+                                    val healedTarget =
+                                        day.dailyTarget
+                                            .coerceIn(0, 10_000_000)
+                                    if (healedTarget > 0) {
+                                        updatePayload["dailyTarget"] =
+                                            healedTarget
+                                    } else if (
+                                        cloudTargetRaw != null &&
+                                        !cloudTargetValid
+                                    ) {
+                                        updatePayload["dailyTarget"] =
+                                            FieldValue.delete()
+                                    }
                                 }
                                 tx.update(docRef, updatePayload)
                                 results[day.dateKey] = targetCount
@@ -4088,16 +4501,36 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 // and reconciliation rebases from
                                 // the record's original snapshot.
                                 landedAlreadyKeys.add(day.dateKey)
-                                if (day.dailyTarget > 0 &&
-                                    day.metadataPendingSync &&
-                                    day.dailyTarget.toLong() !=
-                                        (snap.getLong("dailyTarget") ?: 0L)
+                                val healedTarget =
+                                    day.dailyTarget
+                                        .coerceIn(0, 10_000_000)
+                                val cloudTargetRaw =
+                                    snap.get("dailyTarget")
+                                val cloudTargetValid =
+                                    (cloudTargetRaw as? Long)
+                                        ?.let { it in 1L..10_000_000L }
+                                        == true
+                                if ((day.metadataPendingSync &&
+                                        healedTarget > 0 &&
+                                        healedTarget.toLong() !=
+                                            (cloudTargetRaw as? Long
+                                                ?: 0L)) ||
+                                    (cloudTargetRaw != null &&
+                                        !cloudTargetValid)
                                 ) {
                                     tx.update(
                                         docRef,
                                         mapOf<String, Any>(
-                                            "dailyTarget" to day.dailyTarget,
-                                            "clientUpdatedAt" to day.updatedAtMillis,
+                                            "dailyTarget" to
+                                                if (healedTarget > 0) {
+                                                    healedTarget
+                                                } else {
+                                                    FieldValue.delete()
+                                                },
+                                            "clientUpdatedAt" to
+                                                pushClientStamp(
+                                                    day.updatedAtMillis
+                                                ),
                                             "updatedAt" to FieldValue.serverTimestamp()
                                         )
                                     )
@@ -4111,8 +4544,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 // means nothing new to send — maxOf stays
                                 // only as the guard that a delta is never
                                 // negative.
-                                val baseline = if (day.lastSyncedCount >= 0L) day.lastSyncedCount else cloudCount
-                                val delta = saturatingDelta(day.count, baseline)
+                                val baseline = if (day.lastSyncedCount >= 0L) {
+                                    day.lastSyncedCount
+                                        .coerceIn(0L, MAX_COUNT)
+                                } else {
+                                    cloudCount
+                                }
+                                val delta = saturatingDelta(
+                                    day.count.coerceIn(0L, MAX_COUNT),
+                                    baseline
+                                )
                                 if (delta > 0L) {
                                     // Round 12 Area A P3-5: cap
                                     // the final write — an
@@ -4132,7 +4573,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                         }
                                     val updatePayload = mutableMapOf<String, Any>(
                                         "count" to countWrite,
-                                        "clientUpdatedAt" to day.updatedAtMillis,
+                                        "clientUpdatedAt" to
+                                            pushClientStamp(
+                                                day.updatedAtMillis
+                                            ),
                                         "updatedAt" to FieldValue.serverTimestamp()
                                     )
                                     // Round 17 Area A P1: stamp
@@ -4149,9 +4593,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                             )
                                     }
                                     // Round 6 Area A P2: metadata
-                                    // rides only when pending.
-                                    if (day.dailyTarget > 0 && day.metadataPendingSync) {
-                                        updatePayload["dailyTarget"] = day.dailyTarget
+                                    // rides only when pending —
+                                    // or when the cloud target is
+                                    // invalid and would reject
+                                    // this whole update (F1).
+                                    val healedTarget =
+                                        day.dailyTarget
+                                            .coerceIn(0, 10_000_000)
+                                    val cloudTargetRaw =
+                                        snap.get("dailyTarget")
+                                    val cloudTargetValid =
+                                        (cloudTargetRaw as? Long)
+                                            ?.let {
+                                                it in 1L..10_000_000L
+                                            } == true
+                                    if (day.metadataPendingSync ||
+                                        !cloudTargetValid
+                                    ) {
+                                        if (healedTarget > 0) {
+                                            updatePayload["dailyTarget"] =
+                                                healedTarget
+                                        } else if (
+                                            cloudTargetRaw != null &&
+                                            !cloudTargetValid
+                                        ) {
+                                            updatePayload["dailyTarget"] =
+                                                FieldValue.delete()
+                                        }
                                     }
                                     tx.update(docRef, updatePayload)
                                     results[day.dateKey] =
@@ -4167,16 +4635,37 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     // metadata is actually pending —
                                     // the unconditional write reverted
                                     // a newer cloud target.
-                                    if (day.dailyTarget > 0 &&
-                                        day.metadataPendingSync &&
-                                        day.dailyTarget.toLong() !=
-                                            (snap.getLong("dailyTarget") ?: 0L)
+                                    val healedTarget =
+                                        day.dailyTarget
+                                            .coerceIn(0, 10_000_000)
+                                    val cloudTargetRaw =
+                                        snap.get("dailyTarget")
+                                    val cloudTargetValid =
+                                        (cloudTargetRaw as? Long)
+                                            ?.let {
+                                                it in 1L..10_000_000L
+                                            } == true
+                                    if ((day.metadataPendingSync &&
+                                            healedTarget > 0 &&
+                                            healedTarget.toLong() !=
+                                                (cloudTargetRaw as? Long
+                                                    ?: 0L)) ||
+                                        (cloudTargetRaw != null &&
+                                            !cloudTargetValid)
                                     ) {
                                         tx.update(
                                             docRef,
                                             mapOf<String, Any>(
-                                                "dailyTarget" to day.dailyTarget,
-                                                "clientUpdatedAt" to day.updatedAtMillis,
+                                                "dailyTarget" to
+                                                    if (healedTarget > 0) {
+                                                        healedTarget
+                                                    } else {
+                                                        FieldValue.delete()
+                                                    },
+                                                "clientUpdatedAt" to
+                                                    pushClientStamp(
+                                                        day.updatedAtMillis
+                                                    ),
                                                 "updatedAt" to FieldValue.serverTimestamp()
                                             )
                                         )
@@ -4185,16 +4674,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 }
                             }
                         } else {
+                            val pushStamp =
+                                pushClientStamp(day.updatedAtMillis)
                             val createPayload = mutableMapOf<String, Any>(
                                 "userId" to uid,
                                 "dateKey" to day.dateKey,
-                                "count" to day.count,
-                                "clientUpdatedAt" to day.updatedAtMillis,
+                                "count" to day.count
+                                    .coerceIn(0L, MAX_COUNT),
+                                "clientUpdatedAt" to pushStamp,
                                 "createdAt" to FieldValue.serverTimestamp(),
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
                             // Fix 120 (Round 7 S-P2-1): same flag as above.
-                            if (day.isManualEdit) createPayload["manualEditAtMillis"] = day.updatedAtMillis
+                            if (day.isManualEdit) createPayload["manualEditAtMillis"] = pushStamp
                             // Round 17 Area A P1: stamp the
                             // create too — a landing-unknown
                             // create retry then recognises the
@@ -4207,9 +4699,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 )
                             }
                             // R4-C9: a new cloud day carries the target recorded on the device.
-                            if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
+                            val healedTarget = day.dailyTarget
+                                .coerceIn(0, 10_000_000)
+                            if (healedTarget > 0) {
+                                createPayload["dailyTarget"] =
+                                    healedTarget
+                            }
                             tx.set(docRef, createPayload)
                             results[day.dateKey] = day.count
+                                .coerceIn(0L, MAX_COUNT)
                         }
                     }
                     results
@@ -4218,7 +4716,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 throw e
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.UPDATE, collectionPath, auth)
-                throw e
+                // Round 45 Area A F1: per-row isolation
+                // (see manual batch) — a denied chunk
+                // retries singly, a single denied row
+                // stays pending with an honest warning
+                // and counters behind it still sync.
+                if (!isIsolatablePushFailure(e)) throw e
+                if (days.size > 1) {
+                    for (day in days) {
+                        pushPendingDaysRaceSafeBatch(
+                            uid, listOf(day),
+                            collectionPath, syncWarnings
+                        )
+                    }
+                } else {
+                    val day = days.first()
+                    syncWarnings.add(
+                        "The day record for " +
+                            capErrorDetailText(day.dateKey, 40) +
+                            " could not be uploaded — the " +
+                            "server refused it, so it stays " +
+                            "pending on this phone. Please " +
+                            "contact support if this keeps " +
+                            "happening."
+                    )
+                }
+                continue
             }
             if (tombstoned) throw deletedAccountException()
 
@@ -4605,6 +5128,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // (no second increment; reconcile from its
         // original snapshot).
     ): CounterPushOutcome {
+        // Round 45 Area A F1: payload values healed/
+        // clamped (callers also persist the heal
+        // before the snapshot; this is the belt for
+        // a row corrupted mid-sync). Legit values
+        // pass byte-identically.
+        val pushName = healedCounterName(counter.name)
+        val pushTarget =
+            counter.targetCount.coerceIn(1L, MAX_COUNT)
+        val pushCurrent =
+            counter.currentCount.coerceIn(0L, MAX_COUNT)
+        val pushStamp = pushClientStamp(counter.updatedAtMillis)
         val docRef = firestore.collection("users").document(uid)
             .collection("custom_counters").document(counter.id)
 
@@ -4617,9 +5151,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         ) {
             claimPendingDeltaPush(
                 uid, DELTA_KIND_COUNTER, counter.id,
-                snapshotCount = counter.currentCount,
+                snapshotCount = pushCurrent,
                 snapshotUpdatedAtMillis = counter.updatedAtMillis,
-                baseline = counter.lastSyncedCount
+                baseline = if (counter.lastSyncedCount >= 0L) {
+                    counter.lastSyncedCount
+                        .coerceIn(0L, MAX_COUNT)
+                } else {
+                    -1L
+                }
             )
         } else {
             null
@@ -4647,14 +5186,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 if (!snap.exists()) {
                     val createPayload = mutableMapOf<String, Any>(
                         "userId" to uid,
-                        "name" to counter.name,
-                        "targetCount" to counter.targetCount,
-                        "currentCount" to counter.currentCount,
-                        "clientUpdatedAt" to counter.updatedAtMillis,
+                        "name" to pushName,
+                        "targetCount" to pushTarget,
+                        "currentCount" to pushCurrent,
+                        "clientUpdatedAt" to pushStamp,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                    if (isManualEdit) createPayload["manualEditAtMillis"] = counter.updatedAtMillis
+                    if (isManualEdit) createPayload["manualEditAtMillis"] = pushStamp
                     // Round 17 Area A P1: stamp the create
                     // (see the day twin).
                     pendingPush?.let { pending ->
@@ -4663,9 +5202,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         )
                     }
                     tx.set(docRef, createPayload)
-                    counter.currentCount
+                    pushCurrent
                 } else {
                     val cloudCount = (snap.getLong("currentCount") ?: 0L).coerceIn(0L, MAX_COUNT)
+                    // Round 45 Area A F1: invalid cloud
+                    // name/target would reject any update
+                    // that leaves them in place — repair
+                    // rides even without metadata intent.
+                    val cloudNameRaw = snap.get("name") as? String
+                    val cloudMetadataInvalid =
+                        cloudNameRaw == null ||
+                            nameNeedsHeal(cloudNameRaw) ||
+                            (snap.get("targetCount") as? Long)
+                                ?.let { it in 1L..MAX_COUNT } != true
+                    val metadataRides =
+                        counter.metadataPendingSync ||
+                            cloudMetadataInvalid
                     if (isManualEdit &&
                         isManualCounterConflicted(
                             uid, counter, cloudCount, record = false,
@@ -4690,17 +5242,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // count-only manual edit must not revert
                         // a newer cloud rename.
                         val updatePayload = mutableMapOf<String, Any>(
-                            "currentCount" to counter.currentCount,
-                            "clientUpdatedAt" to counter.updatedAtMillis,
-                            "manualEditAtMillis" to counter.updatedAtMillis,
+                            "currentCount" to pushCurrent,
+                            "clientUpdatedAt" to pushStamp,
+                            "manualEditAtMillis" to pushStamp,
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        if (counter.metadataPendingSync) {
-                            updatePayload["name"] = counter.name
-                            updatePayload["targetCount"] = counter.targetCount
+                        if (metadataRides) {
+                            updatePayload["name"] = pushName
+                            updatePayload["targetCount"] = pushTarget
                         }
                         tx.update(docRef, updatePayload)
-                        counter.currentCount
+                        pushCurrent
                     } else if (pendingPush != null &&
                         deltaStampAlreadyLanded(
                             parseDeltaStamps(
@@ -4714,13 +5266,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // landed — no second increment;
                         // metadata still rides if pending.
                         landedAlready = pendingPush
-                        if (counter.metadataPendingSync) {
+                        if (metadataRides) {
                             tx.update(
                                 docRef,
                                 mapOf<String, Any>(
-                                    "name" to counter.name,
-                                    "targetCount" to counter.targetCount,
-                                    "clientUpdatedAt" to counter.updatedAtMillis,
+                                    "name" to pushName,
+                                    "targetCount" to pushTarget,
+                                    "clientUpdatedAt" to pushStamp,
                                     "updatedAt" to FieldValue.serverTimestamp()
                                 )
                             )
@@ -4731,8 +5283,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // lastSyncedCount, or the current cloud count on
                         // first run (migration: -1). A non-positive delta
                         // means nothing new to send.
-                        val baseline = if (counter.lastSyncedCount >= 0L) counter.lastSyncedCount else cloudCount
-                        val delta = saturatingDelta(counter.currentCount, baseline)
+                        val baseline = if (counter.lastSyncedCount >= 0L) {
+                            counter.lastSyncedCount
+                                .coerceIn(0L, MAX_COUNT)
+                        } else {
+                            cloudCount
+                        }
+                        val delta = saturatingDelta(pushCurrent, baseline)
                         if (delta > 0L) {
                             // Round 12 Area A P3-5: counter
                             // twin of the day cap — never
@@ -4747,7 +5304,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 }
                             val updatePayload = mutableMapOf<String, Any>(
                                 "currentCount" to countWrite,
-                                "clientUpdatedAt" to counter.updatedAtMillis,
+                                "clientUpdatedAt" to pushStamp,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
                             // Round 17 Area A P1: stamp in the
@@ -4762,9 +5319,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                         deviceKey, pending.pushId
                                     )
                             }
-                            if (counter.metadataPendingSync) {
-                                updatePayload["name"] = counter.name
-                                updatePayload["targetCount"] = counter.targetCount
+                            if (metadataRides) {
+                                updatePayload["name"] = pushName
+                                updatePayload["targetCount"] = pushTarget
                             }
                             tx.update(docRef, updatePayload)
                             cappedDeltaFinalCount(cloudCount, delta)
@@ -4778,13 +5335,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             // is actually pending — the
                             // unconditional write reverted a newer
                             // cloud rename on every tap-only sync.
-                            if (counter.metadataPendingSync) {
+                            if (metadataRides) {
                                 tx.update(
                                     docRef,
                                     mapOf<String, Any>(
-                                        "name" to counter.name,
-                                        "targetCount" to counter.targetCount,
-                                        "clientUpdatedAt" to counter.updatedAtMillis,
+                                        "name" to pushName,
+                                        "targetCount" to pushTarget,
+                                        "clientUpdatedAt" to pushStamp,
                                         "updatedAt" to FieldValue.serverTimestamp()
                                     )
                                 )
@@ -8697,16 +9254,27 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             uid: String,
             fresh: FirestoreDailyCount,
             nowMillis: Long = System.currentTimeMillis()
-        ): Map<String, Any> = mapOf(
-            "userId" to uid,
-            "dateKey" to fresh.dateKey,
-            "count" to fresh.count.coerceIn(0L, MAX_COUNT),
-            "clientUpdatedAt" to
-                boundedCloudMillis(fresh.clientUpdatedAt, nowMillis),
-            "manualEditAtMillis" to
-                boundedCloudMillis(fresh.manualEditAtMillis, nowMillis),
-            "dailyTarget" to sanitizeCloudDailyTarget(fresh.dailyTarget)
-        )
+        ): Map<String, Any> {
+            val fields = mutableMapOf<String, Any>(
+                "userId" to uid,
+                "dateKey" to fresh.dateKey,
+                "count" to fresh.count.coerceIn(0L, MAX_COUNT),
+                "clientUpdatedAt" to
+                    boundedCloudMillis(fresh.clientUpdatedAt, nowMillis),
+                "manualEditAtMillis" to
+                    boundedCloudMillis(fresh.manualEditAtMillis, nowMillis)
+            )
+            // Round 45 Area A F1: dailyTarget is
+            // optional in the rules but 1..10M when
+            // present — writing the sanitized 0
+            // rejected the heal itself. Omit it.
+            val healedTarget =
+                sanitizeCloudDailyTarget(fresh.dailyTarget)
+            if (healedTarget > 0) {
+                fields["dailyTarget"] = healedTarget
+            }
+            return fields
+        }
 
         /** Counter twin of [healedDayFields]. Cloud metadata
          *  wins when it salvaged cleanly; local fills only the
@@ -8989,6 +9557,56 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             } catch (_: Exception) {
                 false
             }
+        }
+
+        /**
+         * Round 45 Area A F1: a push failure that
+         * isolates to ONE row. A rules denial
+         * (PERMISSION_DENIED) or an invalid-argument
+         * rejection (corrupt doc id / field shape)
+         * will fail identically on every retry, so
+         * the row stays pending with an honest
+         * warning and the rest of the chunk /
+         * counters proceed. Transient failures
+         * (unavailable, deadline, aborted) still
+         * abort the sync so its retry semantics
+         * stand. Pure for tests.
+         */
+        internal fun isolatablePushFailure(
+            codeName: String?
+        ): Boolean = codeName == "PERMISSION_DENIED" ||
+            codeName == "INVALID_ARGUMENT"
+
+        internal fun isIsolatablePushFailure(
+            error: Throwable
+        ): Boolean {
+            var current: Throwable? = error
+            while (current != null) {
+                val code = (current as?
+                    com.google.firebase.firestore
+                        .FirebaseFirestoreException)?.code?.name
+                if (code != null) {
+                    return isolatablePushFailure(code)
+                }
+                current = current.cause
+            }
+            return false
+        }
+
+        /** Client stamp for a push payload: a legit
+         *  stamp passes byte-identically (0 =
+         *  unrecorded included); a corrupt stamp
+         *  (negative / ancient / far-future) heals
+         *  to the push time instead of rejecting
+         *  the whole transaction or winning every
+         *  later merge. Pure for tests. */
+        internal fun pushClientStamp(
+            stamp: Long,
+            nowMillis: Long = System.currentTimeMillis()
+        ): Long = if (stampNeedsHeal(stamp, nowMillis)) {
+            healedWriteStamp(nowMillis)
+        } else {
+            stamp
         }
 
         internal fun boundedCloudMillis(

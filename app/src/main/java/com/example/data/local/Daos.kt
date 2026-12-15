@@ -71,29 +71,251 @@ internal fun healedDailyTarget(
     }
 }
 
-/** Round 44 Area A F1: corrupt day fields a heal
- *  write must repair even at zero count move. A
- *  0 dailyTarget is legit (unrecorded), not heal. */
+// Round 45 Area A F3: backup encode refuses an
+// updatedAtMillis that is neither 0 (unrecorded)
+// nor in 2000-01-01..now+7d (BackupCodec
+// isAllowedMillis) — the same bound the cloud
+// merge applies. A stamp outside it is corrupt
+// and a heal write must repair it even at zero
+// count move, exactly like a corrupt baseline.
+internal const val HEAL_MIN_MILLIS = 946_684_800_000L
+internal const val HEAL_FUTURE_ALLOWANCE_MILLIS =
+    7L * 24L * 60L * 60L * 1000L
+
+internal fun stampNeedsHeal(
+    stamp: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean = stamp != 0L &&
+    stamp !in HEAL_MIN_MILLIS..
+        (nowMillis + HEAL_FUTURE_ALLOWANCE_MILLIS)
+
+/** The stamp a heal/write lands: a legit
+ *  [nowMillis] passes through byte-identically;
+ *  a corrupt caller stamp (negative, ancient,
+ *  Long.MAX) heals to the wall clock instead of
+ *  re-poisoning the row it just repaired. */
+internal fun healedWriteStamp(
+    nowMillis: Long,
+    wallMillis: Long = System.currentTimeMillis()
+): Long = if (nowMillis in HEAL_MIN_MILLIS..
+        (wallMillis + HEAL_FUTURE_ALLOWANCE_MILLIS)
+) {
+    nowMillis
+} else {
+    wallMillis.coerceAtLeast(HEAL_MIN_MILLIS)
+}
+
+/** Bounded profile-stamp heal, mirroring
+ *  DuroodRepository.boundedCloudMillis: unknown /
+ *  ancient reads 0, far-future caps at now+7d —
+ *  a field stamp must never be fabricated to
+ *  "now", or it would win merges it never made. */
+internal fun healedBoundedMillis(
+    stamp: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): Long = when {
+    stamp < HEAL_MIN_MILLIS -> 0L
+    else -> minOf(
+        stamp, nowMillis + HEAL_FUTURE_ALLOWANCE_MILLIS
+    )
+}
+
+/** Round 45 Area A F1/F3: a counter/profile name
+ *  the cloud rules (size 1..80) or backup encode
+ *  (non-blank span <= 80) refuse. Length judged
+ *  first — a mega name is never blank-scanned. */
+internal fun nameNeedsHeal(name: String): Boolean =
+    name.length > 80 || name.isBlank()
+
+/** Heal a refused name bounded: only the first
+ *  80 chars past the leading whitespace are ever
+ *  copied. A legit name (<= 80, non-blank) passes
+ *  through byte-identically, padding included. */
+internal fun healedName(
+    name: String,
+    fallback: String
+): String {
+    if (!nameNeedsHeal(name)) return name
+    val first = name.indexOfFirst { !it.isWhitespace() }
+    if (first < 0) return fallback
+    return name.substring(
+        first, minOf(name.length, first + 80)
+    ).truncateSurrogateSafe(80).trimEnd()
+        .ifBlank { fallback }
+}
+
+internal fun healedCounterName(name: String): String =
+    healedName(name, "Counter")
+
+/** Rename-input cleaning, bounded like
+ *  [healedName]: blank input keeps the existing
+ *  name healed (a blank existing name used to
+ *  survive every rename save and wedge sync /
+ *  backup forever). Legit input trims and caps
+ *  exactly as the old trim-then-truncate did. */
+internal fun cleanCounterNameInput(
+    input: String,
+    existingName: String
+): String {
+    val first = input.indexOfFirst { !it.isWhitespace() }
+    if (first < 0) return healedCounterName(existingName)
+    return input.substring(
+        first, minOf(input.length, first + 80)
+    ).truncateSurrogateSafe(80).trimEnd()
+        .ifBlank { healedCounterName(existingName) }
+}
+
+/** Round 44 Area A F1 + Round 45 F3: corrupt day
+ *  fields a heal write must repair even at zero
+ *  count move — every field backup encode or the
+ *  cloud rules refuse. A 0 dailyTarget / 0 stamp
+ *  is legit (unrecorded), not heal. */
 internal fun dayRowNeedsHeal(
-    existing: DailyCountEntity?
+    existing: DailyCountEntity?,
+    nowMillis: Long = System.currentTimeMillis()
 ): Boolean = existing != null && (
     existing.count !in 0L..100_000_000L ||
         existing.lastSyncedCount < -1L ||
         existing.lastSyncedCount > 100_000_000L ||
         existing.dailyTarget < 0 ||
-        existing.dailyTarget > 10_000_000
+        existing.dailyTarget > 10_000_000 ||
+        stampNeedsHeal(existing.updatedAtMillis, nowMillis)
     )
 
-/** Round 44 Area A F1: custom twin of
- *  [dayRowNeedsHeal] (targetCount legit 1..100M). */
+/** Round 44 Area A F1 + Round 45 F3: custom twin
+ *  of [dayRowNeedsHeal] (targetCount legit
+ *  1..100M, name legit 1..80 non-blank). */
 internal fun counterRowNeedsHeal(
-    existing: CustomCounterEntity?
+    existing: CustomCounterEntity?,
+    nowMillis: Long = System.currentTimeMillis()
 ): Boolean = existing != null && (
     existing.currentCount !in 0L..100_000_000L ||
         existing.lastSyncedCount < -1L ||
         existing.lastSyncedCount > 100_000_000L ||
-        existing.targetCount !in 1L..100_000_000L
+        existing.targetCount !in 1L..100_000_000L ||
+        nameNeedsHeal(existing.name) ||
+        stampNeedsHeal(existing.updatedAtMillis, nowMillis)
     )
+
+/**
+ * Round 45 Area A F1: pre-push heal of a pending
+ * day row, persisted by the caller before the
+ * push snapshot is taken. Every field the cloud
+ * rules refuse (count 0..100M, dailyTarget
+ * 1..10M when present, clientUpdatedAt >= 0) and
+ * backup encode refuses is clamped/healed with
+ * the same judges the DAO tap writes use; a
+ * legit row returns byte-identically. A corrupt
+ * dailyTarget clamps to 10M, a negative one reads
+ * unrecorded (0, omitted from the payload — the
+ * target in force is never stamped onto a day
+ * that did not record it). Pending/metadata
+ * flags are preserved: the row was already
+ * owed to the cloud.
+ */
+internal fun healedDayForPush(
+    day: DailyCountEntity,
+    nowMillis: Long = System.currentTimeMillis()
+): DailyCountEntity {
+    if (!dayRowNeedsHeal(day, nowMillis)) return day
+    val healedCount = day.count.coerceIn(0L, 100_000_000L)
+    return day.copy(
+        count = healedCount,
+        dailyTarget = when {
+            day.dailyTarget > 10_000_000 -> 10_000_000
+            day.dailyTarget < 0 -> 0
+            else -> day.dailyTarget
+        },
+        updatedAtMillis = if (
+            stampNeedsHeal(day.updatedAtMillis, nowMillis)
+        ) {
+            healedWriteStamp(nowMillis)
+        } else {
+            day.updatedAtMillis
+        },
+        lastSyncedCount = healedSyncBaseline(
+            day.lastSyncedCount, healedCount, healedCount
+        )
+    )
+}
+
+/** Counter twin of [healedDayForPush]: name /
+ *  target / current / stamp healed, legit rows
+ *  byte-identical. A healed name/target is
+ *  metadata the cloud must receive, so the
+ *  metadata flag rises when either changed. */
+internal fun healedCounterForPush(
+    counter: CustomCounterEntity,
+    nowMillis: Long = System.currentTimeMillis()
+): CustomCounterEntity {
+    if (!counterRowNeedsHeal(counter, nowMillis)) {
+        return counter
+    }
+    val healedCurrent =
+        counter.currentCount.coerceIn(0L, 100_000_000L)
+    val healedName = healedCounterName(counter.name)
+    val healedTarget =
+        counter.targetCount.coerceIn(1L, 100_000_000L)
+    return counter.copy(
+        name = healedName,
+        targetCount = healedTarget,
+        currentCount = healedCurrent,
+        updatedAtMillis = if (
+            stampNeedsHeal(counter.updatedAtMillis, nowMillis)
+        ) {
+            healedWriteStamp(nowMillis)
+        } else {
+            counter.updatedAtMillis
+        },
+        lastSyncedCount = healedSyncBaseline(
+            counter.lastSyncedCount,
+            healedCurrent, healedCurrent
+        ),
+        metadataPendingSync = counter.metadataPendingSync ||
+            healedName != counter.name ||
+            healedTarget != counter.targetCount
+    )
+}
+
+/**
+ * Round 45 Area A F1: pre-push heal of the
+ * profile row (reminder 99 / negative stamps
+ * rejected the profile push and aborted sync
+ * before days/counters ever ran). Values heal
+ * exactly as the merge's sanitized local copy
+ * already judged them, so merge decisions do
+ * not change; pendingSync and lastSyncedAtMillis
+ * are preserved untouched (the latter is the
+ * deleted-elsewhere proof). Legit rows return
+ * byte-identically.
+ */
+internal fun healedProfileForPush(
+    profile: UserProfileEntity,
+    nowMillis: Long = System.currentTimeMillis()
+): UserProfileEntity = profile.copy(
+    displayName = healedName(profile.displayName, "Friend"),
+    dailyTarget = profile.dailyTarget.coerceIn(1, 10_000_000),
+    reminder1Hour = profile.reminder1Hour.coerceIn(0, 23),
+    reminder1Minute = profile.reminder1Minute.coerceIn(0, 59),
+    reminder2Hour = profile.reminder2Hour.coerceIn(0, 23),
+    reminder2Minute = profile.reminder2Minute.coerceIn(0, 59),
+    startedAtMillis =
+        healedBoundedMillis(profile.startedAtMillis, nowMillis),
+    updatedAtMillis =
+        healedBoundedMillis(profile.updatedAtMillis, nowMillis),
+    displayNameUpdatedAtMillis = healedBoundedMillis(
+        profile.displayNameUpdatedAtMillis, nowMillis
+    ),
+    dailyTargetUpdatedAtMillis = healedBoundedMillis(
+        profile.dailyTargetUpdatedAtMillis, nowMillis
+    ),
+    remindersUpdatedAtMillis = healedBoundedMillis(
+        profile.remindersUpdatedAtMillis, nowMillis
+    ),
+    themeUpdatedAtMillis = healedBoundedMillis(
+        profile.themeUpdatedAtMillis, nowMillis
+    )
+)
 
 @Dao
 interface UserProfileDao {
@@ -347,7 +569,7 @@ interface DailyCountDao {
                 count = newCount,
                 pendingSync = true,
                 isManualEdit = existing?.isManualEdit ?: false,
-                updatedAtMillis = nowMillis,
+                updatedAtMillis = healedWriteStamp(nowMillis),
                 dailyTarget = resolvedTarget,
                 // Fix 144 (Round 9 L3-P1-1): a tap must never reset the
                 // delta-sync baseline — a reset would make the next sync
@@ -411,7 +633,7 @@ interface DailyCountDao {
                 count = newCount,
                 pendingSync = true,
                 isManualEdit = true,
-                updatedAtMillis = nowMillis,
+                updatedAtMillis = healedWriteStamp(nowMillis),
                 // Round 4 Area A P3: logging a past date stamps the
                 // target in force now (like incrementDay) when the row
                 // has none recorded — a 0 target made History judge
@@ -448,7 +670,7 @@ interface DailyCountDao {
                 count = newCount,
                 pendingSync = true,
                 isManualEdit = true,
-                updatedAtMillis = nowMillis,
+                updatedAtMillis = healedWriteStamp(nowMillis),
                 // Round 4 Area A P3: same past-date target stamp as adjustDay.
                 dailyTarget = resolvedTarget,
                 // Fix 144 (Round 9 L3-P1-1): preserve the baseline — the
@@ -661,8 +883,13 @@ interface CustomCounterDao {
         }
         val healedTarget =
             existing.targetCount.coerceIn(1L, 100_000_000L)
+        // Round 45 Area A F3: heal a blank/mega
+        // name on this write too (see
+        // healedCounterName); legit names unchanged.
+        val healedName = healedCounterName(existing.name)
         upsertCounter(
             existing.copy(
+                name = healedName,
                 currentCount = newCount,
                 targetCount = healedTarget,
                 lastSyncedCount = healedSyncBaseline(
@@ -670,9 +897,10 @@ interface CustomCounterDao {
                 ),
                 metadataPendingSync =
                     existing.metadataPendingSync ||
+                        healedName != existing.name ||
                         healedTarget != existing.targetCount,
                 pendingSync = true,
-                updatedAtMillis = nowMillis
+                updatedAtMillis = healedWriteStamp(nowMillis)
             )
         )
         return IncrementResult(added, true)
@@ -713,8 +941,13 @@ interface CustomCounterDao {
         }
         val healedTarget =
             existing.targetCount.coerceIn(1L, 100_000_000L)
+        // Round 45 Area A F3: heal a blank/mega
+        // name on this write too (see
+        // healedCounterName); legit names unchanged.
+        val healedName = healedCounterName(existing.name)
         upsertCounter(
             existing.copy(
+                name = healedName,
                 currentCount = newCount,
                 targetCount = healedTarget,
                 lastSyncedCount = healedSyncBaseline(
@@ -722,6 +955,7 @@ interface CustomCounterDao {
                 ),
                 metadataPendingSync =
                     existing.metadataPendingSync ||
+                        healedName != existing.name ||
                         healedTarget != existing.targetCount,
                 pendingSync = true,
                 // Fix 115 (Round 6 S6-P3-5): an edit-dialog reduction is a
@@ -729,7 +963,7 @@ interface CustomCounterDao {
                 // landing between this write and the metadata save reverts
                 // the reduction to the cloud count via maxOf.
                 isManualEdit = true,
-                updatedAtMillis = nowMillis
+                updatedAtMillis = healedWriteStamp(nowMillis)
             )
         )
     }
@@ -742,9 +976,10 @@ interface CustomCounterDao {
     suspend fun updateCounterMeta(userId: String, counterId: String, name: String, targetCount: Long, nowMillis: Long) {
         val existing = getCounter(counterId) ?: return
         if (existing.userId != userId || existing.isDeleted) return
-        val cleanName = name.trim().ifBlank { existing.name }
-            .truncateSurrogateSafe(80).trimEnd()
-            .ifBlank { existing.name.truncateSurrogateSafe(80) }
+        // Round 45 Area A F3: bounded clean; blank
+        // input keeps the existing name HEALED.
+        val cleanName =
+            cleanCounterNameInput(name, existing.name)
         // Round 44 Area A F1: this write preserves
         // the count, so heal a corrupt count/baseline
         // to the displayed value instead of carrying
@@ -772,7 +1007,7 @@ interface CustomCounterDao {
                 metadataPendingSync = existing.metadataPendingSync ||
                     cleanName != existing.name ||
                     targetCount.coerceIn(1L, 100_000_000L) != existing.targetCount,
-                updatedAtMillis = nowMillis
+                updatedAtMillis = healedWriteStamp(nowMillis)
             )
         )
     }
@@ -781,9 +1016,10 @@ interface CustomCounterDao {
     suspend fun updateCounterDetails(userId: String, counterId: String, name: String, targetCount: Long, currentCount: Long, nowMillis: Long) {
         val existing = getCounter(counterId) ?: return
         if (existing.userId != userId || existing.isDeleted) return
-        val cleanName = name.trim().ifBlank { existing.name }
-            .truncateSurrogateSafe(80).trimEnd()
-            .ifBlank { existing.name.truncateSurrogateSafe(80) }
+        // Round 45 Area A F3: bounded clean; blank
+        // input keeps the existing name HEALED.
+        val cleanName =
+            cleanCounterNameInput(name, existing.name)
         // Round 44 Area A F1: heal a corrupt
         // baseline on this write too.
         val healedBase = existing.currentCount
@@ -804,7 +1040,7 @@ interface CustomCounterDao {
                 metadataPendingSync = existing.metadataPendingSync ||
                     cleanName != existing.name ||
                     targetCount.coerceIn(1L, 100_000_000L) != existing.targetCount,
-                updatedAtMillis = nowMillis
+                updatedAtMillis = healedWriteStamp(nowMillis)
             )
         )
     }

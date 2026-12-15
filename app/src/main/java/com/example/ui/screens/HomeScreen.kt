@@ -112,10 +112,12 @@ import com.example.data.DuroodRepository
 import com.example.data.GlobalCounterStats
 import com.example.data.GlobalStatsCache
 import com.example.data.local.CustomCounterEntity
+import com.example.data.local.dayRowNeedsHeal
 import com.example.floating.FloatingCounterManager
 import com.example.floating.SmallOneCroreLogoGlyph
 import com.example.ui.MainUiState
 import com.example.ui.capFeedbackMessage
+import com.example.ui.exactCapRefusal
 import com.example.ui.components.AnnouncementDialog
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
@@ -780,9 +782,23 @@ fun HomeScreen(
         CustomAmountDialog(
             // Round 34 Area A F3: cap refusal names
             // the cap (see CounterScreen).
+            // Round 45 Area A F2: notice only for a
+            // proven legit cap (raw row present and
+            // heal-free) — a heal-needing row
+            // confirms through to the DAO heal.
             refusalNotice = if (
-                uiState.todayCount >=
-                DuroodRepository.MAX_COUNT
+                exactCapRefusal(
+                    uiState.todayCount,
+                    uiState.allDays.any {
+                        it.dateKey ==
+                            uiState.currentDate.toString()
+                    },
+                    uiState.allDays.firstOrNull {
+                        it.dateKey ==
+                            uiState.currentDate.toString()
+                    }?.let { dayRowNeedsHeal(it) } == true,
+                    DuroodRepository.MAX_COUNT
+                )
             ) {
                 capFeedbackMessage(
                     requested = 1L, added = 0L

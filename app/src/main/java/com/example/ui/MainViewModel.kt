@@ -46,6 +46,8 @@ import com.example.data.GlobalCounterStats
 import com.example.data.GlobalStatsCache
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
+import com.example.data.local.counterRowNeedsHeal
+import com.example.data.local.dayRowNeedsHeal
 import com.example.data.local.UserProfileEntity
 import com.example.groups.GroupCelebrationNotice
 import com.example.groups.GroupCelebrationStore
@@ -252,23 +254,29 @@ internal fun persistedTodayForCap(
 )
 
 /**
- * Round 44 Area A F4: synchronous exact-cap refusal
- * only when the RAW today row is in the recent-366
- * window proving the cap is legit. The clamped
- * sources (collector/uiState) read exactly MAX for
- * both a legit cap and a corrupt over-cap row; when
- * future-dated rows push today out of the window
- * the raw row is absent and refusing here blocked
- * the DAO heal forever. Absent raw row: let the
- * DAO judge — a legit cap zero-moves with the same
+ * Round 44 Area A F4 + Round 45 F2: synchronous
+ * exact-cap refusal only when the RAW today row
+ * is in the recent-366 window AND needs no heal,
+ * proving the cap is legit. The clamped sources
+ * (collector/uiState) read exactly MAX for both a
+ * legit cap and a corrupt row; when future-dated
+ * rows push today out of the window the raw row
+ * is absent and refusing here blocked the DAO
+ * heal forever — and a raw row AT exactly MAX
+ * with a corrupt baseline/target/stamp was
+ * refused the same way, so its heal never ran.
+ * Absent or heal-needing raw row: let the DAO
+ * judge — a legit cap zero-moves with the same
  * cap message, a corrupt row heals. Pure.
  */
 internal fun exactCapRefusal(
     persistedToday: Long,
     rawTodayRowInWindow: Boolean,
+    rawRowNeedsHeal: Boolean,
     maxCount: Long
 ): Boolean =
-    persistedToday == maxCount && rawTodayRowInWindow
+    persistedToday == maxCount &&
+        rawTodayRowInWindow && !rawRowNeedsHeal
 
 /**
  * Round 44 Area A F3: enqueue sync after an
@@ -2552,12 +2560,17 @@ class MainViewModel(
         )
     }
 
-    // Round 44 Area A F4: is today's RAW row in
-    // the recent-366 window (see exactCapRefusal)?
-    private fun rawTodayRowInWindow(
+    // Round 44 Area A F4 + Round 45 F2: today's
+    // RAW row in the recent-366 window, judged
+    // for heal need too (see exactCapRefusal).
+    private fun rawTodayRowNeedsHeal(
         tapDate: LocalDate
-    ): Boolean = uiState.value.allDays.any {
-        it.dateKey == tapDate.toString()
+    ): Pair<Boolean, Boolean> {
+        val raw = uiState.value.allDays.firstOrNull {
+            it.dateKey == tapDate.toString()
+        }
+        return (raw != null) to
+            (raw?.let { dayRowNeedsHeal(it) } == true)
     }
 
     /**
@@ -2593,9 +2606,11 @@ class MainViewModel(
         // Round 44 Area A F4: and only with the raw
         // row in window — clamped sources alone
         // cannot tell legit cap from corrupt.
+        val (rawInWindow, rawNeedsHeal) =
+            rawTodayRowNeedsHeal(tapDate)
         if (exactCapRefusal(
                 persistedTodayForTapDate,
-                rawTodayRowInWindow(tapDate),
+                rawInWindow, rawNeedsHeal,
                 DuroodRepository.MAX_COUNT
             )
         ) {
@@ -2699,9 +2714,11 @@ class MainViewModel(
         // Round 44 Area A F4: raw-row-in-window
         // proof required (see onTapPlusOne); absent
         // raw row lets the DAO judge/heal.
+        val (rawInWindow, rawNeedsHeal) =
+            rawTodayRowNeedsHeal(tapDate)
         if (exactCapRefusal(
                 persistedToday,
-                rawTodayRowInWindow(tapDate),
+                rawInWindow, rawNeedsHeal,
                 DuroodRepository.MAX_COUNT
             )
         ) {
@@ -2849,12 +2866,17 @@ class MainViewModel(
         // for a permanent cap).
         val counter = uiState.value.customCounters
             .firstOrNull { it.id == counterId }
-        // Round 43 Area A F2: exact-cap only (see
-        // onTapPlusOne) — corrupt over-cap reaches
-        // the DAO heal instead of refusing forever.
+        // Round 43 Area A F2 + Round 45 F2:
+        // exact-cap only, and only when the row
+        // needs no heal (see onTapPlusOne) — a
+        // corrupt over-cap row, or an at-cap row
+        // with a corrupt baseline/name/stamp,
+        // reaches the DAO heal instead of refusing
+        // forever.
         if (counter != null &&
             counter.currentCount ==
-            DuroodRepository.MAX_COUNT
+            DuroodRepository.MAX_COUNT &&
+            !counterRowNeedsHeal(counter)
         ) {
             statusMessageFlow.value =
                 capFeedbackMessage(

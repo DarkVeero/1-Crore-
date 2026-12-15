@@ -53,8 +53,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.DuroodRepository
+import com.example.data.local.dayRowNeedsHeal
 import com.example.ui.MainUiState
 import com.example.ui.capFeedbackMessage
+import com.example.ui.exactCapRefusal
 import com.example.groups.GroupLogic
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.DailyProgressRing
@@ -249,9 +251,23 @@ fun CounterScreen(
             // "please wait" promised a retry that
             // can never succeed, and the VM's cap
             // message sat behind this modal.
+            // Round 45 Area A F2: notice only for a
+            // proven legit cap (raw row present and
+            // heal-free) — a heal-needing row
+            // confirms through to the DAO heal.
             refusalNotice = if (
-                uiState.todayCount >=
-                DuroodRepository.MAX_COUNT
+                exactCapRefusal(
+                    uiState.todayCount,
+                    uiState.allDays.any {
+                        it.dateKey ==
+                            uiState.currentDate.toString()
+                    },
+                    uiState.allDays.firstOrNull {
+                        it.dateKey ==
+                            uiState.currentDate.toString()
+                    }?.let { dayRowNeedsHeal(it) } == true,
+                    DuroodRepository.MAX_COUNT
+                )
             ) {
                 capFeedbackMessage(
                     requested = 1L, added = 0L

@@ -609,13 +609,16 @@ class AreaARound28Test {
                 dateKey = todayKey,
                 count = 100_000_000L,
                 pendingSync = false,
-                updatedAtMillis = 111L,
+                // Round 45 F3: a legit stamp (111 is
+                // encode-refused and now heals).
+                updatedAtMillis = 1_700_000_000_000L,
                 dailyTarget = 2600,
                 lastSyncedCount = 100_000_000L
             )
         )
         val addedAtCap = db.dailyCountDao().incrementDay(
-            userId, todayKey, 1L, nowMillis = 999L, target = 2600
+            userId, todayKey, 1L,
+            nowMillis = 1_700_000_001_000L, target = 2600
         )
         assertEquals(0L, addedAtCap)
         val atCap = db.dailyCountDao().getDay(userId, todayKey)!!
@@ -626,7 +629,7 @@ class AreaARound28Test {
         )
         assertEquals(
             "zero-move must not bump updatedAtMillis",
-            111L, atCap.updatedAtMillis
+            1_700_000_000_000L, atCap.updatedAtMillis
         )
 
         // Near cap: partial add reports the part that fit.
@@ -654,18 +657,19 @@ class AreaARound28Test {
                 targetCount = 100_000_000L,
                 currentCount = 100_000_000L,
                 pendingSync = false,
-                updatedAtMillis = 222L
+                updatedAtMillis = 1_700_000_000_000L
             )
         )
         assertEquals(
             0L,
             db.customCounterDao().incrementCounter(
-                userId, "cap1", 1L, nowMillis = 999L
+                userId, "cap1", 1L,
+                nowMillis = 1_700_000_001_000L
             )
         )
         val counter = db.customCounterDao().getCounter("cap1")!!
         assertFalse(counter.pendingSync)
-        assertEquals(222L, counter.updatedAtMillis)
+        assertEquals(1_700_000_000_000L, counter.updatedAtMillis)
         // Missing counter is -1, not the cap's 0.
         assertEquals(
             -1L,

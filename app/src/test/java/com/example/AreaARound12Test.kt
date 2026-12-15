@@ -87,7 +87,10 @@ class AreaARound12Test {
             now + 7L * 86_400_000L, dayFields["clientUpdatedAt"]
         )
         assertEquals(now - 1000L, dayFields["manualEditAtMillis"])
-        assertEquals(0, dayFields["dailyTarget"])
+        // Round 45 Area A F1: an unrecorded target
+        // is OMITTED — writing 0 rejected the heal
+        // under the rules (1..10M when present).
+        assertEquals(null, dayFields["dailyTarget"])
 
         // Fresh rename/target win over local; malformed
         // defaults ("Counter"/1) fall back to local.

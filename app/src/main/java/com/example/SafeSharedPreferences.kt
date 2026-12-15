@@ -281,6 +281,22 @@ private fun corruptRawSetFingerprintAndBlank(
 // fingerprints — well under this cap.
 private const val CORRUPT_MARKER_MAX_CHARS = 4_096
 
+// Round 45 Area A F6: marker format v2 ("v2:<count>"
+// first line). Pre-45 markers carried fingerprints
+// across evictions (pre-44) and across the
+// alreadyPreserved / merged==existing re-marks, so
+// a fingerprint could outlive the entry it named
+// and short-circuit its re-preservation forever.
+// An unversioned marker's fingerprints are
+// therefore NOT trusted: the next preserve
+// re-verifies presence against the preserved copy
+// itself (alreadyPreserved) or re-preserves an
+// evicted entry, then rewrites the marker as v2
+// carrying only fingerprints verified under the
+// eviction-invalidation regime. The unversioned
+// chunk COUNT still guards partial sets below.
+private const val CORRUPT_MARKER_V2_PREFIX = "v2:"
+
 private fun readCorruptMarker(
     prefs: SharedPreferences,
     key: String
@@ -299,17 +315,52 @@ private fun readCorruptMarker(
         raw.take(CORRUPT_MARKER_MAX_CHARS)
     }
     val parts = bounded.split("\n")
-    return parts.firstOrNull()?.toIntOrNull() to
+    val first = parts.firstOrNull().orEmpty()
+    val versioned = first.startsWith(CORRUPT_MARKER_V2_PREFIX)
+    val count = if (versioned) {
+        first.drop(CORRUPT_MARKER_V2_PREFIX.length)
+            .toIntOrNull()
+    } else {
+        first.toIntOrNull()
+    }
+    return count to if (versioned) {
         parts.drop(1)
             .filter { it.length in 1..256 && it.isNotBlank() }
             .takeLast(16)
+    } else {
+        emptyList()
+    }
 }
+
+/** Write a v2 marker: ACTUAL chunk-part count
+ *  (Round 45 Area A F5 — the arithmetic count of
+ *  the joined length bricked a set stored as
+ *  small chunks: marker said 1, parts were 2, and
+ *  every later read refused the set as partial)
+ *  plus at most 16 fingerprints. */
+private fun SharedPreferences.Editor.putCorruptMarker(
+    key: String,
+    chunkParts: Int,
+    fingerprints: List<String>
+): SharedPreferences.Editor = putString(
+    corruptRawMarkerKey(key),
+    (listOf(CORRUPT_MARKER_V2_PREFIX + chunkParts) +
+        fingerprints.takeLast(16)).joinToString("\n")
+)
 
 /** The whole preserved copy for [key], chunks rejoined.
  * A partial/oversized chunk set reads null. */
 internal fun SharedPreferences.readPreservedCorruptRaw(
     key: String
-): String? {
+): String? = readPreservedCorruptRawParts(key).first
+
+/** [readPreservedCorruptRaw] plus the ACTUAL part
+ *  count, so a re-mark can record it instead of
+ *  deriving a count from the joined length
+ *  (Round 45 Area A F5). */
+private fun SharedPreferences.readPreservedCorruptRawParts(
+    key: String
+): Pair<String?, Int> {
     val (markedCount, _) = readCorruptMarker(this, key)
     val parts = ArrayList<String>()
     for (index in 0 until CORRUPT_RAW_MAX_CHUNKS) {
@@ -326,19 +377,35 @@ internal fun SharedPreferences.readPreservedCorruptRaw(
                             null
                         ) != null
                     }
-            if (laterPresent) return null
+            if (laterPresent) return null to parts.size
             break
         }
         if (chunk.length > CORRUPT_RAW_CHUNK_CHARS) {
-            return null
+            return null to parts.size
         }
         parts.add(chunk)
     }
-    if (parts.isEmpty()) return null
+    if (parts.isEmpty()) return null to 0
     if (markedCount != null && markedCount != parts.size) {
-        return null
+        // Round 45 Area A F5: a set the chunked
+        // writer produced has every chunk but the
+        // last full-size — a count mismatch there
+        // is a genuinely partial set (missing tail)
+        // and still refuses whole. A SMALL non-last
+        // chunk was never written that way (a
+        // corrupt/manual split, or the arithmetic
+        // marker count the old re-mark wrote): the
+        // contiguous parts are the only copy, so
+        // they join and the next marker records
+        // their actual count instead of refusing
+        // the set forever.
+        val plausibleChunkedWrite = parts.dropLast(1)
+            .all { it.length == CORRUPT_RAW_CHUNK_CHARS }
+        if (plausibleChunkedWrite) {
+            return null to parts.size
+        }
     }
-    return parts.joinToString("")
+    return parts.joinToString("") to parts.size
 }
 
 /** Removes every preserved chunk for [key]. */
@@ -469,7 +536,8 @@ internal fun SharedPreferences.preserveCorruptRaw(
             is String -> raw
             else -> raw.toString()
         }
-        val existing = readPreservedCorruptRaw(key)
+        val (existing, existingParts) =
+            readPreservedCorruptRawParts(key)
         if (existing == null) {
             // Partial chunk set present: refuse to
             // overwrite/join it; the partial copy
@@ -494,13 +562,13 @@ internal fun SharedPreferences.preserveCorruptRaw(
         if (alreadyPreserved) {
             // Record the fingerprint so the next
             // read short-circuits before any join.
-            val chunks =
-                corruptRawChunkCount(existing!!.length)
-            editor.putString(
-                corruptRawMarkerKey(key),
-                (listOf(chunks.toString()) +
-                    (marked + fingerprint).takeLast(16))
-                    .joinToString("\n")
+            // Round 45 Area A F5/F6: ACTUAL part
+            // count, v2 marker; `marked` holds only
+            // v2-verified fingerprints, so a stale
+            // pre-45 fingerprint is dropped here
+            // instead of carried forward.
+            editor.putCorruptMarker(
+                key, existingParts, marked + fingerprint
             ).apply()
             return@runCatching
         }
@@ -557,13 +625,10 @@ internal fun SharedPreferences.preserveCorruptRaw(
             // fingerprint so repeats short-circuit
             // before the preserved-copy join.
             if (existing != null) {
-                val chunks =
-                    corruptRawChunkCount(existing.length)
-                editor.putString(
-                    corruptRawMarkerKey(key),
-                    (listOf(chunks.toString()) +
-                        (marked + fingerprint).takeLast(16))
-                        .joinToString("\n")
+                // Actual parts + v2 (see above).
+                editor.putCorruptMarker(
+                    key, existingParts,
+                    marked + fingerprint
                 ).apply()
             }
             return@runCatching
@@ -578,15 +643,13 @@ internal fun SharedPreferences.preserveCorruptRaw(
         for (index in chunks.size until CORRUPT_RAW_MAX_CHUNKS) {
             editor.remove(corruptRawChunkKeyFor(key, index))
         }
-        editor.putString(
-            corruptRawMarkerKey(key),
-            (listOf(chunks.size.toString()) +
-                if (evictedExisting) {
-                    listOf(fingerprint)
-                } else {
-                    (marked + fingerprint).takeLast(16)
-                })
-                .joinToString("\n")
+        editor.putCorruptMarker(
+            key, chunks.size,
+            if (evictedExisting) {
+                listOf(fingerprint)
+            } else {
+                marked + fingerprint
+            }
         )
         editor.apply()
     }

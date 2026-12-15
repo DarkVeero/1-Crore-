@@ -69,6 +69,7 @@ import com.example.boundedDisplayCustomTarget
 import com.example.boundedIdForTag
 import com.example.boundedNameForDisplay
 import com.example.data.local.CustomCounterEntity
+import com.example.data.local.counterRowNeedsHeal
 import com.example.groups.GroupLogic
 import com.example.data.DuroodRepository
 import com.example.ui.MainUiState
@@ -716,12 +717,16 @@ fun CustomCounterDetailScreen(
             ),
             // Round 33 Area A F5: permanent cap gets
             // the cap message, not "please wait".
-            // Round 43 Area A F2: exact-cap only —
-            // corrupt over-cap confirms through to
-            // the DAO heal (see MainViewModel).
+            // Round 43 Area A F2 + Round 45 F2:
+            // exact-cap only, and only when the row
+            // needs no heal — corrupt over-cap and
+            // at-cap-with-corrupt-fields confirm
+            // through to the DAO heal (see
+            // MainViewModel).
             refusalNotice = if (
                 counter.currentCount ==
-                DuroodRepository.MAX_COUNT
+                DuroodRepository.MAX_COUNT &&
+                !counterRowNeedsHeal(counter)
             ) {
                 capFeedbackMessage(
                     requested = 1L, added = 0L
@@ -736,7 +741,9 @@ fun CustomCounterDetailScreen(
                 // Round 32 Area A F10: refusal (fence,
                 // or the counter already at the cap)
                 // keeps the dialog and typed amount.
-                if (counter.currentCount == 100_000_000L) {
+                if (counter.currentCount == 100_000_000L &&
+                    !counterRowNeedsHeal(counter)
+                ) {
                     false
                 } else {
                     val accepted = onAddCustomAmount(amount) {

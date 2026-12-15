@@ -132,27 +132,31 @@ object WidgetAndFloatingBridge {
     }
 
     /**
-     * Round 44 Area A F7: next unsynced-tap epoch,
-     * overflow-safe. A corrupt Long.MAX epoch + 1
-     * wrapped negative, read back coerced to 0, and
-     * collided with an ancient epoch-0 snapshot
-     * (subtract/record then matched the wrong
-     * epoch). Normal epochs increment by 1; at the
-     * top the epoch resets to a wall-clock seed —
-     * distinct from the corrupt top value and from
-     * the small epochs snapshots normally hold —
-     * and increments from there. Pure for tests
-     * ([resetSeed] injectable).
+     * Round 44 Area A F7 + Round 45 F4: next
+     * unsynced-tap epoch, overflow-safe. A corrupt
+     * Long.MAX epoch + 1 wrapped negative, read
+     * back coerced to 0, and collided with an
+     * ancient epoch-0 snapshot (subtract/record
+     * then matched the wrong epoch); a corrupt
+     * NEGATIVE epoch resetting to 1 collided the
+     * same way with an ancient epoch-1 snapshot.
+     * Normal epochs increment by 1; a corrupt epoch
+     * (negative or at the top) resets to a
+     * wall-clock seed — floored far above the
+     * small epochs snapshots normally hold, so it
+     * cannot collide with one — and increments
+     * from there. Pure for tests ([resetSeed]
+     * injectable).
      */
     internal fun nextUnsyncedTapEpoch(
         current: Long,
         resetSeed: Long = System.currentTimeMillis()
     ): Long = when {
-        current < 0L -> 1L
-        current < Long.MAX_VALUE - 1L -> current + 1L
+        current in 0L until Long.MAX_VALUE - 1L ->
+            current + 1L
         else -> {
             val seed = resetSeed.coerceIn(
-                1L, Long.MAX_VALUE - 2L
+                1_000_000_000_000L, Long.MAX_VALUE - 2L
             )
             if (seed == current) seed + 1L else seed
         }

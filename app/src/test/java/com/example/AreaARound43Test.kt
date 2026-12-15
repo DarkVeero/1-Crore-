@@ -233,19 +233,23 @@ class AreaARound43Test {
             assertEquals(100_000_000L, healed.count)
             assertTrue(healed.pendingSync)
 
+            // Round 45 F3: legit stamp — 111 is
+            // encode-refused and now heals on tap.
             db.dailyCountDao().upsertDay(
                 healed.copy(
-                    pendingSync = false, updatedAtMillis = 111L
+                    pendingSync = false,
+                    updatedAtMillis = 1_700_000_000_000L
                 )
             )
             assertEquals(
                 0L,
-                db.dailyCountDao()
-                    .incrementDay(userId, today, 1L, 999L)
+                db.dailyCountDao().incrementDay(
+                    userId, today, 1L, 1_700_000_001_000L
+                )
             )
             val legit = db.dailyCountDao().getDay(userId, today)!!
             assertFalse(legit.pendingSync)
-            assertEquals(111L, legit.updatedAtMillis)
+            assertEquals(1_700_000_000_000L, legit.updatedAtMillis)
 
             db.customCounterDao().upsertCounter(
                 CustomCounterEntity(
@@ -311,14 +315,17 @@ class AreaARound43Test {
         val legit = db.customCounterDao().getCounter("c")!!
             .copy(
                 currentCount = 42L, pendingSync = false,
-                updatedAtMillis = 444L
+                // Round 45 F3: legit stamp (444 heals).
+                updatedAtMillis = 1_700_000_000_000L
             )
         db.customCounterDao().upsertCounter(legit)
-        db.customCounterDao().adjustCounter(userId, "c", 0L, 9_999L)
+        db.customCounterDao().adjustCounter(
+            userId, "c", 0L, 1_700_000_001_000L
+        )
         val after = db.customCounterDao().getCounter("c")!!
         assertEquals(42L, after.currentCount)
         assertFalse(after.pendingSync)
-        assertEquals(444L, after.updatedAtMillis)
+        assertEquals(1_700_000_000_000L, after.updatedAtMillis)
 
         // Day twin + saturating deltas.
         db.dailyCountDao().upsertDay(
