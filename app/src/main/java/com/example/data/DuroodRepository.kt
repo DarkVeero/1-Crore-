@@ -1,5 +1,10 @@
 package com.example.data
 
+import com.example.safeGetBoolean
+import com.example.safeGetLong
+import com.example.safeGetString
+import com.example.safeGetStringSet
+
 import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
@@ -170,7 +175,7 @@ class DuroodRepository(
     }
 
     internal fun isRecreatedCounter(userId: String, counterId: String): Boolean =
-        recreatedCounterPrefs()?.getBoolean("$userId|$counterId", false) == true
+        recreatedCounterPrefs()?.safeGetBoolean("$userId|$counterId", false) == true
 
     private fun clearRecreatedCounter(userId: String, counterId: String) {
         recreatedCounterPrefs()?.edit()?.remove("$userId|$counterId")?.apply()
@@ -304,7 +309,7 @@ class DuroodRepository(
      *  read-only paths (heal) need no mint — and must not
      *  fail a heal on a mint commit. */
     private fun existingDeltaDeviceKey(): String? =
-        pendingDeltaPrefs()?.getString(KEY_DELTA_DEVICE, null)
+        pendingDeltaPrefs()?.safeGetString(KEY_DELTA_DEVICE, null)
             ?.takeIf { it.isNotBlank() }
 
     /** Stable per-install key for the deltaPushIds map. */
@@ -312,7 +317,7 @@ class DuroodRepository(
         synchronized(deltaDeviceKeyLock) {
             val prefs = pendingDeltaPrefs()
                 ?: return@synchronized "device"
-            prefs.getString(KEY_DELTA_DEVICE, null)
+            prefs.safeGetString(KEY_DELTA_DEVICE, null)
                 ?.takeIf { it.isNotBlank() }
                 ?.let { return@synchronized it }
             val generated = UUID.randomUUID().toString()
@@ -337,7 +342,7 @@ class DuroodRepository(
                 .putString(KEY_DELTA_DEVICE, generated)
                 .commit()
             if (!deltaDeviceKeyCommitUsable(committed)) {
-                if (prefs.getString(KEY_DELTA_DEVICE, null) ==
+                if (prefs.safeGetString(KEY_DELTA_DEVICE, null) ==
                     generated
                 ) {
                     prefs.edit().remove(KEY_DELTA_DEVICE).commit()
@@ -363,7 +368,7 @@ class DuroodRepository(
         // overwritten instead of resurrecting at death.
         retryPendingClears()
         return decodePendingDeltaPush(
-            pendingDeltaPrefs()?.getString(
+            pendingDeltaPrefs()?.safeGetString(
                 pendingDeltaKey(userId, kind, id), null
             )
         )
@@ -437,7 +442,7 @@ class DuroodRepository(
                 // any push. The removal editor carries the
                 // attempt stamp so it is a real write, not
                 // a no-change commit (P3-2).
-                if (prefs.getString(key, null) == encoded) {
+                if (prefs.safeGetString(key, null) == encoded) {
                     prefs.edit()
                         .remove(key)
                         .putLong(
@@ -480,7 +485,7 @@ class DuroodRepository(
         // captured before the first attempt drops it
         // from memory.
         val expected = mapOf(
-            key to prefs.getString(key, null)
+            key to prefs.safeGetString(key, null)
         )
         // P3-2: every attempt carries a fresh stamp, so
         // the retry is a real write even though the first
@@ -555,7 +560,7 @@ class DuroodRepository(
 
     fun peekSyncWarning(userId: String): String? = appContext
         ?.getSharedPreferences(SYNC_WARNING_PREFS_NAME, Context.MODE_PRIVATE)
-        ?.getString(userId, null)?.takeIf { it.isNotBlank() }
+        ?.safeGetString(userId, null)?.takeIf { it.isNotBlank() }
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid
@@ -3522,7 +3527,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private fun getBlockedManualEditCloudCount(uid: String, dateKey: String): Long? {
         val prefs = appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
             ?: return null
-        return prefs.getLong(conflictPrefsKey(uid, dateKey), -1L).takeIf { it >= 0L }
+        return prefs.safeGetLong(conflictPrefsKey(uid, dateKey), -1L).takeIf { it >= 0L }
     }
 
     // Round 2 Area A P2-4: "surfaced" marker per blocked day — the
@@ -3537,7 +3542,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private fun getSurfacedManualEditCloudCount(uid: String, dateKey: String): Long? {
         val prefs = appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
             ?: return null
-        return prefs.getLong(surfacedPrefsKey(uid, dateKey), -1L).takeIf { it >= 0L }
+        return prefs.safeGetLong(surfacedPrefsKey(uid, dateKey), -1L).takeIf { it >= 0L }
     }
 
     private fun recordManualEditConflict(
@@ -8215,8 +8220,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         fun getMissedWindowAnnouncementIds(context: Context): Set<String> {
             val prefs = context.applicationContext
                 .getSharedPreferences(MISSED_WINDOW_ANNOUNCEMENT_PREFS_NAME, Context.MODE_PRIVATE)
-            return prefs.getStringSet(MISSED_WINDOW_ANNOUNCEMENT_IDS_KEY, emptySet())?.toSet()
-                ?: emptySet()
+            return prefs.safeGetStringSet(MISSED_WINDOW_ANNOUNCEMENT_IDS_KEY)
         }
 
         fun clearMissedWindowAnnouncements(context: Context) {

@@ -1,5 +1,7 @@
 package com.example.widget
 
+import com.example.safeGetString
+
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -140,7 +142,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         private fun widgetActionTokenLocked(context: Context): String {
             val prefs = context.applicationContext
                 .getSharedPreferences(TOKEN_PREFS_NAME, Context.MODE_PRIVATE)
-            val existing = prefs.getString(KEY_WIDGET_TOKEN, null)
+            val existing = prefs.safeGetString(KEY_WIDGET_TOKEN, null)
                 ?.takeIf { it.isNotBlank() }
             if (existing != null && existing != unverifiedWidgetToken) {
                 return existing

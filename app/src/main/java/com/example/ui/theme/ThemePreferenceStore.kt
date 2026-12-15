@@ -1,5 +1,7 @@
 package com.example.ui.theme
 
+import com.example.safeGetString
+
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -86,7 +88,7 @@ object ThemePreferenceStore {
     fun reloadFromDevicePrefs(context: Context): AppThemeMode {
         val appCtx = context.applicationContext
         val raw = appCtx.getSharedPreferences(FAST_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_THEME_MODE_STR, null)
+            .safeGetString(KEY_THEME_MODE_STR, null)
         val mode = AppThemeMode.fromStorageKey(raw)
         loadedFromDisk = true
         mutableThemeFlow.value = mode
@@ -109,7 +111,7 @@ object ThemePreferenceStore {
                 if (!loadedFromDisk) {
                     val appCtx = context.applicationContext
                     val raw = appCtx.getSharedPreferences(FAST_PREFS_NAME, Context.MODE_PRIVATE)
-                        .getString(KEY_THEME_MODE_STR, null)
+                        .safeGetString(KEY_THEME_MODE_STR, null)
                     mutableThemeFlow.value = AppThemeMode.fromStorageKey(raw)
                     loadedFromDisk = true
                 }

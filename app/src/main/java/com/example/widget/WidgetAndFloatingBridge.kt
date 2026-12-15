@@ -1,5 +1,9 @@
 package com.example.widget
 
+import com.example.safeGetBoolean
+import com.example.safeGetLong
+import com.example.safeGetString
+
 import android.content.Context
 import com.example.data.local.AppDatabase
 import com.example.sync.NetworkMonitor
@@ -240,29 +244,29 @@ object WidgetAndFloatingBridge {
                 KEY_CACHED_USER_ID
             )
             val alreadyMigrated =
-                identity.getBoolean(KEY_IDENTITY_MIGRATED, false)
+                identity.safeGetBoolean(KEY_IDENTITY_MIGRATED, false)
             var identityCommitSucceeded: Boolean? = null
             if (!alreadyMigrated) {
                 val editor = identity.edit()
-                counts.getString(KEY_ACTIVE_USER_ID, null)?.let {
+                counts.safeGetString(KEY_ACTIVE_USER_ID, null)?.let {
                     editor.putString(KEY_ACTIVE_USER_ID, it)
                 }
                 if (counts.contains(KEY_SIGNED_OUT)) {
                     editor.putBoolean(
                         KEY_SIGNED_OUT,
-                        counts.getBoolean(KEY_SIGNED_OUT, false)
+                        counts.safeGetBoolean(KEY_SIGNED_OUT, false)
                     )
                 }
-                counts.getString(KEY_DELETING_USER_ID, null)?.let {
+                counts.safeGetString(KEY_DELETING_USER_ID, null)?.let {
                     editor.putString(KEY_DELETING_USER_ID, it)
                 }
-                counts.getString(KEY_CACHED_USER_ID, null)?.let {
+                counts.safeGetString(KEY_CACHED_USER_ID, null)?.let {
                     editor.putString(KEY_CACHED_USER_ID, it)
                 }
                 if (counts.contains(KEY_DELETING_SINCE_MILLIS)) {
                     editor.putLong(
                         KEY_DELETING_SINCE_MILLIS,
-                        counts.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
+                        counts.safeGetLong(KEY_DELETING_SINCE_MILLIS, 0L)
                     )
                 }
                 editor.putBoolean(KEY_IDENTITY_MIGRATED, true)
@@ -283,25 +287,25 @@ object WidgetAndFloatingBridge {
                 // (memory is authoritative in-process) and
                 // keep holding the scrub until one succeeds.
                 val retry = identity.edit()
-                identity.getString(KEY_ACTIVE_USER_ID, null)?.let {
+                identity.safeGetString(KEY_ACTIVE_USER_ID, null)?.let {
                     retry.putString(KEY_ACTIVE_USER_ID, it)
                 }
                 if (identity.contains(KEY_SIGNED_OUT)) {
                     retry.putBoolean(
                         KEY_SIGNED_OUT,
-                        identity.getBoolean(KEY_SIGNED_OUT, false)
+                        identity.safeGetBoolean(KEY_SIGNED_OUT, false)
                     )
                 }
-                identity.getString(KEY_DELETING_USER_ID, null)?.let {
+                identity.safeGetString(KEY_DELETING_USER_ID, null)?.let {
                     retry.putString(KEY_DELETING_USER_ID, it)
                 }
-                identity.getString(KEY_CACHED_USER_ID, null)?.let {
+                identity.safeGetString(KEY_CACHED_USER_ID, null)?.let {
                     retry.putString(KEY_CACHED_USER_ID, it)
                 }
                 if (identity.contains(KEY_DELETING_SINCE_MILLIS)) {
                     retry.putLong(
                         KEY_DELETING_SINCE_MILLIS,
-                        identity.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
+                        identity.safeGetLong(KEY_DELETING_SINCE_MILLIS, 0L)
                     )
                 }
                 retry.putBoolean(KEY_IDENTITY_MIGRATED, true)
@@ -353,9 +357,9 @@ object WidgetAndFloatingBridge {
             )
             if (unsyncedKeys.any { counts.contains(it) }) {
                 if (!identity.contains(KEY_UNSYNCED_TAP_COUNT)) {
-                    val owner = identity.getString(
+                    val owner = identity.safeGetString(
                         KEY_ACTIVE_USER_ID, null
-                    ) ?: identity.getString(
+                    ) ?: identity.safeGetString(
                         KEY_CACHED_USER_ID, null
                     )
                     val migrate = identity.edit()
@@ -364,14 +368,14 @@ object WidgetAndFloatingBridge {
                         if (owner.isNullOrBlank()) {
                             0L
                         } else {
-                            counts.getLong(
+                            counts.safeGetLong(
                                 KEY_UNSYNCED_TAP_COUNT, 0L
                             ).coerceAtLeast(0L)
                         }
                     )
                     migrate.putLong(
                         KEY_UNSYNCED_TAP_EPOCH,
-                        counts.getLong(
+                        counts.safeGetLong(
                             KEY_UNSYNCED_TAP_EPOCH, 0L
                         ).coerceAtLeast(0L) +
                             if (owner.isNullOrBlank()) 1L else 0L
@@ -386,13 +390,13 @@ object WidgetAndFloatingBridge {
                     val retry = identity.edit()
                     retry.putLong(
                         KEY_UNSYNCED_TAP_COUNT,
-                        identity.getLong(
+                        identity.safeGetLong(
                             KEY_UNSYNCED_TAP_COUNT, 0L
                         )
                     )
                     retry.putLong(
                         KEY_UNSYNCED_TAP_EPOCH,
-                        identity.getLong(
+                        identity.safeGetLong(
                             KEY_UNSYNCED_TAP_EPOCH, 0L
                         )
                     )
@@ -524,7 +528,7 @@ object WidgetAndFloatingBridge {
                 pendingDeletionUserId = null
             }
             val prefs = identityPrefs(context)
-            val storedUid = prefs.getString(
+            val storedUid = prefs.safeGetString(
                 KEY_DELETING_USER_ID, null
             )?.trim()?.takeIf { it.isNotBlank() }
             // P3-2: no guard in memory is a clean release
@@ -583,10 +587,10 @@ object WidgetAndFloatingBridge {
             ?.takeIf { it.isNotBlank() }
             ?.let { return@synchronized it }
         val prefs = identityPrefs(context)
-        val uid = prefs.getString(KEY_DELETING_USER_ID, null)
+        val uid = prefs.safeGetString(KEY_DELETING_USER_ID, null)
             ?.trim()?.takeIf { it.isNotBlank() }
             ?: return@synchronized null
-        val since = prefs.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
+        val since = prefs.safeGetLong(KEY_DELETING_SINCE_MILLIS, 0L)
         if (since <= 0L || nowMillis - since > DELETION_GUARD_EXPIRY_MILLIS) {
             // P3-2: expiry clear is stamped + honoured
             // like endAccountDeletion — the old commit
@@ -738,7 +742,7 @@ object WidgetAndFloatingBridge {
         // counts even when the cached owner WAS this
         // user; a padded previous/cached uid likewise
         // cleared its own cache. Trim, blank = absent.
-        val previousUserId = identity.getString(
+        val previousUserId = identity.safeGetString(
             KEY_ACTIVE_USER_ID, null
         )?.trim()?.takeIf { it.isNotBlank() }
         val editor = prefs.edit()
@@ -756,7 +760,7 @@ object WidgetAndFloatingBridge {
             // (sign-out cleared the active id in an older build, or
             // the cache outlived it) — getCachedCounts already hid
             // it, but it must not survive to be re-attributed.
-            val cachedOwner = identity.getString(
+            val cachedOwner = identity.safeGetString(
                 KEY_CACHED_USER_ID, null
             )?.trim()?.takeIf { it.isNotBlank() }
             // P3-8: ownerless first sign-in (no previous
@@ -802,14 +806,14 @@ object WidgetAndFloatingBridge {
         // next account's taps.
         identityEditor.putLong(
             KEY_UNSYNCED_TAP_EPOCH,
-            identity.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+            identity.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                 .coerceAtLeast(0L) + 1L
         )
     }
 
     fun getStoredActiveUserId(context: Context): String? =
         identityPrefs(context)
-            .getString(KEY_ACTIVE_USER_ID, null)
+            .safeGetString(KEY_ACTIVE_USER_ID, null)
             ?.trim()?.takeIf { it.isNotBlank() }
 
     // Round 7 Area C (P2): the explicit signed-out marker
@@ -819,7 +823,7 @@ object WidgetAndFloatingBridge {
     // decisions key off this flag so a boot-time transient never
     // wipes a signed-in user's schedule.
     fun isSignedOut(context: Context): Boolean =
-        identityPrefs(context).getBoolean(KEY_SIGNED_OUT, false)
+        identityPrefs(context).safeGetBoolean(KEY_SIGNED_OUT, false)
 
     // Round 12 Area A P3-9: the unsynced-tap counter is
     // read-modify-written under deletionGuardLock (the same
@@ -836,9 +840,9 @@ object WidgetAndFloatingBridge {
             // P3-8: identity file (backup-excluded).
             val prefs = identityPrefs(context)
             UnsyncedTapSnapshot(
-                count = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                count = prefs.safeGetLong(KEY_UNSYNCED_TAP_COUNT, 0L)
                     .coerceAtLeast(0L),
-                epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                epoch = prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                     .coerceAtLeast(0L)
             )
         }
@@ -851,7 +855,7 @@ object WidgetAndFloatingBridge {
                 // P3-1: new epoch (see UnsyncedTapSnapshot).
                 .putLong(
                     KEY_UNSYNCED_TAP_EPOCH,
-                    prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                    prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                         .coerceAtLeast(0L) + 1L
                 )
                 .apply()
@@ -877,10 +881,10 @@ object WidgetAndFloatingBridge {
         if (snapshot.count <= 0L) return
         synchronized(deletionGuardLock) {
             val prefs = identityPrefs(context)
-            val epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+            val epoch = prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                 .coerceAtLeast(0L)
             if (epoch != snapshot.epoch) return
-            val current = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+            val current = prefs.safeGetLong(KEY_UNSYNCED_TAP_COUNT, 0L)
                 .coerceAtLeast(0L)
             prefs.edit()
                 .putLong(
@@ -931,14 +935,14 @@ object WidgetAndFloatingBridge {
         synchronized(deletionGuardLock) {
             val prefs = identityPrefs(context)
             val (next, reached) = nextUnsyncedTapState(
-                prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                prefs.safeGetLong(KEY_UNSYNCED_TAP_COUNT, 0L)
             )
             val editor = prefs.edit()
                 .putLong(KEY_UNSYNCED_TAP_COUNT, next)
             if (reached) {
                 editor.putLong(
                     KEY_UNSYNCED_TAP_EPOCH,
-                    prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+                    prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                         .coerceAtLeast(0L) + 1L
                 )
             }
@@ -982,13 +986,13 @@ object WidgetAndFloatingBridge {
             return@synchronized false
         }
         val prefs = identityPrefs(context)
-        val epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+        val epoch = prefs.safeGetLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
             .coerceAtLeast(0L)
         if (epoch != expectedEpoch) return@synchronized false
         // Same atomic RMW as recordUnsyncedTap, inlined so
         // the checks and the write share one lock section.
         val (next, reached) = nextUnsyncedTapState(
-            prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+            prefs.safeGetLong(KEY_UNSYNCED_TAP_COUNT, 0L)
         )
         val editor = prefs.edit()
             .putLong(KEY_UNSYNCED_TAP_COUNT, next)
@@ -1068,7 +1072,7 @@ object WidgetAndFloatingBridge {
         // after sign-out or an account switch the previous user's
         // counts must not render, even before the async refresh lands.
         val cachedUserId = identityPrefs(context)
-            .getString(KEY_CACHED_USER_ID, null)
+            .safeGetString(KEY_CACHED_USER_ID, null)
             ?.trim()?.takeIf { it.isNotBlank() }
         // P3-7: blank active uid falls back to the
         // cached owner (unless signed out) instead of
@@ -1085,13 +1089,13 @@ object WidgetAndFloatingBridge {
         if (identity.authAvailable && identity.uid != activeUserId) {
             return 0L to 0L
         }
-        val storedDate = prefs.getString(KEY_CACHED_DATE_KEY, null)
+        val storedDate = prefs.safeGetString(KEY_CACHED_DATE_KEY, null)
         val today = if (storedDate == todayKey) {
-            prefs.getLong(KEY_CACHED_TODAY_COUNT, 0L).coerceAtLeast(0L)
+            prefs.safeGetLong(KEY_CACHED_TODAY_COUNT, 0L).coerceAtLeast(0L)
         } else {
             0L
         }
-        val total = prefs.getLong(KEY_CACHED_TOTAL_COUNT, 0L).coerceAtLeast(0L)
+        val total = prefs.safeGetLong(KEY_CACHED_TOTAL_COUNT, 0L).coerceAtLeast(0L)
         return today to total
     }
 

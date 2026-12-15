@@ -702,7 +702,7 @@ class AreaARound32Test {
                     onCreateCounter = { _, _ -> false },
                     onUpdateCounter =
                         { _, _, _, _, _ -> false },
-                    onDeleteCounter = {}
+                    onDeleteCounter = { true }
                 )
             }
         }

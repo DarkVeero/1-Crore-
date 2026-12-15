@@ -15,6 +15,7 @@ import android.os.Environment
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
 import java.io.File
@@ -46,6 +47,32 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
          * cancel when the install path is taken or
          * the check settles with no APK ready.
          */
+        /**
+         * Round 33 Area A F7: may the 7001 install item
+         * post? Only for a CURRENT expected release
+         * (non-null, newer than installed) whose
+         * download generation was neither cancelled
+         * nor superseded while the async fingerprint
+         * validation ran. A redelivered broadcast for
+         * an installed/superseded download used to
+         * resurrect the tray item: expected == null
+         * passed matchesExpectedRelease, and nothing
+         * re-checked cancel/generation after the hash.
+         * Pure for tests.
+         */
+        internal fun shouldPostInstallNotification(
+            expectedVersionCode: Int?,
+            installedVersionCode: Int,
+            generationAtStart: Long,
+            currentGeneration: Long,
+            generationCancelled: Boolean
+        ): Boolean =
+            expectedVersionCode != null &&
+                expectedVersionCode >
+                installedVersionCode &&
+                !generationCancelled &&
+                generationAtStart == currentGeneration
+
         fun cancelInstallNotification(context: Context) {
             runCatching {
                 NotificationManagerCompat
@@ -67,13 +94,51 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
         // check passes. A same-versionCode republish can no longer install
         // stale bytes via a notification tap.
         val pendingResult = goAsync()
+        // Round 33 Area A F7: capture the download
+        // generation before the async validation.
+        val generationAtStart =
+            AppUpdateManager.currentDownloadGeneration()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 // Only our own update file counts — any other completed download is ignored.
                 val expected = runCatching {
                     AppUpdateManager.getCachedAvailableUpdate(appContext)
                 }.getOrNull()
+                // Round 33 Area A F7: no current expected
+                // release = installed / superseded /
+                // cache cleared — never post (the null
+                // fingerprint pass resurrected 7001).
+                if (expected == null) return@launch
                 findValidCompletedApk(appContext, downloadId, expected) ?: return@launch
+                // Re-check after the hash validation: a
+                // cancel or a fresh download landing
+                // during it must not post for the old
+                // one, and the expected release must
+                // still be the current cached one.
+                val expectedNow = runCatching {
+                    AppUpdateManager.getCachedAvailableUpdate(appContext)
+                }.getOrNull()
+                if (!shouldPostInstallNotification(
+                        expectedVersionCode =
+                            expectedNow?.versionCode,
+                        installedVersionCode =
+                            BuildConfig.VERSION_CODE,
+                        generationAtStart =
+                            generationAtStart,
+                        currentGeneration =
+                            AppUpdateManager
+                                .currentDownloadGeneration(),
+                        generationCancelled =
+                            AppUpdateManager
+                                .isDownloadGenerationCancelled(
+                                    generationAtStart
+                                )
+                    ) ||
+                    expectedNow?.versionCode !=
+                    expected.versionCode
+                ) {
+                    return@launch
+                }
                 postInstallNotification(appContext)
             } finally {
                 pendingResult.finish()

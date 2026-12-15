@@ -969,13 +969,22 @@ fun SettingsScreen(
                         WhiteBorderPillButton(
                             text = "Restore File",
                             // Round 28 Area A F8: see Export.
+                            // Round 33 Area A minor: also
+                            // disabled while a restore read
+                            // / restore is already running —
+                            // it stayed tappable and queued
+                            // a second pick over the first.
                             enabled = !uiState.isSigningOut &&
                                 !deleteConfirmInFlight &&
-                                !uiState.isDeletingAccount,
+                                !uiState.isDeletingAccount &&
+                                !restoreReadInFlight &&
+                                !uiState.isRestoringBackup,
                             onClick = {
                                 if (uiState.isSigningOut ||
                                     deleteConfirmInFlight ||
-                                    uiState.isDeletingAccount
+                                    uiState.isDeletingAccount ||
+                                    restoreReadInFlight ||
+                                    uiState.isRestoringBackup
                                 ) {
                                     return@WhiteBorderPillButton
                                 }

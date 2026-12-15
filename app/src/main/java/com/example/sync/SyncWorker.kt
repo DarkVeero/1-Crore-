@@ -157,19 +157,6 @@ class SyncWorker(
             ).getOrThrow()
         }
 
-        // Round 32 Area A F3: a pull that completes
-        // today's target (counted on another device)
-        // retracts a posted reminder — the VM hook
-        // does not run while the app is dead. Judged
-        // from Room after the sync half, success or
-        // partial failure alike.
-        runCatchingCancellable {
-            com.example.notifications.ReminderScheduler
-                .cancelPostedRemindersIfTargetComplete(
-                    applicationContext, currentUser.uid
-                )
-        }
-
         // P3-8: re-check sign-out between the halves — the
         // personal sync can take seconds, and flushing groups
         // under an account that just signed out (or switched,
@@ -199,6 +186,24 @@ class SyncWorker(
                 // evaluates whoever is signed in then.
                 Result.success()
             }
+        }
+
+        // Round 32 Area A F3: a pull that completes
+        // today's target (counted on another device)
+        // retracts a posted reminder — the VM hook
+        // does not run while the app is dead. Judged
+        // from Room after the sync half, success or
+        // partial failure alike.
+        // Round 33 Area A F9: judged AFTER the
+        // sign-out/switch recheck above — it used to
+        // run before it, so a switch during the sync
+        // retracted the NEW user's reminder based on
+        // the old uid's completion.
+        runCatchingCancellable {
+            com.example.notifications.ReminderScheduler
+                .cancelPostedRemindersIfTargetComplete(
+                    applicationContext, currentUser.uid
+                )
         }
 
         // Round 14 Area B P3-8: capture the group half's

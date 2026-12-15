@@ -1,5 +1,9 @@
 package com.example.data
 
+import com.example.safeGetBoolean
+import com.example.safeGetLong
+import com.example.safeGetString
+
 import android.content.Context
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
@@ -316,10 +320,10 @@ object GlobalStatsCache {
 
     private fun getCachedLocked(context: Context): GlobalCounterStats? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_HAS_VALUE, false)) return null
-        val total = prefs.getLong(KEY_TOTAL_COUNT, 0L)
-        val users = prefs.getLong(KEY_USER_COUNT, 0L)
-        val fetchedAt = prefs.getLong(KEY_FETCHED_AT_MILLIS, 0L)
+        if (!prefs.safeGetBoolean(KEY_HAS_VALUE, false)) return null
+        val total = prefs.safeGetLong(KEY_TOTAL_COUNT, 0L)
+        val users = prefs.safeGetLong(KEY_USER_COUNT, 0L)
+        val fetchedAt = prefs.safeGetLong(KEY_FETCHED_AT_MILLIS, 0L)
         if (isFutureFetchedAt(fetchedAt)) {
             // Round 18 Area A P3-3: heal a clock-poisoned
             // cache — drop it whole so the next real fetch
@@ -332,7 +336,7 @@ object GlobalStatsCache {
             users !in 0L..MAX_GLOBAL_USER_COUNT ||
             !isPlausibleFetchedAt(fetchedAt)
         ) return null
-        val sentMilestones = prefs.getString(KEY_SENT_MILESTONES, null)
+        val sentMilestones = prefs.safeGetString(KEY_SENT_MILESTONES, null)
             ?.split(",")
             ?.take(MAX_RAW_MILESTONE_ENTRIES)
             ?.mapNotNull {
@@ -353,7 +357,7 @@ object GlobalStatsCache {
             // would show the age of the fetch, not the age of the total.
             // 0 for caches written before this field existed.
             serverUpdatedAtMillis = boundedServerUpdatedAtMillis(
-                prefs.getLong(KEY_SERVER_UPDATED_AT_MILLIS, 0L),
+                prefs.safeGetLong(KEY_SERVER_UPDATED_AT_MILLIS, 0L),
                 fetchedAt
             )
         )

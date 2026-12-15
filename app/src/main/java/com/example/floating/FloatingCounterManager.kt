@@ -1,5 +1,8 @@
 package com.example.floating
 
+import com.example.safeGetBoolean
+import com.example.safeGetString
+
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -205,7 +208,7 @@ object FloatingCounterManager {
     fun isPendingStartAfterPermission(context: Context): Boolean {
         return context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_PENDING_PERMISSION, false)
+            .safeGetBoolean(KEY_PENDING_PERMISSION, false)
     }
 
     /**
@@ -227,7 +230,7 @@ object FloatingCounterManager {
     internal fun isPersistedRunning(context: Context): Boolean =
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_IS_RUNNING, false)
+            .safeGetBoolean(KEY_IS_RUNNING, false)
 
     enum class PersistedRestoreAction { NONE, RESTORE, STOP }
 
@@ -289,7 +292,7 @@ object FloatingCounterManager {
     fun hasAskedOverlayPermissionOnce(context: Context): Boolean {
         return context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_PERMISSION_ASKED_ONCE, false)
+            .safeGetBoolean(KEY_PERMISSION_ASKED_ONCE, false)
     }
 
     private fun markOverlayPermissionAsked(context: Context) {
@@ -355,8 +358,8 @@ object FloatingCounterManager {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (isPendingStartAfterPermission(appContext)) {
-            val pendingMode = prefs.getString(KEY_PENDING_MODE, MODE_MAIN_WIRE)
-            val pendingGroupId = prefs.getString(KEY_PENDING_GROUP_ID, null)
+            val pendingMode = prefs.safeGetString(KEY_PENDING_MODE, MODE_MAIN_WIRE)
+            val pendingGroupId = prefs.safeGetString(KEY_PENDING_GROUP_ID, null)
             setPendingStartAfterPermission(appContext, false)
             if (canDrawOverlays(appContext)) {
                 if (pendingMode == MODE_GROUP_WIRE && !pendingGroupId.isNullOrBlank()) {
@@ -434,7 +437,7 @@ object FloatingCounterManager {
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (overlayRecheckStillCurrent(
                     capturedGeneration, generation,
-                    prefs.getBoolean(KEY_IS_RUNNING, false)
+                    prefs.safeGetBoolean(KEY_IS_RUNNING, false)
                 ) && !FloatingOverlayController.isOverlayShowing()
             ) {
                 FloatingOverlayController.showOverlayViewsIfNeeded(appContext)
@@ -446,7 +449,7 @@ object FloatingCounterManager {
                     val prefs2 = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     if (overlayRecheckStillCurrent(
                             capturedGeneration, generation,
-                            prefs2.getBoolean(KEY_IS_RUNNING, false)
+                            prefs2.safeGetBoolean(KEY_IS_RUNNING, false)
                         ) &&
                         _state.value.isRunning &&
                         !FloatingOverlayController.isOverlayShowing()
@@ -683,15 +686,15 @@ object FloatingCounterManager {
     internal fun restorePersistedFloatingMode(context: Context): Boolean {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_IS_RUNNING, false)) return false
+        if (!prefs.safeGetBoolean(KEY_IS_RUNNING, false)) return false
         if (!canEnableFloatingButton(appContext) ||
             !canDrawOverlays(appContext)
         ) {
             stopFloatingButton(appContext)
             return false
         }
-        val savedMode = prefs.getString(KEY_TARGET_MODE, MODE_MAIN_WIRE)
-        val savedGroupId = prefs.getString(KEY_TARGET_GROUP_ID, null)
+        val savedMode = prefs.safeGetString(KEY_TARGET_MODE, MODE_MAIN_WIRE)
+        val savedGroupId = prefs.safeGetString(KEY_TARGET_GROUP_ID, null)
         if (savedMode == MODE_GROUP_WIRE && !savedGroupId.isNullOrBlank()) {
             val group = GroupRepository.getGroupById(appContext, savedGroupId)
             // R3-P2-24: the group merely existing locally is not enough — the

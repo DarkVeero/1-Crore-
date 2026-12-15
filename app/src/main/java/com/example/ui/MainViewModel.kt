@@ -1,5 +1,7 @@
 package com.example.ui
 
+import com.example.safeGetString
+
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -202,6 +204,78 @@ internal fun capFeedbackMessage(
             "maximum count reached (100,000,000)."
 }
 
+
+/**
+ * Round 33 Area A F5: today's persisted count for the
+ * synchronous cap pre-check, judged ONLY from sources
+ * keyed to [tapDate]. The old check used
+ * latestPersistedToday when its date matched and 0
+ * otherwise — after a date refresh the collector had
+ * not caught up with, today could already sit at the
+ * 100M cap (its row in allDays / uiState) while the
+ * check saw 0, accepted, closed the custom-amount
+ * dialog and lost the typed amount to a zero-move.
+ * Sources: the collector pair, uiState's today pair,
+ * and today's allDays row; the max wins (each is a
+ * persisted snapshot of the same day). No source
+ * keyed to today = 0 (no row for today yet). Pure.
+ */
+internal fun persistedTodayForCap(
+    tapDate: LocalDate,
+    latestDate: LocalDate?,
+    latestToday: Long,
+    uiDate: LocalDate,
+    uiToday: Long,
+    allDaysCountForTapDate: Long?
+): Long = maxOf(
+    if (latestDate == tapDate) latestToday else 0L,
+    if (uiDate == tapDate) uiToday else 0L,
+    allDaysCountForTapDate ?: 0L
+)
+
+/**
+ * Round 33 Area A F5: honest create-counter cap
+ * refusal, judged synchronously from the counter
+ * count the UI already holds. Null under the cap.
+ * Proper English. Pure for tests.
+ */
+internal fun customCounterCapMessage(
+    activeCounterCount: Int,
+    maxCounters: Int
+): String? = if (activeCounterCount >= maxCounters) {
+    "You have reached the limit of $maxCounters " +
+        "custom counters. Delete a counter before " +
+        "creating a new one."
+} else {
+    null
+}
+
+/**
+ * Round 33 Area A F2: the ONE download-observation
+ * claim. tryClaim is synchronous and atomic from the
+ * caller's thread (Main): the first resume/start
+ * wins, every overlapping one is refused until the
+ * owner releases. Pure for tests.
+ */
+internal class DownloadObservationClaim {
+    private var claimed = false
+
+    fun tryClaim(): Boolean {
+        if (claimed) return false
+        claimed = true
+        return true
+    }
+
+    fun claim() {
+        claimed = true
+    }
+
+    fun release() {
+        claimed = false
+    }
+
+    fun isClaimed(): Boolean = claimed
+}
 
 /**
  * Round 32 Area A F4: what a stale update-tray tap
@@ -1285,6 +1359,19 @@ class MainViewModel(
     // emission (activeDownloadId still null) can mark
     // exactly that download cancelled.
     private var activeDownloadGeneration: Long = 0L
+    // Round 33 Area A F2: synchronous claim for the
+    // ONE download observation. resumeInProgress-
+    // DownloadIfAny checked state, then launched async
+    // to probe DownloadManager — two calls (cached +
+    // fresh branch of one check, or two checks) both
+    // passed and both started collectors: installer
+    // launched twice, and cancelling orphaned the
+    // overwritten job's Failed handling. The claim is
+    // taken synchronously before any launch and
+    // released when the observation job completes (or
+    // the resume probe finds nothing to resume).
+    private val downloadObservationClaim =
+        DownloadObservationClaim()
     private var downloadedApkFile: File? = null
     // U-P3-2: consecutive failed download attempts for the CURRENT forced
     // update. At 2, the forced dialog gets an escape hatch (see the Failed
@@ -1695,7 +1782,7 @@ class MainViewModel(
         lastSyncErrorFlow.value = repository.peekSyncWarning(currentUserId)
             ?: appContext
                 .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(lastSyncErrorKey(currentUserId), null)
+                .safeGetString(lastSyncErrorKey(currentUserId), null)
         loadInitialStores()
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
@@ -2222,6 +2309,26 @@ class MainViewModel(
         currentDateFlow.value = date
     }
 
+    // Round 33 Area A F5: date-keyed today count for
+    // the synchronous cap pre-checks (see
+    // persistedTodayForCap).
+    private fun persistedTodayForCapCheck(
+        tapDate: LocalDate
+    ): Long {
+        val state = uiState.value
+        return persistedTodayForCap(
+            tapDate = tapDate,
+            latestDate = latestPersistedTodayDate,
+            latestToday = latestPersistedToday,
+            uiDate = state.currentDate,
+            uiToday = state.todayCount,
+            allDaysCountForTapDate = state.allDays
+                .firstOrNull {
+                    it.dateKey == tapDate.toString()
+                }?.count
+        )
+    }
+
     /**
      * Round 28 Area A F9/F10: [onAccepted] (the tap
      * vibration) fires ONLY when the tap actually
@@ -2243,12 +2350,10 @@ class MainViewModel(
         // guard is the judge and its result path below
         // gives the same single cap message.
         val tapDate = refreshCurrentDate()
+        // Round 33 Area A F5: date-keyed sources, not
+        // 0 on a collector date mismatch.
         val persistedTodayForTapDate =
-            if (latestPersistedTodayDate == tapDate) {
-                latestPersistedToday
-            } else {
-                0L
-            }
+            persistedTodayForCapCheck(tapDate)
         if (persistedTodayForTapDate >= DuroodRepository.MAX_COUNT) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = 1L, added = 0L)
@@ -2328,12 +2433,12 @@ class MainViewModel(
         // as if it counted. A partial add still accepts
         // and reports through capFeedbackMessage.
         val tapDate = refreshCurrentDate()
+        // Round 33 Area A F5: date-keyed sources — a
+        // collector date mismatch used to read 0, so
+        // at-cap today accepted and the dialog closed
+        // losing the typed amount.
         val persistedToday =
-            if (latestPersistedTodayDate == tapDate) {
-                latestPersistedToday
-            } else {
-                0L
-            }
+            persistedTodayForCapCheck(tapDate)
         if (persistedToday >= DuroodRepository.MAX_COUNT) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = amount, added = 0L)
@@ -2360,8 +2465,16 @@ class MainViewModel(
         }
     }
 
-    fun onEditDayCount(dateKey: String, newCount: Long, oldCount: Long) {
-        launchSafe {
+    // Round 33 Area A F6: Boolean accepted, like the
+    // custom-counter dialogs — a delete/sign-out fence
+    // refusal keeps the History dialog (and its typed
+    // input) open instead of closing as if saved.
+    fun onEditDayCount(
+        dateKey: String,
+        newCount: Long,
+        oldCount: Long
+    ): Boolean {
+        return launchSafe {
             // Round 6 Area A P3: the History dialog edits an
             // ABSOLUTE count ("Durood Count" typed value, and the
             // reduction confirmation quotes the resulting total).
@@ -2385,6 +2498,17 @@ class MainViewModel(
     ): Boolean {
         val cleanName = name.trim()
         if (cleanName.isEmpty() || targetCount <= 0L) return false
+        // Round 33 Area A F5: the 1,000-counter cap
+        // refuses SYNCHRONOUSLY — entry used to accept,
+        // the dialog closed, and the repository's async
+        // cap throw lost the typed name/target.
+        customCounterCapMessage(
+            uiState.value.customCounters.size,
+            DuroodRepository.MAX_CUSTOM_COUNTERS
+        )?.let { message ->
+            statusMessageFlow.value = message
+            return false
+        }
         return launchSafe {
             val id = repository.createCustomCounter(currentUserId, cleanName, targetCount)
             onCreated(id)
@@ -2433,6 +2557,22 @@ class MainViewModel(
         onAccepted: () -> Unit = {}
     ): Boolean {
         if (amount <= 0L) return false
+        // Round 33 Area A F5: at-cap counter refuses
+        // synchronously in the VM too (the screen check
+        // alone left the generic "please wait" notice
+        // for a permanent cap).
+        val counter = uiState.value.customCounters
+            .firstOrNull { it.id == counterId }
+        if (counter != null &&
+            counter.currentCount >=
+            DuroodRepository.MAX_COUNT
+        ) {
+            statusMessageFlow.value =
+                capFeedbackMessage(
+                    requested = amount, added = 0L
+                )
+            return false
+        }
         return launchSafe {
             val added = repository.incrementCustomCounter(
                 currentUserId, counterId, amount
@@ -2485,8 +2625,10 @@ class MainViewModel(
         }
     }
 
-    fun onDeleteCustomCounter(counterId: String) {
-        launchSafe {
+    // Round 33 Area A F6: Boolean accepted — fence
+    // refusal keeps the delete dialog open.
+    fun onDeleteCustomCounter(counterId: String): Boolean {
+        return launchSafe {
             repository.deleteCustomCounter(currentUserId, counterId)
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
@@ -5570,6 +5712,11 @@ class MainViewModel(
                     updateStateFlow.value = updateStateFlow.value.copy(isCheckSettled = true)
                 }
             }
+            // Round 33 Area A F2: resume at most once
+            // per version in this check — the cached
+            // branch and the fresh branch both resumed
+            // the same download.
+            var resumedForVersionCode: Int? = null
             try {
                 val cached = AppUpdateManager.getCachedAvailableUpdate(appContext)
                 if (cached != null) {
@@ -5583,6 +5730,7 @@ class MainViewModel(
                     )
                     restoreDownloadedUpdateIfAvailable(cached)
                     resumeInProgressDownloadIfAny(cached)
+                    resumedForVersionCode = cached.versionCode
                     settleWatchdog.cancel()
                 }
 
@@ -5609,8 +5757,29 @@ class MainViewModel(
                 // Stamp only once the check actually runs.
                 lastUpdateCheckAtMillis = nowMillis
 
-                val latest = AppUpdateManager.checkForUpdate(appContext)
-                if (latest == null) {
+                // Round 33 Area A F1: distinguish proven
+                // no-update from fetch failure. A failed
+                // fetch with no cache also resolved to
+                // null and was treated as latest: tray
+                // 7001 cancelled, state wiped, stale tap
+                // claimed the latest version.
+                val checkResult = AppUpdateManager
+                    .checkForUpdateWithOutcome(appContext)
+                val latest = checkResult.update
+                if (checkResult.outcome ==
+                    AppUpdateManager.UpdateCheckOutcome
+                        .FETCH_FAILED && latest == null
+                ) {
+                    // Proves nothing: keep any state and
+                    // the tray item, settle only.
+                    updateStateFlow.value =
+                        updateStateFlow.value.copy(
+                            isCheckSettled = true,
+                            checkCompletedNoUpdate = false
+                        )
+                } else if (latest == null) {
+                    // Proven no-update (remote answered,
+                    // not newer).
                     activeDownloadId = null
                     downloadedApkFile = null
                     // Round 30 Area A F4: the check
@@ -5637,7 +5806,14 @@ class MainViewModel(
                         checkCompletedNoUpdate = false
                     )
                     restoreDownloadedUpdateIfAvailable(latest)
-                    resumeInProgressDownloadIfAny(latest)
+                    // Round 33 Area A F2: skip the
+                    // duplicate resume for the version
+                    // the cached branch already resumed.
+                    if (resumedForVersionCode !=
+                        latest.versionCode
+                    ) {
+                        resumeInProgressDownloadIfAny(latest)
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -5777,6 +5953,9 @@ class MainViewModel(
         )
         activeDownloadJob?.cancel()
         activeDownloadJob = null
+        // Round 33 Area A F2: release the observation
+        // claim with the job.
+        downloadObservationClaim.release()
         // Round 30 Area A F4: no download, no tray item.
         UpdateDownloadCompleteReceiver
             .cancelInstallNotification(appContext)
@@ -5983,7 +6162,13 @@ class MainViewModel(
         val generation =
             AppUpdateManager.beginDownloadGeneration()
         activeDownloadGeneration = generation
-        activeDownloadJob = viewModelScope.launch {
+        // Round 33 Area A F2: never overwrite a live
+        // observation job without cancelling it — the
+        // orphaned collector kept running (installer
+        // twice, its Failed handling lost).
+        activeDownloadJob?.cancel()
+        downloadObservationClaim.claim()
+        val observationJob = viewModelScope.launch {
             if (!isResume) {
                 updateStateFlow.value = updateStateFlow.value.copy(
                     isPreparingUpdate = true,
@@ -6121,6 +6306,16 @@ class MainViewModel(
                 }
             }
         }
+        activeDownloadJob = observationJob
+        observationJob.invokeOnCompletion {
+            // Round 33 Area A F2: release the claim
+            // only if this job is still the current
+            // observation (a replacement owns it now).
+            if (activeDownloadJob === observationJob) {
+                activeDownloadJob = null
+                downloadObservationClaim.release()
+            }
+        }
     }
 
     // Round 1 U-P2-5: the user killed the app mid-download, the download kept
@@ -6134,14 +6329,34 @@ class MainViewModel(
         if (state.pendingInstallReady || state.isDownloading || state.isPreparingUpdate) return
         if (downloadedApkFile != null) return
         if (activeDownloadJob?.isActive == true) return
+        // Round 33 Area A F2: claim SYNCHRONOUSLY,
+        // before the async probe — the check-then-
+        // launch window let two resumes both start
+        // collectors for the same download.
+        if (!downloadObservationClaim.tryClaim()) return
         viewModelScope.launch {
             // Fix 316 (BUG-9): the nested launch escapes the outer BUG-1 try
             // in checkForAppUpdate, so guard it here — a DataStore throw
             // must never crash the app on Home entry.
-            runCatching {
-                if (AppUpdateManager.findResumableDownloadId(appContext) > 0L) {
+            val resumed = runCatching {
+                if (activeDownloadJob?.isActive == true) {
+                    // A user-started observation landed
+                    // during the probe; it owns the claim.
+                    true
+                } else if (AppUpdateManager.findResumableDownloadId(appContext) > 0L) {
                     startDownloadObservation(update, isResume = true)
+                    true
+                } else {
+                    false
                 }
+            }.getOrDefault(false)
+            if (!resumed) {
+                // Nothing to resume (or the probe
+                // failed): release the claim so a
+                // later check can retry. A started
+                // observation owns the claim until its
+                // job completes.
+                downloadObservationClaim.release()
             }
         }
     }

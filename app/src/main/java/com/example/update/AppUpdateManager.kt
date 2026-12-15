@@ -466,13 +466,61 @@ object AppUpdateManager {
     private const val PROGRESS_CARD_FILE_NAME = "progress_share_card.png"
     private const val ONE_CRORE_TARGET = 10_000_000L
 
+    // Round 33 Area A F1: a null update used to mean
+    // both "checked, already latest" and "fetch failed,
+    // nothing cached" — the VM claimed latest and
+    // cancelled the 7001 tray item on a failed fetch.
+    // The outcome separates proven no-update (the
+    // remote answered, not newer) from fetch failure.
+    enum class UpdateCheckOutcome {
+        UPDATE_AVAILABLE, NO_UPDATE, FETCH_FAILED
+    }
+
+    data class UpdateCheckResult(
+        val update: AppUpdateInfo?,
+        val outcome: UpdateCheckOutcome
+    )
+
+    /** Pure classification for tests. */
+    internal fun classifyUpdateCheck(
+        remote: AppUpdateInfo?,
+        installedVersionCode: Int,
+        resolvedUpdate: AppUpdateInfo?
+    ): UpdateCheckResult = when {
+        remote == null -> UpdateCheckResult(
+            resolvedUpdate,
+            UpdateCheckOutcome.FETCH_FAILED
+        )
+        remote.versionCode > installedVersionCode ->
+            UpdateCheckResult(
+                resolvedUpdate ?: remote,
+                UpdateCheckOutcome.UPDATE_AVAILABLE
+            )
+        else -> UpdateCheckResult(
+            null, UpdateCheckOutcome.NO_UPDATE
+        )
+    }
+
+    suspend fun checkForUpdateWithOutcome(
+        context: Context,
+        installedVersionCode: Int = BuildConfig.VERSION_CODE
+    ): UpdateCheckResult {
+        val remote = source.fetchLatestRelease()
+        val resolved = applyFetchedRelease(
+            context, installedVersionCode, remote
+        )
+        return classifyUpdateCheck(
+            remote, installedVersionCode, resolved
+        )
+    }
+
     suspend fun checkForUpdate(
         context: Context,
         installedVersionCode: Int = BuildConfig.VERSION_CODE
-    ): AppUpdateInfo? {
-        val remote = source.fetchLatestRelease()
-        return applyFetchedRelease(context, installedVersionCode, remote)
-    }
+    ): AppUpdateInfo? =
+        checkForUpdateWithOutcome(
+            context, installedVersionCode
+        ).update
 
     /** S-P3-5: exposes the raw version.json fetch so the daily worker can
      * tell "could not check" apart from "no update available". */
@@ -1138,6 +1186,64 @@ object AppUpdateManager {
         }
     }
 
+    // Round 33 Area A F3: clear the pending-download
+    // pref ONLY when it still holds the snapshot id
+    // this caller judged. Four sites removed the key
+    // unconditionally outside the Round 32 mutex — a
+    // fresh download persisting its id between the
+    // snapshot read and the clear lost its pref (its
+    // row then looked orphaned / unresumable). The
+    // check runs inside the DataStore edit, which is
+    // atomic against the fresh download's persist
+    // edit, and ids are never reused, so a different
+    // stored id is always a newer download's.
+    internal fun shouldClearPendingId(
+        storedId: Long?,
+        snapshotId: Long?
+    ): Boolean =
+        snapshotId != null && storedId == snapshotId
+
+    internal suspend fun clearPendingDownloadIdIfMatches(
+        context: Context,
+        snapshotId: Long?
+    ) {
+        if (snapshotId == null) return
+        try {
+            context.applicationContext.updatePrefs.edit {
+                if (shouldClearPendingId(
+                        it[KEY_PENDING_DOWNLOAD_ID],
+                        snapshotId
+                    )
+                ) {
+                    it.remove(KEY_PENDING_DOWNLOAD_ID)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    // Test seams for the F3 fence above.
+    internal suspend fun setPendingDownloadIdForTest(
+        context: Context,
+        downloadId: Long?
+    ) {
+        context.applicationContext.updatePrefs.edit {
+            if (downloadId == null) {
+                it.remove(KEY_PENDING_DOWNLOAD_ID)
+            } else {
+                it[KEY_PENDING_DOWNLOAD_ID] = downloadId
+            }
+        }
+    }
+
+    internal suspend fun pendingDownloadIdForTest(
+        context: Context
+    ): Long? =
+        context.applicationContext.updatePrefs.data
+            .first()[KEY_PENDING_DOWNLOAD_ID]
+
     suspend fun findCompletedDownload(
         context: Context,
         expectedVersionCode: Int? = null,
@@ -1190,7 +1296,10 @@ object AppUpdateManager {
             if (expectedVersionCode != null) {
                 runCatching { if (candidateFile.exists()) candidateFile.delete() }
                 runCatching { dm.remove(persistedId) }
-                appContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+                // Round 33 Area A F3: snapshot-fenced.
+                clearPendingDownloadIdIfMatches(
+                    appContext, persistedId
+                )
             }
             return@withContext null
         }
@@ -1215,7 +1324,12 @@ object AppUpdateManager {
         return if (status == DownloadManager.STATUS_RUNNING || status == DownloadManager.STATUS_PAUSED || status == DownloadManager.STATUS_PENDING) {
             persistedId
         } else {
-            context.applicationContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+            // Round 33 Area A F3: snapshot-fenced
+            // (also safe inside downloadApk's mutex —
+            // no lock is taken here).
+            clearPendingDownloadIdIfMatches(
+                context, persistedId
+            )
             -1L
         }
     }
@@ -1365,7 +1479,11 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                         if (!destFile.exists() || destFile.length() == 0L || !isValidApkFile(appContext, destFile) || !matchesExpectedRelease(destFile, update)) {
                             runCatching { destFile.delete() }
                             runCatching { dm.remove(downloadId) }
-                            appContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+                            // Round 33 Area A F3:
+                            // snapshot-fenced.
+                            clearPendingDownloadIdIfMatches(
+                                appContext, downloadId
+                            )
                             emit(
                                 ApkDownloadState.Failed(
                                     "Downloaded file is not a valid APK package. Check the release APK URL."
@@ -1469,7 +1587,10 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
             }
             if (!keepRow) {
                 runCatching { dm.remove(persistedId) }
-                appContext.updatePrefs.edit { it.remove(KEY_PENDING_DOWNLOAD_ID) }
+                // Round 33 Area A F3: snapshot-fenced.
+                clearPendingDownloadIdIfMatches(
+                    appContext, persistedId
+                )
             }
         }
         val downloadsDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return@withContext

@@ -1421,7 +1421,15 @@ internal fun AppUpdateDialog(
                     // forced dialog has no escape yet —
                     // hideUpdateDialogTemporarily refuses
                     // there, so the button was a dead tap.
-                    if (isDownloading && canDismiss) {
+                    // Round 33 Area A minor: also while
+                    // PREPARING (pre-install sync, up to
+                    // 10s) — Later is disabled then and
+                    // this was the only escape missing.
+                    // Hiding cancels nothing; the install
+                    // popup returns when ready.
+                    if ((isDownloading || isPreparing) &&
+                        canDismiss
+                    ) {
                         TextButton(
                             onClick = onMinimiseDownload,
                             modifier = Modifier

@@ -2,6 +2,9 @@ package com.example.announcements
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.safeGetBoolean
+import com.example.safeGetInt
+import com.example.safeGetStringSet
 import android.os.SystemClock
 import com.example.BuildConfig
 import com.example.qa.truncateSurrogateSafe
@@ -31,30 +34,6 @@ internal object AnnouncementStoreLock {
     internal val lock = Any()
     inline fun <T> withLock(block: () -> T): T = synchronized(lock) { block() }
 }
-
-// Round 32 Area C (P3-5): corrupt-typed prefs values read
-// as the default for THAT read only. A typed getter
-// (getStringSet/getInt/getBoolean) throws
-// ClassCastException when the stored value is another
-// type; the Round 31 guards covered the sweep sources,
-// but the dispatched-guard prune/was/mark/clear/version
-// reads, the daily-cap load, the audience migration flag,
-// the retry counts and the milestone set still threw —
-// one corrupt value crashed dispatch/history paths. The
-// next write of the same key overwrites the corrupt value
-// with a good one.
-internal fun SharedPreferences.safeGetStringSet(key: String): Set<String> =
-    runCatching { getStringSet(key, emptySet()) }.getOrNull() ?: emptySet()
-
-internal fun SharedPreferences.safeGetInt(key: String, default: Int): Int =
-    runCatching { getInt(key, default) }.getOrDefault(default)
-
-internal fun SharedPreferences.safeGetBoolean(
-    key: String,
-    default: Boolean
-): Boolean =
-    runCatching { getBoolean(key, default) }.getOrDefault(default)
-
 
 // Round 4 Area C (P3): bounded id sets must evict the OLDEST
 // entry. SharedPreferences StringSets are unordered, so the old

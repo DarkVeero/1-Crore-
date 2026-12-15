@@ -240,6 +240,12 @@ object BackupCodec {
         return total
     }
 
+    // Round 33 Area A F8: a stream whose read()
+    // returns 0 for a non-empty buffer (broken
+    // provider) looped forever in the head peek and
+    // the body read. Bounded retries, then fail.
+    internal const val MAX_ZERO_READS = 100
+
     /**
      * Round 2 Area A P2-8: read a backup stream fully but bounded.
      * Throws IllegalStateException with a user-readable message when
@@ -257,11 +263,22 @@ object BackupCodec {
         // file still cannot balloon memory.
         val head = ByteArray(4)
         var headSize = 0
+        var zeroReads = 0
         while (headSize < head.size) {
             val read = input.read(
                 head, headSize, head.size - headSize
             )
             if (read < 0) break
+            if (read == 0) {
+                // Round 33 Area A F8: zero-read guard.
+                if (++zeroReads > MAX_ZERO_READS) {
+                    throw IllegalStateException(
+                        "Could not read the selected file."
+                    )
+                }
+                continue
+            }
+            zeroReads = 0
             headSize += read
         }
         val encoding = sniffBackupEncoding(
@@ -269,40 +286,159 @@ object BackupCodec {
         )
         val rawCap = MAX_BACKUP_BYTES.toLong() *
             encoding.rawBytesPerChar
-        val buffer = ByteArray(64 * 1024)
-        val out = java.io.ByteArrayOutputStream()
-        out.write(head, 0, headSize)
-        var total = headSize.toLong()
+        // Round 33 Area A F8: stream-decode instead of
+        // buffering the whole raw file (64 MB for
+        // UTF-32) + a toByteArray copy + the decoded
+        // String all live at once (~160 MB peak), with
+        // the decoded-size check only AFTER all of it.
+        // The decoder reads through a counting,
+        // zero-read-guarded stream; decoded size is
+        // checked per chunk while reading, so an
+        // over-cap file is refused before it is fully
+        // materialised and no raw copy is retained.
+        val guarded = ZeroReadGuardInputStream(
+            input, rawCap - headSize
+        )
+        val combined = java.io.SequenceInputStream(
+            java.io.ByteArrayInputStream(
+                head, 0, headSize
+            ),
+            guarded
+        )
+        val reader = java.io.BufferedReader(
+            java.io.InputStreamReader(
+                combined,
+                java.nio.charset.Charset.forName(
+                    encoding.charsetName
+                )
+            )
+        )
+        val builder = StringBuilder()
+        val chunk = CharArray(8192)
+        var decodedUtf8Bytes = 0L
+        // A surrogate pair split across chunks counts
+        // 4 UTF-8 bytes once, not 3+3.
+        var pendingHighSurrogate = false
+        var zeroChunkReads = 0
         while (true) {
-            val read = input.read(buffer)
+            val read = reader.read(chunk)
             if (read < 0) break
-            total += read
-            if (total > rawCap) {
+            if (read == 0) {
+                if (++zeroChunkReads > MAX_ZERO_READS) {
+                    throw IllegalStateException(
+                        "Could not read the selected file."
+                    )
+                }
+                continue
+            }
+            zeroChunkReads = 0
+            var i = 0
+            if (pendingHighSurrogate) {
+                decodedUtf8Bytes +=
+                    if (chunk[0].isLowSurrogate()) {
+                        i = 1
+                        4L
+                    } else {
+                        3L
+                    }
+                pendingHighSurrogate = false
+            }
+            while (i < read) {
+                val ch = chunk[i]
+                decodedUtf8Bytes += when {
+                    ch.code < 0x80 -> 1L
+                    ch.code < 0x800 -> 2L
+                    ch.isHighSurrogate() &&
+                        i + 1 < read &&
+                        chunk[i + 1].isLowSurrogate() -> {
+                        i++
+                        4L
+                    }
+                    ch.isHighSurrogate() &&
+                        i + 1 >= read -> {
+                        pendingHighSurrogate = true
+                        0L
+                    }
+                    else -> 3L
+                }
+                i++
+            }
+            if (decodedUtf8Bytes > MAX_BACKUP_BYTES) {
                 throw IllegalStateException(
                     "Backup file is too large (over ${MAX_BACKUP_BYTES / (1024 * 1024)} MB)."
                 )
             }
-            out.write(buffer, 0, read)
+            builder.append(chunk, 0, read)
+        }
+        if (pendingHighSurrogate) {
+            decodedUtf8Bytes += 3L
+            if (decodedUtf8Bytes > MAX_BACKUP_BYTES) {
+                throw IllegalStateException(
+                    "Backup file is too large (over ${MAX_BACKUP_BYTES / (1024 * 1024)} MB)."
+                )
+            }
         }
         // Round 31 Area A F8: editor re-saves as
         // UTF-16LE/BE (and now UTF-32LE/BE) decode with
         // their charset; the decoded BOM is U+FEFF and
         // stripLeadingBom removes it, as for UTF-8.
         // No BOM = UTF-8, exactly as before.
-        val text = stripLeadingBom(
-            String(
-                out.toByteArray(),
-                java.nio.charset.Charset.forName(
-                    encoding.charsetName
-                )
-            )
-        )
-        if (utf8Length(text) > MAX_BACKUP_BYTES) {
-            throw IllegalStateException(
-                "Backup file is too large (over ${MAX_BACKUP_BYTES / (1024 * 1024)} MB)."
-            )
+        return stripLeadingBom(builder.toString())
+    }
+
+    /**
+     * Round 33 Area A F8: counts raw bytes against
+     * [rawCap] and refuses a stream that keeps
+     * returning 0 for a non-empty read buffer instead
+     * of looping forever. Internal for tests.
+     */
+    internal class ZeroReadGuardInputStream(
+        private val delegate: InputStream,
+        private val rawCap: Long
+    ) : InputStream() {
+        private var total = 0L
+        private var zeroReads = 0
+
+        override fun read(): Int {
+            val single = ByteArray(1)
+            val read = read(single, 0, 1)
+            return if (read < 0) {
+                -1
+            } else {
+                single[0].toInt() and 0xFF
+            }
         }
-        return text
+
+        override fun read(
+            buffer: ByteArray,
+            offset: Int,
+            length: Int
+        ): Int {
+            if (length == 0) return 0
+            while (true) {
+                val read = delegate.read(
+                    buffer, offset, length
+                )
+                if (read < 0) return -1
+                if (read == 0) {
+                    if (++zeroReads > MAX_ZERO_READS) {
+                        throw IllegalStateException(
+                            "Could not read the " +
+                                "selected file."
+                        )
+                    }
+                    continue
+                }
+                zeroReads = 0
+                total += read
+                if (total > rawCap) {
+                    throw IllegalStateException(
+                        "Backup file is too large (over ${MAX_BACKUP_BYTES / (1024 * 1024)} MB)."
+                    )
+                }
+                return read
+            }
+        }
     }
 
     private fun isValidDateKey(dateKey: String): Boolean {

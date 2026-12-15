@@ -109,7 +109,9 @@ private data class PendingReduction(
 fun HistoryScreen(
     uiState: MainUiState,
     historyDays: List<DailyCountEntity>,
-    onEditDayCount: (dateKey: String, newCount: Long, oldCount: Long) -> Unit,
+    // Round 33 Area A F6: Boolean accepted — fence
+    // refusal keeps the dialog + typed input.
+    onEditDayCount: (dateKey: String, newCount: Long, oldCount: Long) -> Boolean,
     onOpenMessagesHistory: () -> Unit = {}
 ) {
     val palette = AppThemeColors.palette
@@ -351,10 +353,18 @@ fun HistoryScreen(
                         oldTotal = oldTotal,
                         newTotal = newTotal
                     )
+                    // Reduction confirm is the next
+                    // stage, not a refusal.
+                    true
                 } else {
-                    onEditDayCount(activeEditKey, safeNew, liveOld)
-                    revealDate(activeEditKey)
-                    editingDateKey = null
+                    val accepted = onEditDayCount(
+                        activeEditKey, safeNew, liveOld
+                    )
+                    if (accepted) {
+                        revealDate(activeEditKey)
+                        editingDateKey = null
+                    }
+                    accepted
                 }
             }
         )
@@ -379,10 +389,16 @@ fun HistoryScreen(
                         oldTotal = oldTotal,
                         newTotal = newTotal
                     )
+                    true
                 } else {
-                    onEditDayCount(dateKey, safeNew, oldDayCount)
-                    revealDate(dateKey)
-                    showAddDateDialog = false
+                    val accepted = onEditDayCount(
+                        dateKey, safeNew, oldDayCount
+                    )
+                    if (accepted) {
+                        revealDate(dateKey)
+                        showAddDateDialog = false
+                    }
+                    accepted
                 }
             }
         )
@@ -390,6 +406,9 @@ fun HistoryScreen(
 
     val reduction = pendingReduction
     if (reduction != null) {
+        var reductionRefused by remember(
+            reduction.dateKey, reduction.newCount
+        ) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { pendingReduction = null },
             containerColor = palette.cardSurface,
@@ -404,11 +423,30 @@ fun HistoryScreen(
             },
             text = {
                 val liveOld = liveDayCount(reduction.dateKey)
-                Text(
-                    text = "Are you sure? This will reduce your total from ${formatNumber(uiState.totalCount)} to ${formatNumber((uiState.totalCount - liveOld + reduction.newCount).coerceAtLeast(0L))}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.onCard
-                )
+                Column(
+                    verticalArrangement =
+                        Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Are you sure? This will reduce your total from ${formatNumber(uiState.totalCount)} to ${formatNumber((uiState.totalCount - liveOld + reduction.newCount).coerceAtLeast(0L))}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.onCard
+                    )
+                    // Round 33 Area A F6: fence refusal
+                    // keeps the confirm (and the edit
+                    // dialog behind it) open.
+                    if (reductionRefused) {
+                        Text(
+                            text = "Could not save right now — please wait and try again.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.error,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.testTag(
+                                "reduction_refused_notice"
+                            )
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -439,11 +477,19 @@ fun HistoryScreen(
                                 )
                                 return@BlackPillButton
                             }
-                            onEditDayCount(reduction.dateKey, reduction.newCount, liveOld)
-                            revealDate(reduction.dateKey)
-                            pendingReduction = null
-                            editingDateKey = null
-                            showAddDateDialog = false
+                            val accepted = onEditDayCount(
+                                reduction.dateKey,
+                                reduction.newCount,
+                                liveOld
+                            )
+                            if (accepted) {
+                                revealDate(reduction.dateKey)
+                                pendingReduction = null
+                                editingDateKey = null
+                                showAddDateDialog = false
+                            } else {
+                                reductionRefused = true
+                            }
                         },
                         modifier = Modifier.testTag("confirm_reduce_day_button")
                     )
@@ -463,10 +509,13 @@ private fun EditDayCountDialog(
     today: LocalDate,
     currentCount: Long,
     onDismiss: () -> Unit,
-    onSave: (Long) -> Unit
+    onSave: (Long) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     var input by remember(dateKey) { mutableStateOf(currentCount.toString()) }
+    var saveRefused by remember(dateKey) {
+        mutableStateOf(false)
+    }
     val parsed = input.toLongOrNull()?.takeIf { it in 0L..100_000_000L }
     // P3-5: over-max typed value warns, never truncates.
     val overMax = (input.toLongOrNull() ?: 0L) > 100_000_000L
@@ -487,6 +536,7 @@ private fun EditDayCountDialog(
                 OutlinedTextField(
                     value = input,
                     onValueChange = { raw ->
+                        saveRefused = false
                         input = GroupLogic.normalizeDigitInput(raw)
                             .filter { it.isDigit() }.take(12)
                     },
@@ -510,6 +560,17 @@ private fun EditDayCountDialog(
                         .fillMaxWidth()
                         .testTag("edit_day_count_input")
                 )
+                if (saveRefused) {
+                    Text(
+                        text = "Could not save right now — please wait and try again.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag(
+                            "edit_day_refused_notice"
+                        )
+                    )
+                }
             }
         },
         confirmButton = {
@@ -522,7 +583,7 @@ private fun EditDayCountDialog(
                     enabled = parsed != null,
                     onClick = {
                         val value = parsed ?: return@BlackPillButton
-                        onSave(value)
+                        saveRefused = !onSave(value)
                     },
                     modifier = Modifier.testTag("save_day_count_button")
                 )
@@ -536,7 +597,7 @@ private fun AddPastDateDialog(
     today: LocalDate,
     existingByDate: Map<String, Long>,
     onDismiss: () -> Unit,
-    onSave: (String, Long) -> Unit
+    onSave: (String, Long) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     var dateInput by remember(today) { mutableStateOf(today.minusDays(1).toString()) }
@@ -561,6 +622,7 @@ private fun AddPastDateDialog(
     var dateTouched by remember(today) { mutableStateOf(false) }
     var countTouched by remember { mutableStateOf(false) }
     var submitAttempted by remember { mutableStateOf(false) }
+    var saveRefused by remember { mutableStateOf(false) }
     val showDateError = showFieldError(
         dateError != null, dateTouched, submitAttempted
     )
@@ -634,6 +696,17 @@ private fun AddPastDateDialog(
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (saveRefused) {
+                    Text(
+                        text = "Could not save right now — please wait and try again.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag(
+                            "log_date_refused_notice"
+                        )
+                    )
+                }
                 if (parsedCount == 0L && existingCount == 0L &&
                     (countTouched || submitAttempted)
                 ) {
@@ -672,7 +745,10 @@ private fun AddPastDateDialog(
                                 isMeaningfulSave &&
                                 parsedCount != null
                             ) {
-                                onSave(dateInput.trim(), parsedCount)
+                                saveRefused = !onSave(
+                                    dateInput.trim(),
+                                    parsedCount
+                                )
                             } else if (!saveEnabled) {
                                 submitAttempted = true
                             }

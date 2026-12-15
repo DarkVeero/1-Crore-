@@ -4359,7 +4359,7 @@ class ExampleRobolectricTest {
                         com.example.ui.screens.HistoryScreen(
                             uiState = MainUiState(isLoading = false, announcementHistory = historyNewestFirst),
                             historyDays = emptyList(),
-                            onEditDayCount = { _, _, _ -> },
+                            onEditDayCount = { _, _, _ -> true },
                             onOpenMessagesHistory = { showMessagesHistoryScreen = true }
                         )
                     }

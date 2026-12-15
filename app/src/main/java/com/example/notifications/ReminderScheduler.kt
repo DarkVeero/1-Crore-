@@ -1,5 +1,10 @@
 package com.example.notifications
 
+import com.example.safeGetBoolean
+import com.example.safeGetInt
+import com.example.safeGetLong
+import com.example.safeGetString
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlarmManager
@@ -338,14 +343,14 @@ object ReminderScheduler {
 
     fun getSavedScheduleConfig(context: Context): SavedReminderSchedule? {
         val prefs = context.applicationContext.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_HAS_CFG, false)) return null
+        if (!prefs.safeGetBoolean(KEY_HAS_CFG, false)) return null
         return SavedReminderSchedule(
-            userId = prefs.getString(KEY_CFG_USER_ID, null)?.takeIf { it.isNotBlank() },
-            enabled = prefs.getBoolean(KEY_CFG_ENABLED, true),
-            r1Hour = prefs.getInt(KEY_CFG_R1_HOUR, 18).coerceIn(0, 23),
-            r1Minute = prefs.getInt(KEY_CFG_R1_MIN, 0).coerceIn(0, 59),
-            r2Hour = prefs.getInt(KEY_CFG_R2_HOUR, 21).coerceIn(0, 23),
-            r2Minute = prefs.getInt(KEY_CFG_R2_MIN, 0).coerceIn(0, 59)
+            userId = prefs.safeGetString(KEY_CFG_USER_ID, null)?.takeIf { it.isNotBlank() },
+            enabled = prefs.safeGetBoolean(KEY_CFG_ENABLED, true),
+            r1Hour = prefs.safeGetInt(KEY_CFG_R1_HOUR, 18).coerceIn(0, 23),
+            r1Minute = prefs.safeGetInt(KEY_CFG_R1_MIN, 0).coerceIn(0, 59),
+            r2Hour = prefs.safeGetInt(KEY_CFG_R2_HOUR, 21).coerceIn(0, 23),
+            r2Minute = prefs.safeGetInt(KEY_CFG_R2_MIN, 0).coerceIn(0, 59)
         )
     }
 
@@ -493,8 +498,8 @@ object ReminderScheduler {
         // Store the scheduled trigger times (preserve an earlier today trigger only if it hasn't fired yet)
         val schedPrefs = appContext.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
         val nowMillis = now.toInstant().toEpochMilli()
-        val prevDue1 = schedPrefs.getLong(KEY_DUE_SLOT_1_MILLIS, 0L)
-        val prevDue2 = schedPrefs.getLong(KEY_DUE_SLOT_2_MILLIS, 0L)
+        val prevDue1 = schedPrefs.safeGetLong(KEY_DUE_SLOT_1_MILLIS, 0L)
+        val prevDue2 = schedPrefs.safeGetLong(KEY_DUE_SLOT_2_MILLIS, 0L)
         // Round 2 Area C: keep a past due marker only when it still
         // matches the slot's configured time AND the next trigger is
         // tomorrow (today's slot already passed). If the user moved
@@ -950,8 +955,8 @@ object ReminderScheduler {
         val schedPrefsBefore = appContext
             .getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
         val prevDueMarker = when (activeSlot) {
-            1 -> schedPrefsBefore.getLong(KEY_DUE_SLOT_1_MILLIS, 0L)
-            2 -> schedPrefsBefore.getLong(KEY_DUE_SLOT_2_MILLIS, 0L)
+            1 -> schedPrefsBefore.safeGetLong(KEY_DUE_SLOT_1_MILLIS, 0L)
+            2 -> schedPrefsBefore.safeGetLong(KEY_DUE_SLOT_2_MILLIS, 0L)
             else -> 0L
         }
         fun restoreDueMarkerIfBlocked() {
@@ -1173,8 +1178,8 @@ object ReminderScheduler {
         val prefs = context.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
         val dataPrefs = context.reminderPrefs.data.first()
         return dueCatchUpSlots(
-            due1Millis = prefs.getLong(KEY_DUE_SLOT_1_MILLIS, 0L),
-            due2Millis = prefs.getLong(KEY_DUE_SLOT_2_MILLIS, 0L),
+            due1Millis = prefs.safeGetLong(KEY_DUE_SLOT_1_MILLIS, 0L),
+            due2Millis = prefs.safeGetLong(KEY_DUE_SLOT_2_MILLIS, 0L),
             now = now,
             lastSentSlot1Date = dataPrefs[KEY_LAST_SENT_SLOT_1_DATE],
             lastSentSlot2Date = dataPrefs[KEY_LAST_SENT_SLOT_2_DATE]

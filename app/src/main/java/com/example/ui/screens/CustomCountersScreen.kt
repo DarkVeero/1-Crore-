@@ -66,7 +66,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.CustomCounterEntity
 import com.example.groups.GroupLogic
+import com.example.data.DuroodRepository
 import com.example.ui.MainUiState
+import com.example.ui.capFeedbackMessage
+import com.example.ui.customCounterCapMessage
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.DailyProgressRing
 import com.example.ui.components.FaintGridBackground
@@ -86,7 +89,9 @@ fun CustomCountersScreen(
     onOpenCounter: (String) -> Unit,
     onCreateCounter: (name: String, targetCount: Long) -> Boolean,
     onUpdateCounter: (counterId: String, name: String, targetCount: Long, currentCount: Long, countAtDialogOpen: Long) -> Boolean,
-    onDeleteCounter: (counterId: String) -> Unit
+    // Round 33 Area A F6: Boolean accepted — fence
+    // refusal keeps the delete dialog open.
+    onDeleteCounter: (counterId: String) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -205,6 +210,13 @@ fun CustomCountersScreen(
             initialTarget = "",
             initialCount = null,
             onDismiss = { showCreateDialog = false },
+            // Round 33 Area A F5: at the 1,000 cap the
+            // refusal notice names the cap instead of
+            // the generic "please wait".
+            refusalNotice = customCounterCapMessage(
+                uiState.customCounters.size,
+                DuroodRepository.MAX_CUSTOM_COUNTERS
+            ),
             onSave = { name, target, _ ->
                 // Round 32 Area A F10: refusal keeps
                 // the dialog (and typed input) open.
@@ -239,6 +251,9 @@ fun CustomCountersScreen(
 
     val toDelete = deletingCounter
     if (toDelete != null) {
+        var deleteRefused by remember(toDelete.id) {
+            mutableStateOf(false)
+        }
         AlertDialog(
             onDismissRequest = { deletingCounter = null },
             containerColor = palette.cardSurface,
@@ -274,6 +289,19 @@ fun CustomCountersScreen(
                         color = palette.onCardSubtext,
                         modifier = Modifier.testTag("delete_custom_counter_warning")
                     )
+                    // Round 33 Area A F6: fence refusal
+                    // keeps this dialog open and says so.
+                    if (deleteRefused) {
+                        Text(
+                            text = "Could not delete right now — please wait and try again.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.error,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.testTag(
+                                "delete_custom_counter_refused_notice"
+                            )
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -287,8 +315,13 @@ fun CustomCountersScreen(
                     BlackPillButton(
                         text = "Delete",
                         onClick = {
-                            onDeleteCounter(toDelete.id)
-                            deletingCounter = null
+                            // Round 33 Area A F6: close
+                            // only on acceptance.
+                            if (onDeleteCounter(toDelete.id)) {
+                                deletingCounter = null
+                            } else {
+                                deleteRefused = true
+                            }
                         },
                         modifier = Modifier.testTag("confirm_delete_custom_counter")
                     )
@@ -615,6 +648,18 @@ fun CustomCounterDetailScreen(
     if (showCustomAmountDialog) {
         CustomCounterAmountDialog(
             counterName = counter.name,
+            // Round 33 Area A F5: permanent cap gets
+            // the cap message, not "please wait".
+            refusalNotice = if (
+                counter.currentCount >=
+                DuroodRepository.MAX_COUNT
+            ) {
+                capFeedbackMessage(
+                    requested = 1L, added = 0L
+                )
+            } else {
+                null
+            },
             onDismiss = { showCustomAmountDialog = false },
             onConfirm = { amount ->
                 // Round 28 Area A F9: buzz on acceptance
@@ -674,6 +719,9 @@ private fun CreateOrEditCustomCounterDialog(
     initialTarget: String,
     initialCount: Long?,
     onDismiss: () -> Unit,
+    // Round 33 Area A F5: specific refusal wording
+    // (e.g. the counter cap); null = generic notice.
+    refusalNotice: String? = null,
     // Round 32 Area A F10: Boolean accepted — refusal
     // keeps the dialog open with the typed input.
     onSave: (name: String, targetCount: Long, currentCount: Long?) -> Boolean
@@ -816,7 +864,8 @@ private fun CreateOrEditCustomCounterDialog(
                 }
                 if (saveRefused) {
                     Text(
-                        text = "Could not save right now — please wait and try again.",
+                        text = refusalNotice
+                            ?: "Could not save right now — please wait and try again.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.error,
                         fontWeight = FontWeight.Medium,
@@ -883,6 +932,7 @@ private fun CreateOrEditCustomCounterDialog(
 @Composable
 private fun CustomCounterAmountDialog(
     counterName: String,
+    refusalNotice: String? = null,
     onDismiss: () -> Unit,
     // Round 32 Area A F10: Boolean accepted.
     onConfirm: (Long) -> Boolean
@@ -947,7 +997,8 @@ private fun CustomCounterAmountDialog(
                 )
                 if (refused) {
                     Text(
-                        text = "Could not add right now — please wait and try again.",
+                        text = refusalNotice
+                            ?: "Could not add right now — please wait and try again.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.error,
                         fontWeight = FontWeight.Medium,

@@ -360,7 +360,7 @@ class AreaARound27Test {
                     onOpenCounter = { openedId = it },
                     onCreateCounter = { _, _ -> true },
                     onUpdateCounter = { _, _, _, _, _ -> true },
-                    onDeleteCounter = {}
+                    onDeleteCounter = { true }
                 )
             }
         }

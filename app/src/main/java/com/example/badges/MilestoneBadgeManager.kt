@@ -1,5 +1,8 @@
 package com.example.badges
 
+import com.example.safeGetInt
+import com.example.safeGetString
+
 import android.content.Context
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -159,9 +162,9 @@ object MilestoneBadgeManager {
         nowMillis: Long = System.currentTimeMillis()
     ): MilestoneBadgeProgress {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val storedEarned = prefs.getInt(earnedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
-        val storedCelebrated = prefs.getInt(celebratedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
-        val timestamps = parseTimestamps(prefs.getString(timestampsKey(userId), null))
+        val storedEarned = prefs.safeGetInt(earnedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
+        val storedCelebrated = prefs.safeGetInt(celebratedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
+        val timestamps = parseTimestamps(prefs.safeGetString(timestampsKey(userId), null))
 
         val liveTier = tierForCount(mainDuroodTotalCount)
         val removedLockedTimestamps = timestamps.keys.removeAll { it > liveTier }
@@ -213,7 +216,7 @@ object MilestoneBadgeManager {
         val clamped = tier.coerceIn(0, TOTAL_BADGES)
         if (clamped <= 0) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val currentCelebrated = prefs.getInt(celebratedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
+        val currentCelebrated = prefs.safeGetInt(celebratedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
         val nextCelebrated = maxOf(currentCelebrated, clamped)
         if (nextCelebrated != currentCelebrated) {
             prefs.edit()
