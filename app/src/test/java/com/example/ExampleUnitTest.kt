@@ -1522,7 +1522,7 @@ class ExampleUnitTest {
         assertTrue(whatsappText.contains("DRD48K"))
         assertTrue(whatsappText.contains("Halqa-e-Durood"))
         assertFalse(whatsappText.contains("http://"))
-        assertFalse(whatsappText.contains("https://"))
+        assertTrue(whatsappText.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/"))
         assertFalse(whatsappText.contains("onecrore.app"))
     }
 
@@ -1864,7 +1864,7 @@ class ExampleUnitTest {
         assertTrue(groupInviteDefault.contains("Halqa"))
         assertTrue(groupInviteDefault.contains("HALQA1"))
         assertFalse(groupInviteDefault.contains("http://"))
-        assertFalse(groupInviteDefault.contains("https://"))
+        assertTrue(groupInviteDefault.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/HALQA1"))
         assertFalse(groupInviteDefault.contains("onecrore.app"))
         assertEquals(
             UpdateConfig.UPDATE_VERSION_URL,
@@ -2048,7 +2048,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun run3Task2_inviteMessageIsCodeOnlyNoLinks_andExtractsCodeFromPastedInvite() {
+    fun run3Task2_inviteMessageHasJoinLinkAndCode_andExtractsCodeFromPastedInvite() {
         val group = com.example.groups.GroupItem(
             id = "grp_code_only",
             name = "Sixth Year",
@@ -2061,9 +2061,9 @@ class ExampleUnitTest {
             group = group,
             downloadUrl = "https://onecrore.app/ignored-url"
         )
-        assertEquals("Sixth Year\nInvite Code: 7NR343", message)
+        assertEquals("Sixth Year\nJoin: https://gen-lang-client-0318050933.firebaseapp.com/join/7NR343\nInvite Code: 7NR343", message)
         assertFalse(message.contains("http://"))
-        assertFalse(message.contains("https://"))
+        assertTrue(message.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/7NR343"))
         assertFalse(message.contains("onecrore.app"))
 
         // Works whether user enters raw code, lowercase with spaces, or pastes the full WhatsApp invite block
@@ -2443,7 +2443,7 @@ class ExampleUnitTest {
         val whatsAppInvite = com.example.groups.GroupLogic.buildMergedWhatsAppInviteMessage(group)
         assertTrue(whatsAppInvite.contains("QG25JU"))
         assertFalse(whatsAppInvite.contains("http://"))
-        assertFalse(whatsAppInvite.contains("https://"))
+        assertTrue(whatsAppInvite.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/QG25JU"))
     }
 
     @Test

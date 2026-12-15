@@ -54,6 +54,24 @@
                     android:scheme="https"
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
                     android:pathPrefix="/__/auth/action" />
+                <!-- Group invite link: tap -> app opens -> joins group -->
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:pathPrefix="/join" />
+            </intent-filter>
+
+            <!-- Custom-scheme fallback used by the invite landing page
+                 intent:// URL; works even before App Link verification. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data
+                    android:scheme="onecrore"
+                    android:host="join" />
             </intent-filter>
         </activity>
 

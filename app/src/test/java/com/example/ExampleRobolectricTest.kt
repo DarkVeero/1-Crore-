@@ -4814,7 +4814,7 @@ class ExampleRobolectricTest {
             assertTrue(waMessage.contains(inviteCode))
             assertTrue(waMessage.contains("Masjid Circle"))
             assertFalse(waMessage.contains("http://"))
-            assertFalse(waMessage.contains("https://"))
+            assertTrue(waMessage.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/"))
             assertFalse(waMessage.contains("onecrore.app"))
 
             // 2. Run 4 strict isolation: Main counter +1, +Custom, Widget, and Named Custom Counter ONLY update personal total,
@@ -6326,9 +6326,9 @@ class ExampleRobolectricTest {
 
             // Verify invite message has ONLY group name and code, with zero links
             val inviteText = com.example.groups.GroupLogic.buildMergedWhatsAppInviteMessage(hostGroup)
-            assertEquals("Sixth Year\nInvite Code: ${hostGroup.inviteCode}", inviteText)
+            assertEquals("Sixth Year\nJoin: https://gen-lang-client-0318050933.firebaseapp.com/join/${hostGroup.inviteCode}\nInvite Code: ${hostGroup.inviteCode}", inviteText)
             assertFalse(inviteText.contains("http://"))
-            assertFalse(inviteText.contains("https://"))
+            assertTrue(inviteText.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/"))
             assertFalse(inviteText.contains("onecrore.app"))
 
             val repo = com.example.data.DuroodRepository(

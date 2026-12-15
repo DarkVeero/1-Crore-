@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Join group — 1 Crore</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: system-ui, sans-serif; background: #fff; color: #111;
+         min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
+  main { width: 100%; max-width: 420px; text-align: center; }
+  h1 { font-size: 40px; font-weight: 800; letter-spacing: -1px; }
+  p { color: #444; margin: 12px 0 28px; line-height: 1.5; }
+  .code { font-size: 34px; font-weight: 800; letter-spacing: 6px;
+          border: 2px solid #111; border-radius: 16px; padding: 16px 8px; margin-bottom: 24px; }
+  a.btn, button.btn { display: block; width: 100%; padding: 16px; border-radius: 999px;
+          font-size: 17px; font-weight: 700; text-decoration: none; cursor: pointer; }
+  .primary { background: #111; color: #fff; border: 2px solid #111; margin-bottom: 12px; }
+  .secondary { background: #fff; color: #111; border: 2px solid #111; margin-bottom: 12px; }
+  .hint { font-size: 14px; color: #666; margin-top: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>1 Crore</h1>
+  <p>You were invited to join a Durood group.</p>
+  <div class="code" id="code">------</div>
+  <a class="btn primary" id="openApp" href="#">Open in app &amp; join</a>
+  <a class="btn secondary" id="download" href="#">Download the app</a>
+  <button class="btn secondary" id="copyCode" type="button">Copy invite code</button>
+  <p class="hint">After installing, open the app — it will ask to join this group.
+     If it does not, paste the code in Groups &rarr; Join with code.</p>
+</main>
+<script>
+  var DOWNLOAD_URL = "https://drive.usercontent.google.com/download?id=1y4-ujfC3TNr_QYGh0Hr8wULWEGc5Kc39&export=download&confirm=t";
+  var PACKAGE = "com.aistudio.onecrore.xkmqzp";
+  var match = location.pathname.match(/\/join\/([A-Za-z0-9]+)/);
+  var code = (match ? match[1] : new URLSearchParams(location.search).get("code") || "")
+    .toUpperCase().replace(/[^A-Z0-9]/g, "");
+  document.getElementById("code").textContent = code || "------";
+  var inviteLink = location.origin + "/join/" + code;
+  // intent:// opens the installed app directly; if the app is missing,
+  // Android falls back to this same page (download stays visible).
+  var intentUrl = "intent://join/" + code +
+    "#Intent;scheme=onecrore;package=" + PACKAGE +
+    ";S.browser_fallback_url=" + encodeURIComponent(inviteLink) + ";end";
+  document.getElementById("openApp").href = intentUrl;
+  document.getElementById("download").href = DOWNLOAD_URL;
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(function () {});
+    }
+    var ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    ta.remove(); return Promise.resolve();
+  }
+  // Deferred join: copy the invite link BEFORE the download starts, so
+  // the app finds it on the clipboard at first open and offers to join.
+  document.getElementById("download").addEventListener("click", function () {
+    copyText(inviteLink);
+  });
+  document.getElementById("copyCode").addEventListener("click", function () {
+    copyText(code).then(function () {
+      document.getElementById("copyCode").textContent = "Copied";
+    });
+  });
+  // App installed? Open it straight away. Not installed: intent fails
+  // silently / falls back here, download button remains.
+  if (/Android/i.test(navigator.userAgent) && code) {
+    setTimeout(function () { location.href = intentUrl; }, 600);
+  }
+</script>
+</body>
+</html>

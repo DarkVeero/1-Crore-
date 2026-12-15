@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.RadioButtonChecked
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,6 +42,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -86,6 +88,8 @@ import com.example.announcements.AnnouncementLaunchRequest
 import com.example.announcements.AnnouncementOwnerConfig
 import com.example.data.DuroodRepository
 import com.example.floating.FloatingCounterManager
+import com.example.groups.InviteLink
+import com.example.groups.PendingInviteStore
 import com.example.ui.auth.AuthFlowStore
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.LinkPasswordScreen
@@ -254,7 +258,9 @@ fun AppNavigation(
     pendingAnnouncementRequest: AnnouncementLaunchRequest? = null,
     onConsumeAnnouncementRequest: () -> Unit = {},
     pendingOpenUpdateInstall: Boolean = false,
-    onConsumeOpenUpdateInstall: () -> Unit = {}
+    onConsumeOpenUpdateInstall: () -> Unit = {},
+    pendingInviteCode: String? = null,
+    onConsumeInviteCode: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -394,6 +400,8 @@ fun AppNavigation(
                     onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,
                     pendingOpenUpdateInstall = pendingOpenUpdateInstall,
                     onConsumeOpenUpdateInstall = onConsumeOpenUpdateInstall,
+                    pendingInviteCode = pendingInviteCode,
+                    onConsumeInviteCode = onConsumeInviteCode,
                     externalStatusMessage = verificationErrorMessage,
                     onClearExternalStatusMessage = { verificationErrorMessage = null },
                     onPasswordLinked = {
@@ -447,6 +455,8 @@ private fun AuthenticatedAppRoot(
     onConsumeAnnouncementRequest: () -> Unit,
     pendingOpenUpdateInstall: Boolean = false,
     onConsumeOpenUpdateInstall: () -> Unit = {},
+    pendingInviteCode: String? = null,
+    onConsumeInviteCode: () -> Unit = {},
     externalStatusMessage: String? = null,
     onClearExternalStatusMessage: () -> Unit = {},
     onPasswordLinked: () -> Unit,
@@ -587,6 +597,8 @@ private fun AuthenticatedAppRoot(
                             onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,
                             pendingOpenUpdateInstall = pendingOpenUpdateInstall,
                             onConsumeOpenUpdateInstall = onConsumeOpenUpdateInstall,
+                            pendingInviteCode = pendingInviteCode,
+                            onConsumeInviteCode = onConsumeInviteCode,
                             externalStatusMessage = externalStatusMessage,
                             onClearExternalStatusMessage = onClearExternalStatusMessage
                         )
@@ -669,6 +681,8 @@ internal fun MainTabScaffold(
     onConsumeAnnouncementRequest: () -> Unit = {},
     pendingOpenUpdateInstall: Boolean = false,
     onConsumeOpenUpdateInstall: () -> Unit = {},
+    pendingInviteCode: String? = null,
+    onConsumeInviteCode: () -> Unit = {},
     externalStatusMessage: String? = null,
     onClearExternalStatusMessage: () -> Unit = {}
 ) {
@@ -751,6 +765,64 @@ internal fun MainTabScaffold(
         navigateToTab(AppTab.HOME.route)
         viewModel.openAnnouncementFromNotification(request)
         onConsumeAnnouncementRequest()
+    }
+
+    // Group invite LINK (owner order 15 Dec 2026): code arrived by deep
+    // link (persisted across sign-in/setup) -> join directly with the
+    // exact manual-join logic, then open the joined group.
+    LaunchedEffect(pendingInviteCode) {
+        val code = pendingInviteCode ?: return@LaunchedEffect
+        onConsumeInviteCode()
+        viewModel.onJoinGroupByCode(code) { joined ->
+            navController.navigate("group_detail/${joined.id}")
+        }
+    }
+
+    // Deferred join after install: the landing page copies the invite
+    // link when Download is tapped. Once per cold start, if the
+    // clipboard holds exactly an invite link / bare code (and the user
+    // has not dismissed that code), ASK before joining — never silent.
+    var clipboardInviteCode by remember { mutableStateOf<String?>(null) }
+    var clipboardChecked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (clipboardChecked || pendingInviteCode != null) return@LaunchedEffect
+        clipboardChecked = true
+        val clipText = runCatching {
+            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                as? android.content.ClipboardManager
+            clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()
+        val code = InviteLink.extractCodeFromClipboardText(clipText)
+        if (code != null && !PendingInviteStore.isClipboardDismissed(context, code)) {
+            clipboardInviteCode = code
+        }
+    }
+    clipboardInviteCode?.let { code ->
+        AlertDialog(
+            onDismissRequest = {
+                PendingInviteStore.markClipboardDismissed(context, code)
+                clipboardInviteCode = null
+            },
+            title = { Text("Join group?") },
+            text = { Text("You opened an invite link for code $code. Join this group?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    // Never ask again for this code on later cold starts.
+                    PendingInviteStore.markClipboardDismissed(context, code)
+                    clipboardInviteCode = null
+                    viewModel.onJoinGroupByCode(code) { joined ->
+                        navController.navigate("group_detail/${joined.id}")
+                    }
+                }) { Text("Join") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    PendingInviteStore.markClipboardDismissed(context, code)
+                    clipboardInviteCode = null
+                }) { Text("Not now") }
+            }
+        )
     }
 
     // Round 1 U-P2-2: the user tapped the "Update download complete"

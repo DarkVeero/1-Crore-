@@ -203,6 +203,14 @@ object GroupLogic {
     fun extractInviteCodeInput(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
+        // Invite link pasted into the manual join box (or anywhere in a
+        // pasted share message) resolves to its code.
+        Regex("""(?i)https?://[^\s]+/join/([A-Za-z0-9]+)""").find(trimmed)
+            ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
+            ?.takeIf { it.length in 4..10 }?.let { return it }
+        Regex("""(?i)onecrore://join/([A-Za-z0-9]+)""").find(trimmed)
+            ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
+            ?.takeIf { it.length in 4..10 }?.let { return it }
         val afterColon = Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9\-\s]+)""")
             .find(trimmed)
             ?.groupValues
@@ -233,7 +241,9 @@ object GroupLogic {
     }
 
     /**
-     * Builds a link-free WhatsApp group invite containing ONLY the group name and invite code.
+     * Builds the WhatsApp group invite (owner order 15 Dec 2026):
+     * group name + tap-to-join LINK first, invite code kept visible as
+     * the fallback for anyone whose link does not open the app.
      */
     fun buildMergedWhatsAppInviteMessage(
         group: GroupItem,
@@ -243,6 +253,7 @@ object GroupLogic {
         val cleanGroupName = group.name.trim().ifBlank { "1 Crore Group" }
         return buildString {
             appendLine(cleanGroupName)
+            appendLine("Join: ${InviteLink.buildInviteLink(code)}")
             append("Invite Code: $code")
         }.trim()
     }

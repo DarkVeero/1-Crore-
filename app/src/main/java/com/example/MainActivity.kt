@@ -17,6 +17,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.announcements.AnnouncementLaunchRequest
 import com.example.announcements.AnnouncementNotificationHelper
+import com.example.groups.InviteLink
+import com.example.groups.PendingInviteStore
 import com.example.ui.AppNavigation
 import com.example.ui.auth.extractVerificationOobCode
 import com.example.update.UpdateDownloadCompleteReceiver
@@ -29,6 +31,7 @@ class MainActivity : ComponentActivity() {
     private var pendingWidgetAction by mutableStateOf<String?>(null)
     private var pendingAnnouncementRequest by mutableStateOf<AnnouncementLaunchRequest?>(null)
     private var pendingOpenUpdateInstall by mutableStateOf(false)
+    private var pendingInviteCode by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -44,6 +47,12 @@ class MainActivity : ComponentActivity() {
         pendingOpenUpdateInstall = intent?.getBooleanExtra(
             UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
         ) == true
+        // Group invite link: persist first (survives sign-in/setup and
+        // process death), then hand to navigation for the direct join.
+        InviteLink.extractCodeFromUri(intent?.data?.toString())?.let { code ->
+            PendingInviteStore.save(this, code)
+        }
+        pendingInviteCode = PendingInviteStore.peek(this)
         // Fix 323 Item F: the status/nav bars follow the SYSTEM theme —
         // light icons on a dark phone, dark icons on a light phone. The
         // Activity has no uiMode configChanges, so it recreates on a
@@ -82,7 +91,12 @@ class MainActivity : ComponentActivity() {
                     pendingAnnouncementRequest = pendingAnnouncementRequest,
                     onConsumeAnnouncementRequest = { pendingAnnouncementRequest = null },
                     pendingOpenUpdateInstall = pendingOpenUpdateInstall,
-                    onConsumeOpenUpdateInstall = { pendingOpenUpdateInstall = false }
+                    onConsumeOpenUpdateInstall = { pendingOpenUpdateInstall = false },
+                    pendingInviteCode = pendingInviteCode,
+                    onConsumeInviteCode = {
+                        pendingInviteCode = null
+                        PendingInviteStore.clear(this@MainActivity)
+                    }
                 )
             }
         }
@@ -103,6 +117,10 @@ class MainActivity : ComponentActivity() {
             )
         ) {
             pendingOpenUpdateInstall = true
+        }
+        InviteLink.extractCodeFromUri(intent.data?.toString())?.let { code ->
+            PendingInviteStore.save(this, code)
+            pendingInviteCode = code
         }
     }
 }
