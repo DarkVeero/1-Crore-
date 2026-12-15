@@ -167,10 +167,16 @@ object AnnouncementScheduledDispatcher {
      * calls it and ensureStoreOwner re-runs it if a path was
      * missed.
      */
-    fun clearScheduledAnnouncementsForSignOut(context: Context) {
+    fun clearScheduledAnnouncementsForSignOut(
+        context: Context,
+        signingOutUserId: String? = null
+    ) {
         val appContext = context.applicationContext
         val allIds = AnnouncementScheduleStore.getAllAnnouncements(appContext).map { it.id }
-        val removedIds = AnnouncementScheduleStore.clearForSignOutOrAccountSwitch(appContext)
+        // Round 8 Area C (P3): the signing-out uid stamps any
+        // unstamped pending work the clear preserves.
+        val removedIds = AnnouncementScheduleStore
+            .clearForSignOutOrAccountSwitch(appContext, signingOutUserId)
         allIds.forEach { cancelAlarmOnly(appContext, it) }
         clearAllRetryAttempts(appContext)
         AnnouncementFcmRetryWorker.cancelAll(appContext, allIds)
@@ -189,6 +195,18 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ) {
         val appContext = context.applicationContext
+        // Round 7 Area C (P2): never save/arm signed out, and a
+        // switch clears the previous account's copies first.
+        // Round 8 Area C (P3): the guard runs BEFORE the paused
+        // branch too — it used to return first, so a paused
+        // pending edit was preserved with no owner stamp and the
+        // next account adopted it. Signed out, the clear inside
+        // ensureStoreOwner already preserved the pending edit
+        // (stamped) and cancelled its alarm; during deletion the
+        // stored paused copy + blocked dispatch carry it until
+        // the delete-failure reschedule.
+        val ownerCheck = ensureStoreOwner(appContext, forDispatch = false)
+        if (ownerCheck is StoreOwnerCheck.Blocked) return
         // Fix R5-S-P3-3 (Round 5): a paused announcement gets no alarm —
         // and any alarm set before the pause is cancelled, or it would
         // still fire at its scheduled time.
@@ -202,26 +220,29 @@ object AnnouncementScheduledDispatcher {
             pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
             return
         }
-        // Round 7 Area C (P2): never save/arm signed out, and a
-        // switch clears the previous account's copies first.
-        val ownerCheck = ensureStoreOwner(appContext, forDispatch = false)
-        if (ownerCheck is StoreOwnerCheck.Blocked) return
         // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
         // local edit of the same announcement.
         AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
         // Round 7 Area C (P2): a preserved pending edit belonging
         // to another account is saved (never lost) but not armed
-        // or dispatched until its owner returns.
+        // or dispatched until its owner returns. Round 8: judge
+        // the STORED copy — the incoming published copy is
+        // dispatchable for this account even when the preserved
+        // pending edit it could not overwrite is not.
         val ownerUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+        val storedItem = AnnouncementScheduleStore.getAnnouncementById(appContext, item.id)
+            ?: item
         if (ownerUid != null && !AnnouncementScheduleStore.isItemDispatchableForUser(
-                item, ownerUid,
+                storedItem, ownerUid,
                 AnnouncementScheduleStore.storeOwnerUserId(appContext),
                 AnnouncementScheduleStore.pendingOwnerUserId(appContext)
             )
         ) {
             return
         }
-        val triggerAt = item.effectiveStartAtMillis
+        // Arm for the stored copy's start (a preserved pending
+        // edit may have moved it), not the incoming copy's.
+        val triggerAt = storedItem.effectiveStartAtMillis
         if (triggerAt <= nowMillis) {
             scope.launch {
                 dispatchDueAnnouncements(
@@ -236,6 +257,42 @@ object AnnouncementScheduledDispatcher {
             // in-process timer only created a double-dispatch race.
             scheduleAlarmManagerTrigger(appContext, item.id, triggerAt)
         }
+    }
+
+    /**
+     * Round 8 Area C (P2): arm future announcements learned from
+     * the CLOUD fetch. The sign-out/switch clear removes published
+     * future copies and cancels their alarms, and the poller has
+     * already marked them sent — no FCM re-push is coming. The
+     * cloud fetch after re-login DID return them (futureItems,
+     * for the Scheduled list) but nothing stored or armed them,
+     * so a future announcement silently never fired for anyone
+     * who signed out and back in (or switched account) before
+     * its start. Active future items now go through
+     * scheduleOrDispatchAnnouncement (owner guard + pending-edit
+     * preservation + alarm); a paused future item only retracts
+     * a stored copy, never mints one. Returns how many active
+     * future items were handed to the scheduler.
+     */
+    fun armFutureCloudAnnouncements(
+        context: Context,
+        futureItems: List<AnnouncementItem>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int {
+        val appContext = context.applicationContext
+        var armed = 0
+        for (item in futureItems) {
+            if (item.effectiveStartAtMillis <= nowMillis) continue
+            if (!item.active) {
+                if (AnnouncementScheduleStore.getAnnouncementById(appContext, item.id) != null) {
+                    pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
+                }
+                continue
+            }
+            scheduleOrDispatchAnnouncement(appContext, item, nowMillis)
+            armed++
+        }
+        return armed
     }
 
     fun reschedulePendingAnnouncements(

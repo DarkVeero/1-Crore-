@@ -4163,7 +4163,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
             }
         }
-        val finalItem = authoredItem.copy(cloudPublished = success, needsRepush = resolvedNeedsRepush)
+        // Round 8 Area C (P2): stamp the pending owner at birth —
+        // an unpublished / re-push-owed item belongs to the
+        // signed-in author; a fully published one carries none.
+        val finalItem = authoredItem.copy(
+            cloudPublished = success,
+            needsRepush = resolvedNeedsRepush,
+            pendingOwnerUserId = if (!success || resolvedNeedsRepush) {
+                auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+                    ?: authoredItem.pendingOwnerUserId
+            } else {
+                ""
+            }
+        )
         // Round 4 Area C (P1): apply the outcome only if the store
         // still holds the baseline. A concurrent edit/pause is
         // preserved exactly (its own flags drive its cloud write);
@@ -4268,7 +4280,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // user, or a pending-owner stamp naming someone else, and
         // the queue waits for its owner to return.
         val retryUid = runCatching { auth.currentUser?.uid }.getOrNull()
-            ?.takeIf { it.isNotBlank() } ?: return windowPassedUnpublished
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
         // Account switch that reached the retry before any
         // dispatcher entry point: clear the previous account's
         // dispatchable copies rather than adopting them by stamp.
@@ -4280,15 +4292,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             com.example.announcements.AnnouncementScheduledDispatcher
                 .clearScheduledAnnouncementsForSignOut(appContext)
         }
-        val pendingOwner = com.example.announcements.AnnouncementScheduleStore
+        // Round 8 Area C (P2): partition per item, not per store.
+        // The Round 7 whole-queue block meant A's preserved
+        // pending work also blocked B's own pending work (and
+        // B's work, created under A's stamp, published under A
+        // when A returned). Each item/delete now carries its
+        // owner; only this account's work retries, the rest
+        // waits for its owner. stampStoreOwner adopts unstamped
+        // legacy work only when no other account's work is
+        // preserved.
+        val legacyPendingOwner = com.example.announcements.AnnouncementScheduleStore
             .pendingOwnerUserId(appContext)
-        if (pendingOwner != null && pendingOwner != retryUid) {
-            return windowPassedUnpublished
-        }
         com.example.announcements.AnnouncementScheduleStore
             .stampStoreOwner(appContext, retryUid)
+        // Only THIS account's window-passed items are reported —
+        // another account's preserved work must not toast here.
+        val ownWindowPassedUnpublished = windowPassedUnpublished.filter { item ->
+            com.example.announcements.AnnouncementScheduleStore
+                .pendingOwnerOf(item, legacyPendingOwner)
+                .let { it == null || it == retryUid }
+        }
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
-        if (!isOnline) return windowPassedUnpublished
+        if (!isOnline) return ownWindowPassedUnpublished
         // Fix 166 (Round 10 L4-P2-2): the pending filter no longer
         // requires nowMillis <= endAtMillis — a past-start item (its
         // window started, or even ended, while offline) is still
@@ -4300,9 +4325,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // item is already gone locally) returned here every retry and
         // the delete NEVER replayed: the announcement stayed live in
         // the cloud forever while Settings showed nothing pending.
-        replayPendingAnnouncementDeletes(appContext)
-        val pending = all.filter { !it.cloudPublished || it.needsRepush }
-        if (pending.isEmpty()) return windowPassedUnpublished
+        replayPendingAnnouncementDeletes(appContext, retryUid, legacyPendingOwner)
+        // Re-read after stampStoreOwner's legacy adoption so the
+        // snapshot equality check in the loop compares like with
+        // like. Partition: only this account's pending items.
+        val pending = com.example.announcements.AnnouncementScheduleStore
+            .getAllAnnouncements(appContext)
+            .filter { item ->
+                item.isPendingWork &&
+                    com.example.announcements.AnnouncementScheduleStore
+                        .pendingOwnerOf(item, legacyPendingOwner)
+                        .let { it == null || it == retryUid }
+            }
+        if (pending.isEmpty()) return ownWindowPassedUnpublished
         // Fix R4-A-P2-1 (Round 4): items flagged needsRepush are retried
         // too, even when already published — that is how an offline edit's
         // marker clear gets its second chance (the publish path could not
@@ -4405,7 +4440,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // Round 4 Area C (P1): version-checked outcome save
                 // — a concurrent edit/pause/delete during the retry
                 // write wins over this snapshot's flags.
-                val updatedItem = item.copy(cloudPublished = published, needsRepush = stillNeedsRepush)
+                val updatedItem = item.copy(
+                    cloudPublished = published,
+                    needsRepush = stillNeedsRepush,
+                    // Round 8 Area C (P2): owner stamp lives only
+                    // while work is still pending.
+                    pendingOwnerUserId = if (!published || stillNeedsRepush) {
+                        item.pendingOwnerUserId.ifBlank { retryUid }
+                    } else {
+                        ""
+                    }
+                )
                 val preserved = com.example.announcements.AnnouncementScheduleStore
                     .saveAnnouncementIfStoreUnchanged(appContext, item, updatedItem)
                 if (preserved != updatedItem) {
@@ -4426,7 +4471,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // nothing is dropped from the store any more.
         return com.example.announcements.AnnouncementScheduleStore
             .getAllAnnouncements(appContext)
-            .filter { !it.cloudPublished && nowMillis > it.endAtMillis }
+            .filter { item ->
+                !item.cloudPublished && nowMillis > item.endAtMillis &&
+                    com.example.announcements.AnnouncementScheduleStore
+                        .pendingOwnerOf(item, legacyPendingOwner)
+                        .let { it == null || it == retryUid }
+            }
     }
 
     // Fix R5-A-P3-2 (Round 5): replay owner deletes that failed
@@ -4435,9 +4485,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // evidence. A success removes the id; a failure leaves it for
     // the next retry. Round 5 Area C (P1): called before the
     // pending-writes early return in the retry loop (see there).
-    private suspend fun replayPendingAnnouncementDeletes(appContext: Context) {
+    private suspend fun replayPendingAnnouncementDeletes(
+        appContext: Context,
+        retryUid: String,
+        legacyPendingOwner: String?
+    ) {
         val pendingDeletes = com.example.announcements.AnnouncementScheduleStore.getPendingDeletes(appContext)
+        val deleteOwners = com.example.announcements.AnnouncementScheduleStore
+            .getPendingDeleteOwners(appContext)
         for (deleteId in pendingDeletes) {
+            // Round 8 Area C (P2): only this account's queued
+            // deletes replay — another account's delete stays
+            // queued for its owner instead of tombstoning under
+            // this account (or blocking this account's queue).
+            val deleteOwner = deleteOwners[deleteId] ?: legacyPendingOwner
+            if (deleteOwner != null && deleteOwner != retryUid) continue
             // Round 4 Area C (P1): a pending local edit now holding
             // this id is newer intent than the queued delete —
             // replaying the tombstone would delete the edit's doc
@@ -4445,7 +4507,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // on its own path.
             val currentCopy = com.example.announcements.AnnouncementScheduleStore
                 .getAnnouncementById(appContext, deleteId)
-            if (currentCopy != null && (!currentCopy.cloudPublished || currentCopy.needsRepush)) {
+            if (currentCopy != null && currentCopy.isPendingWork) {
+                // Round 8 Area C (P2): another account's pending
+                // edit is not this delete's to drop or tombstone —
+                // leave both queued for their owners.
+                val editOwner = com.example.announcements.AnnouncementScheduleStore
+                    .pendingOwnerOf(currentCopy, legacyPendingOwner)
+                if (editOwner != null && editOwner != retryUid) continue
                 com.example.announcements.AnnouncementScheduleStore
                     .removePendingDelete(appContext, deleteId)
                 Log.i(ANNOUNCEMENT_LOG_TAG, "pending delete dropped for concurrent edit: $deleteId")
@@ -4501,10 +4569,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // work too — it was counted nowhere, so Settings showed 0
         // while a failed delete sat in the queue (and, before the
         // replay moved ahead of the early return, never replayed).
+        // Round 8 Area C (P2): count only the signed-in account's
+        // pending work — another account's preserved queue is not
+        // this user's Settings indicator.
+        val appContext = context.applicationContext
+        val uid = runCatching { auth.currentUser?.uid }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        val legacyPendingOwner = com.example.announcements.AnnouncementScheduleStore
+            .pendingOwnerUserId(appContext)
+        val ownItems = if (uid == null) all else all.filter { item ->
+            !item.isPendingWork ||
+                com.example.announcements.AnnouncementScheduleStore
+                    .pendingOwnerOf(item, legacyPendingOwner)
+                    .let { it == null || it == uid }
+        }
+        val deleteOwners = com.example.announcements.AnnouncementScheduleStore
+            .getPendingDeleteOwners(appContext)
+        val ownDeletes = com.example.announcements.AnnouncementScheduleStore
+            .getPendingDeletes(appContext)
+            .filter { id ->
+                uid == null ||
+                    (deleteOwners[id] ?: legacyPendingOwner)
+                        .let { it == null || it == uid }
+            }.toSet()
         return com.example.announcements.AnnouncementScheduleStore.pendingWorkCount(
-            all,
-            com.example.announcements.AnnouncementScheduleStore
-                .getPendingDeletes(context.applicationContext)
+            ownItems,
+            ownDeletes
         )
     }
 

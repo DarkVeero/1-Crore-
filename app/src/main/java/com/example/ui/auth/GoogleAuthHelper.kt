@@ -609,7 +609,10 @@ fun signOutUser(
                 // survived sign-out before and fired into the
                 // signed-out session / the next account. Pending
                 // owner work is preserved under its owner stamp.
-                runCatching { com.example.announcements.AnnouncementScheduledDispatcher.clearScheduledAnnouncementsForSignOut(context) }
+                // Round 8 Area C (P3): pass the signing-out uid so
+                // unstamped pending work is stamped with its owner
+                // instead of being adopted by the next account.
+                runCatching { com.example.announcements.AnnouncementScheduledDispatcher.clearScheduledAnnouncementsForSignOut(context, signingOutUid) }
                 // Fix 324 Item 1: drop this user's group ledgers on
                 // sign-out, so the next sign-in starts with a clean
                 // per-user ledger (the self view falls back to the

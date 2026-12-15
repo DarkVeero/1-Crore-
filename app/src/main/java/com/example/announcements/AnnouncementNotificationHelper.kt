@@ -15,6 +15,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineScope
@@ -435,6 +436,14 @@ object AnnouncementNotificationHelper {
         // in the tray. The +4000 offset is kept so announcement
         // notifications stay clear of other notification ids.
         val notificationId = (announcementId ?: "$cleanTitle:$cleanBody").hashCode() + 4000
+        // Round 8 Area C (P3): re-check sign-out at the notify()
+        // itself. Every caller checked earlier, but the banner
+        // download above can take seconds — a sign-out (or the
+        // deletion marker) landing in that window still posted
+        // the tray notification into the signed-out session.
+        if (WidgetAndFloatingBridge.isSignedOut(context.applicationContext)) {
+            return false
+        }
         return try {
             NotificationManagerCompat.from(context).notify(notificationId, notification)
             true
@@ -503,6 +512,31 @@ object AnnouncementNotificationHelper {
             dbUserId to (audienceContextOverride ?: dbAudience)
         }
 
+        // Round 8 Area C (P2): the FCM handler had NO store-owner
+        // guard of its own — the service checked Firebase once at
+        // receipt, then this handler ran async: a sign-out or
+        // account switch in between posted to (and recorded
+        // history/caps for) the previous account, and a switch
+        // inherited the old store copies. ensureStoreOwner now
+        // gates the handler, and re-checks inside the dispatch
+        // lock below (the audience resolution + tombstone read
+        // above the lock are the race window). A uid that no
+        // longer matches the resolved audience user blocks: the
+        // eligibility/history below belong to that user. Future
+        // items keep the arming compromise (identity unproven at
+        // boot still arms; fire-time dispatch decides) — the
+        // signed-out marker blocks and clears either way.
+        fun ownerGuardPasses(): Boolean {
+            val check = AnnouncementScheduledDispatcher.ensureStoreOwner(
+                appContext,
+                forDispatch = !item.isScheduledForFuture(nowMillis),
+                uidOverride = userIdOverride
+            )
+            return check is AnnouncementScheduledDispatcher.StoreOwnerCheck.Allowed &&
+                (check.userId == null || check.userId == resolvedUserId)
+        }
+        if (!ownerGuardPasses()) return false
+
         // Round 4 Area C (P3): a tombstoned (deleted) announcement
         // is never saved, armed or posted — a redelivered
         // pre-delete push used to resurrect it through every path
@@ -537,11 +571,20 @@ object AnnouncementNotificationHelper {
         // re-dispatched later when eligibility changed. The future path saves
         // via scheduleOrDispatchAnnouncement; the show path saves below.
         if (item.isScheduledForFuture(nowMillis)) {
-            AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
-                context = appContext,
-                item = item,
-                nowMillis = nowMillis
-            )
+            // Round 8 Area C (P2): owner re-check inside the
+            // dispatch lock, same as the immediate path — a
+            // sign-out/switch landing during the tombstone read
+            // must not leave this future copy saved/armed under
+            // the previous account.
+            AnnouncementScheduledDispatcher.withDispatchLock {
+                if (ownerGuardPasses()) {
+                    AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
+                        context = appContext,
+                        item = item,
+                        nowMillis = nowMillis
+                    )
+                }
+            }
             return false
         }
 
@@ -556,7 +599,15 @@ object AnnouncementNotificationHelper {
         // Value returns inside the block (bare `return` is not allowed
         // in the lock lambda).
         return AnnouncementScheduledDispatcher.withDispatchLock {
-            if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(item.id) &&
+            // Round 8 Area C (P2): owner re-check INSIDE the lock —
+            // the check at handler entry raced the audience/
+            // tombstone reads; a sign-out/switch landing there
+            // still posted. Inside the lock this is atomic
+            // against dispatcher runs (the notify() sign-out
+            // re-check covers the banner-download window after).
+            if (!ownerGuardPasses()) {
+                false
+            } else if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(item.id) &&
                 (AnnouncementScheduleStore.wasPushDispatched(appContext, item.id) ||
                     MilestoneAnnouncementManager.isMilestoneCompletedForUser(appContext, resolvedUserId, item.id))
             ) {

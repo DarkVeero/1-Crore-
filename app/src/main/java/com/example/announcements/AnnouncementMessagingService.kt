@@ -240,6 +240,23 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             return
         }
 
+        // Round 8 Area C (P2): owner guard before the synchronous
+        // save/enqueue below — the Firebase check at receipt does
+        // not cover the signed-out marker (sign-out in progress,
+        // Firebase user not yet cleared) or an account switch
+        // (the copy landed in the previous account's store and
+        // the retry worker armed for it). Blocked = drop the
+        // receipt; the clear inside ensureStoreOwner is the
+        // teardown. The handler re-checks inside its lock.
+        val ownerCheck = AnnouncementScheduledDispatcher.ensureStoreOwner(
+            applicationContext,
+            forDispatch = !parsedItem.isScheduledForFuture(System.currentTimeMillis())
+        )
+        if (ownerCheck is AnnouncementScheduledDispatcher.StoreOwnerCheck.Blocked) return
+        val ownerUid = (ownerCheck as AnnouncementScheduledDispatcher.StoreOwnerCheck.Allowed)
+            .userId
+        if (ownerUid != null && ownerUid != currentUserId) return
+
         // Fix 165 (Round 10 L4-P2-1): persist the receipt synchronously,
         // BEFORE the coroutine below — the handler runs on an IO
         // coroutine with no goAsync() (unavailable on
@@ -307,8 +324,17 @@ class AnnouncementFcmRetryWorker(
             // would block the post, but the midnight arm below ran
             // regardless — tear down and finish instead.
             if (WidgetAndFloatingBridge.isSignedOut(applicationContext)) {
-                AnnouncementScheduledDispatcher
-                    .clearScheduledAnnouncementsForSignOut(applicationContext)
+                // Round 8 Area C (P3): during account DELETION the
+                // signed-out marker is also set — clearing here
+                // destroyed the schedule a failed delete then
+                // could not restore. Block without clearing (the
+                // ensureStoreOwner rule); the delete-failure path
+                // reschedules, and a successful delete signs out
+                // through signOutUser's teardown.
+                if (!WidgetAndFloatingBridge.isDeletionInProgress(applicationContext)) {
+                    AnnouncementScheduledDispatcher
+                        .clearScheduledAnnouncementsForSignOut(applicationContext)
+                }
                 return@runCatching Result.success()
             }
             // Round 1 Area C: the retry is per announcement id (see

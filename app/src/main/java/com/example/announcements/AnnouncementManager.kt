@@ -255,8 +255,20 @@ data class AnnouncementItem(
     // announcement that may already have been pushed. The publish/retry
     // paths read the cloud marker when this is true and clear it so the
     // correction re-pushes once. NOT a cloud field (never in toFirestoreMap).
-    val needsRepush: Boolean = false
+    val needsRepush: Boolean = false,
+    // Round 8 Area C (P2): local-only owner of this item's PENDING
+    // work (!cloudPublished / needsRepush). Round 7 stamped ONE
+    // pending owner for the whole store, so after A signed out with
+    // pending work and B signed in and created pending work of
+    // their own, B's work was blocked for B and dispatchable /
+    // publishable under A. The owner now travels with the item;
+    // blank = legacy unstamped (the store-level pending-owner
+    // stamp is the fallback). NOT a cloud field.
+    val pendingOwnerUserId: String = ""
 ) {
+    /** Still owes the cloud a write (unpublished or re-push owed). */
+    val isPendingWork: Boolean
+        get() = !cloudPublished || needsRepush
     val hasActionButton: Boolean
         get() = !buttonText.isNullOrBlank() &&
             buttonAction != AnnouncementAction.NONE &&
@@ -384,6 +396,10 @@ data class AnnouncementItem(
             if (authorEmail.isNotBlank()) put("authorEmail", authorEmail)
             put("cloudPublished", cloudPublished)
             put("needsRepush", needsRepush)
+            // Round 8 Area C (P2): per-item pending owner (local only).
+            if (pendingOwnerUserId.isNotBlank()) {
+                put("pendingOwnerUserId", pendingOwnerUserId)
+            }
         }
     }
 
@@ -444,7 +460,8 @@ data class AnnouncementItem(
             ) ?: return null
             return item.copy(
                 cloudPublished = cloudPublished,
-                needsRepush = obj.optBoolean("needsRepush", false)
+                needsRepush = obj.optBoolean("needsRepush", false),
+                pendingOwnerUserId = str("pendingOwnerUserId")
             )
         }
     }
@@ -804,6 +821,12 @@ object AnnouncementScheduleStore {
     // dispatch or publish it when it returns.
     private const val KEY_STORE_OWNER_USER_ID = "scheduled_store_owner_user_id"
     private const val KEY_PENDING_OWNER_USER_ID = "scheduled_pending_owner_user_id"
+    // Round 8 Area C (P2): per-id owner of each queued pending
+    // delete (JSON object id -> uid), the delete twin of the
+    // per-item pendingOwnerUserId. The single pending-owner stamp
+    // above survives only as the legacy fallback for work queued
+    // before the per-item stamps existed.
+    private const val KEY_PENDING_DELETE_OWNERS = "pending_delete_owner_user_ids"
 
     private fun writeItems(prefs: SharedPreferences, items: List<AnnouncementItem>) {
         val arr = JSONArray()
@@ -823,10 +846,48 @@ object AnnouncementScheduleStore {
         }
     }
 
+    // Round 8 Area C (P2): pending-delete owner map (see
+    // KEY_PENDING_DELETE_OWNERS). Callers hold AnnouncementStoreLock.
+    private fun readPendingDeleteOwners(prefs: SharedPreferences): MutableMap<String, String> {
+        val raw = prefs.getString(KEY_PENDING_DELETE_OWNERS, null) ?: return mutableMapOf()
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { id ->
+                    obj.optString(id).takeIf { it.isNotBlank() }?.let { put(id, it) }
+                }
+            }.toMutableMap()
+        } catch (_: Exception) {
+            mutableMapOf()
+        }
+    }
+
+    private fun writePendingDeleteOwners(
+        editor: SharedPreferences.Editor,
+        owners: Map<String, String>
+    ) {
+        val obj = JSONObject()
+        owners.forEach { (id, uid) -> obj.put(id, uid) }
+        editor.putString(KEY_PENDING_DELETE_OWNERS, obj.toString())
+    }
+
+    /** Owner uid per queued pending delete id (stamped entries only). */
+    fun getPendingDeleteOwners(context: Context): Map<String, String> =
+        AnnouncementStoreLock.withLock {
+            readPendingDeleteOwners(
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            )
+        }
+
     // Fix R5-A-P3-2 (Round 5): pending owner deletes, replayed by the
     // retry loop. A success removes the id; a failure leaves it for the
     // next retry.
-    fun addPendingDelete(context: Context, announcementId: String) {
+    fun addPendingDelete(
+        context: Context,
+        announcementId: String,
+        ownerUserId: String? = null
+    ) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — eviction drops
@@ -834,6 +895,22 @@ object AnnouncementScheduleStore {
         OrderedIdListStore.addBounded(
             prefs, KEY_PENDING_DELETE_IDS, announcementId, MAX_PENDING_DELETES
         )
+        // Round 8 Area C (P2): stamp WHO queued this delete — the
+        // caller's uid, else the store owner, else the legacy
+        // pending owner. Without it the replay partition cannot
+        // tell A's queued delete from B's.
+        val owner = ownerUserId?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+        val liveIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS).toSet()
+        val owners = readPendingDeleteOwners(prefs)
+            .filterKeys { it in liveIds }.toMutableMap()
+        if (owner != null && announcementId in liveIds) {
+            owners[announcementId] = owner
+        }
+        val editor = prefs.edit()
+        writePendingDeleteOwners(editor, owners)
+        editor.apply()
         }
     }
 
@@ -841,9 +918,11 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
-        if (announcementId in current) {
+        val owners = readPendingDeleteOwners(prefs)
+        if (announcementId in current || announcementId in owners) {
             val editor = prefs.edit()
             OrderedIdListStore.write(editor, KEY_PENDING_DELETE_IDS, current - announcementId)
+            writePendingDeleteOwners(editor, owners - announcementId)
             editor.apply()
         }
         }
@@ -894,7 +973,29 @@ object AnnouncementScheduleStore {
                 return
             }
         }
-        val candidates = (getAllAnnouncements(context).filterNot { it.id == item.id }
+        // Round 8 Area C (P2): an unstamped pending item saved
+        // under a known store owner adopts that owner — pending
+        // work must never sit ownerless, or the next account
+        // inherits it. Guarded by the legacy stamp: when another
+        // account's pending work is preserved (legacy stamp names
+        // them), an unstamped item is THEIRS, not the current
+        // store owner's, and stays for the sign-out stamp to
+        // attribute. A published copy drops any stale owner.
+        val storeOwner = prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+            ?.takeIf { it.isNotBlank() }
+        val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+            ?.takeIf { it.isNotBlank() }
+        val effectiveItem = when {
+            !item.isPendingWork ->
+                if (item.pendingOwnerUserId.isBlank()) item
+                else item.copy(pendingOwnerUserId = "")
+            item.pendingOwnerUserId.isNotBlank() -> item
+            storeOwner != null &&
+                (legacyPendingOwner == null || legacyPendingOwner == storeOwner) ->
+                item.copy(pendingOwnerUserId = storeOwner)
+            else -> item
+        }
+        val candidates = (getAllAnnouncements(context).filterNot { it.id == effectiveItem.id }
             // Drop items whose window already ended — they can never show again.
             // Fix 183 (Lane D audit): EXCEPT items that still owe the cloud
             // a write (!cloudPublished, or an offline edit awaiting re-push).
@@ -905,7 +1006,7 @@ object AnnouncementScheduleStore {
             // published items still drop, and a kept item can never fire
             // locally: the dispatcher filters on the window, and no alarm
             // is armed for it.
-            .filter { it.endAtMillis >= nowMillis || !it.cloudPublished || it.needsRepush } + item)
+            .filter { it.endAtMillis >= nowMillis || !it.cloudPublished || it.needsRepush } + effectiveItem)
         // Round 2 Area C: cap eviction must never drop a pending item
         // (!cloudPublished / needsRepush — it still owes the cloud a
         // write). The plain take(50) by start date evicted the oldest
@@ -1164,11 +1265,28 @@ object AnnouncementScheduleStore {
             return@withLock true
         }
         if (stored != null && (!stored.cloudPublished || stored.needsRepush)) {
-            if (stored.active) {
-                val prefs = context.applicationContext
-                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            // Round 8 Area C (P3): the paused branch stamps too —
+            // a pending edit preserved by a pause sat unstamped
+            // (scheduleOrDispatch's paused branch returned before
+            // ensureStoreOwner), so the next account adopted it.
+            // Same attribution guard as saveAnnouncement.
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val storeOwner = prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+                ?.takeIf { it.isNotBlank() }
+            val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+                ?.takeIf { it.isNotBlank() }
+            val stampedOwner = stored.pendingOwnerUserId.takeIf { it.isNotBlank() }
+                ?: storeOwner?.takeIf {
+                    legacyPendingOwner == null || legacyPendingOwner == it
+                }
+                ?: legacyPendingOwner
+                ?: ""
+            if (stored.active || stampedOwner != stored.pendingOwnerUserId) {
                 val kept = getAllAnnouncements(context).map {
-                    if (it.id == announcementId) it.copy(active = false) else it
+                    if (it.id == announcementId) {
+                        it.copy(active = false, pendingOwnerUserId = stampedOwner)
+                    } else it
                 }
                 val arr = JSONArray()
                 kept.forEach { arr.put(it.toJsonObject()) }
@@ -1212,28 +1330,71 @@ object AnnouncementScheduleStore {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
 
-    /** Stamp [userId] as store owner; a blank pending-owner adopts
-     *  it too (legacy pending work predates the stamps). */
+    /**
+     * Stamp [userId] as store owner. Round 8 Area C (P2): legacy
+     * unstamped pending work adopts [userId] per item ONLY when
+     * no other account's pending work is preserved (legacy stamp
+     * blank or already [userId]) — with A's work preserved, B
+     * stamping the store must not re-attribute A's unstamped
+     * items/deletes to B.
+     */
     fun stampStoreOwner(context: Context, userId: String) {
         if (userId.isBlank()) return
         AnnouncementStoreLock.withLock {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+                ?.takeIf { it.isNotBlank() }
             val editor = prefs.edit().putString(KEY_STORE_OWNER_USER_ID, userId)
-            if (prefs.getString(KEY_PENDING_OWNER_USER_ID, null).isNullOrBlank()) {
+            if (legacyPendingOwner == null) {
                 editor.putString(KEY_PENDING_OWNER_USER_ID, userId)
+            }
+            if (legacyPendingOwner == null || legacyPendingOwner == userId) {
+                val all = getAllAnnouncements(context)
+                if (all.any { it.isPendingWork && it.pendingOwnerUserId.isBlank() }) {
+                    val arr = JSONArray()
+                    all.map {
+                        if (it.isPendingWork && it.pendingOwnerUserId.isBlank()) {
+                            it.copy(pendingOwnerUserId = userId)
+                        } else it
+                    }.forEach { arr.put(it.toJsonObject()) }
+                    editor.putString(KEY_ITEMS, arr.toString())
+                }
+                val liveDeleteIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
+                val owners = readPendingDeleteOwners(prefs)
+                    .filterKeys { it in liveDeleteIds }.toMutableMap()
+                var ownersChanged = false
+                liveDeleteIds.forEach { id ->
+                    if (id !in owners) {
+                        owners[id] = userId
+                        ownersChanged = true
+                    }
+                }
+                if (ownersChanged) writePendingDeleteOwners(editor, owners)
             }
             editor.apply()
         }
     }
 
     /**
-     * Round 7 Area C (P2): may [item] dispatch for [currentUserId]?
-     * A pending item (unpublished edit / re-push owed) belongs to
-     * the pending owner; a published copy belongs to the store
-     * owner. A blank stamp is legacy data from before the stamps
-     * existed and adopts the current account (the sign-out clear
-     * is the defence from this build on). No current user = never.
+     * Round 8 Area C (P2): who owns [item]'s pending work — its
+     * own stamp first, the legacy store-level stamp as fallback
+     * for work queued before per-item stamps. Null = unstamped
+     * legacy work (adopts the signed-in account).
+     */
+    fun pendingOwnerOf(
+        item: AnnouncementItem,
+        legacyPendingOwnerUserId: String?
+    ): String? = item.pendingOwnerUserId.takeIf { it.isNotBlank() }
+        ?: legacyPendingOwnerUserId?.takeIf { it.isNotBlank() }
+
+    /**
+     * Round 7 Area C (P2), per-item Round 8: may [item] dispatch
+     * for [currentUserId]? A pending item belongs to ITS pending
+     * owner (pendingOwnerOf); a published copy belongs to the
+     * store owner. A blank stamp is legacy data and adopts the
+     * current account (the sign-out clear stamps it from this
+     * build on). No current user = never.
      */
     fun isItemDispatchableForUser(
         item: AnnouncementItem,
@@ -1242,8 +1403,8 @@ object AnnouncementScheduleStore {
         pendingOwnerUserId: String?
     ): Boolean {
         val uid = currentUserId?.takeIf { it.isNotBlank() } ?: return false
-        val owner = if (!item.cloudPublished || item.needsRepush) {
-            pendingOwnerUserId
+        val owner = if (item.isPendingWork) {
+            pendingOwnerOf(item, pendingOwnerUserId)
         } else {
             storeOwnerUserId
         }
@@ -1263,12 +1424,41 @@ object AnnouncementScheduleStore {
      * retry guard). Returns the removed ids so the caller can
      * cancel their alarms/worker/tray copies.
      */
-    fun clearForSignOutOrAccountSwitch(context: Context): List<String> =
+    fun clearForSignOutOrAccountSwitch(
+        context: Context,
+        signingOutUserId: String? = null
+    ): List<String> =
         AnnouncementStoreLock.withLock {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val storeOwner = prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+                ?.takeIf { it.isNotBlank() }
+            val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+                ?.takeIf { it.isNotBlank() }
+            // Round 8 Area C (P3): unstamped pending work is
+            // stamped with the SIGNING-OUT uid (falling back to
+            // the store owner). Before, a legacy unstamped item
+            // with no store stamp survived sign-out ownerless and
+            // stampStoreOwner adopted it for the NEXT account.
+            // Partition guard: when another account's work is
+            // already preserved (legacy stamp names them) and the
+            // signing-out uid is someone else, unstamped work is
+            // the preserved account's legacy work — stamp them,
+            // not the signing-out user.
+            val signingOutUid = signingOutUserId?.takeIf { it.isNotBlank() }
+            val unstampedOwner = when {
+                legacyPendingOwner != null &&
+                    signingOutUid != null && legacyPendingOwner != signingOutUid ->
+                    legacyPendingOwner
+                else -> signingOutUid ?: storeOwner ?: legacyPendingOwner
+            }
             val all = getAllAnnouncements(context)
-            val (kept, removed) = all.partition { !it.cloudPublished || it.needsRepush }
+            val (keptRaw, removed) = all.partition { it.isPendingWork }
+            val kept = keptRaw.map {
+                if (it.pendingOwnerUserId.isBlank() && unstampedOwner != null) {
+                    it.copy(pendingOwnerUserId = unstampedOwner)
+                } else it
+            }
             val removedIds = removed.map { it.id }
             // Commit, not apply: the clear must survive the process
             // death that can follow a sign-out at once.
@@ -1277,13 +1467,24 @@ object AnnouncementScheduleStore {
             prefs.edit().putString(KEY_ITEMS, arr.toString()).commit()
             pruneDispatchedIds(prefs, kept.map { it.id }.toSet())
             val editor = prefs.edit().remove(KEY_STORE_OWNER_USER_ID)
-            val hasPendingWork = kept.isNotEmpty() ||
-                OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS).isNotEmpty()
+            val liveDeleteIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
+            // Round 8 Area C (P2/P3): queued deletes partition the
+            // same way — unstamped deletes take the signing-out
+            // uid, stamped ones keep their owner across the clear.
+            val deleteOwners = readPendingDeleteOwners(prefs)
+                .filterKeys { it in liveDeleteIds }.toMutableMap()
+            if (unstampedOwner != null) {
+                liveDeleteIds.forEach { id ->
+                    if (id !in deleteOwners) deleteOwners[id] = unstampedOwner
+                }
+            }
+            writePendingDeleteOwners(editor, deleteOwners)
+            val hasPendingWork = kept.isNotEmpty() || liveDeleteIds.isNotEmpty()
             if (hasPendingWork) {
-                if (prefs.getString(KEY_PENDING_OWNER_USER_ID, null).isNullOrBlank()) {
-                    prefs.getString(KEY_STORE_OWNER_USER_ID, null)
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { editor.putString(KEY_PENDING_OWNER_USER_ID, it) }
+                if (legacyPendingOwner == null) {
+                    unstampedOwner?.let {
+                        editor.putString(KEY_PENDING_OWNER_USER_ID, it)
+                    }
                 }
             } else {
                 editor.remove(KEY_PENDING_OWNER_USER_ID)

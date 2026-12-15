@@ -2428,7 +2428,12 @@ class MainViewModel(
                     // Fix R5-A-P3-2 (Round 5): the delete failed — queue
                     // it so the retry loop replays the tombstone write
                     // instead of silently leaving the announcement live.
-                    AnnouncementScheduleStore.addPendingDelete(appContext, item.id)
+                    // Round 8 Area C (P2): stamp the queued
+                    // delete with its owner for the replay
+                    // partition.
+                    AnnouncementScheduleStore.addPendingDelete(
+                        appContext, item.id, currentUserId
+                    )
                     val msg = err.localizedMessage ?: "Failed to delete announcement."
                     statusMessageFlow.value = msg
                     onComplete?.invoke(false, msg)
@@ -2587,10 +2592,17 @@ class MainViewModel(
         nowMillis: Long = System.currentTimeMillis()
     ): List<AnnouncementItem> {
         val cloudIds = cloudFuture.map { it.id }.toSet()
+        // Round 8 Area C (P2): only THIS account's pending future
+        // items merge in — another account's preserved unpublished
+        // announcement was listed (and editable/deletable) here.
+        val legacyPendingOwner =
+            AnnouncementScheduleStore.pendingOwnerUserId(appContext)
         val localUnpublished = AnnouncementScheduleStore.getAllAnnouncements(appContext)
             .filter { item ->
                 item.id !in cloudIds &&
-                    (!item.cloudPublished || item.needsRepush) &&
+                    item.isPendingWork &&
+                    AnnouncementScheduleStore.pendingOwnerOf(item, legacyPendingOwner)
+                        .let { it == null || it == currentUserId } &&
                     item.effectiveStartAtMillis > nowMillis &&
                     item.endAtMillis >= item.effectiveStartAtMillis
             }
@@ -2609,6 +2621,11 @@ class MainViewModel(
             }.getOrNull() ?: return@launchTracked
             if (!fetchResult.hadTransientError) {
                 scheduledAnnouncementsFlow.value = mergeLocalUnpublishedFuture(fetchResult.futureItems)
+                // Round 8 Area C (P2): arm future cloud items too
+                // (re-login after the sign-out clear removed them).
+                AnnouncementScheduledDispatcher.armFutureCloudAnnouncements(
+                    appContext, fetchResult.futureItems
+                )
             }
         }
     }
@@ -2619,12 +2636,17 @@ class MainViewModel(
     // copy. On every successful cloud fetch, sync the STORED copies:
     // paused items leave (alarm cancelled), edited items are replaced
     // with the cloud copy (pending local edits preserved by
-    // saveAnnouncement). New cloud items are NOT added here — they arrive
-    // via FCM, and the delivery path must not change. Alarms are re-armed
-    // only when something actually changed.
+    // saveAnnouncement). New DUE cloud items are NOT added here —
+    // they arrive via FCM, and the delivery path must not change.
+    // Round 8 Area C (P2): future cloud items ARE armed here —
+    // after a sign-out/switch clear removed them, no FCM re-push
+    // is coming (the poller already marked them sent), so the
+    // fetch after re-login is the only path back to an alarm.
+    // Alarms are re-armed only when something actually changed.
     private fun syncScheduleStoreWithCloud(
         cloudItems: List<com.example.announcements.AnnouncementItem>,
-        nowMillis: Long
+        nowMillis: Long,
+        futureItems: List<com.example.announcements.AnnouncementItem> = emptyList()
     ) {
         var scheduleStoreChanged = false
         for (cloudItem in cloudItems) {
@@ -2676,6 +2698,13 @@ class MainViewModel(
         }
         if (scheduleStoreChanged) {
             AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(appContext, nowMillis)
+        }
+        // Round 8 Area C (P2): future cloud arm after re-login
+        // (see the function doc above).
+        if (futureItems.isNotEmpty()) {
+            AnnouncementScheduledDispatcher.armFutureCloudAnnouncements(
+                appContext, futureItems, nowMillis
+            )
         }
     }
 
@@ -2802,7 +2831,7 @@ class MainViewModel(
         // Fix 119 (Round 7 A-P2-3): sync the schedule store with the
         // cloud fetch (see syncScheduleStoreWithCloud) — a phone that
         // missed the retract/edit push kept firing the stale local copy.
-        syncScheduleStoreWithCloud(fetchResult.items, nowMillis)
+        syncScheduleStoreWithCloud(fetchResult.items, nowMillis, fetchResult.futureItems)
 
         val mergedCandidates = buildList {
             val seenIds = mutableSetOf<String>()
@@ -2933,7 +2962,7 @@ class MainViewModel(
                 // Fix 119 (Round 7 A-P2-3): same store sync as
                 // performAnnouncementRefresh — the retry runs precisely
                 // when the first fetch failed.
-                syncScheduleStoreWithCloud(fetchResult.items, now)
+                syncScheduleStoreWithCloud(fetchResult.items, now, fetchResult.futureItems)
                 val localActive = AnnouncementScheduleStore.getActiveAnnouncementsAt(appContext, now)
                 val mergedCandidates = buildList {
                     val seenIds = mutableSetOf<String>()
@@ -5617,6 +5646,21 @@ class MainViewModel(
                 }
                 runCatching {
                     WidgetAndFloatingBridge.refreshWidgetsFromDatabaseAsync(appContext)
+                }
+                // Round 8 Area C (P3): announcements reschedule on
+                // delete failure, like reminders below. An alarm
+                // that fired during the deletion was consumed by
+                // the blocked dispatch, and retry alarms refused
+                // to arm under the signed-out marker — without
+                // this, due/future announcements stayed dead
+                // until the next app open. Runs after the guard
+                // release + active-user restore above, so
+                // ensureStoreOwner sees the restored session.
+                // (Landing-unknown returns earlier: the guard
+                // stays and nothing re-arms.)
+                runCatching {
+                    AnnouncementScheduledDispatcher
+                        .reschedulePendingAnnouncements(appContext)
                 }
                 reloadUserGroupsAndCelebrations()
                 // Failure message first: restarted jobs below
