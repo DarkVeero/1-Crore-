@@ -93,9 +93,14 @@ class MainActivity : ComponentActivity() {
                     pendingOpenUpdateInstall = pendingOpenUpdateInstall,
                     onConsumeOpenUpdateInstall = { pendingOpenUpdateInstall = false },
                     pendingInviteCode = pendingInviteCode,
+                    // Pending-invite fix: consuming clears only the
+                    // in-memory state (so the effect does not re-fire).
+                    // The persisted code is cleared by navigation once
+                    // the join succeeds or proves definitively invalid
+                    // — a transient failure must keep it for the next
+                    // cold start.
                     onConsumeInviteCode = {
                         pendingInviteCode = null
-                        PendingInviteStore.clear(this@MainActivity)
                     }
                 )
             }

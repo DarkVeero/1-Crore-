@@ -161,6 +161,29 @@ data class GroupItem(
             (effectiveGroupTotal.toDouble() / targetCount.toDouble()).toFloat().coerceIn(0f, 1f)
         }
 
+    // Adversarial trace fix (15 Dec 2026): ONE target basis for the
+    // hub card and the detail screen. The detail bar/% already used
+    // the weekly target when set (Fix 324 Item 6: all-time total
+    // against the CURRENT target amount), while the hub card still
+    // divided by the lifetime targetCount — the same group showed
+    // two different progresses. Both screens now read these.
+    val effectiveTargetCount: Long
+        get() = if (type == GroupType.MAIN_DUROOD &&
+            weeklyTargetCount != null && weeklyTargetCount > 0L
+        ) {
+            weeklyTargetCount
+        } else {
+            targetCount
+        }
+
+    val targetProgressFraction: Float
+        get() = if (effectiveTargetCount <= 0L) {
+            0f
+        } else {
+            (effectiveGroupTotal.toDouble() / effectiveTargetCount.toDouble())
+                .toFloat().coerceIn(0f, 1f)
+        }
+
     val progressPercentFormatted: String
         get() = String.format(Locale.US, "%.2f%%", progressFraction * 100f)
 

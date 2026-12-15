@@ -49,6 +49,20 @@ import java.util.concurrent.TimeUnit
 // retries the whole run (Result.retry) — never notify on partial data.
 // Tap opens the app (no group deep-link plumbing exists).
 
+/**
+ * Groups this user may be notified about: Durood groups they are
+ * actually a member of. The local registry can hold groups from
+ * another account on the same phone (or a group they left/were
+ * removed from whose local copy lingers) — notifying for those
+ * leaks another group's readers and reads member_history docs the
+ * rules will deny.
+ */
+fun top3EligibleGroups(groups: List<GroupItem>, currentUserId: String): List<GroupItem> =
+    groups.filter { group ->
+        group.type == GroupType.MAIN_DUROOD &&
+            group.members.any { it.userId == currentUserId }
+    }
+
 /** Top 3 by closed-week total, count > 0 only, most-read first. */
 fun rankClosedWeekTopThree(totals: List<Pair<String, Long>>): List<Pair<String, Long>> =
     totals.filter { it.second > 0 }.sortedByDescending { it.second }.take(3)
@@ -76,8 +90,10 @@ class GroupWeeklyTop3Worker(
         val today = LocalDate.now()
         val closedWeekKey = GroupLogic.currentIsoWeekKey(today.minusDays(7))
         val (weekStart, weekEnd) = isoWeekRangeForKey(closedWeekKey) ?: return Result.success()
-        val groups = GroupRepository.getAllGroups(context)
-            .filter { it.type == GroupType.MAIN_DUROOD }
+        val groups = top3EligibleGroups(
+            GroupRepository.getAllGroups(context),
+            currentUser.uid
+        )
         var anyRetry = false
         for (group in groups) {
             val firedKey = "group_top3_notified_${group.id}_$closedWeekKey"

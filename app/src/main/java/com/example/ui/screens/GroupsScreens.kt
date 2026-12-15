@@ -535,7 +535,7 @@ private fun GroupSummaryCard(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(
-                            group.progressFraction.coerceAtLeast(
+                            group.targetProgressFraction.coerceAtLeast(
                                 if (group.effectiveGroupTotal > 0L) 0.02f else 0f
                             )
                         )
@@ -549,7 +549,7 @@ private fun GroupSummaryCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "${formatNumber(group.effectiveGroupTotal)} / ${formatNumber(group.targetCount)}",
+                    text = "${formatNumber(group.effectiveGroupTotal)} / ${formatNumber(group.effectiveTargetCount)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.Medium
@@ -921,11 +921,9 @@ fun GroupDetailScreen(
                     // target amount (the weekly target when set, else
                     // the lifetime target as before). The owner example:
                     // 11 / 115,000 = 0.01%.
-                    val targetFraction = if (weeklyTarget != null && weeklyTarget > 0L) {
-                        (group.effectiveGroupTotal.toDouble() / weeklyTarget.toDouble()).toFloat().coerceIn(0f, 1f)
-                    } else {
-                        group.progressFraction
-                    }
+                    // Same basis as the hub card (effectiveTargetCount):
+                    // all-time total against the current target amount.
+                    val targetFraction = group.targetProgressFraction
                     val targetPercent = String.format(Locale.US, "%.2f%%", targetFraction * 100f)
                     Box(
                         modifier = Modifier

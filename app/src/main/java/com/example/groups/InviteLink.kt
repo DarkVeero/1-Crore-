@@ -70,10 +70,36 @@ object InviteLink {
 }
 
 /**
+ * Why a join failed, in terms the pending-invite flow can act on.
+ * INVALID_CODE is definitive (the code will never work); GROUP_LIMIT
+ * and TRANSIENT may succeed later (leave a group first / connection
+ * returns), so a persisted invite must survive them.
+ */
+enum class GroupJoinFailureKind { INVALID_CODE, GROUP_LIMIT, TRANSIENT }
+
+class GroupJoinException(
+    val kind: GroupJoinFailureKind,
+    message: String
+) : IllegalStateException(message)
+
+/**
+ * Adversarial trace fix (15 Dec 2026): the pending invite used to be
+ * cleared BEFORE the join ran, so an offline / group-limit /
+ * transient failure lost the code forever. Clear it only on success
+ * ([error] == null) or a definitive invalid code; keep it otherwise
+ * so the next cold start retries the join.
+ */
+fun shouldClearPendingInvite(error: Throwable?): Boolean =
+    error == null ||
+        (error is GroupJoinException && error.kind == GroupJoinFailureKind.INVALID_CODE)
+
+/**
  * Persists a pending invite code across sign-in / setup / process
  * death: a link tapped while signed out (or before setup finishes)
  * must still join once the user reaches Home. Cleared only after the
- * join attempt runs. Also remembers a clipboard code the user said
+ * join succeeds or the code proves definitively invalid (see
+ * [shouldClearPendingInvite]) — a transient failure keeps it for the
+ * next cold start. Also remembers a clipboard code the user said
  * "Not now" to, so the deferred prompt never nags twice for it.
  */
 object PendingInviteStore {

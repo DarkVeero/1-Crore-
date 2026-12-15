@@ -4322,7 +4322,11 @@ class MainViewModel(
 
     fun onJoinGroupByCode(
         code: String,
-        onJoined: (GroupItem) -> Unit = {}
+        onJoined: (GroupItem) -> Unit = {},
+        // Pending-invite fix: the caller must learn WHY a join failed
+        // (definitive invalid code vs transient) before deciding
+        // whether the persisted invite may be cleared.
+        onJoinFailed: (Throwable) -> Unit = {}
     ) {
         if (isJoiningGroupFlow.value) return
         isJoiningGroupFlow.value = true
@@ -4357,6 +4361,7 @@ class MainViewModel(
                     },
                     onFailure = { err ->
                         statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Invalid code"
+                        onJoinFailed(err)
                     }
                 )
             } finally {

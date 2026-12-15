@@ -1,9 +1,15 @@
 package com.example
 
 import com.example.groups.GroupItem
+import com.example.groups.GroupJoinException
+import com.example.groups.GroupJoinFailureKind
 import com.example.groups.GroupLogic
+import com.example.groups.GroupMemberProgress
+import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.InviteLink
+import com.example.groups.shouldClearPendingInvite
+import com.example.notifications.top3EligibleGroups
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -77,6 +83,129 @@ class InviteLinkTest {
         assertNull(InviteLink.extractCodeFromClipboardText("Assalamualaikum bhai, kal milte hain"))
         assertNull(InviteLink.extractCodeFromClipboardText("12345678901"))
         assertNull(InviteLink.extractCodeFromClipboardText(null))
+    }
+
+    @Test
+    fun shouldClearPendingInvite_onlySuccessOrDefinitiveInvalid() {
+        assertTrue(shouldClearPendingInvite(null))
+        assertTrue(
+            shouldClearPendingInvite(
+                GroupJoinException(GroupJoinFailureKind.INVALID_CODE, "Invalid code")
+            )
+        )
+        // Transient / limit failures keep the persisted invite so the
+        // next cold start can retry the join.
+        assertFalse(
+            shouldClearPendingInvite(
+                GroupJoinException(GroupJoinFailureKind.TRANSIENT, "Check internet")
+            )
+        )
+        assertFalse(
+            shouldClearPendingInvite(
+                GroupJoinException(GroupJoinFailureKind.GROUP_LIMIT, "At most 5 groups")
+            )
+        )
+        assertFalse(shouldClearPendingInvite(IllegalStateException("boom")))
+    }
+
+    @Test
+    fun joinMemberPayload_preservesWeeklyDateKeyAndCounts() {
+        val existing = GroupMemberProgress(
+            userId = "u1", displayName = "Old",
+            todayCount = 7L, todayDateKey = "2026-12-15",
+            lifetimeTotalCount = 100L,
+            weeklyCount = 25L, weeklyDateKey = "2026-W51",
+            updatedAtMillis = 10L
+        )
+        val payload = GroupRepository.joinMemberPayload(
+            existingMember = existing, userId = "u1", displayName = "New",
+            todayDateKey = "2026-12-15", currentWeekKey = "2026-W51",
+            nowMillis = 20L
+        )
+        assertEquals("2026-W51", payload.weeklyDateKey)
+        assertEquals(25L, payload.weeklyCount)
+        assertEquals(100L, payload.lifetimeTotalCount)
+        // A genuinely new member starts at 0 in the current week.
+        val fresh = GroupRepository.joinMemberPayload(
+            existingMember = null, userId = "u2", displayName = "Fresh",
+            todayDateKey = "2026-12-15", currentWeekKey = "2026-W51",
+            nowMillis = 20L
+        )
+        assertEquals("2026-W51", fresh.weeklyDateKey)
+        assertEquals(0L, fresh.weeklyCount)
+        assertEquals(0L, fresh.lifetimeTotalCount)
+    }
+
+    @Test
+    fun validateProposedOwners_rejectsInvalidListsAgainstCloudBase() {
+        fun member(uid: String) = GroupMemberProgress(
+            userId = uid, displayName = uid, todayCount = 0L,
+            todayDateKey = "2026-12-15", lifetimeTotalCount = 0L
+        )
+        val base = GroupItem(
+            id = "grp_owners", name = "Owners", inviteCode = "OWN123",
+            type = GroupType.MAIN_DUROOD, creatorUserId = "u1",
+            ownerUserIds = listOf("u1"),
+            members = listOf(member("u1"), member("u2"), member("u3"))
+        )
+        assertNull(GroupRepository.validateProposedOwners(base, listOf("u1", "u2"), "u1"))
+        // Caller no longer an owner in the cloud base.
+        assertTrue(GroupRepository.validateProposedOwners(base, listOf("u2"), "u2") != null)
+        // Empty, duplicates, non-member, over the cap.
+        assertTrue(GroupRepository.validateProposedOwners(base, emptyList(), "u1") != null)
+        assertTrue(GroupRepository.validateProposedOwners(base, listOf("u1", "u1"), "u1") != null)
+        assertTrue(GroupRepository.validateProposedOwners(base, listOf("u1", "ghost"), "u1") != null)
+        val manyMembers = base.copy(
+            members = (1..7).map { member("u$it") }
+        )
+        assertTrue(
+            GroupRepository.validateProposedOwners(
+                manyMembers, (1..6).map { "u$it" }, "u1"
+            ) != null
+        )
+    }
+
+    @Test
+    fun top3EligibleGroups_onlyMemberDuroodGroups() {
+        fun member(uid: String) = GroupMemberProgress(
+            userId = uid, displayName = uid, todayCount = 0L,
+            todayDateKey = "2026-12-15", lifetimeTotalCount = 0L
+        )
+        fun group(id: String, type: GroupType, members: List<GroupMemberProgress>) = GroupItem(
+            id = id, name = id, inviteCode = "CODE$id", type = type,
+            creatorUserId = "u1", ownerUserIds = listOf("u1"), members = members
+        )
+        val mine = group("1", GroupType.MAIN_DUROOD, listOf(member("u1"), member("u2")))
+        val foreign = group("2", GroupType.MAIN_DUROOD, listOf(member("u2")))
+        val zikr = group("3", GroupType.CUSTOM_ZIKR, listOf(member("u1")))
+        assertEquals(
+            listOf(mine),
+            top3EligibleGroups(listOf(mine, foreign, zikr), "u1")
+        )
+    }
+
+    @Test
+    fun effectiveTargetCount_hubAndDetailShareWeeklyBasis() {
+        val member = GroupMemberProgress(
+            userId = "u1", displayName = "Ahmad", todayCount = 0L,
+            todayDateKey = "2026-12-15", lifetimeTotalCount = 11L
+        )
+        val group = GroupItem(
+            id = "grp_basis", name = "Basis", inviteCode = "BAS123",
+            type = GroupType.MAIN_DUROOD, targetCount = 10_000_000L,
+            creatorUserId = "u1", ownerUserIds = listOf("u1"),
+            members = listOf(member), serverTotalCount = 11L,
+            weeklyTargetCount = 115_000L
+        )
+        assertEquals(115_000L, group.effectiveTargetCount)
+        assertEquals(11.0 / 115_000.0, group.targetProgressFraction.toDouble(), 0.000001)
+        // No weekly target (old group): lifetime basis, as before.
+        val legacy = group.copy(weeklyTargetCount = null)
+        assertEquals(10_000_000L, legacy.effectiveTargetCount)
+        assertEquals(legacy.progressFraction, legacy.targetProgressFraction, 0.000001f)
+        // Custom zikr never takes the weekly basis.
+        val zikr = group.copy(type = GroupType.CUSTOM_ZIKR)
+        assertEquals(10_000_000L, zikr.effectiveTargetCount)
     }
 
     @Test

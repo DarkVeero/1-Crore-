@@ -229,7 +229,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 322 Backup",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         // Local ledger: 5 today (from a real tap).
         com.example.groups.GroupRepository.adjustMainGroupCount(
@@ -242,7 +243,8 @@ class ExampleRobolectricTest {
             creatorUserId = "fix322_other_user",
             creatorDisplayName = "Other",
             name = "Halqa 322 Foreign",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         val backupLedger = mapOf(
             // Higher than local today (5) -> raises to 9; a new day rides along.
@@ -363,7 +365,8 @@ class ExampleRobolectricTest {
             creatorUserId = ownerId,
             creatorDisplayName = "Owner",
             name = "Halqa D",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         val beforeTarget = group.weeklyTargetCount
         val result = com.example.groups.GroupRepository.setWeeklyTarget(
@@ -477,7 +480,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 322 Delete",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         // The cloud delete cannot land in this test (no signed-in user),
         // so the delete stays pending — exactly the state the retry
@@ -4901,7 +4905,8 @@ class ExampleRobolectricTest {
                         creatorUserId = "other_owner_$slotName",
                         creatorDisplayName = "Owner",
                         name = slotName,
-                        type = com.example.groups.GroupType.MAIN_DUROOD
+                        type = com.example.groups.GroupType.MAIN_DUROOD,
+                        weeklyTargetCount = 115000L
                     ).getOrThrow()
                 }
                 val joinedSlot = runBlocking {
@@ -4921,7 +4926,8 @@ class ExampleRobolectricTest {
                     creatorUserId = "sixth_owner",
                     creatorDisplayName = "Other",
                     name = "Sixth Group",
-                    type = com.example.groups.GroupType.MAIN_DUROOD
+                    type = com.example.groups.GroupType.MAIN_DUROOD,
+                    weeklyTargetCount = 115000L
                 ).getOrThrow()
             }
             val blockedJoin = runBlocking {
@@ -6129,7 +6135,8 @@ class ExampleRobolectricTest {
                     name = "Sixth Year",
                     type = com.example.groups.GroupType.MAIN_DUROOD,
                     creatorTodayCount = 4_200L,
-                    creatorLifetimeTotal = 4_200L
+                    creatorLifetimeTotal = 4_200L,
+                    weeklyTargetCount = 115000L
                 ).getOrThrow()
             }
             runBlocking {
@@ -6198,7 +6205,8 @@ class ExampleRobolectricTest {
                         creatorUserId = creatorId,
                         creatorDisplayName = "Creator Ali",
                         name = "Group $idx",
-                        type = com.example.groups.GroupType.MAIN_DUROOD
+                        type = com.example.groups.GroupType.MAIN_DUROOD,
+                        weeklyTargetCount = 115000L
                     ).getOrThrow()
                 }
             }
@@ -6320,7 +6328,8 @@ class ExampleRobolectricTest {
                     name = "Sixth Year",
                     type = com.example.groups.GroupType.MAIN_DUROOD,
                     creatorTodayCount = 1_023L,
-                    creatorLifetimeTotal = 1_023L
+                    creatorLifetimeTotal = 1_023L,
+                    weeklyTargetCount = 115000L
                 ).getOrThrow()
             }
 
@@ -6901,7 +6910,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa A",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context,
@@ -6917,7 +6927,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa B",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context,
@@ -7059,14 +7070,16 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Bilal",
             name = "Circle One",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         val groupB = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = userId,
             creatorDisplayName = "Bilal",
             name = "Circle Two",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
 
         var homeState by mutableStateOf(
@@ -7220,7 +7233,8 @@ class ExampleRobolectricTest {
                                         name = name,
                                         type = type,
                                         zikrName = zikrName,
-                                        targetCount = targetCount
+                                        targetCount = targetCount,
+                                        weeklyTargetCount = 115000L
                                     ).getOrThrow()
                                     groups = com.example.groups.GroupRepository.getGroupsForUser(context, userId)
                                     selectedGroupId = created.id
@@ -9382,7 +9396,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 320",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
 
         // New group: ledger empty, period totals 0, no finished weeks —
@@ -9451,7 +9466,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 320 R",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
 
         com.example.groups.GroupRepository.adjustMainGroupCount(
@@ -9494,7 +9510,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 320 S",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
@@ -9541,7 +9558,8 @@ class ExampleRobolectricTest {
             creatorUserId = ownerId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 320 O",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         // An owner can never leave/remove himself.
         val blocked = com.example.groups.GroupRepository.leaveGroup(context, ownerId, group.id)
@@ -9573,7 +9591,8 @@ class ExampleRobolectricTest {
             creatorUserId = ownerId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 320 P",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         val forced = com.example.groups.GroupRepository.leaveGroup(
             context, ownerId, group2.id, allowOwnerLeave = true
@@ -9624,7 +9643,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 321 Seed",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         // Simulate the pre-ledger state: counts added on the old build
         // live only in members[].todayCount (9); the ledger is empty.
@@ -9655,7 +9675,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 321 Seed 2",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         val stale = group2.copy(
             members = group2.members.map { it.copy(todayCount = 5L, todayDateKey = today.minusDays(1).toString()) }
@@ -9672,7 +9693,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 322 Mixed",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group3.id,
@@ -9703,7 +9725,8 @@ class ExampleRobolectricTest {
             creatorUserId = userA,
             creatorDisplayName = "Ahmad",
             name = "Halqa 324",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         // B joins the same group (same phone, same context).
         com.example.groups.GroupRepository.joinGroupByCodeLocked(
@@ -9735,8 +9758,14 @@ class ExampleRobolectricTest {
         assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userA))
     }
 
+    // Adversarial trace fix (15 Dec 2026) supersedes the old
+    // fix324 expectation: re-entering your OWN group's code while
+    // still a member must NOT clear the ledger (that wiped the
+    // member's group history) and must not duplicate the member.
+    // A genuine rejoin after leaving still starts clean — leave
+    // itself clears the ledger.
     @Test
-    fun `fix324 rejoinClearsGroupLedger`() = runBlocking {
+    fun `traceFix alreadyMemberRejoinPreservesLedgerAndCounts`() = runBlocking {
         val userId = "fix324_rejoin_${System.nanoTime()}"
         val todayKey = LocalDate.now().toString()
         val group = com.example.groups.GroupRepository.createGroup(
@@ -9744,23 +9773,82 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 324 R",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
             delta = 5L, todayDateKey = todayKey, pushToCloud = false
         )
         assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
-        // Re-joining the same group (the path a user takes after
-        // clear-data / leave) must drop the stale ledger — otherwise
-        // a re-join resurrects old days into the fresh membership.
-        com.example.groups.GroupRepository.joinGroupByCodeLocked(
+        // Re-entering the same code while still a member: success,
+        // ledger and counts untouched, still exactly one member row.
+        val rejoined = com.example.groups.GroupRepository.joinGroupByCodeLocked(
             context = context,
             userId = userId,
             displayName = "Ahmad",
             rawInviteCode = group.inviteCode
         ).getOrThrow()
-        assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId).isEmpty())
+        assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userId))
+        assertEquals(1, rejoined.members.count { it.userId == userId })
+        assertEquals(5L, rejoined.members.first { it.userId == userId }.lifetimeTotalCount)
+        assertEquals(5L, rejoined.members.first { it.userId == userId }.weeklyCount)
+        assertTrue(rejoined.members.first { it.userId == userId }.weeklyDateKey.isNotBlank())
+    }
+
+    @Test
+    fun `traceFix createMainGroupRequiresWeeklyTargetInRepo`() = runBlocking {
+        val userId = "tracefix_create_${System.nanoTime()}"
+        val missing = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa Trace NoTarget",
+            type = com.example.groups.GroupType.MAIN_DUROOD
+        )
+        assertTrue(missing.isFailure)
+        val zero = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa Trace ZeroTarget",
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 0L
+        )
+        assertTrue(zero.isFailure)
+        // CUSTOM_ZIKR still needs no weekly target.
+        val zikr = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa Trace Zikr",
+            type = com.example.groups.GroupType.CUSTOM_ZIKR,
+            zikrName = "Test Zikr"
+        )
+        assertTrue(zikr.isSuccess)
+    }
+
+    @Test
+    fun `traceFix adjustMainGroupCountRejectsCustomZikrGroup`() = runBlocking {
+        val userId = "tracefix_adjust_${System.nanoTime()}"
+        val zikr = com.example.groups.GroupRepository.createGroup(
+            context = context,
+            creatorUserId = userId,
+            creatorDisplayName = "Ahmad",
+            name = "Halqa Trace Adjust",
+            type = com.example.groups.GroupType.CUSTOM_ZIKR,
+            zikrName = "Test Zikr"
+        ).getOrThrow()
+        val result = com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad",
+            groupId = zikr.id, delta = 5L, pushToCloud = false
+        )
+        assertTrue(result.isFailure)
+        assertEquals(
+            0L,
+            com.example.groups.GroupRepository.getGroupById(context, zikr.id)
+                ?.members?.firstOrNull { it.userId == userId }?.lifetimeTotalCount
+        )
     }
 
     @Test
@@ -10005,7 +10093,8 @@ class ExampleRobolectricTest {
             creatorUserId = userId,
             creatorDisplayName = "Ahmad",
             name = "Halqa 321 MH",
-            type = com.example.groups.GroupType.MAIN_DUROOD
+            type = com.example.groups.GroupType.MAIN_DUROOD,
+            weeklyTargetCount = 115000L
         ).getOrThrow()
         // Group ledger: 120 today + 30 "yesterday" (before the group
         // was created — as a polluted ledger/doc would carry).

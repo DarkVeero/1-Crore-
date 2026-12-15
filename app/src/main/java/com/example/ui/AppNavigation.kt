@@ -90,6 +90,7 @@ import com.example.data.DuroodRepository
 import com.example.floating.FloatingCounterManager
 import com.example.groups.InviteLink
 import com.example.groups.PendingInviteStore
+import com.example.groups.shouldClearPendingInvite
 import com.example.ui.auth.AuthFlowStore
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.LinkPasswordScreen
@@ -772,10 +773,23 @@ internal fun MainTabScaffold(
     // exact manual-join logic, then open the joined group.
     LaunchedEffect(pendingInviteCode) {
         val code = pendingInviteCode ?: return@LaunchedEffect
+        // Clear only the in-memory state here. The persisted code
+        // survives a transient failure (offline / group limit) and
+        // retries on the next cold start; it is cleared on success or
+        // a definitive invalid code.
         onConsumeInviteCode()
-        viewModel.onJoinGroupByCode(code) { joined ->
-            navController.navigate("group_detail/${joined.id}")
-        }
+        viewModel.onJoinGroupByCode(
+            code,
+            onJoined = { joined ->
+                PendingInviteStore.clear(context)
+                navController.navigate("group_detail/${joined.id}")
+            },
+            onJoinFailed = { err ->
+                if (shouldClearPendingInvite(err)) {
+                    PendingInviteStore.clear(context)
+                }
+            }
+        )
     }
 
     // Deferred join after install: the landing page copies the invite
@@ -808,12 +822,23 @@ internal fun MainTabScaffold(
             text = { Text("You opened an invite link for code $code. Join this group?") },
             confirmButton = {
                 TextButton(onClick = {
-                    // Never ask again for this code on later cold starts.
-                    PendingInviteStore.markClipboardDismissed(context, code)
                     clipboardInviteCode = null
-                    viewModel.onJoinGroupByCode(code) { joined ->
-                        navController.navigate("group_detail/${joined.id}")
-                    }
+                    viewModel.onJoinGroupByCode(
+                        code,
+                        onJoined = { joined ->
+                            // Never ask again for this code on later
+                            // cold starts — marked only once the join
+                            // actually lands (or proves invalid below),
+                            // so a transient failure can ask again.
+                            PendingInviteStore.markClipboardDismissed(context, code)
+                            navController.navigate("group_detail/${joined.id}")
+                        },
+                        onJoinFailed = { err ->
+                            if (shouldClearPendingInvite(err)) {
+                                PendingInviteStore.markClipboardDismissed(context, code)
+                            }
+                        }
+                    )
                 }) { Text("Join") }
             },
             dismissButton = {
