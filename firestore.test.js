@@ -1384,3 +1384,218 @@ test("Groups R20 P3: corrupt scalars heal canonically; leave escapes padded name
     })
   );
 });
+
+// ---------------------------------------------------------------------------
+// Round 21 Area B: duplicate-row drop (F2), mass-ghost
+// cleanup leave (F2), removedUserIds poison shape/heal
+// (F3), float scalar heals (F4).
+// ---------------------------------------------------------------------------
+
+test("Groups R21 F2: synthesized member materializes/leaves over duplicate row", async () => {
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const carolRef = carolDb.collection("groups").doc(GROUP_ID);
+  const duplicateBob = { ...memberRow(BOB_UID, 7), updatedAtMillis: 900 };
+  const seedDuplicate = () =>
+    seedGroup(
+      validGroup({
+        memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+        members: [memberRow(ALICE_UID), memberRow(BOB_UID), duplicateBob],
+      })
+    );
+
+  // Carol (synthesized, no row) materializes her row;
+  // the duplicate Bob extra copy drops, one Bob row stays.
+  await seedDuplicate();
+  await assertSucceeds(
+    carolRef.update({
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(BOB_UID),
+        memberRow(CAROL_UID, 500),
+      ],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Carol leaves over the same duplicate shape.
+  await seedDuplicate();
+  await assertSucceeds(
+    carolRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Dropping Bob's ONLY row (slot unfilled) still fails.
+  await seedGroup(
+    validGroup({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID), memberRow(CAROL_UID)],
+    })
+  );
+  await assertFails(
+    carolRef.update({
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+});
+
+test("Groups R21 F2: mass ghost cleanup leave always possible", async () => {
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const ghosts = [];
+  for (let i = 0; i < 40; i++) ghosts.push(memberRow("ghost_" + i, i));
+
+  // >32 ghosts: stats cleanup write lands (slot-filled).
+  await seedGroup(
+    twoMemberGroup({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID), ...ghosts],
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Leave over the same mass always works.
+  await seedGroup(
+    twoMemberGroup({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID), ...ghosts],
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+});
+
+test("Groups R21 F3: removedUserIds poison shape denied, heal lands", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const aliceRef = aliceDb.collection("groups").doc(GROUP_ID);
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const carolRef = carolDb.collection("groups").doc(GROUP_ID);
+
+  // Writing a poison entry is denied (owner arm included).
+  await seedGroup(twoMemberGroup());
+  await assertFails(
+    aliceRef.update({ removedUserIds: [" bob "], updatedAtMillis: 2000 })
+  );
+  await assertFails(
+    aliceRef.update({ removedUserIds: [42], updatedAtMillis: 2000 })
+  );
+  await assertFails(
+    aliceRef.update({ removedUserIds: ["bad|id"], updatedAtMillis: 2000 })
+  );
+  await assertSucceeds(
+    aliceRef.update({ removedUserIds: ["dave_uid"], updatedAtMillis: 2000 })
+  );
+
+  // Existing poison [" carol ", 42]: Carol is not actually
+  // revoked (padded entry), a non-owner stats write heals
+  // the list to the canonical ["carol..."] form. Use a
+  // removed uid that is not a member here.
+  await seedGroup(
+    twoMemberGroup({ removedUserIds: [" dave_uid ", 42] })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      removedUserIds: ["dave_uid"],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Heal never drops a VALID revocation.
+  await seedGroup(
+    twoMemberGroup({ removedUserIds: ["dave_uid", 42] })
+  );
+  await assertFails(
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      removedUserIds: [],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      removedUserIds: ["dave_uid"],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Leave heals poison too (leave always possible).
+  await seedGroup(
+    twoMemberGroup({ removedUserIds: [" dave_uid ", 42] })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      removedUserIds: ["dave_uid"],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Owner-remove over poison heals + records the target.
+  await seedGroup(
+    validGroup({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID), memberRow(CAROL_UID)],
+      removedUserIds: [" dave_uid ", 42],
+    })
+  );
+  await assertSucceeds(
+    aliceRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      removedUserIds: ["dave_uid", CAROL_UID],
+      updatedAtMillis: 2000,
+    })
+  );
+  // Carol now truly revoked: get denied.
+  await assertFails(carolRef.get());
+});
+
+test("Groups R21 F4: float scalars heal canonically", async () => {
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const statsWrite = (overrides) =>
+    bobRef.set({
+      ...twoMemberGroup(),
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+      ...overrides,
+    });
+
+  // Float createdAt heals to exactly 0, never truncated 123.
+  await seedGroup(twoMemberGroup({ createdAtMillis: 123.5 }));
+  await assertFails(statsWrite({ createdAtMillis: 123 }));
+  await assertSucceeds(statsWrite({ createdAtMillis: 0 }));
+
+  // Float targetCount heals to the canonical default.
+  await seedGroup(twoMemberGroup({ targetCount: 123.5 }));
+  await assertFails(statsWrite({ targetCount: 123 }));
+  await assertSucceeds(statsWrite({ targetCount: 10000000 }));
+
+  // Float weeklyTargetCount heals to 0 (no target).
+  await seedGroup(twoMemberGroup({ weeklyTargetCount: 999.5 }));
+  await assertFails(statsWrite({ weeklyTargetCount: 999 }));
+  await assertSucceeds(statsWrite({ weeklyTargetCount: 0 }));
+});

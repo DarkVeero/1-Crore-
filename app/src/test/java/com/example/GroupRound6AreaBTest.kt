@@ -173,15 +173,17 @@ class GroupRound6AreaBTest {
         assertFalse(isClipboardDismissalActive(future, "ABC234", "userA", now))
     }
 
-    // P1 synthesized row: history days are not capped to the
-    // synthesized zeros; a real zero row still caps.
+    // Round 21 F6: synthesized row display caps to its
+    // known aggregates (zero here) — unconfirmed history
+    // never displays/ranks; the doc itself is preserved
+    // by the push merge (see Round 21 tests).
     @Test
     fun sanitize_synthesizedRowKeepsHistoryDays() {
         val days = mapOf("2026-12-14" to 500L, "2026-12-15" to 300L)
         val synthesized = member("b", synthesized = true)
-        assertEquals(
-            days,
+        assertTrue(
             sanitizeGroupMemberDays(days, synthesized, LocalDate.of(2026, 12, 15))
+                .values.sum() == 0L
         )
         val realZero = member("b")
         assertTrue(

@@ -205,15 +205,24 @@ fun sanitizeGroupMemberDays(
     member: GroupMemberProgress,
     today: LocalDate = LocalDate.now()
 ): Map<String, Long> {
-    // Round 6 Area B P1: a SYNTHESIZED zero row (memberIds
-    // without a members[] row) carries no aggregates to cap
-    // against — capping to its zeros hid the member's whole
-    // history on screen and zeroed them in the weekly Top 3.
-    // Absence of a row is not proof of zero reading; the
-    // history doc is the only source until a real row lands.
-    if (member.statsRowSynthesized) {
-        return dropFutureGroupDays(days, today)
-    }
+    // Round 21 Area B F6: a SYNTHESIZED row (memberIds
+    // without a members[] row) no longer displays
+    // UNCAPPED. The Round 6 uncapped arm let a leaked
+    // personal history (JNDDR6: 106 same-day personal
+    // counts, group total 0) display in full and rank in
+    // the Top 3, and the materialize-skip for a
+    // Friend/zero row prolonged it forever — the row
+    // never landed, so the leak never capped. Display
+    // now caps to the KNOWN aggregates the synthesized
+    // row carries (local taps/identity merged in; zero
+    // when nothing is known) and drops pre-join days
+    // below, so unconfirmed history is excluded from
+    // period totals / Top 3 until a real row confirms
+    // it. The history DOC is not wiped: the mirror push
+    // caps against doc-implied aggregates
+    // (mergeMemberHistoryDaysForPush), so preserved days
+    // survive in the doc and display once the member's
+    // real row lands.
     val result = dropFutureGroupDays(days, today)
         .toMutableMap()
     // Round 15 Area B P3-8: excess is trimmed from the
@@ -232,6 +241,17 @@ fun sanitizeGroupMemberDays(
     // Unknown join date (0, legacy rows) = no tiering.
     val joinedDate = member.joinedAtMillis.takeIf { it > 0L }?.let {
         Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+    }
+    // Round 21 F6: known joinedAt bounds the display
+    // outright — pre-join days are never this
+    // membership's history, synthesized row or not
+    // (callers filter too; sanitize is the last gate
+    // every period/Top-3 consumer passes through).
+    if (joinedDate != null) {
+        result.keys.removeAll { key ->
+            val date = runCatching { LocalDate.parse(key) }.getOrNull()
+            date == null || date.isBefore(joinedDate)
+        }
     }
     fun trimTier(key: String): Int {
         if (joinedDate == null) return 2

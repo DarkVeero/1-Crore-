@@ -461,16 +461,23 @@ service cloud.firestore {
              // secret) or self-join until an owner clears
              // the list. Optional (legacy docs = empty),
              // bounded, deduped, disjoint from memberIds.
-             // Entry types cannot be iterated in rules; the
-             // client parse drops non-id entries and the
-             // per-arm set checks below pin the list.
+             // Round 21 Area B F3 (DEPLOY PENDING): every
+             // entry is a trimmed uid shape — the joined
+             // list must match uid(,uid)* exactly, so a
+             // poison entry (" bob ", 42, "bad|id") can
+             // never be written again (join errors on a
+             // non-string entry, which denies). Existing
+             // poison heals via groupRemovedListUnchanged.
              (!('removedUserIds' in data) ||
               (data.removedUserIds is list &&
                data.removedUserIds.size() <= 1000 &&
                data.removedUserIds.toSet().size() ==
                  data.removedUserIds.size() &&
                data.removedUserIds.toSet()
-                 .intersection(data.memberIds.toSet()).size() == 0)) &&
+                 .intersection(data.memberIds.toSet()).size() == 0 &&
+               (data.removedUserIds.size() == 0 ||
+                data.removedUserIds.join(',')
+                  .matches('^[A-Za-z0-9_-]{1,128}(,[A-Za-z0-9_-]{1,128})*$')))) &&
              data.members is list &&
              // Round 6 Area B P1: members[] may be SHORTER
              // than memberIds — the client omits synthesized
@@ -669,7 +676,13 @@ service cloud.firestore {
                    'custom_zikr' ||
                  existing().get('type', '').trim().lower() == 'zikr')
                  ? 'custom_zikr' : 'main_durood') &&
-             (existing().get('targetCount', null) is number
+             // Round 21 Area B F4 (DEPLOY PENDING): a
+             // FLOAT targetCount (123.5) heals to the
+             // canonical default exactly like a non-number
+             // — the client parse is integral-only, and
+             // incoming int == stored float could never
+             // hold, bricking every non-owner write.
+             (existing().get('targetCount', null) is int
                ? (existing().get('targetCount', 0) < 1
                    ? incoming().targetCount == 1
                    : existing().get('targetCount', 0) > 100000000
@@ -698,9 +711,63 @@ service cloud.firestore {
         ? incoming().get('removedUserIds', []) : [];
     }
 
+    // Round 21 Area B F3 (DEPLOY PENDING): poison-heal
+    // for a pre-shape removedUserIds list ([" bob ", 42]).
+    // The client parse canonicalizes to ["bob"], which
+    // the exact set pin denied on every non-owner arm
+    // (stats/join/leave bricked until an owner write).
+    // Heal lands when: both lists are small (<= 16,
+    // unrolled — rules cannot iterate), the existing
+    // list actually carries a poison entry, every VALID
+    // existing entry is retained, and incoming does not
+    // grow past the existing size (its entries are
+    // shape-valid via isValidGroup). Residual: in an
+    // already-poisoned doc a non-owner could swap poison
+    // slots for other revocations; valid revocations can
+    // never drop here, and an owner clear heals it.
+    // Larger poisoned lists heal on the owner arm.
+    function groupRemovedListPoisonHeal(maxExtra) {
+      return existingRemovedIds().size() <= 16 &&
+             incomingRemovedIds().size() <=
+               existingRemovedIds().size() + maxExtra &&
+             ((existingRemovedIds().size() > 0 && !(existingRemovedIds()[0] is string && isValidId(existingRemovedIds()[0]))) ||
+             (existingRemovedIds().size() > 1 && !(existingRemovedIds()[1] is string && isValidId(existingRemovedIds()[1]))) ||
+             (existingRemovedIds().size() > 2 && !(existingRemovedIds()[2] is string && isValidId(existingRemovedIds()[2]))) ||
+             (existingRemovedIds().size() > 3 && !(existingRemovedIds()[3] is string && isValidId(existingRemovedIds()[3]))) ||
+             (existingRemovedIds().size() > 4 && !(existingRemovedIds()[4] is string && isValidId(existingRemovedIds()[4]))) ||
+             (existingRemovedIds().size() > 5 && !(existingRemovedIds()[5] is string && isValidId(existingRemovedIds()[5]))) ||
+             (existingRemovedIds().size() > 6 && !(existingRemovedIds()[6] is string && isValidId(existingRemovedIds()[6]))) ||
+             (existingRemovedIds().size() > 7 && !(existingRemovedIds()[7] is string && isValidId(existingRemovedIds()[7]))) ||
+             (existingRemovedIds().size() > 8 && !(existingRemovedIds()[8] is string && isValidId(existingRemovedIds()[8]))) ||
+             (existingRemovedIds().size() > 9 && !(existingRemovedIds()[9] is string && isValidId(existingRemovedIds()[9]))) ||
+             (existingRemovedIds().size() > 10 && !(existingRemovedIds()[10] is string && isValidId(existingRemovedIds()[10]))) ||
+             (existingRemovedIds().size() > 11 && !(existingRemovedIds()[11] is string && isValidId(existingRemovedIds()[11]))) ||
+             (existingRemovedIds().size() > 12 && !(existingRemovedIds()[12] is string && isValidId(existingRemovedIds()[12]))) ||
+             (existingRemovedIds().size() > 13 && !(existingRemovedIds()[13] is string && isValidId(existingRemovedIds()[13]))) ||
+             (existingRemovedIds().size() > 14 && !(existingRemovedIds()[14] is string && isValidId(existingRemovedIds()[14]))) ||
+             (existingRemovedIds().size() > 15 && !(existingRemovedIds()[15] is string && isValidId(existingRemovedIds()[15])))) &&
+             (existingRemovedIds().size() <= 0 || !(existingRemovedIds()[0] is string && isValidId(existingRemovedIds()[0])) || existingRemovedIds()[0] in incomingRemovedIds() || existingRemovedIds()[0] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 1 || !(existingRemovedIds()[1] is string && isValidId(existingRemovedIds()[1])) || existingRemovedIds()[1] in incomingRemovedIds() || existingRemovedIds()[1] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 2 || !(existingRemovedIds()[2] is string && isValidId(existingRemovedIds()[2])) || existingRemovedIds()[2] in incomingRemovedIds() || existingRemovedIds()[2] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 3 || !(existingRemovedIds()[3] is string && isValidId(existingRemovedIds()[3])) || existingRemovedIds()[3] in incomingRemovedIds() || existingRemovedIds()[3] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 4 || !(existingRemovedIds()[4] is string && isValidId(existingRemovedIds()[4])) || existingRemovedIds()[4] in incomingRemovedIds() || existingRemovedIds()[4] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 5 || !(existingRemovedIds()[5] is string && isValidId(existingRemovedIds()[5])) || existingRemovedIds()[5] in incomingRemovedIds() || existingRemovedIds()[5] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 6 || !(existingRemovedIds()[6] is string && isValidId(existingRemovedIds()[6])) || existingRemovedIds()[6] in incomingRemovedIds() || existingRemovedIds()[6] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 7 || !(existingRemovedIds()[7] is string && isValidId(existingRemovedIds()[7])) || existingRemovedIds()[7] in incomingRemovedIds() || existingRemovedIds()[7] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 8 || !(existingRemovedIds()[8] is string && isValidId(existingRemovedIds()[8])) || existingRemovedIds()[8] in incomingRemovedIds() || existingRemovedIds()[8] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 9 || !(existingRemovedIds()[9] is string && isValidId(existingRemovedIds()[9])) || existingRemovedIds()[9] in incomingRemovedIds() || existingRemovedIds()[9] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 10 || !(existingRemovedIds()[10] is string && isValidId(existingRemovedIds()[10])) || existingRemovedIds()[10] in incomingRemovedIds() || existingRemovedIds()[10] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 11 || !(existingRemovedIds()[11] is string && isValidId(existingRemovedIds()[11])) || existingRemovedIds()[11] in incomingRemovedIds() || existingRemovedIds()[11] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 12 || !(existingRemovedIds()[12] is string && isValidId(existingRemovedIds()[12])) || existingRemovedIds()[12] in incomingRemovedIds() || existingRemovedIds()[12] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 13 || !(existingRemovedIds()[13] is string && isValidId(existingRemovedIds()[13])) || existingRemovedIds()[13] in incomingRemovedIds() || existingRemovedIds()[13] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 14 || !(existingRemovedIds()[14] is string && isValidId(existingRemovedIds()[14])) || existingRemovedIds()[14] in incomingRemovedIds() || existingRemovedIds()[14] in incoming().memberIds) &&
+             (existingRemovedIds().size() <= 15 || !(existingRemovedIds()[15] is string && isValidId(existingRemovedIds()[15])) || existingRemovedIds()[15] in incomingRemovedIds() || existingRemovedIds()[15] in incoming().memberIds);
+    }
+
     function groupRemovedListUnchanged() {
       return incomingRemovedIds().toSet() ==
-        existingRemovedIds().toSet();
+               existingRemovedIds().toSet() ||
+             groupRemovedListPoisonHeal(0);
     }
 
 
@@ -919,20 +986,65 @@ service cloud.firestore {
       return incoming().members.removeAll(existing().members);
     }
 
+    // Round 21 Area B F2 (DEPLOY PENDING): dropping a
+    // DUPLICATE extra row of a remaining member. Shape:
+    // memberIds [a,b,c], rows [a,b,bdup], c synthesized —
+    // c's materialize (or leave) writes [a,b,c] and drops
+    // bdup, whose uid IS a remaining member, so the old
+    // guard denied c's push/leave forever. Rules cannot
+    // project incoming rows to uids to prove b's other
+    // row remains, so the allowance is slot-based: every
+    // remaining member slot is filled (members >=
+    // memberIds), incoming rows are distinct, and at
+    // most one row was added (the actor's). Residual: a
+    // pre-existing ghost/duplicate fill could mask one
+    // remaining member's row drop in such a cleanup
+    // write; that member's next push restores from
+    // baseline, and the alternative bricked the
+    // synthesized member permanently.
+    function groupDuplicateRowDropAllowed(row) {
+      return row is map &&
+             row.get('userId', '') in incoming().memberIds &&
+             incoming().members.size() >=
+               incoming().memberIds.size() &&
+             incoming().members.toSet().size() ==
+               incoming().members.size() &&
+             groupAddedMemberRows().size() <= 1;
+    }
+
     function groupRemovedRowAllowed(row, extraRemovedUid) {
       return !(row is map) ||
              row.get('userId', '') == request.auth.uid ||
              row.get('userId', '') == extraRemovedUid ||
-             !(row.get('userId', '') in incoming().memberIds);
+             !(row.get('userId', '') in incoming().memberIds) ||
+             groupDuplicateRowDropAllowed(row);
     }
 
-    function groupMemberRowsGuard(extraRemovedUid, allowAddedActorRow) {
+    function groupMemberRowsGuard(extraRemovedUid, allowAddedActorRow, massCleanup) {
       // Round 20 Area B P2: removed-row diff cap 16 -> 32
       // (ghost/duplicate cleanup batches land in one
       // write; the client also preserves extras verbatim
       // so the normal diff is ~1). Added-row cap stays
       // 16 — only the actor's row may appear.
-      return groupRemovedMemberRows().size() <= 32 &&
+      // Round 21 Area B F2 (DEPLOY PENDING): mass-ghost
+      // cleanup. >32 ghost rows with every member row
+      // present cannot chunk under members<=memberIds —
+      // the first valid write drops them all, and the
+      // cap denied push AND leave forever. The cap is
+      // waived for leave / owner-remove (massCleanup:
+      // leaving must always be possible) and for a
+      // slot-filled distinct cleanup write adding at
+      // most the actor's row. The first 32 removed rows
+      // are still checked below; the unchecked tail is
+      // the documented residual (a buried remaining row
+      // restores on that member's next push).
+      return (groupRemovedMemberRows().size() <= 32 ||
+              massCleanup ||
+              (incoming().members.size() >=
+                 incoming().memberIds.size() &&
+               incoming().members.toSet().size() ==
+                 incoming().members.size() &&
+               groupAddedMemberRows().size() <= 1)) &&
              groupAddedMemberRows().size() <= 16 &&
              (allowAddedActorRow ||
               groupAddedMemberRows().size() == 0) &&
@@ -1071,7 +1183,7 @@ service cloud.firestore {
              groupNameZikrHealOnly() &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
-             groupMemberRowsGuard('', true);
+             groupMemberRowsGuard('', true, false);
     }
 
     function groupSelfJoin() {
@@ -1098,7 +1210,7 @@ service cloud.firestore {
              groupCreatorHealOnly() &&
              (incoming().memberIds == existing().memberIds + [request.auth.uid] ||
               groupMemberIdsDedupeHeal(existing().memberIds + [request.auth.uid])) &&
-             groupMemberRowsGuard('', true);
+             groupMemberRowsGuard('', true, false);
     }
 
     function groupSelfLeave() {
@@ -1125,7 +1237,7 @@ service cloud.firestore {
              groupNameZikrHealOrCorrupt() &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
-             groupMemberRowsGuard('', false);
+             groupMemberRowsGuard('', false, true);
     }
 
     function groupOwnerRemoveMember() {
@@ -1150,10 +1262,19 @@ service cloud.firestore {
              // the revocation list in the same write —
              // exactly that uid is added, nothing else
              // changes in the list.
-             incomingRemovedIds().toSet() ==
+             (incomingRemovedIds().toSet() ==
                existingRemovedIds().toSet().union(
                  [existing().memberIds
-                   .removeAll(incoming().memberIds)[0]].toSet()) &&
+                   .removeAll(incoming().memberIds)[0]].toSet()) ||
+              // Round 21 F3: owner-remove over a poisoned
+              // list heals it in the same write (canonical
+              // entries + the removed target).
+              (groupRemovedListPoisonHeal(1) &&
+               existing().memberIds
+                 .removeAll(incoming().memberIds).size() >= 1 &&
+               existing().memberIds
+                 .removeAll(incoming().memberIds)[0] in
+                 incomingRemovedIds())) &&
              !(request.auth.uid in
                  existing().memberIds.removeAll(incoming().memberIds)) &&
              (incoming().memberIds ==
@@ -1168,7 +1289,7 @@ service cloud.firestore {
              groupMemberRowsGuard(
                existing().memberIds.removeAll(incoming().memberIds).size() == 1
                  ? existing().memberIds.removeAll(incoming().memberIds)[0]
-                 : '', true);
+                 : '', true, true);
     }
 
     function groupOwnerUpdate() {
@@ -1204,7 +1325,7 @@ service cloud.firestore {
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
              groupCreatorHealOnly() &&
-             groupMemberRowsGuard('', true);
+             groupMemberRowsGuard('', true, false);
     }
 
     match /groups/{groupId} {

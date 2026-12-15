@@ -106,6 +106,8 @@ import com.example.groups.GroupPeriodKind
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MAX_GROUP_OWNERS
+import com.example.groups.CopyInviteLinkOutcome
+import com.example.groups.InviteLink
 import com.example.groups.ShareInviteOutcome
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.memberPeriodCountForDisplay
@@ -739,6 +741,10 @@ fun GroupDetailScreen(
     var mainCustomIsReduce by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
     var copiedFeedbackTick by remember(activeGroupId, currentUserId) { mutableIntStateOf(0) }
     var showCopiedBanner by remember(activeGroupId, currentUserId) { mutableStateOf(false) }
+    // Owner order (Round 21): tapping the code copies the
+    // full invite LINK, verified published first — the
+    // verify/publish runs async, so the tap launches it.
+    val copyInviteScope = rememberCoroutineScope()
 
     LaunchedEffect(copiedFeedbackTick) {
         if (copiedFeedbackTick > 0) {
@@ -1092,14 +1098,67 @@ fun GroupDetailScreen(
                                 .minimumInteractiveComponentSize()
                                 .clickable(
                                     role = Role.Button,
-                                    onClickLabel = "Copy invite code"
+                                    onClickLabel = "Copy invite link"
                                 ) {
-                                    if (copyInviteCodeToClipboard(context, group.inviteCode)) {
-                                        copiedFeedbackTick++
+                                    val tappedGroup = group
+                                    copyInviteScope.launch {
+                                        val prepared = GroupRepository
+                                            .prepareInviteLinkCopy(
+                                                context,
+                                                tappedGroup,
+                                                currentUserId
+                                            )
+                                        when (prepared.outcome) {
+                                            CopyInviteLinkOutcome.Ready -> {
+                                                if (copyInviteLinkToClipboard(
+                                                        context,
+                                                        prepared.inviteCode
+                                                    )
+                                                ) {
+                                                    copiedFeedbackTick++
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Could not copy the invite link. Please try again.",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                            }
+                                            CopyInviteLinkOutcome.NotReady ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "Invite link is not ready yet. Please reconnect and try again.",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            CopyInviteLinkOutcome.BlockedCollision ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "This invite link could not be copied. Please try again after reconnecting.",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            CopyInviteLinkOutcome.BlockedInvalidCode ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "This group's invite link is not valid yet. Please try again after reconnecting.",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            CopyInviteLinkOutcome.BlockedNotMember ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "You are no longer a member of this group.",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            CopyInviteLinkOutcome.AlreadyBusy ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "Please wait a moment and try again.",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                        }
                                     }
                                 }
                                 .semantics {
-                                    contentDescription = "Invite code ${group.inviteCode}, tap to copy"
+                                    contentDescription = "Invite code ${group.inviteCode}, tap to copy invite link"
                                 }
                                 .testTag("group_invite_code_label")
                         ) {
@@ -1519,7 +1578,7 @@ fun GroupDetailScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "Copied",
+                        text = "Invite link copied",
                         style = MaterialTheme.typography.labelLarge,
                         color = palette.onAccent,
                         fontWeight = FontWeight.Medium
@@ -2853,18 +2912,30 @@ fun GroupCelebrationPopupDialog(
     }
 }
 
-internal fun extractCopyableInviteCode(inviteCode: String): String = inviteCode.trim()
+/**
+ * Owner order (Round 21): the copy tap copies the FULL
+ * invite link, never the bare code. Only an EXACT stored
+ * code (^[A-Z0-9]{6}$, the rules shape) builds a link —
+ * a lowercase/padded/legacy code's normalized link can
+ * be dead (invite publish compares exact), so it copies
+ * nothing and the caller shows the honest message.
+ * Publication itself is verified by
+ * GroupRepository.prepareInviteLinkCopy before this runs.
+ */
+internal fun extractCopyableInviteLink(inviteCode: String): String? =
+    inviteCode.trim()
+        .takeIf { InviteLink.isExactInviteCode(it) }
+        ?.let { InviteLink.buildInviteLink(it) }
 
-internal fun copyInviteCodeToClipboard(context: Context, inviteCode: String): Boolean {
-    val cleanCode = extractCopyableInviteCode(inviteCode)
-    if (cleanCode.isEmpty()) return false
+internal fun copyInviteLinkToClipboard(context: Context, inviteCode: String): Boolean {
+    val link = extractCopyableInviteLink(inviteCode) ?: return false
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         ?: return false
     // Round 18 Area C (P3-8 twin): a throwing clipboard
     // reports failure instead of crashing / false success.
     return runCatching {
         clipboard.setPrimaryClip(
-            ClipData.newPlainText("Group invite code", cleanCode)
+            ClipData.newPlainText("Group invite link", link)
         )
         true
     }.getOrDefault(false)

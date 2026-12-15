@@ -406,6 +406,26 @@ enum class ShareInviteOutcome {
     BlockedNotMember
 }
 
+/**
+ * Owner order (Round 21): what a copy-invite-link tap may
+ * do. [Ready] — the publish transaction proved the full
+ * link resolves, copy it. [NotReady] — publication could not be proven
+ * (offline / unpublished): copy NOTHING, a dead link must
+ * never reach the clipboard; the UI says so honestly.
+ * Blocked* mirror the share blocks. [AlreadyBusy] — a
+ * share/copy publish for this group is in flight.
+ */
+enum class CopyInviteLinkOutcome {
+    Ready, NotReady, BlockedCollision, BlockedInvalidCode,
+    BlockedNotMember, AlreadyBusy
+}
+
+data class PreparedInviteLinkCopy(
+    val outcome: CopyInviteLinkOutcome,
+    /** The exact code whose link may be copied (Ready only). */
+    val inviteCode: String = ""
+)
+
 object GroupRepository {
 
     // Round 7 Area A P1: account-deletion guard for the group
@@ -805,6 +825,25 @@ object GroupRepository {
     internal fun isValidFirestoreId(id: String): Boolean =
         id.length in 1..128 &&
             id.all { it.isLetterOrDigit() && it.code < 128 || it == '_' || it == '-' }
+
+    /**
+     * Round 21 Area B F4: integral scalars only. A float
+     * stored value (createdAtMillis 123.5, targetCount
+     * 123.5, weeklyTargetCount 123.5) used to parse via
+     * Number.toLong() truncation (123) while the rules
+     * heal arms canonicalize a non-int to exactly 0 /
+     * the default target — every write then carried a
+     * value the heal arm denies, bricking the group.
+     * Non-integral numbers now parse as absent, so the
+     * client canonical and the rules heal agree.
+     */
+    internal fun integralLongOrNull(raw: Any?): Long? = when (raw) {
+        is Long -> raw
+        is Int -> raw.toLong()
+        is Short -> raw.toLong()
+        is Byte -> raw.toLong()
+        else -> null
+    }
 
     /**
      * Round 12 Area B P3-7: a legacy BARE dirty entry whose
@@ -2711,21 +2750,41 @@ object GroupRepository {
     ): String {
         val advanced = existing == null ||
             member.updatedAtMillis > existing.updatedAtMillis
+        // Round 21 Area B F5: identity (joinedAt / stamps /
+        // name) is recorded from [member] ONLY on a stamp
+        // advance (or with no existing baseline). The old
+        // name rule took any non-Friend member name even
+        // unadvanced, and the joinedAt fallback took the
+        // member's when a LEGACY baseline (6-part, identity
+        // unknown) existed — a forged name/backdated
+        // joinedAt at-or-below the baseline stamp was
+        // recorded as the truth later forge checks key on.
+        // Unknown identity stays unknown (blank/0/empty)
+        // until a stamp-advanced row proves it.
         val joinedAt = when {
             advanced && member.joinedAtMillis > 0L ->
                 member.joinedAtMillis
-            existing != null && existing.joinedAtMillis > 0L ->
-                existing.joinedAtMillis
+            existing != null -> existing.joinedAtMillis
             else -> member.joinedAtMillis
         }
         val stamps = if (advanced) {
-            member.statsPushStamps
+            // A synthesized zero row carries no stamps of
+            // its own — never let it drop the known list.
+            if (member.statsRowSynthesized &&
+                existing != null &&
+                existing.statsPushStamps.isNotEmpty()
+            ) {
+                existing.statsPushStamps
+            } else {
+                member.statsPushStamps
+            }
         } else {
             existing?.statsPushStamps ?: member.statsPushStamps
         }.filter { stampValue ->
             stampValue.all { it.isLetterOrDigit() || it == '-' || it == '_' }
         }
         val name = when {
+            !advanced && existing != null -> existing.displayName
             member.displayName.isNotBlank() &&
                 member.displayName != "Friend" -> member.displayName
             existing != null && existing.displayName.isNotBlank() ->
@@ -2752,6 +2811,9 @@ object GroupRepository {
     // this same guard.
     private fun writeLastSyncedMemberIfNewer(context: Context, groupId: String, member: GroupMemberProgress) {
         if (groupId.isBlank() || member.userId.isBlank()) return
+        // Round 21 F5: a synthesized zero row is absence
+        // of data, never a baseline (counts/stamps wipe).
+        if (member.statsRowSynthesized) return
         val existing = readLastSyncedMember(context, groupId, member.userId)
         if (existing != null && member.updatedAtMillis < existing.updatedAtMillis) return
         val raw = encodeLastSyncedMember(
@@ -2785,6 +2847,7 @@ object GroupRepository {
         member: GroupMemberProgress
     ) {
         if (groupId.isBlank() || member.userId.isBlank()) return
+        if (member.statsRowSynthesized) return
         val existing = readLastSyncedMember(context, groupId, member.userId)
         val stamp = maxOf(
             member.updatedAtMillis,
@@ -5440,6 +5503,29 @@ object GroupRepository {
                 }
                 CloudGroupFetch.Missing -> Unit // already gone: ends below
                 CloudGroupFetch.Failed -> {
+                    // Round 21 F1: a sole-member LOCAL copy
+                    // whose cloud get denies proves the
+                    // actor was removed from a group that
+                    // lives on with others — already out,
+                    // so account delete must not abort and
+                    // no pending leave is owed. Drop only
+                    // this user's local state.
+                    if (provenRemovedFromGroup(
+                            context, groupId, userId
+                        )
+                    ) {
+                        markPendingLeaveSync(
+                            context, groupId, userId,
+                            pending = false
+                        )
+                        clearPendingGroupOpsForUser(
+                            context, groupId, userId
+                        )
+                        removeGroupLocally(context, groupId, userId)
+                        com.example.floating.FloatingCounterManager
+                            .onGroupRemovedOrLeft(context, groupId)
+                        return Result.success(null)
+                    }
                     if (requireCloudLeave) {
                         return Result.failure(
                             IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
@@ -5803,6 +5889,59 @@ object GroupRepository {
         // to the local max-5 counting set.
         if (snap.metadata.isFromCache) return null
         return snap.documents.mapTo(mutableSetOf()) { it.id }
+    }
+
+    /**
+     * Round 21 Area B F1: proven removal from a group.
+     * The rules' group get arm denies ONLY a uid on
+     * removedUserIds (every other signed-in uid may get
+     * by the unguessable id), so a server PERMISSION_DENIED
+     * on the get — valid id, actor still signed in — proves
+     * the actor was owner-removed. Any other outcome
+     * (success, missing, cache, transient) proves nothing.
+     * Pure verdict for tests; the fetch below supplies it.
+     */
+    internal fun groupGetDenialProvesRemoved(
+        permissionDenied: Boolean,
+        actorSignedIn: Boolean,
+        validGroupId: Boolean
+    ): Boolean = permissionDenied && actorSignedIn && validGroupId
+
+    /** Share verdict when the publish transaction denied. */
+    internal fun shareOutcomeForPublishDenial(
+        provenRemoved: Boolean
+    ): ShareInviteOutcome =
+        if (provenRemoved) {
+            ShareInviteOutcome.BlockedNotMember
+        } else {
+            ShareInviteOutcome.Unpublished
+        }
+
+    private suspend fun provenRemovedFromGroup(
+        context: Context,
+        groupId: String,
+        actorUserId: String
+    ): Boolean {
+        if (!isValidFirestoreId(groupId) ||
+            !actorStillSignedIn(actorUserId)
+        ) {
+            return false
+        }
+        val db = firestoreOrNull(context) ?: return false
+        val result = runCatchingCancellable {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.collection("groups").document(groupId)
+                    .get(Source.SERVER).await()
+            }
+        }
+        return groupGetDenialProvesRemoved(
+            permissionDenied =
+                (result.exceptionOrNull()
+                    as? FirebaseFirestoreException)?.code ==
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED,
+            actorSignedIn = actorStillSignedIn(actorUserId),
+            validGroupId = isValidFirestoreId(groupId)
+        )
     }
 
     private suspend fun fetchCloudGroup(context: Context, groupId: String): CloudGroupFetch {
@@ -8946,10 +9085,15 @@ object GroupRepository {
             ) {
                 all.values
                     .filter { g ->
+                        // Round 21 Area B F1: pending-join groups
+                        // ARE stale candidates now — a removed
+                        // uid's join can never land, and only
+                        // the get-denial proof below may drop
+                        // them (a merely-not-yet-joined cloud
+                        // doc keeps the owed join untouched).
                         g.members.any { it.userId == userId } &&
                             g.id !in remoteIds &&
-                            g.id !in remainingPendingCreates &&
-                            g.id !in pendingJoins
+                            g.id !in remainingPendingCreates
                     }
                     .associateBy { it.id }
             } else {
@@ -8967,18 +9111,45 @@ object GroupRepository {
                 // A local group absent from the server snapshot is
                 // either never uploaded or left/removed elsewhere.
                 // Distinguish by reading the cloud doc by id.
-                val cloudSnap = runCatchingCancellable {
+                val hasPendingJoin = hasPendingJoinForUser(
+                    context, staleId, userId
+                )
+                val cloudResult = runCatchingCancellable {
                     withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                         db.collection("groups").document(staleId).get().await()
                     }
-                }.getOrNull()
+                }
+                val cloudSnap = cloudResult.getOrNull()
+                // Round 21 Area B F1: list-absent (this stale
+                // set) + get PERMISSION_DENIED proves removal
+                // — the get arm denies ONLY a removed uid
+                // (every other signed-in uid may get by id).
+                // The old cloudSnap==null -> Unit kept the
+                // local copy forever: share handed out the
+                // old code, pending join/leave looped, and
+                // account delete aborted on the leave. The
+                // drop below clears pending join/leave via
+                // clearPendingGroupOpsForUser.
+                val getDeniedRemoved =
+                    (cloudResult.exceptionOrNull()
+                        as? FirebaseFirestoreException)?.code ==
+                        FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                        actorStillSignedIn(userId)
                 when {
+                    getDeniedRemoved ->
+                        confirmedStaleIds.add(staleId)
                     cloudSnap == null -> Unit
                     // P3-17/P3-21 + Round 6 P2: a cache hit OR
                     // miss proves nothing — never upload
                     // (resurrect), drop, or adopt on it.
                     cloudSnap.metadata.isFromCache -> Unit
                     !cloudSnap.exists() -> {
+                        // Round 21 F1: a pending join explains
+                        // the absence (create/join not landed
+                        // yet) — never drop or upload it here.
+                        if (hasPendingJoin) {
+                            // keep the local copy + owed join
+                        } else {
                         // P3-21: a stale sole-creator copy with no
                         // pending create is a group deleted elsewhere
                         // (or never uploaded before groups sync) —
@@ -8999,12 +9170,22 @@ object GroupRepository {
                                 else -> { /* keep the local copy */ }
                             }
                         }
+                        }
                     }
                     else -> {
                         val remote = parseFirestoreGroupDoc(cloudSnap.id, cloudSnap.data)
-                        if (remote != null && remote.members.none { it.userId == userId }) {
+                        if (remote != null &&
+                            remote.members.none { it.userId == userId } &&
+                            // Round 21 F1: not-yet-joined is
+                            // not removed — an owed join keeps
+                            // its local copy until it lands or
+                            // the get-denial proof drops it.
+                            !hasPendingJoin
+                        ) {
                             confirmedStaleIds.add(staleId)
-                        } else if (remote != null) {
+                        } else if (remote != null &&
+                            remote.members.any { it.userId == userId }
+                        ) {
                             upsertRemoteGroupLocally(context, remote)
                         }
                     }
@@ -9060,6 +9241,166 @@ object GroupRepository {
         }
         if (actorGone()) return false
         return serverConfirmed
+    }
+
+    /**
+     * Round 14 P3-3 membership proof, shared by Share and
+     * copy-link (Round 21): the snapshot may be stale — the
+     * actor left, was removed, deleted the group locally,
+     * has a leave/delete/removal still owed, or the account
+     * switched since the detail opened. A stale snapshot
+     * must never hand out the invite link/code.
+     */
+    private fun inviteMembershipValid(
+        context: Context,
+        groupId: String,
+        actorUserId: String
+    ): Boolean {
+        if (actorUserId.isBlank()) return false
+        if (authUidMismatch(actorUserId)) return false
+        if (deletionBlocked(context, actorUserId)) return false
+        if (isGroupDeletedForUser(context, groupId, actorUserId)) {
+            return false
+        }
+        val pendingOut = pendingGroupIdsForUser(
+            readStringSet(context, KEY_PENDING_DELETE_SYNC_IDS),
+            actorUserId
+        ) + pendingGroupIdsForUser(
+            readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS),
+            actorUserId
+        ) + readPendingRemovedUserIdsByGroup(context)
+            .filterValues { actorUserId in it }.keys
+        if (groupId in pendingOut) return false
+        val local = getGroupById(context, groupId) ?: return false
+        return local.members.any { it.userId == actorUserId }
+    }
+
+    /** True while an invite publish for [groupId] is still owed. */
+    internal fun hasPendingInvitePublish(
+        context: Context,
+        groupId: String
+    ): Boolean = readStringSet(context, KEY_PENDING_INVITE_PUBLISH_IDS)
+        .any { parsePendingEntry(it).first == groupId }
+
+    /**
+     * Owner order (Round 21) copy verdict, pure for tests:
+     * only a publish transaction that PROVES the invite
+     * doc resolves (Published) is Ready. No publish
+     * attempt / Unpublished copies nothing — a possibly
+     * dead link must never reach the clipboard, unlike
+     * Share's warn-and-share. [publishOwed] is retained
+     * for the caller's pending-flag bookkeeping.
+     */
+    internal fun copyInviteLinkDecision(
+        exactCode: Boolean,
+        publishOwed: Boolean,
+        publishOutcome: ShareInviteOutcome?
+    ): CopyInviteLinkOutcome = when {
+        !exactCode && publishOutcome == null ->
+            CopyInviteLinkOutcome.BlockedInvalidCode
+        publishOutcome == null ->
+            CopyInviteLinkOutcome.NotReady
+        publishOutcome == ShareInviteOutcome.Published ->
+            CopyInviteLinkOutcome.Ready
+        publishOutcome == ShareInviteOutcome.BlockedCollision ->
+            CopyInviteLinkOutcome.BlockedCollision
+        publishOutcome == ShareInviteOutcome.BlockedInvalidCode ->
+            CopyInviteLinkOutcome.BlockedInvalidCode
+        publishOutcome == ShareInviteOutcome.BlockedNotMember ->
+            CopyInviteLinkOutcome.BlockedNotMember
+        publishOutcome == ShareInviteOutcome.AlreadySharing ->
+            CopyInviteLinkOutcome.AlreadyBusy
+        else -> CopyInviteLinkOutcome.NotReady
+    }
+
+    /**
+     * Owner order (Round 21): verify the invite link may be
+     * copied. Membership is proven like Share; the
+     * publish runs first (same transaction as Share)
+     * and only a Published outcome — with the CURRENT
+     * local exact code, a collision regeneration may have
+     * minted a fresh one — is Ready. Unpublished/invalid/
+     * collision/not-member copy nothing.
+     */
+    suspend fun prepareInviteLinkCopy(
+        context: Context,
+        group: GroupItem,
+        userId: String = ""
+    ): PreparedInviteLinkCopy {
+        val appContext = context.applicationContext
+        val actorUserId = userId.trim().ifBlank {
+            runCatching { Firebase.auth.currentUser?.uid }
+                .getOrNull().orEmpty()
+        }
+        if (!inviteMembershipValid(appContext, group.id, actorUserId)) {
+            return PreparedInviteLinkCopy(
+                CopyInviteLinkOutcome.BlockedNotMember
+            )
+        }
+        val local = getGroupById(appContext, group.id)
+            ?: return PreparedInviteLinkCopy(
+                CopyInviteLinkOutcome.BlockedNotMember
+            )
+        // Publication is proven by the publish transaction
+        // on EVERY copy tap: no pending flag on this phone
+        // does not prove the invite doc exists (creator
+        // may never have published), and copying a dead
+        // link is exactly what the owner order forbids.
+        // Offline therefore copies nothing (NotReady).
+        // Claim the same busy guard as Share so a copy and a
+        // share never publish concurrently.
+        val claimed = synchronized(registryLock) {
+            if (group.id in _shareInviteBusyGroupIds.value) {
+                false
+            } else {
+                _shareInviteBusyGroupIds.update { it + group.id }
+                true
+            }
+        }
+        if (!claimed) {
+            return PreparedInviteLinkCopy(
+                CopyInviteLinkOutcome.AlreadyBusy
+            )
+        }
+        try {
+            markPendingInvitePublishSync(
+                appContext, group.id, pending = true,
+                userId = healedCreatorUserId(local)
+            )
+            val outcome = runCatchingCancellable {
+                writeGroupInviteOutcome(appContext, local)
+            }.getOrElse { err ->
+                Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
+                ShareInviteOutcome.Unpublished
+            }
+            if (!inviteMembershipValid(appContext, group.id, actorUserId)) {
+                return PreparedInviteLinkCopy(
+                    CopyInviteLinkOutcome.BlockedNotMember
+                )
+            }
+            val current = getGroupById(appContext, group.id)
+                ?: return PreparedInviteLinkCopy(
+                    CopyInviteLinkOutcome.BlockedNotMember
+                )
+            val decision = copyInviteLinkDecision(
+                exactCode = InviteLink.isExactInviteCode(current.inviteCode),
+                publishOwed = true,
+                publishOutcome = outcome
+            )
+            return if (decision == CopyInviteLinkOutcome.Ready &&
+                InviteLink.isExactInviteCode(current.inviteCode)
+            ) {
+                PreparedInviteLinkCopy(decision, current.inviteCode)
+            } else if (decision == CopyInviteLinkOutcome.Ready) {
+                PreparedInviteLinkCopy(
+                    CopyInviteLinkOutcome.BlockedInvalidCode
+                )
+            } else {
+                PreparedInviteLinkCopy(decision)
+            }
+        } finally {
+            _shareInviteBusyGroupIds.update { it - group.id }
+        }
     }
 
     /**
@@ -9123,33 +9464,8 @@ object GroupRepository {
                     runCatching { Firebase.auth.currentUser?.uid }
                         .getOrNull().orEmpty()
                 }
-                fun shareMembershipValid(): Boolean {
-                    if (actorUserId.isBlank()) return false
-                    if (authUidMismatch(actorUserId)) return false
-                    if (deletionBlocked(appContext, actorUserId)) {
-                        return false
-                    }
-                    if (isGroupDeletedForUser(
-                            appContext, group.id, actorUserId
-                        )
-                    ) {
-                        return false
-                    }
-                    val pendingOut = pendingGroupIdsForUser(
-                        readStringSet(
-                            appContext, KEY_PENDING_DELETE_SYNC_IDS
-                        ), actorUserId
-                    ) + pendingGroupIdsForUser(
-                        readStringSet(
-                            appContext, KEY_PENDING_LEAVE_SYNC_IDS
-                        ), actorUserId
-                    ) + readPendingRemovedUserIdsByGroup(appContext)
-                        .filterValues { actorUserId in it }.keys
-                    if (group.id in pendingOut) return false
-                    val local = getGroupById(appContext, group.id)
-                        ?: return false
-                    return local.members.any { it.userId == actorUserId }
-                }
+                fun shareMembershipValid(): Boolean =
+                    inviteMembershipValid(appContext, group.id, actorUserId)
                 if (!shareMembershipValid()) {
                     return@async ShareInviteOutcome.BlockedNotMember
                 }
@@ -9759,6 +10075,18 @@ object GroupRepository {
                 }.await()
             }
         }
+        // Round 21 Area B F1: a PERMISSION_DENIED publish
+        // transaction may be the group get denying a
+        // REMOVED actor (the tx reads the group first) —
+        // proven removal blocks the share instead of the
+        // old Unpublished warn-and-share of the old code.
+        // A denial with the get still readable (invite-doc
+        // write rules) stays Unpublished.
+        val publishDenialProvenRemoved =
+            (result.exceptionOrNull()
+                as? FirebaseFirestoreException)?.code ==
+                FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                provenRemovedFromGroup(context, group.id, actorUserId)
         return result.fold(
             onSuccess = { publish ->
                 when (publish) {
@@ -9922,7 +10250,9 @@ object GroupRepository {
                 ) {
                     recordPendingOpDenied(context, "invite|${group.id}|${cloudCreatorId.get() ?: healedCreatorUserId(group)}")
                 }
-                ShareInviteOutcome.Unpublished
+                shareOutcomeForPublishDenial(
+                    publishDenialProvenRemoved
+                )
             }
         )
     }
@@ -10176,12 +10506,27 @@ object GroupRepository {
             return blocked()
         }
         val db = firestoreOrNull(context) ?: return blocked()
-        val snap = runCatchingCancellable {
+        val snapResult = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.collection("groups").document(group.id)
                     .get(Source.SERVER).await()
             }
-        }.getOrNull() ?: run {
+        }
+        // Round 21 F1: get-denial here proves removal —
+        // block, never Unpublished-share the legacy code.
+        if (groupGetDenialProvesRemoved(
+                permissionDenied =
+                    (snapResult.exceptionOrNull()
+                        as? FirebaseFirestoreException)?.code ==
+                        FirebaseFirestoreException.Code
+                            .PERMISSION_DENIED,
+                actorSignedIn = actorStillSignedIn(actorUserId),
+                validGroupId = isValidFirestoreId(group.id)
+            )
+        ) {
+            return ShareInviteOutcome.BlockedNotMember
+        }
+        val snap = snapResult.getOrNull() ?: run {
             // Cloud state unknown (offline / timeout): keep
             // the publish owed and retry — never mint blind.
             markPendingInvitePublishSync(
@@ -10234,8 +10579,9 @@ object GroupRepository {
             LegacyInviteCodeHealDecision.AdoptCloudCode -> {
                 mirrorInviteCodeLocally(
                     context, group.id, cloudCode,
-                    (cloudData?.get("updatedAtMillis") as? Number)
-                        ?.toLong() ?: 0L
+                    integralLongOrNull(
+                        cloudData?.get("updatedAtMillis")
+                    ) ?: 0L
                 )
                 republishCode = cloudCode
             }
@@ -10353,8 +10699,9 @@ object GroupRepository {
                     // padded/future values the rules reject.
                     val updatedAt = maxOf(
                         boundedTimestamp(
-                            (data["updatedAtMillis"] as? Number)
-                                ?.toLong() ?: 0L
+                            integralLongOrNull(
+                                data["updatedAtMillis"]
+                            ) ?: 0L
                         ) + 1L,
                         System.currentTimeMillis()
                     )
@@ -10368,8 +10715,9 @@ object GroupRepository {
                             ?.trim()?.truncateSurrogateSafe(80)
                             .orEmpty(),
                         "createdAtMillis" to boundedTimestamp(
-                            (data["createdAtMillis"] as? Number)
-                                ?.toLong() ?: 0L
+                            integralLongOrNull(
+                                data["createdAtMillis"]
+                            ) ?: 0L
                         )
                     )
                     (data["name"] as? String)?.trim()
@@ -11675,10 +12023,17 @@ object GroupRepository {
         if (baseMember == null || baseline == null) return false
         if (baseMember.statsRowSynthesized) {
             // Row deleted: synthesized zero against a
-            // baseline that had counts.
+            // baseline that had counts — or known identity
+            // (Round 21 F5: stamps/joinedAt/name alone made
+            // the materialize write drop the baseline stamp
+            // list, since the un-forged path copies the
+            // synthesized row's empty stamps).
             return baseline.lifetimeTotalCount > 0L ||
                 baseline.todayCount > 0L ||
-                baseline.weeklyCount > 0L
+                baseline.weeklyCount > 0L ||
+                baseline.statsPushStamps.isNotEmpty() ||
+                baseline.joinedAtMillis > 0L ||
+                baseline.displayName.isNotBlank()
         }
         if (baseMember.updatedAtMillis > baseline.updatedAtMillis) {
             return false
@@ -11711,9 +12066,14 @@ object GroupRepository {
         // Round 20 Area B P2: baseline EXACT, not max — the
         // local row may have adopted an INFLATED forged row,
         // and max(local, baseline) persisted the inflation.
-        // A newer period key than the baseline's is this
-        // phone's new day/week (taps the baseline predates);
-        // its count stands, capped by the restored lifetime.
+        // Round 21 Area B F5: a newer period key than the
+        // baseline's does NOT let its count stand up to the
+        // lifetime — an unadvanced local row is adopted,
+        // not this phone's intent (real new-day taps stamp
+        // newer and win outright above), so a forged
+        // today=999 against lifetime=1000 persisted 999.
+        // The period count caps at the baseline PERIOD
+        // truth (baseline today/weekly), never lifetime.
         return Triple(
             baseline.lifetimeTotalCount,
             when {
@@ -11722,6 +12082,7 @@ object GroupRepository {
                 local.todayDateKey > baseline.todayDateKey ->
                     minOf(
                         local.todayCount,
+                        baseline.todayCount,
                         baseline.lifetimeTotalCount
                     )
                 else -> 0L
@@ -11732,6 +12093,7 @@ object GroupRepository {
                 local.weeklyDateKey > baseline.weeklyDateKey ->
                     minOf(
                         local.weeklyCount,
+                        baseline.weeklyCount,
                         baseline.lifetimeTotalCount
                     )
                 else -> 0L
@@ -12619,6 +12981,27 @@ object GroupRepository {
             }
             Log.i(LOG_TAG, "Group $groupId leave deferred (${err.message})")
         }
+        // Round 21 Area B F1: a self-leave denied because
+        // the actor was already owner-REMOVED (group get
+        // denies only removed uids) is already gone from
+        // the cloud membership — Removed, not a Denied
+        // pending-leave loop / account-delete abort. The
+        // own history doc stays deletable by its owner
+        // (rules arm), so clean it up best-effort. A
+        // denial while still a member (guard/write rules)
+        // keeps the Denied classification.
+        if (!succeeded && deniedByServer.get() &&
+            actorUserId == userId &&
+            !actorSwitched.get() &&
+            provenRemovedFromGroup(context, groupId, actorUserId)
+        ) {
+            runCatchingCancellable {
+                withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                    historyRef.delete().await()
+                }
+            }
+            return MemberRemoveOutcome.Removed
+        }
         // Round 13 P2: NotOwner/Denied under a switched
         // account downgrade to Failed (pending removal
         // stays for the actor); Removed stands.
@@ -13020,15 +13403,31 @@ object GroupRepository {
         // rules' changed-row diff cap. Only the excess over
         // capacity (at most the rows this write materializes)
         // is dropped, a small diff the guard allows.
-        val extraCapacity = (group.members.size - memberRows.size)
-            .coerceAtLeast(0)
-        val extraRows = if (preserveRawRows) {
-            group.rawExtraMemberRows.take(extraCapacity)
-        } else {
-            emptyList()
-        }
+        // Round 21 Area B F2: order the preservation queue
+        // GHOST/non-map rows first, duplicate rows of a
+        // remaining member LAST — the excess dropped over
+        // capacity is then the duplicate extra copy (the
+        // rules now allow that drop when one row remains),
+        // while ghosts ride verbatim and clean up in
+        // chunks as capacity shrinks (each materializing
+        // member drops the next extra). The old stored
+        // order could preserve the duplicate and drop a
+        // ghost, then the synthesized member's own
+        // materialize/leave dropped the duplicate and the
+        // guard denied it forever.
         val memberIdSet = group.members.mapTo(mutableSetOf()) {
             it.userId
+        }
+        val extraCapacity = (group.members.size - memberRows.size)
+            .coerceAtLeast(0)
+        val orderedExtras = group.rawExtraMemberRows.sortedBy { extra ->
+            val uid = (extra as? Map<*, *>)?.get("userId") as? String
+            if (uid != null && uid.trim() in memberIdSet) 1 else 0
+        }
+        val extraRows = if (preserveRawRows) {
+            orderedExtras.take(extraCapacity)
+        } else {
+            emptyList()
         }
         val map = mutableMapOf<String, Any?>(
             "id" to group.id,
@@ -13254,20 +13653,21 @@ object GroupRepository {
             displayName = canonicalGroupName(
                 m["displayName"] as? String, "Friend"
             ),
-            todayCount = ((m["todayCount"] as? Number)?.toLong() ?: 0L)
+            todayCount = (integralLongOrNull(m["todayCount"]) ?: 0L)
                 .coerceIn(0L, 100_000_000L),
             todayDateKey = boundedDateKey(m["todayDateKey"] as? String),
-            lifetimeTotalCount = ((m["lifetimeTotalCount"] as? Number)
-                ?.toLong() ?: 0L)
+            lifetimeTotalCount = (integralLongOrNull(
+                m["lifetimeTotalCount"]
+            ) ?: 0L)
                 .coerceIn(0L, 1_000_000_000_000L),
-            weeklyCount = ((m["weeklyCount"] as? Number)?.toLong() ?: 0L)
+            weeklyCount = (integralLongOrNull(m["weeklyCount"]) ?: 0L)
                 .coerceIn(0L, 100_000_000L),
             weeklyDateKey = boundedWeeklyKey(m["weeklyDateKey"] as? String),
             updatedAtMillis = boundedTimestamp(
-                (m["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+                integralLongOrNull(m["updatedAtMillis"]) ?: 0L
             ),
             joinedAtMillis = boundedTimestamp(
-                (m["joinedAtMillis"] as? Number)?.toLong() ?: 0L
+                integralLongOrNull(m["joinedAtMillis"]) ?: 0L
             ),
             // Round 13 P1: landing-proof stamps.
             statsPushStamps = boundedStatsPushStamps(
@@ -13312,10 +13712,14 @@ object GroupRepository {
         val zikrName = (data["zikrName"] as? String)?.trim()
             ?.truncateSurrogateSafe(80)?.trim()
             ?.takeIf { it.isNotEmpty() }
-        val targetCount = ((data["targetCount"] as? Number)?.toLong()
+        // Round 21 F4: a float target parses to the
+        // canonical default, matching the rules heal.
+        val targetCount = (integralLongOrNull(data["targetCount"])
             ?: DuroodRepository.ONE_CRORE).coerceIn(1L, 100_000_000L)
         // Fix 314: 0 / missing = no weekly target.
-        val weeklyTargetCount = (data["weeklyTargetCount"] as? Number)?.toLong()
+        val weeklyTargetCount = integralLongOrNull(
+            data["weeklyTargetCount"]
+        )
             ?.coerceIn(0L, 100_000_000L)?.takeIf { it > 0L }
         // Fix 324 Item 5: missing = WEEK (old groups predate the field).
         val targetPeriodKind = GroupPeriodKind.fromWire(data["targetPeriodKind"] as? String)
@@ -13339,13 +13743,15 @@ object GroupRepository {
                 (it as? String)?.trim()?.takeIf { s -> isValidFirestoreId(s) }
             }
             .orEmpty()
-        val serverTotalCount = (data["serverTotalCount"] as? Number)?.toLong()
+        val serverTotalCount = integralLongOrNull(
+            data["serverTotalCount"]
+        )
             ?.coerceIn(0L, 9_000_000_000_000_000L)
         val createdAt = boundedTimestamp(
-            (data["createdAtMillis"] as? Number)?.toLong() ?: 0L
+            integralLongOrNull(data["createdAtMillis"]) ?: 0L
         )
         val updatedAt = boundedTimestamp(
-            (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+            integralLongOrNull(data["updatedAtMillis"]) ?: 0L
         )
         val rawMembers = (data["members"] as? List<*>)?.take(10_000)
             ?: emptyList<Any?>()
@@ -13412,14 +13818,18 @@ object GroupRepository {
         // list. Legacy docs without it parse empty; corrupt
         // entries drop; a uid that is (again) a member is
         // not removed.
+        // Round 21 Area B F3: filter/distinct BEFORE the
+        // cap — poison entries (" bob ", 42, duplicates,
+        // members) at the head used to crowd valid
+        // revocations past take(1000) out of the parse.
         val removedUserIds = (data["removedUserIds"] as? List<*>)
-            ?.take(MAX_REMOVED_USER_IDS)
             ?.mapNotNull {
                 (it as? String)?.trim()
                     ?.takeIf { uid -> isValidFirestoreId(uid) }
             }
             ?.filter { it !in memberIdSet }
             ?.distinct()
+            ?.take(MAX_REMOVED_USER_IDS)
             .orEmpty()
         return GroupItem(
             id = docId,
@@ -13648,7 +14058,7 @@ object GroupRepository {
             // encodeGroupJson); members are never removed.
             removedUserIds = obj.optJSONArray("removedUserIds")
                 ?.let { arr ->
-                    (0 until minOf(arr.length(), MAX_REMOVED_USER_IDS))
+                    (0 until arr.length())
                         .mapNotNull {
                             arr.optString(it, "").trim()
                                 .takeIf { uid ->
@@ -13659,6 +14069,7 @@ object GroupRepository {
                                 }
                         }
                         .distinct()
+                        .take(MAX_REMOVED_USER_IDS)
                 } ?: emptyList()
         )
     }

@@ -7791,6 +7791,12 @@ class ExampleRobolectricTest {
             ),
             serverTotalCount = 120L
         )
+        // Round 21 owner order: copy verifies membership +
+        // publication (publish transaction) before copying
+        // the full link. No signed-in account here, so the
+        // publish cannot prove the link: tap copies nothing.
+        com.example.groups.GroupRepository.resetForTest(context)
+        com.example.groups.GroupRepository.upsertGroupLocally(context, group)
 
         composeTestRule.setContent {
             OneCroreTheme {
@@ -7813,14 +7819,38 @@ class ExampleRobolectricTest {
             .assertTextContains("Code: QG25JU", substring = true)
         assertEquals(0, composeTestRule.onAllNodesWithTag("group_invite_copied_pill").fetchSemanticsNodes().size)
 
-        // Tap code -> copies raw code ("QG25JU") to clipboard and reveals monochrome "Copied" pill
+        // Tap code -> publication unproven (signed out):
+        // copies NOTHING, no "Invite link copied" pill. A
+        // dead/unpublished link never reaches the clipboard.
         composeTestRule.onNodeWithTag("group_invite_code_label").performClick()
         composeTestRule.waitForIdle()
+        assertEquals(
+            "",
+            clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        )
+        assertEquals(0, composeTestRule.onAllNodesWithTag("group_invite_copied_pill").fetchSemanticsNodes().size)
 
-        val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
-        assertEquals("QG25JU", clipText)
-        composeTestRule.onNodeWithTag("group_invite_copied_pill").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Copied").assertIsDisplayed()
+        // The copy helper itself puts the FULL invite link
+        // (never the bare code) on the clipboard, exact;
+        // an invalid code copies nothing.
+        assertTrue(
+            com.example.ui.screens.copyInviteLinkToClipboard(
+                context, "QG25JU"
+            )
+        )
+        assertEquals(
+            "https://gen-lang-client-0318050933.firebaseapp.com/join/QG25JU",
+            clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        )
+        assertFalse(
+            com.example.ui.screens.copyInviteLinkToClipboard(
+                context, "qg25ju"
+            )
+        )
+        assertEquals(
+            "https://gen-lang-client-0318050933.firebaseapp.com/join/QG25JU",
+            clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        )
 
         // Fix 323: the Invite on WhatsApp button is removed from the
         // detail screen, so there is no invite-button assertion here;
