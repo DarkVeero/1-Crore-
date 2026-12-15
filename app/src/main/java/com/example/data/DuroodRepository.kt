@@ -15,6 +15,7 @@ import com.example.joinWarningsCapped
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
 import com.example.announcements.MilestoneAnnouncementManager
+import com.example.announcements.OrderedIdListStore
 import com.example.data.local.AppDatabase
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
@@ -7469,7 +7470,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun fetchAnnouncementByIdDetailed(announcementId: String): AnnouncementByIdResult {
         val cleanId = announcementId.trim()
-        if (cleanId.isEmpty()) return AnnouncementByIdResult.Unavailable
+        // Round 38 Area C (NEW-2): a definitively-invalid
+        // id (mega / slash / "." / ".." / reserved) names
+        // no doc that can exist — Missing, never
+        // Unavailable: document(cleanId) threw on it and
+        // the tap path answered Unavailable with a billed
+        // full-collection fetch per spoofed tap. The id
+        // itself is never logged (length only).
+        if (!OrderedIdListStore.isValidAnnouncementId(cleanId)) {
+            Log.w(
+                ANNOUNCEMENT_LOG_TAG,
+                "direct-detailed refused invalid id (length=${cleanId.length})"
+            )
+            return AnnouncementByIdResult.Missing
+        }
         if (auth.currentUser == null) {
             Log.w(ANNOUNCEMENT_LOG_TAG, "direct-detailed(id=$cleanId) skipped: auth.currentUser is null")
             return AnnouncementByIdResult.Unavailable
@@ -7517,8 +7531,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun fetchAnnouncementById(announcementId: String): AnnouncementItem? {
         val cleanId = announcementId.trim()
-        if (cleanId.isEmpty()) {
-            Log.w(ANNOUNCEMENT_LOG_TAG, "direct skipped: blank announcementId")
+        // Round 38 Area C (NEW-2): same invalid-id
+        // refusal as the detailed fetch — the retry
+        // path must not throw inside document() or
+        // log a mega id either.
+        if (!OrderedIdListStore.isValidAnnouncementId(cleanId)) {
+            Log.w(
+                ANNOUNCEMENT_LOG_TAG,
+                "direct skipped: invalid announcementId (length=${cleanId.length})"
+            )
             return null
         }
         val currentUser = auth.currentUser

@@ -168,6 +168,63 @@ object LocalDataSync {
         raw.trim().takeIf { it.length <= MAX_DATA_URL_CHARS }
             ?: ""
 
+    // Round 38 Area C (NEW-6): per-field import bounds
+    // for the data-file rows. Only the URL fields were
+    // bounded (Round 36); ids, titles, questions,
+    // answers and every short field imported whole, so
+    // one row of a 96 MB decompressed file could carry
+    // a multi-MB answer/title/id into Room, the scorer,
+    // the renderer and the share sheet. Bounds are
+    // generous against the shipped starter maxima
+    // (answer <8k, title <500, bookName 123, ids <100)
+    // with real headroom for growth. Policy, explicit:
+    // identity/core text (id, title, question, answer,
+    // name, reference/hawala) past its bound REJECTS
+    // the row — the manifest count check then rejects
+    // the file and the old data stays — because
+    // truncating religious text or a hawala into a
+    // shorter different text is never acceptable.
+    // Optional fields (bookName, category, topic,
+    // darja, audience, language, type, source, year,
+    // label, linked id) past their bound drop WHOLE
+    // to blank/default, like the URL fields; the row
+    // itself stays. Nothing is ever truncated.
+    internal const val MAX_IMPORT_ID_CHARS = 256
+    internal const val MAX_IMPORT_TITLE_CHARS = 2_048
+    internal const val MAX_IMPORT_ANSWER_CHARS = 32_768
+    internal const val MAX_IMPORT_REFERENCE_CHARS = 4_096
+    internal const val MAX_IMPORT_SHORT_FIELD_CHARS = 512
+
+    // An optional trimmed field within [max] chars, or
+    // "" when over. The raw length is judged first
+    // (with a padding allowance) so a mega value is
+    // refused before trim copies it.
+    private fun boundedOptionalField(
+        raw: String,
+        max: Int = MAX_IMPORT_SHORT_FIELD_CHARS
+    ): String {
+        if (raw.length > max + 1_024) return ""
+        return raw.trim().takeIf { it.length <= max } ?: ""
+    }
+
+    // An optional enum-like field (type/source/
+    // language): trimmed + lowercased within the short
+    // bound, else [default] — judged before the
+    // copying trim/lowercase on a mega value.
+    private fun boundedEnumField(
+        raw: String,
+        default: String
+    ): String {
+        if (raw.length >
+            MAX_IMPORT_SHORT_FIELD_CHARS + 1_024
+        ) return default
+        return raw.trim().lowercase()
+            .takeIf {
+                it.isNotEmpty() &&
+                    it.length <= MAX_IMPORT_SHORT_FIELD_CHARS
+            } ?: default
+    }
+
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
     // assets at packaging, so the export script writes the raw
     // starter-vN.json into assets (see importBundledStarter). The
@@ -1065,13 +1122,22 @@ object LocalDataSync {
             // the row (count mismatch rejects the file).
             val id = obj.strOr("id", "").trim()
             val nameUr = obj.strOr("nameUr", "")
-            if (id.isBlank() || nameUr.isBlank()) continue
+            // Round 38 Area C (NEW-6): identity/name
+            // bounds reject the row (see policy above).
+            if (id.isBlank() ||
+                id.length > MAX_IMPORT_ID_CHARS ||
+                nameUr.isBlank() ||
+                nameUr.length > MAX_IMPORT_TITLE_CHARS
+            ) continue
             // Roman-Urdu name (owner order 12 Dec 2026 — Roman mein
             // likhe to bhi aaye): rides as questionEn/titleEn so a
             // Roman query hits the scorer's question-word signal
             // exactly like an Urdu query hits nameUr, and the card
             // title follows in English mode. Blank on an older file.
             val nameRoman = obj.strOr("nameRoman", "")
+            if (nameRoman.length > MAX_IMPORT_TITLE_CHARS) {
+                continue
+            }
             // arabicText is null on fazilat-only posters (58 of 136) —
             // optString would turn JSON null into the text "null",
             // so read it only when it really is a string. The text
@@ -1097,11 +1163,24 @@ object LocalDataSync {
             if (fazilatUr.isNotBlank()) answerParts.add("**فضیلت:**\n$fazilatUr")
             if (riwayatUr.isNotBlank()) answerParts.add("**روایت:**\n$riwayatUr")
             if (answerParts.isEmpty()) continue
+            // Round 38 Area C (NEW-6): the composed
+            // answer and the hawala are core religious
+            // text — over bound rejects the row, never
+            // a truncated durood/fazilat/hawala.
+            val duroodAnswer = answerParts.joinToString("\n\n")
+            if (duroodAnswer.length > MAX_IMPORT_ANSWER_CHARS ||
+                hawalaUr.length > MAX_IMPORT_REFERENCE_CHARS
+            ) continue
+            // Derived once (was twice): the JSON and the
+            // fetch text can never drift.
+            val duroodNorm = derivedNormFor(
+                obj, listOf(nameUr, nameRoman, fazilatUr)
+            )
             out.add(
                 LocalQaEntity(
                     id = id,
                     question = nameUr,
-                    answer = answerParts.joinToString("\n\n"),
+                    answer = duroodAnswer,
                     questionUr = nameUr,
                     questionEn = nameRoman,
                     title = nameUr,
@@ -1113,18 +1192,14 @@ object LocalDataSync {
                     // -> derive from keywords / names, or the
                     // entry is unfindable (fetch matches only
                     // keywordsNormText).
-                    keywordsNormJson = org.json.JSONArray(
-                        derivedNormFor(
-                            obj,
-                            // Round 18 Area C (P3-4): the
-                            // fazilat words are search terms
-                            // too — name-only keywords used to
-                            // suppress this derivation.
-                            listOf(nameUr, nameRoman, fazilatUr)
-                        )
-                    ).toString(),
+                    // Round 18 Area C (P3-4): the fazilat
+                    // words are search terms too — name-
+                    // only keywords used to suppress this
+                    // derivation.
+                    keywordsNormJson =
+                        org.json.JSONArray(duroodNorm).toString(),
                     keywordsNormText = com.example.data.local.keywordsToText(
-                        derivedNormFor(obj, listOf(nameUr, nameRoman, fazilatUr)),
+                        duroodNorm,
                         MAX_KEYWORDS_NORM
                     ),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
@@ -1653,6 +1728,16 @@ object LocalDataSync {
             val buffer = ByteArray(8192)
             var read: Int
             while (gzip.read(buffer).also { read = it } != -1) {
+                // Round 38 Area C (minor): a zero read
+                // with a non-empty buffer never advances
+                // — spinning on it held the sync forever.
+                // It is a corrupt stream; reject the file
+                // (the old data stays), never loop.
+                if (read == 0) {
+                    throw IllegalStateException(
+                        "Decompressed data file read stalled"
+                    )
+                }
                 if (out.size() + read > MAX_DECOMPRESSED_BYTES) {
                     throw IllegalStateException("Decompressed data file too large")
                 }
@@ -1677,8 +1762,46 @@ object LocalDataSync {
             // reject the file instead of importing a dead row.
             // Round 30 Area C (P3): id trimmed (see
             // parseDuroodArray); blank-after-trim drops.
+            // Round 38 Area C (NEW-6): core fields are
+            // read once and bounded before anything
+            // derives from them (see the policy at
+            // MAX_IMPORT_ID_CHARS): id/title/question/
+            // answer/reference/durood text over bound
+            // rejects the row; optional fields drop
+            // whole to blank. Nothing truncates.
             val qaId = obj.strOr("id", "").trim()
-            if (qaId.isBlank()) continue
+            if (qaId.isBlank() ||
+                qaId.length > MAX_IMPORT_ID_CHARS
+            ) continue
+            val question = obj.strOr("question", "")
+            val answer = obj.strOr("answer", "")
+            val answerEn = obj.strOr("answerEn", "")
+            val answerAr = obj.strOr("answerAr", "")
+            val questionEn = obj.strOr("questionEn", "")
+            val questionAr = obj.strOr("questionAr", "")
+            val questionUr = obj.strOr("questionUr", "")
+            val title = obj.strOr("title", "")
+            val titleEn = obj.strOr("titleEn", "")
+            val titleAr = obj.strOr("titleAr", "")
+            val reference = obj.strOr("reference", "")
+            val referenceEn = obj.strOr("referenceEn", "")
+            val referenceAr = obj.strOr("referenceAr", "")
+            val duroodTextAr = obj.strOr("duroodTextAr", "")
+            if (question.length > MAX_IMPORT_TITLE_CHARS ||
+                questionEn.length > MAX_IMPORT_TITLE_CHARS ||
+                questionAr.length > MAX_IMPORT_TITLE_CHARS ||
+                questionUr.length > MAX_IMPORT_TITLE_CHARS ||
+                title.length > MAX_IMPORT_TITLE_CHARS ||
+                titleEn.length > MAX_IMPORT_TITLE_CHARS ||
+                titleAr.length > MAX_IMPORT_TITLE_CHARS ||
+                answer.length > MAX_IMPORT_ANSWER_CHARS ||
+                answerEn.length > MAX_IMPORT_ANSWER_CHARS ||
+                answerAr.length > MAX_IMPORT_ANSWER_CHARS ||
+                duroodTextAr.length > MAX_IMPORT_ANSWER_CHARS ||
+                reference.length > MAX_IMPORT_REFERENCE_CHARS ||
+                referenceEn.length > MAX_IMPORT_REFERENCE_CHARS ||
+                referenceAr.length > MAX_IMPORT_REFERENCE_CHARS
+            ) continue
             // Round 24 Area C (P2): derived ONCE (the JSON and
             // the fetch text can never drift) and the Arabic
             // title/question are derivation sources — excluded
@@ -1689,47 +1812,56 @@ object LocalDataSync {
             val qaNorm = derivedNormFor(
                 obj,
                 listOf(
-                    obj.strOr("title", ""),
-                    obj.strOr("question", ""),
-                    obj.strOr("titleEn", ""),
-                    obj.strOr("questionEn", ""),
-                    obj.strOr("questionUr", ""),
-                    obj.strOr("titleAr", ""),
-                    obj.strOr("questionAr", "")
+                    title, question, titleEn, questionEn,
+                    questionUr, titleAr, questionAr
                 )
             )
             out.add(
                 LocalQaEntity(
                     id = qaId,
-                    question = obj.strOr("question", ""),
-                    answer = obj.strOr("answer", ""),
-                    answerEn = obj.strOr("answerEn", ""),
-                    answerAr = obj.strOr("answerAr", ""),
-                    questionEn = obj.strOr("questionEn", ""),
-                    questionAr = obj.strOr("questionAr", ""),
-                    questionUr = obj.strOr("questionUr", ""),
-                    referenceEn = obj.strOr("referenceEn", ""),
-                    referenceAr = obj.strOr("referenceAr", ""),
-                    title = obj.strOr("title", ""),
-                    titleEn = obj.strOr("titleEn", ""),
-                    titleAr = obj.strOr("titleAr", ""),
+                    question = question,
+                    answer = answer,
+                    answerEn = answerEn,
+                    answerAr = answerAr,
+                    questionEn = questionEn,
+                    questionAr = questionAr,
+                    questionUr = questionUr,
+                    referenceEn = referenceEn,
+                    referenceAr = referenceAr,
+                    title = title,
+                    titleEn = titleEn,
+                    titleAr = titleAr,
                     // Round 31 Area C (P4): trimmed at
                     // import like category — a padded book
                     // name missed exact book/topic matches.
-                    bookName = obj.strOr("bookName", "").trim(),
-                    reference = obj.strOr("reference", ""),
-                    // Round 3 Area C: trim — " Durood " / "Madani
-                    // Muzakra " variants broke category equality
-                    // (readiness counts, durood preservation).
-                    category = obj.strOr("category", "").trim(),
-                    duroodTextAr = obj.strOr("duroodTextAr", ""),
+                    // Round 38 Area C (NEW-6): optional
+                    // fields drop whole over the short
+                    // bound (bookName/category/label) or
+                    // the id bound (linked id).
+                    bookName = boundedOptionalField(
+                        obj.strOr("bookName", "")
+                    ),
+                    reference = reference,
+                    // Round 3 Area C: trim — " Durood " /
+                    // "Madani Muzakra " variants broke
+                    // category equality (readiness counts,
+                    // durood preservation).
+                    category = boundedOptionalField(
+                        obj.strOr("category", "")
+                    ),
+                    duroodTextAr = duroodTextAr,
                     // Round 31 Area C (P4): an id is trimmed
                     // like every other identity field — a
                     // padded linked id missed the exact
                     // getById lookup and the Durood button
                     // opened nothing.
-                    linkedDuroodId = obj.strOr("linkedDuroodId", "").trim(),
-                    linkedDuroodLabel = obj.strOr("linkedDuroodLabel", ""),
+                    linkedDuroodId = boundedOptionalField(
+                        obj.strOr("linkedDuroodId", ""),
+                        MAX_IMPORT_ID_CHARS
+                    ),
+                    linkedDuroodLabel = boundedOptionalField(
+                        obj.strOr("linkedDuroodLabel", "")
+                    ),
                     bookDownloadUrl = boundedDataUrl(
                         obj.strOr("bookDownloadUrl", "")
                     ),
@@ -1759,27 +1891,39 @@ object LocalDataSync {
             val obj = array.optJSONObject(i) ?: continue
             // Round 30 Area C (P3): id/docId trimmed (see
             // parseDuroodArray); blank-after-trim drops.
+            // Round 38 Area C (NEW-6): id/title over
+            // bound rejects the row; optional fields
+            // drop whole to blank/default (see the
+            // policy at MAX_IMPORT_ID_CHARS).
             val bookId = obj.strOr("docId", "").trim()
                 .ifBlank { obj.strOr("id", "").trim() }
-            if (bookId.isBlank()) continue
+            if (bookId.isBlank() ||
+                bookId.length > MAX_IMPORT_ID_CHARS
+            ) continue
+            val title = obj.strOr("title", "")
+            if (title.length > MAX_IMPORT_TITLE_CHARS) {
+                continue
+            }
             val keywords = stringList(obj.optJSONArray("keywords"))
             out.add(
                 LocalBookEntity(
                     // Firestore mode writes docId; the dumps carry
                     // docId too — fall back to "id" just in case.
                     id = bookId,
-                    title = obj.strOr("title", ""),
+                    title = title,
                     // Round 3 Area C: normalize type — "Notes" /
                     // " notes " rows were invisible to the exact
                     // type='notes' readiness/merge queries.
-                    type = obj.strOr("type", "book").trim().lowercase()
-                        .ifBlank { "book" },
+                    type = boundedEnumField(
+                        obj.strOr("type", "book"), "book"
+                    ),
                     // Round 12 Area C (P3-3): normalize source /
                     // language like type — " DawatEIslami " /
                     // " UR " rows missed the exact
                     // source/language comparisons downstream.
-                    source = obj.strOr("source", "drive").trim().lowercase()
-                        .ifBlank { "drive" },
+                    source = boundedEnumField(
+                        obj.strOr("source", "drive"), "drive"
+                    ),
                     driveUrl = boundedDataUrl(obj.strOr("driveUrl", "")),
                     downloadUrl = boundedDataUrl(
                         obj.strOr("downloadUrl", "")
@@ -1789,13 +1933,27 @@ object LocalDataSync {
                     // trimmed at import — padded values
                     // missed exact name/topic matches and
                     // rendered padded on the card.
-                    bookName = obj.strOr("bookName", "").trim(),
-                    topic = obj.strOr("topic", "").trim(),
+                    bookName = boundedOptionalField(
+                        obj.strOr("bookName", "")
+                    ),
+                    topic = boundedOptionalField(
+                        obj.strOr("topic", "")
+                    ),
                     // Round 13 Area C (P3-1): trim darja at
                     // import like type/source/language — a
                     // padded darja missed the equality fetch.
-                    darja = obj.strOr("darja", "").trim(),
-                    volume = normalizeBookVolume(obj.strOrNull("volume")),
+                    darja = boundedOptionalField(
+                        obj.strOr("darja", "")
+                    ),
+                    // Round 38 Area C (NEW-6): a mega
+                    // volume label never reaches the
+                    // volume regexes — over the short
+                    // bound it is no volume at all.
+                    volume = obj.strOrNull("volume")
+                        ?.takeIf {
+                            it.length <=
+                                MAX_IMPORT_SHORT_FIELD_CHARS
+                        }?.let { normalizeBookVolume(it) },
                     // Fix 322 Step 12: a bare 4-digit calendar year
                     // ("2022", 157 books in v12) is not a course year —
                     // it used to land in the course-year slot of the
@@ -1809,15 +1967,22 @@ object LocalDataSync {
                     // a padded audience missed the exact
                     // boys/girls equality, a padded yearUr
                     // missed the darja label equality.
-                    year = obj.strOrNull("year")?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.takeIf { !(it.length == 4 && it.all { c -> c.isDigit() }) },
-                    yearUr = obj.strOrNull("yearUr")?.trim()
-                        ?.takeIf { it.isNotEmpty() },
-                    audience = obj.strOrNull("audience")?.trim()
-                        ?.takeIf { it.isNotEmpty() },
-                    language = obj.strOr("language", "ur").trim().lowercase()
-                        .ifBlank { "ur" },
+                    year = boundedOptionalField(
+                        obj.strOr("year", "")
+                    ).takeIf { it.isNotEmpty() }
+                        ?.takeIf {
+                            !(it.length == 4 &&
+                                it.all { c -> c.isDigit() })
+                        },
+                    yearUr = boundedOptionalField(
+                        obj.strOr("yearUr", "")
+                    ).takeIf { it.isNotEmpty() },
+                    audience = boundedOptionalField(
+                        obj.strOr("audience", "")
+                    ).takeIf { it.isNotEmpty() },
+                    language = boundedEnumField(
+                        obj.strOr("language", "ur"), "ur"
+                    ),
                     // Round 14 Area C (P3-5): bounded at import —
                     // negative/Infinity/mega sizes rendered raw
                     // ("Infinity MB") on the book card.

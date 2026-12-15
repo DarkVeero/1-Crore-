@@ -184,9 +184,27 @@ class AreaCRound33Test {
             .putInt("scheduled_pending_owner_user_id", 8)
             .putInt("scheduled_announcement_items", 9)
             .commit()
-        assertNull(AnnouncementScheduleStore.storeOwnerUserId(context))
-        assertNull(
+        // Round 38 Area C (NEW-7) supersedes the
+        // corrupt-reads-as-null expectation for the
+        // owner stamps: present-but-corrupt is not
+        // absent — the stamps read as the corrupt
+        // sentinel (adoption/dispatch fail closed)
+        // and the raw is preserved aside.
+        assertEquals(
+            AnnouncementScheduleStore.CORRUPT_OWNER_STAMP,
+            AnnouncementScheduleStore.storeOwnerUserId(context)
+        )
+        assertEquals(
+            AnnouncementScheduleStore.CORRUPT_OWNER_STAMP,
             AnnouncementScheduleStore.pendingOwnerUserId(context)
+        )
+        assertTrue(
+            "scheduled_store_owner_user_id#corrupt_raw" in
+                scheduled.all.keys
+        )
+        assertTrue(
+            "scheduled_pending_owner_user_id#corrupt_raw" in
+                scheduled.all.keys
         )
         assertEquals(
             emptyList<AnnouncementItem>(),

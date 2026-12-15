@@ -33,20 +33,25 @@ import org.json.JSONArray
 // inflated the matched count. Trim + lowercase + distinct,
 // blanks and the JSON-null literal dropped.
 // Round 37 Area C (F10): keywords are bounded at
-// import AND on read. The starter carries at most 35
-// keywords of at most 79 chars, but nothing capped a
-// hostile/broken file (or a row stored before any
-// cap): a mega keyword list bloated keywordsJson /
-// keywordsText whole and every LIKE fetch scanned
-// it. At most MAX_KEYWORDS distinct keywords of at
-// most MAX_KEYWORD_CHARS each survive; an overlong
-// keyword drops WHOLE, never truncated into a
-// different word (the URL/volume never-truncate
-// rule). The keywordsNorm paths pass their own
-// larger count cap (MAX_KEYWORDS_NORM) — the char
-// cap is uniform. Lazy sequence + take, so a mega
-// input stops being scanned once the cap fills.
-internal const val MAX_KEYWORDS = 128
+// import AND on read. Nothing capped a hostile/broken
+// file (or a row stored before any cap): a mega
+// keyword list bloated keywordsJson / keywordsText
+// whole and every LIKE fetch scanned it. At most
+// MAX_KEYWORDS distinct keywords of at most
+// MAX_KEYWORD_CHARS each survive; an overlong keyword
+// drops WHOLE, never truncated into a different word
+// (the URL/volume never-truncate rule). Lazy sequence
+// + take, so a mega input stops being scanned once
+// the cap fills.
+// Round 38 Area C (NEW-3): the grounding census was
+// books-only. Books carry at most 35 raw keywords,
+// but the shipped durood file's durood_016 carries
+// 137 raw keywords (max 115 chars) — the 128 cap
+// silently dropped 9 of them at import and on every
+// read. The raw cap now aligns with the norm cap
+// (MAX_KEYWORDS_NORM, 192), which already had to hold
+// the merged derivation of exactly these rows.
+internal const val MAX_KEYWORDS = 192
 internal const val MAX_KEYWORD_CHARS = 128
 
 internal fun normalizeKeywords(
@@ -54,6 +59,25 @@ internal fun normalizeKeywords(
     maxCount: Int = MAX_KEYWORDS
 ): List<String> =
     keywords.asSequence().mapNotNull { raw ->
+        // Round 38 Area C (minor): judge length BEFORE
+        // the copying folds — trim/lowercase/digit-fold
+        // each copied a mega keyword whole before the
+        // char cap ever saw it. A raw past the scan
+        // bound, or a trimmed core past the fold
+        // allowance (airaab marks inflate the raw form
+        // of a keyword that folds under the cap, so the
+        // allowance is generous), drops whole with no
+        // copy made. Index scans only, no substring.
+        if (raw.length > MAX_KEYWORD_RAW_SCAN_CHARS) {
+            return@mapNotNull null
+        }
+        var start = 0
+        var end = raw.length
+        while (start < end && raw[start].isWhitespace()) start++
+        while (end > start && raw[end - 1].isWhitespace()) end--
+        if (end - start > MAX_KEYWORD_FOLD_CHARS) {
+            return@mapNotNull null
+        }
         // Round 17 Area C (P3): fold Urdu/Arabic-Indic digits
         // to ASCII on the STORED side too — query tokens fold
         // (Round 16), so a stored keyword "۵" never met the
@@ -71,6 +95,15 @@ internal fun normalizeKeywords(
                 it.length <= MAX_KEYWORD_CHARS
         }
     }.distinct().take(maxCount.coerceAtLeast(0)).toList()
+
+// Round 38 Area C (minor): pre-fold keyword bounds
+// (see normalizeKeywords). The raw scan bound refuses
+// a mega string on length alone; the fold allowance
+// bounds the trimmed core that reaches the copying
+// folds (4x the char cap covers a fully vocalised
+// keyword folding under it).
+internal const val MAX_KEYWORD_RAW_SCAN_CHARS = 8_192
+internal const val MAX_KEYWORD_FOLD_CHARS = 512
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -674,6 +707,26 @@ internal const val BOOK_VOLUME_WORD_PATTERN =
     "\\bjild|المجلد|مجلد|جلد|\\bvol\\.?|\\bvolume|" +
         "\\bhissa|حصہ|\\bpart|الجزء|جزء|الجز|جز"
 
+// Round 38 Area C (NEW-4): the volume words as they
+// appear AFTER the numbers in a reversed combined
+// phrase. The word-first pattern's Latin \\b anchors
+// cannot match glued to a digit ("3/4jild" — digit
+// and letter are both word chars), and the reversed
+// extractor demanded a separator, so "3/4: jild",
+// "3/4jild" and "(3/4)جلد" parsed no combined volume
+// while "jild: 3/4" and the single "2jild" did.
+// Plurals first (jilden/volumes/جلدیں name the set
+// like the singular); callers bound the tail with a
+// letter lookahead, so جز inside جزیرہ (island),
+// جلد inside جلدی and part inside partial still
+// name no volume — the generic-جز guard.
+internal const val BOOK_VOLUME_REVERSED_WORD_PATTERN =
+    "jilden|jildain|jildon|jildoun|jild|" +
+        "المجلد|مجلد|جلدیں|جلدوں|جلد|" +
+        "volumes|volume|vol\\.?|" +
+        "hissay|hissain|hisson|hissoun|hisse|hissa|" +
+        "حصے|حصوں|حصہ|parts|part|الجزء|جزء|الجز|جز"
+
 private val BOOK_VOLUME_PREFIX =
     Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
 
@@ -852,8 +905,14 @@ private fun combinedVolumeBody(clean: String): String {
     // the word-first twin parsed. Strip a trailing
     // volume word, then any parens it was hiding
     // ("(3/4) جلد" / "(3/4 جلد)").
+    // Round 38 Area C (NEW-4): the reversed word
+    // pattern, so a glued Latin word ("3/4jild")
+    // strips like the spaced/Urdu forms.
     body = body.replace(
-        Regex("(?i)[\\s\\-:_]*(?:$BOOK_VOLUME_WORD_PATTERN)$"),
+        Regex(
+            "(?i)[\\s\\-_:]*" +
+                "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)$"
+        ),
         ""
     ).trim().removeSurrounding("(", ")").trim()
     return body
@@ -973,10 +1032,16 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     }
     // The trailing volume word must END there — جز
     // inside جزیرہ (island) is no volume word (the
-    // generic-جز guard, as in firstVolumesCount).
+    // generic-جز guard, as in firstVolumesCount), and
+    // a Latin word must not continue either (part
+    // inside partial). Round 38 Area C (NEW-4): the
+    // separator may be a colon or nothing at all
+    // (bounded glued: "3/4jild", "(3/4)جلد"), like
+    // the word-first colon/glued forms.
     return Regex(
-        "(?i)(\\(?\\s*(?:$body)\\s*\\)?)[\\s\\-_]+" +
-            "(?:$BOOK_VOLUME_WORD_PATTERN)(?![\\u0600-\\u06FF])"
+        "(?i)(\\(?\\s*(?:$body)\\s*\\)?)[\\s\\-_:]*" +
+            "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
+            "(?![a-z\\u0600-\\u06FF])"
     ).find(normalized)?.groupValues?.getOrNull(1)?.trim()
 }
 

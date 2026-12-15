@@ -6,12 +6,14 @@ import com.example.data.local.BOOK_VOLUME_ORDINAL_PATTERN
 import com.example.data.local.BOOK_VOLUME_ORDINAL_WORD_SET
 import com.example.data.local.combinedLikePhraseBody
 import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
+import com.example.data.local.BOOK_VOLUME_REVERSED_WORD_PATTERN
 import com.example.data.local.combinedBookVolumeNumbers
 import com.example.data.local.isCombinedLikeBookVolume
 import com.example.data.local.titleHasCombinedLikeBookVolume
 import com.example.data.local.unsafeCombinedBookVolumeKey
 import com.example.data.local.titleCombinedBookVolumeNumbers
 import com.example.data.local.MAX_BOOK_VOLUME
+import com.example.data.local.SEARCH_NUMBER_WORDS
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.calendarYearKeywordParts
@@ -242,6 +244,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // set itself is detected separately (isSetRequest below).
             "tamam", "saari", "sari", "kul", "poori", "puri", "jild",
             "jilden", "jildain", "pehli", "first", "volumes", "volume",
+            // Round 38 Area C (NEW-5): the set synonyms
+            // describe the WANT like tamam does — left
+            // in, "sab"/"mukammal"/"complete"/"set"
+            // rode into the fetch as name tokens and
+            // poisoned the AND stage.
+            "sab", "sabhi", "mukammal", "complete", "set",
             // Round 33 Area C (P3-3): hissa/part set words
             // describe the WANT like jild does — "tamam
             // hissay" kept hissay as a name token and the
@@ -257,6 +265,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // جلدوں still survived as a name token and
             // poisoned the fetch (حصوں was already here).
             "تمام", "ساری", "پہلی", "جلد", "جلدیں", "جلدوں",
+            // Round 38 Area C (NEW-5): Urdu set synonyms
+            // (سب/کل/مکمل + سیٹ), same want-word rule.
+            "سب", "کل", "مکمل", "سیٹ",
             "حصہ", "حصے", "حصوں",
             // Round 36 Area C (C3): the Arabic volume
             // words (المجلد x10 titles, الجزء x14) join
@@ -279,6 +290,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // the book, not just the top 10 — the Firestore limit is raised
         // for set requests only.
         private const val MAX_SET_RESULTS = 30
+        // Round 38 Area C (NEW-5): first-N number words
+        // (see firstNumberWordCount) — the shared
+        // 1..10 table plus 11..20 in Roman/English/Urdu.
+        private val FIRST_N_NUMBER_WORDS: Map<String, Int> =
+            SEARCH_NUMBER_WORDS.mapValues { it.value.toInt() } +
+                mapOf(
+                    "eleven" to 11, "gyarah" to 11, "گیارہ" to 11,
+                    "twelve" to 12, "barah" to 12, "بارہ" to 12,
+                    "thirteen" to 13, "terah" to 13, "تیرہ" to 13,
+                    "fourteen" to 14, "chaudah" to 14, "چودہ" to 14,
+                    "fifteen" to 15, "pandrah" to 15, "پندرہ" to 15,
+                    "sixteen" to 16, "solah" to 16, "سولہ" to 16,
+                    "seventeen" to 17, "satrah" to 17, "سترہ" to 17,
+                    "eighteen" to 18, "atharah" to 18, "اٹھارہ" to 18,
+                    "nineteen" to 19, "unnees" to 19, "انیس" to 19,
+                    "twenty" to 20, "bees" to 20, "بیس" to 20
+                ).mapKeys { stripArabicDiacritics(it.key) }
         // Fix 294: a topic tap ("all Seerat books") needs the whole
         // topic, not just the top 10 — the topic query raises the
         // Firestore limit the same way a set request does.
@@ -511,6 +539,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     internal fun tokenize(query: String): List<String> {
+        // Round 38 Area C (NEW-5): the number word of a
+        // first-N phrase ("pehli teen jild") describes
+        // the WANT like pehli/jild do — left in, "teen"
+        // rode into the fetch as a name token (the
+        // stored side skeletons it to "3", so the
+        // whole-word fetch for "teen" missed and the
+        // AND stage emptied). Dropped only in that
+        // exact phrase, never as a standalone word.
+        val dropNumberWords =
+            firstNumberWordCount(query) != null
         // Round 19 Area C (P3-4): airaab folds before the
         // split (Mn marks shatter a vocalised word).
         // Round 19 Area C (P3-5): a year glued to an Urdu
@@ -528,7 +566,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             .filter {
                 it.isNotEmpty() &&
                     (it.length >= 2 || it.all { c -> c.isDigit() }) &&
-                    it !in STOPWORDS
+                    it !in STOPWORDS &&
+                    !(dropNumberWords &&
+                        it in FIRST_N_NUMBER_WORDS)
             }
             .distinct()
             .take(MAX_QUERY_TOKENS)
@@ -1574,12 +1614,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // phrase strips whole too — "کتاب
                 // 3-5/7 جلد" kept 357 in the base and
                 // never met its word-first twin.
+                // Round 38 Area C (NEW-4): colon and
+                // bounded-glued reversed forms strip
+                // whole too ("کتاب 3/4: جلد" /
+                // "کتاب 3/4jild" / "کتاب (3/4)جلد"),
+                // generic-جز tail guard preserved.
                 Regex(
                     "(?i)\\(?\\s*-?\\d+(?:\\.\\d+)?" +
                         "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+" +
-                        "(?:\\.\\d+)?)+\\)?[\\s\\-_]+" +
-                        "(?:$BOOK_VOLUME_WORD_PATTERN)" +
-                        "(?![\\u0600-\\u06FF])"
+                        "(?:\\.\\d+)?)+\\)?[\\s\\-_:]*" +
+                        "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
+                        "(?![a-z\\u0600-\\u06FF])"
                 ),
                 ""
             )
@@ -1888,10 +1933,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Round 36 Area C (C3): an Arabic volume word as a
     // whole folded token (المجلد/مجلد/الجزء->الجز/
     // جزء->جز) — see isSetRequest.
-    private fun hasArabicVolumeWord(query: String): Boolean =
+    // Round 38 Area C (NEW-5): whole folded tokens —
+    // the Urdu set synonyms are judged as tokens,
+    // never substrings (سب inside سبق, کل inside
+    // کلاس name no set).
+    private fun foldedQueryTokens(query: String): List<String> =
         stripArabicDiacritics(
             normalizeUrduDigits(query.lowercase())
         ).split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.isNotEmpty() }
+
+    private fun hasArabicVolumeWord(query: String): Boolean =
+        foldedQueryTokens(query)
             .any {
                 it in setOf("المجلد", "مجلد", "الجز", "جز")
             }
@@ -1933,15 +1986,34 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // "تمام جزء" formed no set. Token-judged
             // (folded words), never substring: جز inside
             // جزیرہ (island) is no volume word.
-            hasArabicVolumeWord(query)
+            hasArabicVolumeWord(query) ||
+            // Round 38 Area C (NEW-5): "mukammal set" /
+            // "مکمل سیٹ" — the set noun itself names
+            // the volumes. Still gated by a quantifier
+            // below, so a bare "set" is no set request.
+            containsWordTrigger(query, "set") ||
+            "سیٹ" in foldedQueryTokens(query)
         if (!hasVolumeWord) return false
+        // Round 38 Area C (NEW-5): sab/sabhi/mukammal/
+        // complete and سب/کل/مکمل are set quantifiers
+        // like tamam — but ONLY beside a volume/set
+        // noun (the gate above): "sab kitab",
+        // "mukammal kitab", "complete book" and
+        // "سبق جلد" / "کلاس جلد" (token-judged Urdu)
+        // form no set.
+        val urduTokens = foldedQueryTokens(query)
         return containsWordTrigger(query, "tamam") || containsWordTrigger(query, "تمام") ||
             containsWordTrigger(query, "saari") || containsWordTrigger(query, "sari") ||
             containsWordTrigger(query, "ساری") || containsWordTrigger(query, "kul") ||
             containsWordTrigger(query, "all") || containsWordTrigger(query, "poori") ||
             containsWordTrigger(query, "puri") || containsWordTrigger(query, "پوری") ||
             containsWordTrigger(query, "pehli") || containsWordTrigger(query, "پہلی") ||
-            containsWordTrigger(query, "first")
+            containsWordTrigger(query, "first") ||
+            containsWordTrigger(query, "sab") ||
+            containsWordTrigger(query, "sabhi") ||
+            containsWordTrigger(query, "mukammal") ||
+            containsWordTrigger(query, "complete") ||
+            urduTokens.any { it in setOf("سب", "کل", "مکمل") }
     }
 
     // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3.
@@ -1950,12 +2022,44 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // only — it returned the whole set. A plural
     // ("pehli jilden" / "first volumes") keeps the
     // no-number all-volumes meaning.
+    // Round 38 Area C (NEW-5): number WORDS in a
+    // first-N phrase — "pehli teen jild" / "first
+    // three volumes" / "پہلی تین جلدیں" read count
+    // null (= ALL volumes) while the digit forms read
+    // 3. Roman/English/Urdu words 1..20 (the shared
+    // SEARCH_NUMBER_WORDS 1..10 plus 11..20 here),
+    // judged as whole folded tokens between pehli/
+    // first/پہلی and a volume/set noun, so "first
+    // three chapters" and a bare "teen" count nothing.
+    private fun firstNumberWordCount(query: String): Int? {
+        val words = foldedQueryTokens(query)
+        val volumeWords = setOf(
+            "jild", "jilden", "jildain", "jildon",
+            "jildoun", "volume", "volumes", "hissa",
+            "hissay", "hissain", "hisse", "hisson",
+            "hissoun", "part", "parts", "set",
+            "جلد", "جلدیں", "جلدوں", "حصہ", "حصے",
+            "حصوں", "سیٹ", "المجلد", "مجلد", "الجز", "جز"
+        )
+        for (i in 0 until words.size - 2) {
+            if (words[i] !in setOf("pehli", "first", "پہلی")) {
+                continue
+            }
+            val count = FIRST_N_NUMBER_WORDS[words[i + 1]]
+                ?: continue
+            if (words[i + 2] in volumeWords) return count
+        }
+        return null
+    }
+
     internal fun firstVolumesCount(query: String): Int? {
         // Round 36 Area C (C2): "pehli 3/4 jild" is a
         // combined label, not first-3 — no count (the
         // no-number all-volumes meaning), never the
         // first number of the phrase.
         if (hasUnsafeCombinedLikeQuery(query)) return null
+        // Round 38 Area C (NEW-5): number-word first-N.
+        firstNumberWordCount(query)?.let { return it }
         val normalized = normalizeUrduDigits(query)
         // Round 29 Area C (P3): decimal captured whole —
         // "pehli 2.5 jild" truncated to first 2; a

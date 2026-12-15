@@ -440,18 +440,23 @@ object AnnouncementNotificationHelper {
             extras.getString("id")
         )
 
+        // Round 38 Area C (NEW-2): fallback title/body
+        // carry the same caps the parser and the
+        // PendingIntent builder already apply — a
+        // spoofed intent's mega extras rode whole into
+        // the launch request (render/share/log paths).
         val title = firstNonBlankString(
             extras.getString(EXTRA_ANNOUNCEMENT_TITLE),
             extras.getString("title"),
             extras.getString("gcm.notification.title")
-        )
+        )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
 
         val body = firstNonBlankString(
             extras.getString(EXTRA_ANNOUNCEMENT_BODY),
             extras.getString("body"),
             extras.getString("message"),
             extras.getString("gcm.notification.body")
-        )
+        )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
 
         val url = firstValidAnnouncementUrl(
             extras.getString(EXTRA_ANNOUNCEMENT_URL),
@@ -491,6 +496,13 @@ object AnnouncementNotificationHelper {
         // the ViewModel validates it against the stored/fetched
         // announcement before anything shows.
         val effectiveId = rawId ?: return null
+        // Round 38 Area C (NEW-2): an id no Firestore
+        // doc can carry (mega, slash, "." / "..",
+        // reserved shape) mints no launch request at
+        // all — see OrderedIdListStore.isValidAnnouncementId.
+        if (!OrderedIdListStore.isValidAnnouncementId(effectiveId)) {
+            return null
+        }
 
         return AnnouncementLaunchRequest(
             announcementId = effectiveId,

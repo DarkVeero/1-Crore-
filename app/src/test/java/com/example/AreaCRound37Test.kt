@@ -567,10 +567,14 @@ class AreaCRound37Test {
 
     // F10: keywords cap 128 x 128 chars, overlong
     // drops whole; the norm path keeps its 192 cap.
+    // Round 38 Area C (NEW-3) supersedes the raw
+    // count: shipped durood_016 carries 137 raw
+    // keywords, so the raw cap aligns with the norm
+    // cap at 192 (the 128-char cap stands).
     @Test
     fun keywordsBounded() {
         val many = (1..200).map { "kw$it" }
-        assertEquals(128, normalizeKeywords(many).size)
+        assertEquals(192, normalizeKeywords(many).size)
         val overlong = "x".repeat(129)
         val atCap = "y".repeat(128)
         assertEquals(
@@ -578,7 +582,7 @@ class AreaCRound37Test {
             normalizeKeywords(listOf(overlong, atCap))
         )
         val json = JSONArray(many).toString()
-        assertEquals(128, keywordsFromJson(json).size)
+        assertEquals(192, keywordsFromJson(json).size)
 
         val norm = (1..192).map { "kw$it" }
         assertEquals(192, expandKeywordsNorm(norm).size)

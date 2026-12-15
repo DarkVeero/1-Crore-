@@ -4,8 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.example.safeGetBoolean
 import com.example.safeGetInt
-import com.example.safeGetString
-import com.example.safeGetStringSet
 import com.example.preserveCorruptRaw
 import com.example.CORRUPT_RAW_SUFFIX
 import android.os.SystemClock
@@ -75,6 +73,32 @@ internal object OrderedIdListStore {
     // could never be retracted — it resurrected.
     internal const val MAX_ANNOUNCEMENT_ID_CHARS = 1_500
     internal const val MAX_ID_CHARS = 4_096
+
+    // Round 38 Area C (NEW-2): is this id one a
+    // Firestore document can actually carry? The
+    // launch-intent extraction bounded nothing, so a
+    // spoofed tap with a mega / slash / "." id reached
+    // document(cleanId), which throws — read as
+    // Unavailable, which sent the tap path into a
+    // billed full-collection fetch per tap, with the
+    // mega id logged whole. Definitively-invalid forms
+    // (blank, past 1500 chars or 1500 UTF-8 bytes,
+    // containing '/', "." / "..", the reserved
+    // __.*__ shape) name no doc that can exist: they
+    // are refused at extraction and read as Missing
+    // at fetch, never Unavailable.
+    internal fun isValidAnnouncementId(id: String): Boolean {
+        val clean = id.trim()
+        return clean.isNotEmpty() &&
+            clean.length <= MAX_ANNOUNCEMENT_ID_CHARS &&
+            clean.toByteArray(Charsets.UTF_8).size <=
+                MAX_ANNOUNCEMENT_ID_CHARS &&
+            '/' !in clean &&
+            clean != "." && clean != ".." &&
+            !(clean.length >= 4 &&
+                clean.startsWith("__") &&
+                clean.endsWith("__"))
+    }
 
     fun read(
         prefs: SharedPreferences,
@@ -1719,6 +1743,123 @@ object AnnouncementScheduleStore {
     // above survives only as the legacy fallback for work queued
     // before the per-item stamps existed.
     private const val KEY_PENDING_DELETE_OWNERS = "pending_delete_owner_user_ids"
+    // Round 38 Area C (NEW-1): the dispatched guard is
+    // bounded by COUNT, not by liveness. The old prune
+    // kept only entries whose id was still in the store,
+    // so the guard a pause/delete had just re-marked
+    // (Fix 128) was deleted by the next unrelated save
+    // and a redelivered pre-pause push re-posted the
+    // retracted announcement. Live entries always stay;
+    // non-live (retracted/dispatched) entries stay too,
+    // newest-version first, up to this total. Only the
+    // sign-out clear still prunes live-only (the next
+    // account starts clean; its copies re-sync).
+    internal const val MAX_DISPATCHED_GUARD_ENTRIES = 200
+    // Round 38 Area C (NEW-7): a present-but-corrupt
+    // owner stamp is NOT an absent stamp. Reading it as
+    // null made stampStoreOwner stamp the current
+    // account over it and adopt the previous account's
+    // unstamped pending items/deletes, and made every
+    // pendingOwnerOf partition treat that work as the
+    // current account's. The corrupt raw is preserved
+    // aside and the stamp reads as this sentinel, which
+    // no real uid equals: adoption, dispatch and replay
+    // of unstamped work all fail closed, while work
+    // carrying its own per-item stamp is unaffected.
+    // The sentinel itself is never written as a stamp.
+    internal const val CORRUPT_OWNER_STAMP =
+        "\u0000corrupt-owner-stamp"
+
+    // Round 38 Area C (NEW-7): preserving owner-stamp
+    // read (see CORRUPT_OWNER_STAMP). A genuine String
+    // (or a one-element set holding one, the preserving
+    // recovery) of uid length reads back; blank reads
+    // absent (legacy); anything else present is corrupt
+    // — preserved aside, sentinel returned.
+    private fun readOwnerStamp(
+        prefs: SharedPreferences,
+        key: String
+    ): String? {
+        val raw = runCatching { prefs.all[key] }
+            .getOrNull() ?: return null
+        val recovered = when (raw) {
+            is String -> raw
+            is Set<*> -> raw.singleOrNull() as? String
+            else -> null
+        }
+        if (recovered == null ||
+            recovered.length > 512
+        ) {
+            prefs.preserveCorruptRaw(key, raw)
+            return CORRUPT_OWNER_STAMP
+        }
+        return recovered.takeIf { it.isNotBlank() }
+    }
+
+    // Round 38 Area C (NEW-7): preserving dispatched-
+    // guard read. A corrupt-typed value (a bare String,
+    // an Int) read as empty and the next mark overwrote
+    // the slot, destroying the only copy of the guard.
+    // The raw is preserved aside first (the milestone
+    // set pattern); a bare String is never recovered as
+    // an entry (Round 31: "broken" is not an id).
+    // Entries past the 4096 entry bound (an escaped
+    // 1500-char id plus ":version" always fits) drop
+    // with the raw preserved, never truncated.
+    private fun readDispatchedIds(
+        prefs: SharedPreferences
+    ): Set<String> {
+        val raw = runCatching {
+            prefs.all[KEY_DISPATCHED_PUSH_IDS]
+        }.getOrNull() ?: return emptySet()
+        if (raw !is Set<*>) {
+            prefs.preserveCorruptRaw(
+                KEY_DISPATCHED_PUSH_IDS, raw
+            )
+            return emptySet()
+        }
+        val kept = raw.filterIsInstance<String>()
+            .filter {
+                it.isNotBlank() &&
+                    it.length <= OrderedIdListStore.MAX_ID_CHARS
+            }.toSet()
+        if (kept.size != raw.size) {
+            prefs.preserveCorruptRaw(
+                KEY_DISPATCHED_PUSH_IDS, raw
+            )
+        }
+        return kept
+    }
+
+    // Round 38 Area C (NEW-1): the bounded guard prune
+    // (see MAX_DISPATCHED_GUARD_ENTRIES). Live entries
+    // are never evicted; the remaining slots fill with
+    // the newest-version non-live entries (a retracted
+    // id's guard survives unrelated saves), ties broken
+    // by entry text so the result is deterministic.
+    // [protectedEntry] (the entry a mark just wrote)
+    // counts as live for this prune.
+    internal fun pruneDispatchedEntries(
+        current: Set<String>,
+        liveIds: Set<String>,
+        protectedEntry: String? = null,
+        maxEntries: Int = MAX_DISPATCHED_GUARD_ENTRIES
+    ): Set<String> {
+        if (current.size <= maxEntries) return current
+        val live = current.filter {
+            it == protectedEntry ||
+                canonicalGuardId(dispatchedEntryId(it)) in liveIds
+        }
+        val slots = (maxEntries - live.size)
+            .coerceAtLeast(0)
+        val newestNonLive = (current - live.toSet())
+            .sortedWith(
+                compareByDescending<String> {
+                    dispatchedEntryVersion(it)
+                }.thenByDescending { it }
+            ).take(slots)
+        return (live + newestNonLive).toSet()
+    }
 
     // Round 36 Area C (C6): present-but-corrupt is not
     // absent. Before any overwrite of the items slot,
@@ -1758,14 +1899,25 @@ object AnnouncementScheduleStore {
         editor.apply()
     }
 
-    private fun pruneDispatchedIds(prefs: SharedPreferences, liveIds: Set<String>) {
-        val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
+    private fun pruneDispatchedIds(
+        prefs: SharedPreferences,
+        liveIds: Set<String>,
+        // Round 38 Area C (NEW-1): only the sign-out
+        // clear prunes live-only; every save/expire
+        // prune keeps the newest retracted guards.
+        liveOnly: Boolean = false
+    ) {
+        val current = readDispatchedIds(prefs)
         // Fix 119 (Round 7 A-P2-1): entries are versioned "id:version" —
         // compare the id part, not the whole entry.
-        val kept = current.filter {
-            canonicalGuardId(dispatchedEntryId(it)) in liveIds
-        }.toSet()
-        if (kept.size != current.size) {
+        val kept = if (liveOnly) {
+            current.filter {
+                canonicalGuardId(dispatchedEntryId(it)) in liveIds
+            }.toSet()
+        } else {
+            pruneDispatchedEntries(current, liveIds)
+        }
+        if (kept != current) {
             prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
         }
     }
@@ -1891,9 +2043,16 @@ object AnnouncementScheduleStore {
         // caller's uid, else the store owner, else the legacy
         // pending owner. Without it the replay partition cannot
         // tell A's queued delete from B's.
+        // Round 38 Area C (NEW-7): a corrupt stamp
+        // names nobody — the delete stays unstamped
+        // (the corrupt pending stamp then blocks its
+        // replay partition), never stamped with the
+        // sentinel or adopted by a guessed owner.
         val owner = ownerUserId?.takeIf { it.isNotBlank() }
-            ?: prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
-            ?: prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+            ?: readOwnerStamp(prefs, KEY_STORE_OWNER_USER_ID)
+                ?.takeIf { it != CORRUPT_OWNER_STAMP }
+            ?: readOwnerStamp(prefs, KEY_PENDING_OWNER_USER_ID)
+                ?.takeIf { it != CORRUPT_OWNER_STAMP }
         val liveIds = OrderedIdListStore.read(
             prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
         ).toSet()
@@ -2005,16 +2164,24 @@ object AnnouncementScheduleStore {
         // them), an unstamped item is THEIRS, not the current
         // store owner's, and stays for the sign-out stamp to
         // attribute. A published copy drops any stale owner.
-        val storeOwner = prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)
-            ?.takeIf { it.isNotBlank() }
-        val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
-            ?.takeIf { it.isNotBlank() }
+        val storeOwner = readOwnerStamp(
+            prefs, KEY_STORE_OWNER_USER_ID
+        )
+        val legacyPendingOwner = readOwnerStamp(
+            prefs, KEY_PENDING_OWNER_USER_ID
+        )
         val effectiveItem = when {
             !item.isPendingWork ->
                 if (item.pendingOwnerUserId.isBlank()) item
                 else item.copy(pendingOwnerUserId = "")
             item.pendingOwnerUserId.isNotBlank() -> item
+            // Round 38 Area C (NEW-7): a corrupt stamp
+            // adopts nothing — the sentinel is not an
+            // owner an unstamped item can take, and a
+            // corrupt pending stamp (sentinel, unequal
+            // to any store owner) blocks the adoption.
             storeOwner != null &&
+                storeOwner != CORRUPT_OWNER_STAMP &&
                 (legacyPendingOwner == null || legacyPendingOwner == storeOwner) ->
                 item.copy(pendingOwnerUserId = storeOwner)
             else -> item
@@ -2316,7 +2483,7 @@ object AnnouncementScheduleStore {
     fun wasPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L): Boolean {
         if (announcementId.isBlank()) return true
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val set = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
+        val set = readDispatchedIds(prefs)
         return set.any { entry -> dispatchedEntryMatches(entry, announcementId, versionMillis) }
     }
 
@@ -2332,7 +2499,7 @@ object AnnouncementScheduleStore {
         // ClassCastException when the guard was stored
         // as another type — corrupt reads as empty for
         // this source only, never aborting the sweep.
-        val set = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
+        val set = readDispatchedIds(prefs)
         return set.map { dispatchedEntryId(it) }
             .filter { it.isNotBlank() }
             .toSet()
@@ -2359,7 +2526,7 @@ object AnnouncementScheduleStore {
         ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guardId = canonicalGuardId(announcementId)
-        val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS).toMutableSet()
+        val current = readDispatchedIds(prefs).toMutableSet()
         val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toMutableSet()
         // Round 21 Area C (P3-1): marking never DOWNGRADES
         // the guard. The old replace wrote whatever version
@@ -2378,13 +2545,32 @@ object AnnouncementScheduleStore {
         val effectiveVersion = maxOf(versionMillis, existingVersion)
         // Round 14 Area C (P3-4): structured (escaped) entry —
         // a bare guard id ending in ":digits" stays bare.
-        kept.add(
-            encodeVersionedIdEntry(
-                guardId,
-                if (effectiveVersion > 0L) effectiveVersion else null
-            )
+        val markedEntry = encodeVersionedIdEntry(
+            guardId,
+            if (effectiveVersion > 0L) effectiveVersion else null
         )
-        val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
+        kept.add(markedEntry)
+        // Round 38 Area C (NEW-1): marks alone bound the
+        // guard too — a stream of marks with no save
+        // between them grew it without limit. The entry
+        // just marked (a retract re-mark included) and
+        // every live store entry are protected; the
+        // oldest-version non-live rest evict. The live
+        // read runs only past the bound.
+        val bounded = if (
+            kept.size > MAX_DISPATCHED_GUARD_ENTRIES
+        ) {
+            pruneDispatchedEntries(
+                kept,
+                getAllAnnouncements(context)
+                    .map { it.id }.toSet(),
+                protectedEntry = markedEntry
+            )
+        } else {
+            kept
+        }
+        val editor = prefs.edit()
+            .putStringSet(KEY_DISPATCHED_PUSH_IDS, bounded)
         if (syncCommit) editor.commit() else editor.apply()
         }
     }
@@ -2394,7 +2580,7 @@ object AnnouncementScheduleStore {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guardId = canonicalGuardId(announcementId)
-        val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
+        val current = readDispatchedIds(prefs)
         val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toSet()
         if (kept.size != current.size) {
             val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
@@ -2502,15 +2688,24 @@ object AnnouncementScheduleStore {
             // Same attribution guard as saveAnnouncement.
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val storeOwner = prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)
-                ?.takeIf { it.isNotBlank() }
-            val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
-                ?.takeIf { it.isNotBlank() }
+            val storeOwner = readOwnerStamp(
+                prefs, KEY_STORE_OWNER_USER_ID
+            )
+            val legacyPendingOwner = readOwnerStamp(
+                prefs, KEY_PENDING_OWNER_USER_ID
+            )
+            // Round 38 Area C (NEW-7): corrupt stamps
+            // attribute the preserved copy to nobody
+            // (the sentinel is never stamped onto an
+            // item); it stays unstamped and the corrupt
+            // pending stamp blocks its dispatch/replay.
             val stampedOwner = stored.pendingOwnerUserId.takeIf { it.isNotBlank() }
                 ?: storeOwner?.takeIf {
-                    legacyPendingOwner == null || legacyPendingOwner == it
+                    it != CORRUPT_OWNER_STAMP &&
+                        (legacyPendingOwner == null || legacyPendingOwner == it)
                 }
                 ?: legacyPendingOwner
+                    ?.takeIf { it != CORRUPT_OWNER_STAMP }
                 ?: ""
             if (stored.active || stampedOwner != stored.pendingOwnerUserId) {
                 val kept = getAllAnnouncements(context).map {
@@ -2542,7 +2737,7 @@ object AnnouncementScheduleStore {
     private fun dispatchedEntryVersionFor(context: Context, announcementId: String): Long {
         if (announcementId.isBlank()) return 0L
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val set = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
+        val set = readDispatchedIds(prefs)
         // Round 21 Area C (P3-1): the HIGHEST recorded
         // version — legacy + canonical entries for one id
         // can coexist, and firstOrNull read whichever the
@@ -2564,15 +2759,27 @@ object AnnouncementScheduleStore {
     // frequency/global state) reads as its default for
     // that read instead of throwing ClassCastException
     // out of whichever path touched it first.
+    // Round 38 Area C (NEW-7): preserving reads — a
+    // corrupt stamp returns CORRUPT_OWNER_STAMP (never
+    // null-as-absent), so every partition comparing
+    // against a uid fails closed. Supersedes the
+    // Round 33 corrupt-reads-as-null expectation for
+    // these two stamps.
     fun storeOwnerUserId(context: Context): String? =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .safeGetString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+        readOwnerStamp(
+            context.applicationContext.getSharedPreferences(
+                PREFS_NAME, Context.MODE_PRIVATE
+            ),
+            KEY_STORE_OWNER_USER_ID
+        )
 
     fun pendingOwnerUserId(context: Context): String? =
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .safeGetString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+        readOwnerStamp(
+            context.applicationContext.getSharedPreferences(
+                PREFS_NAME, Context.MODE_PRIVATE
+            ),
+            KEY_PENDING_OWNER_USER_ID
+        )
 
     /**
      * Stamp [userId] as store owner. Round 8 Area C (P2): legacy
@@ -2587,8 +2794,17 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
-                ?.takeIf { it.isNotBlank() }
+            val legacyPendingOwner = readOwnerStamp(
+                prefs, KEY_PENDING_OWNER_USER_ID
+            )
+            // Round 38 Area C (NEW-7): preserve a corrupt
+            // store stamp aside before overwriting it,
+            // and a corrupt pending stamp (sentinel,
+            // neither null nor this user) blocks both
+            // the pending-stamp write and the adoption
+            // below — the previous account's unstamped
+            // work is never re-attributed by a guess.
+            readOwnerStamp(prefs, KEY_STORE_OWNER_USER_ID)
             val editor = prefs.edit().putString(KEY_STORE_OWNER_USER_ID, userId)
             if (legacyPendingOwner == null) {
                 editor.putString(KEY_PENDING_OWNER_USER_ID, userId)
@@ -2678,10 +2894,12 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val storeOwner = prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)
-                ?.takeIf { it.isNotBlank() }
-            val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
-                ?.takeIf { it.isNotBlank() }
+            val storeOwner = readOwnerStamp(
+                prefs, KEY_STORE_OWNER_USER_ID
+            )
+            val legacyPendingOwner = readOwnerStamp(
+                prefs, KEY_PENDING_OWNER_USER_ID
+            )
             // Round 8 Area C (P3): unstamped pending work is
             // stamped with the SIGNING-OUT uid (falling back to
             // the store owner). Before, a legacy unstamped item
@@ -2693,7 +2911,15 @@ object AnnouncementScheduleStore {
             // the preserved account's legacy work — stamp them,
             // not the signing-out user.
             val signingOutUid = signingOutUserId?.takeIf { it.isNotBlank() }
+            // Round 38 Area C (NEW-7): with a corrupt
+            // stamp the unstamped work's owner is
+            // unprovable — attribute it to nobody (it
+            // stays unstamped, blocked by the corrupt
+            // pending stamp) instead of stamping the
+            // signing-out uid or the sentinel onto it.
             val unstampedOwner = when {
+                storeOwner == CORRUPT_OWNER_STAMP ||
+                    legacyPendingOwner == CORRUPT_OWNER_STAMP -> null
                 legacyPendingOwner != null &&
                     signingOutUid != null && legacyPendingOwner != signingOutUid ->
                     legacyPendingOwner
@@ -2712,7 +2938,10 @@ object AnnouncementScheduleStore {
             val itemsEditor = prefs.edit()
             putItems(itemsEditor, prefs, kept)
             itemsEditor.commit()
-            pruneDispatchedIds(prefs, kept.map { it.id }.toSet())
+            pruneDispatchedIds(
+                prefs, kept.map { it.id }.toSet(),
+                liveOnly = true
+            )
             val editor = prefs.edit().remove(KEY_STORE_OWNER_USER_ID)
             val liveDeleteIds = OrderedIdListStore.read(
                 prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
@@ -3101,14 +3330,24 @@ object AnnouncementFrequencyStore {
             ) {
                 return null
             }
+            // Round 38 Area C (minor): clamp the cached
+            // values on read — a corrupt/hand-edited
+            // cache carried a negative or mega todayCount
+            // / dailyTarget and a future last-active
+            // stamp straight into the eligibility judge.
             AnnouncementAudienceContext(
-                todayCount = obj.optLong("todayCount", 0L),
-                dailyTarget = obj.optInt("dailyTarget", 2600),
-                lastActiveAtMillis = obj.optLong("lastActiveAtMillis", 0L),
+                todayCount = obj.optLong("todayCount", 0L)
+                    .coerceIn(0L, 1_000_000_000L),
+                dailyTarget = obj.optInt("dailyTarget", 2600)
+                    .coerceIn(1, 1_000_000_000),
+                lastActiveAtMillis = obj.optLong(
+                    "lastActiveAtMillis", 0L
+                ).coerceIn(0L, nowMillis),
                 latestActiveDateKey = if (obj.isNull("latestActiveDateKey")) {
                     null
                 } else {
-                    obj.optString("latestActiveDateKey", "").takeIf { it.isNotBlank() }
+                    obj.optString("latestActiveDateKey", "")
+                        .takeIf { it.isNotBlank() && it.length <= 32 }
                 }
             )
         } catch (_: Exception) {
