@@ -765,9 +765,19 @@ fun GroupDetailScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
 
-        if (group == null) {
-            var didAutoReturn by remember(currentUserId) { mutableStateOf(false) }
-            androidx.compose.runtime.LaunchedEffect(currentUserId) {
+        if (group == null ||
+            group.members.none { it.userId == currentUserId }
+        ) {
+            // Round 24 Area B P3: absence is judged on the
+            // fresh roster too — a removed viewer / auth
+            // switch with the group still composed from a
+            // stale list auto-backs like a deleted group,
+            // instead of rendering the roster + retained
+            // period histories to a non-member.
+            var didAutoReturn by remember(group?.id, currentUserId) {
+                mutableStateOf(false)
+            }
+            androidx.compose.runtime.LaunchedEffect(group?.id, currentUserId) {
                 // R3-P2-34: grace delay — a transient null (hub/server
                 // refresh rewrite) must not kick the user out of the detail
                 // screen. Only auto-back if the group stays absent; a

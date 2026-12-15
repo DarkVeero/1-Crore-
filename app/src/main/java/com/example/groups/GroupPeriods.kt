@@ -406,6 +406,58 @@ fun freshOtherMemberHistoryDays(
 }
 
 /**
+ * Round 24 Area B P3: period/group histories judged
+ * against the FRESH roster — never the roster captured
+ * when the load started or the histories retained from
+ * an earlier load. Retained/fetched docs were merged
+ * unfiltered, so a member removed since (or a viewer
+ * removed / an auth switch under the live VM) kept
+ * contributing days to the group totals until a clean
+ * reload happened to land. Null = display nothing and
+ * clear: no fresh group, a non-MAIN_DUROOD group, or
+ * the viewer is not on the fresh roster. Otherwise
+ * only docs whose key AND doc userId are a fresh
+ * member survive, re-filtered to the fresh creation/
+ * join dates and re-sanitized against the fresh
+ * member row (aggregates that moved since the doc was
+ * loaded are the caps now).
+ */
+fun freshPeriodHistories(
+    histories: Map<String, MemberHistoryDoc>,
+    freshGroup: GroupItem?,
+    viewerUserId: String,
+    today: LocalDate = LocalDate.now()
+): Map<String, MemberHistoryDoc>? {
+    val group = freshGroup ?: return null
+    if (group.type != GroupType.MAIN_DUROOD ||
+        viewerUserId.isBlank() ||
+        group.members.none { it.userId == viewerUserId }
+    ) {
+        return null
+    }
+    val freshMembers = group.members.distinctBy { it.userId }
+    val result = LinkedHashMap<String, MemberHistoryDoc>()
+    for (member in freshMembers) {
+        val doc = histories[member.userId] ?: continue
+        // mergedDays sums doc VALUES, so a doc parked
+        // under a current member's key but naming a
+        // removed/other user must not ride in either.
+        if (doc.userId != member.userId) continue
+        result[member.userId] = doc.copy(
+            days = sanitizeGroupMemberDays(
+                filterDaysFromGroupAndJoin(
+                    doc.days, group.createdAtMillis,
+                    member.joinedAtMillis
+                ),
+                member,
+                today
+            )
+        )
+    }
+    return result
+}
+
+/**
  * Round 1 Area B P1-1 + P2-9: the days a member_history mirror push
  * may write. The old push preserved only doc days BEFORE this phone's
  * ledger cutover date and took everything on/after it from the local

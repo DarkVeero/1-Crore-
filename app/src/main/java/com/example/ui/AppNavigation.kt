@@ -92,6 +92,7 @@ import com.example.data.DuroodRepository
 import com.example.floating.FloatingCounterManager
 import com.example.groups.InviteLink
 import com.example.groups.PendingInviteStore
+import com.example.groups.freshPeriodHistories
 import com.example.groups.shouldClearPendingInvite
 import com.example.ui.auth.AuthFlowStore
 import com.example.ui.auth.AuthScreen
@@ -1468,6 +1469,22 @@ internal fun MainTabScaffold(
                         // Fix 314: period histories for the Week / Month /
                         // Custom totals on the detail screen.
                         val periodHistoriesState by viewModel.groupPeriodHistoriesState.collectAsStateWithLifecycle()
+                        // Round 24 Area B P3: retained period
+                        // histories render only for the fresh
+                        // roster + a viewer on it — a removed
+                        // member's doc, a removed viewer, or an
+                        // auth switch (uid no longer on the
+                        // roster) clears them at render, before
+                        // any reload lands.
+                        val visiblePeriodHistories =
+                            if (periodHistoriesState.groupId == groupId) {
+                                freshPeriodHistories(
+                                    periodHistoriesState.histories,
+                                    selectedGroup, uid
+                                )
+                            } else {
+                                null
+                            }
                         GroupDetailScreen(
                             group = selectedGroup,
                             currentUserId = uid,
@@ -1526,9 +1543,9 @@ internal fun MainTabScaffold(
                             // P2-9: histories are keyed by groupId — a
                             // previous group's load must never render
                             // under this group.
-                            periodHistories = if (periodHistoriesState.groupId == groupId) periodHistoriesState.histories else emptyMap(),
+                            periodHistories = visiblePeriodHistories.orEmpty(),
                             periodHistoriesLoading = periodHistoriesState.groupId != groupId || periodHistoriesState.isLoading,
-                            periodHistoriesError = if (periodHistoriesState.groupId == groupId) periodHistoriesState.errorMessage else null,
+                            periodHistoriesError = if (visiblePeriodHistories != null) periodHistoriesState.errorMessage else null,
                             onRetryPeriodHistories = { viewModel.retryGroupPeriodHistories(groupId) },
                             onSetWeeklyTarget = viewModel::onSetWeeklyTarget
                         )
@@ -1597,16 +1614,29 @@ internal fun MainTabScaffold(
                             ?: com.google.firebase.Firebase.auth.currentUser?.uid
                             ?: ""
                         val periodHistoriesState by viewModel.groupPeriodHistoriesState.collectAsStateWithLifecycle()
-                        androidx.compose.runtime.LaunchedEffect(groupId) {
+                        // Round 24: keyed on uid too — an auth
+                        // switch while history is open re-runs
+                        // the load, whose actor fence clears
+                        // the previous account's histories.
+                        androidx.compose.runtime.LaunchedEffect(groupId, uid) {
                             viewModel.loadGroupPeriodHistories(groupId)
                         }
+                        val visibleHistories =
+                            if (periodHistoriesState.groupId == groupId) {
+                                freshPeriodHistories(
+                                    periodHistoriesState.histories,
+                                    selectedGroup, uid
+                                )
+                            } else {
+                                null
+                            }
                         GroupHistoryScreen(
                             group = selectedGroup,
                             currentDate = uiState.currentDate,
                             // P2-9: same groupId guard as the detail route.
-                            histories = if (periodHistoriesState.groupId == groupId) periodHistoriesState.histories else emptyMap(),
+                            histories = visibleHistories.orEmpty(),
                             isLoading = periodHistoriesState.groupId != groupId || periodHistoriesState.isLoading,
-                            errorMessage = if (periodHistoriesState.groupId == groupId) periodHistoriesState.errorMessage else null,
+                            errorMessage = if (visibleHistories != null) periodHistoriesState.errorMessage else null,
                             // Fix 325: history tabs are owner-only.
                             // selectedGroup comes from the live
                             // userGroups flow, so a rollback that
@@ -1614,6 +1644,7 @@ internal fun MainTabScaffold(
                             // screen and the tabs vanish at once
                             // (Fix 324 Item 4 behaviour).
                             isOwner = selectedGroup?.isOwner(uid) ?: false,
+                            currentUserId = uid,
                             onBack = {
                                 if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_HISTORY) {
                                     navController.popBackStack()

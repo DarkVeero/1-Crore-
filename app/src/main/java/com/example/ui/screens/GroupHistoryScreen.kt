@@ -44,6 +44,7 @@ import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.MemberHistoryDoc
+import com.example.groups.freshPeriodHistories
 import com.example.groups.isoWeekRange
 import com.example.groups.mergedDays
 import com.example.ui.components.BlackPillButton
@@ -86,9 +87,23 @@ private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
 fun buildCombinedGroupDays(
     histories: Map<String, MemberHistoryDoc>,
     currentDate: LocalDate,
-    todayFloor: Long
+    todayFloor: Long,
+    // Round 24 Area B P3: when given, only docs whose
+    // key AND doc userId are in this FRESH member-id set
+    // merge — a removed member's retained doc no longer
+    // contributes to the group totals. Null keeps the
+    // legacy merge for callers with no roster.
+    memberIds: Set<String>? = null
 ): List<DailyCountEntity> {
-    val merged = mergedDays(histories)
+    val merged = mergedDays(
+        if (memberIds == null) {
+            histories
+        } else {
+            histories.filter { (userId, doc) ->
+                userId in memberIds && doc.userId == userId
+            }
+        }
+    )
     val todayKey = currentDate.toString()
     val days = merged.toMutableMap()
     if (todayFloor > 0) {
@@ -440,6 +455,13 @@ fun GroupHistoryScreen(
     // owner list recomposes this screen and the tabs vanish at once
     // (Fix 324 Item 4 behaviour).
     isOwner: Boolean = false,
+    // Round 24 Area B P3: the viewer, judged against the
+    // group's FRESH roster at render — histories merged
+    // unfiltered, so a removed member (retained doc) and
+    // a removed/switched viewer (group still composed
+    // from a stale list) both kept seeing group days.
+    // Blank/unknown viewer shows nothing (fail closed).
+    currentUserId: String = "",
     onBack: () -> Unit,
     onRetry: () -> Unit
 ) {
@@ -454,14 +476,40 @@ fun GroupHistoryScreen(
     // still show. The week floor also lifts the current month/week
     // header totals below, so the week total can never read less than
     // the sum of members' effectiveWeeklyCount.
-    val todayFloor = remember(group, todayKey) {
-        group?.members?.sumOf { it.effectiveTodayCount(todayKey) } ?: 0L
+    // Round 24: fresh-roster judge at render. Null
+    // (no group / viewer not on the roster) = show
+    // nothing and auto-back below; otherwise only
+    // fresh members' docs, re-sanitized, ever merge.
+    val visibleHistories = remember(histories, group, currentUserId) {
+        freshPeriodHistories(histories, group, currentUserId)
     }
-    val weekFloor = remember(group, weekKey) {
-        group?.members?.sumOf { it.effectiveWeeklyCount(weekKey) } ?: 0L
+    val viewerIsMember = visibleHistories != null
+    val freshMemberIds = remember(group, viewerIsMember) {
+        if (viewerIsMember) {
+            group?.members?.map { it.userId }?.toSet().orEmpty()
+        } else {
+            emptySet()
+        }
     }
-    val sortedDays = remember(histories, currentDate, todayFloor) {
-        buildCombinedGroupDays(histories, currentDate, todayFloor)
+    val todayFloor = remember(group, todayKey, viewerIsMember) {
+        if (viewerIsMember) {
+            group?.members?.sumOf { it.effectiveTodayCount(todayKey) } ?: 0L
+        } else {
+            0L
+        }
+    }
+    val weekFloor = remember(group, weekKey, viewerIsMember) {
+        if (viewerIsMember) {
+            group?.members?.sumOf { it.effectiveWeeklyCount(weekKey) } ?: 0L
+        } else {
+            0L
+        }
+    }
+    val sortedDays = remember(visibleHistories, freshMemberIds, currentDate, todayFloor) {
+        buildCombinedGroupDays(
+            visibleHistories.orEmpty(), currentDate, todayFloor,
+            memberIds = freshMemberIds
+        )
     }
     // Fix 324 Item 6 (G2): the tab filters the already-loaded days.
     // This week = the ISO week containing today (the default view,
@@ -599,14 +647,20 @@ fun GroupHistoryScreen(
                         modifier = Modifier.testTag("group_history_title")
                     )
                     Text(
-                        text = group?.name.orEmpty(),
+                        // Round 24: no group name for a
+                        // viewer off the fresh roster.
+                        text = if (viewerIsMember) {
+                            group?.name.orEmpty()
+                        } else {
+                            ""
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.onCanvasSubtext
                     )
                 }
                 // Fix 322 Step 5: cached histories render at once — a
                 // small spinner while the background reload runs.
-                if (isLoading && histories.isNotEmpty()) {
+                if (isLoading && !visibleHistories.isNullOrEmpty()) {
                     CircularProgressIndicator(
                         color = palette.onCanvas,
                         strokeWidth = 2.dp,
@@ -625,7 +679,7 @@ fun GroupHistoryScreen(
             // default This week view: selectedTab starts WEEK and can
             // never change without the tabs. The tabs filter the
             // already-loaded days above (Fix 324 Item 6, G2).
-            if (isOwner) {
+            if (isOwner && viewerIsMember) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -682,14 +736,22 @@ fun GroupHistoryScreen(
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
-            if (group == null) {
+            if (!viewerIsMember) {
                 // Round 9 Area B P3: same grace as the detail
                 // screen — a transient null (refresh rewrite)
                 // must not kick the user out, but a group
                 // deleted while its history is open must not
-                // spin forever either.
-                var didAutoReturn by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) {
+                // spin forever either. Round 24: absence is
+                // judged on the fresh roster, not just a null
+                // group — a removed viewer / auth switch with
+                // the group still composed auto-backs too,
+                // with histories already cleared above. The
+                // effect is keyed so a roster that re-lists
+                // the viewer within the grace cancels it.
+                var didAutoReturn by remember(group?.id, currentUserId) {
+                    mutableStateOf(false)
+                }
+                LaunchedEffect(group?.id, currentUserId) {
                     delay(1500L)
                     if (!didAutoReturn) {
                         didAutoReturn = true
@@ -702,14 +764,14 @@ fun GroupHistoryScreen(
                 ) {
                     CircularProgressIndicator(color = palette.onCard)
                 }
-            } else if (isLoading && histories.isEmpty()) {
+            } else if (isLoading && visibleHistories.isNullOrEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
                     CircularProgressIndicator(color = palette.onCard)
                 }
-            } else if (errorMessage != null && histories.isEmpty()) {
+            } else if (errorMessage != null && visibleHistories.isNullOrEmpty()) {
                 Text(
                     text = errorMessage,
                     style = MaterialTheme.typography.labelMedium,

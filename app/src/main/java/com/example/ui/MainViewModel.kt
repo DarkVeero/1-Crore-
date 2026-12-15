@@ -47,6 +47,7 @@ import com.example.groups.PendingInviteStore
 import com.example.groups.dropFutureGroupDays
 import com.example.groups.filterDaysFromGroupAndJoin
 import com.example.groups.freshOtherMemberHistoryDays
+import com.example.groups.freshPeriodHistories
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizedSelfGroupDaysMerge
@@ -6187,19 +6188,50 @@ class MainViewModel(
     // the card never blanks to a full-card spinner.
     fun loadGroupPeriodHistories(groupId: String) {
         if (groupId.isBlank()) return
+        // Round 24 Area B P3: bind the actor at entry and
+        // fence every stage on it (see groupActorStillCurrent)
+        // — this load had NO actor fence, so an auth switch
+        // under the live VM still fetched, retained and
+        // published the previous account's period histories
+        // (and judged its celebration) under the new account.
+        val actorUserId = currentUserId
         if (deleteInFlight) {
             // Round 9 Area A P1/P2: no load during delete, and
-            // never leave isLoading wedged behind it.
+            // never leave isLoading wedged behind it. Round 24:
+            // retained histories are re-judged against the
+            // FRESH roster (getGroupsForUser) — a removed
+            // member's/viewer's retained days never survive
+            // even this no-load path; absence clears.
             val previous = groupPeriodHistoriesFlow.value
+            val freshGroup = if (groupActorStillCurrent(actorUserId)) {
+                GroupRepository.getGroupsForUser(appContext, actorUserId)
+                    .firstOrNull { it.id == groupId }
+            } else {
+                null
+            }
             groupPeriodHistoriesFlow.value = previous.copy(
                 groupId = groupId,
                 histories = if (previous.groupId == groupId) {
-                    previous.histories
+                    freshPeriodHistories(
+                        previous.histories, freshGroup, actorUserId
+                    ) ?: emptyMap()
                 } else {
                     emptyMap()
                 },
                 isLoading = false
             )
+            return
+        }
+        if (!groupActorStillCurrent(actorUserId)) {
+            // Switched before the load even starts: cancel
+            // any in-flight load and CLEAR retained
+            // histories — the route's absence handling
+            // (auto-back) owns what happens next.
+            groupPeriodHistoriesGeneration++
+            openGroupPeriodHistoriesJob?.cancel()
+            openGroupPeriodHistoriesJob = null
+            groupPeriodHistoriesFlow.value =
+                GroupPeriodHistoriesUiState(groupId = groupId)
             return
         }
         val loadGeneration = ++groupPeriodHistoriesGeneration
@@ -6225,52 +6257,123 @@ class MainViewModel(
                 if (loadGeneration == groupPeriodHistoriesGeneration &&
                     groupPeriodHistoriesFlow.value.groupId == groupId
                 ) {
+                    // Round 24 Area B P3: settling (cancel/
+                    // failure) re-judges retained histories
+                    // against the fresh roster + actor — the
+                    // old settle kept whatever was retained
+                    // at load start, removed member/viewer
+                    // included. Absence/switch clears (and
+                    // drops the error: retry is not owed to
+                    // a non-member).
+                    val freshGroup =
+                        if (groupActorStillCurrent(actorUserId)) {
+                            GroupRepository.getGroupsForUser(
+                                appContext, actorUserId
+                            ).firstOrNull { it.id == groupId }
+                        } else {
+                            null
+                        }
+                    val retained = freshPeriodHistories(
+                        groupPeriodHistoriesFlow.value.histories,
+                        freshGroup, actorUserId
+                    )
                     groupPeriodHistoriesFlow.value =
-                        groupPeriodHistoriesFlow.value.copy(
-                            isLoading = false, errorMessage = error
-                        )
+                        if (retained == null) {
+                            GroupPeriodHistoriesUiState(groupId = groupId)
+                        } else {
+                            groupPeriodHistoriesFlow.value.copy(
+                                histories = retained,
+                                isLoading = false,
+                                errorMessage = error
+                            )
+                        }
                 }
             }
+            // Round 24: absence/switch mid-load clears the
+            // retained histories instead of leaving them
+            // merged on screen; the history route auto-backs
+            // when the group is absent for the viewer.
+            fun clearHistories() {
+                if (loadGeneration == groupPeriodHistoriesGeneration) {
+                    groupPeriodHistoriesFlow.value =
+                        GroupPeriodHistoriesUiState(groupId = groupId)
+                }
+            }
+            fun actorFencePassed(): Boolean {
+                if (groupActorStillCurrent(actorUserId)) return true
+                clearHistories()
+                return false
+            }
             try {
-            // Fix 323 Item A: prefer the LIVE group from userGroupsFlow
-            // (same precedent as openMemberHistory) — the registry copy
-            // can be stale (e.g. todayCount from before the last sync),
-            // and the seed below reads its todayCount. A stale registry
-            // copy made the seed a no-op, which is how the history
-            // screen ended up all-zeros while members[] had real counts.
+            // Round 24 Area B P3: the roster is read FRESH
+            // from getGroupsForUser on every attempt — never
+            // userGroupsFlow (stale after a removal the reload
+            // has not landed, or retained across an auth
+            // switch whose reload is actor-blocked) and never
+            // getGroupById (the raw registry copy: it returns
+            // groups deleted-for-this-user and groups whose
+            // roster no longer lists the viewer, so retained
+            // histories loaded for a removed viewer).
+            // getGroupsForUser is also the registry the flow
+            // itself is filled from, so its aggregates are
+            // never older than the flow copy Fix 323 read.
             var attempt = 0
             while (true) {
-                val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
-                    ?: GroupRepository.getGroupById(appContext, groupId)
+                if (!actorFencePassed()) return@launch
+                val group = GroupRepository
+                    .getGroupsForUser(appContext, actorUserId)
+                    .firstOrNull { it.id == groupId }
                 // Round 7 P3: histories load only for a group
                 // this user actually belongs to (see
                 // openGroupDetail) — a non-member load fetched
                 // every member's doc against the rules and
                 // rendered the denial as a partial history.
-                if (group == null || group.type != GroupType.MAIN_DUROOD ||
-                    group.members.none { it.userId == currentUserId }
-                ) {
-                    if (stillCurrent()) {
-                        groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
-                    }
+                // Absence here = removed/left/deleted-for-user:
+                // clear, never retain.
+                if (group == null || group.type != GroupType.MAIN_DUROOD) {
+                    if (stillCurrent()) clearHistories()
                     return@launch
                 }
                 if (!stillCurrent()) return@launch
                 val previous = groupPeriodHistoriesFlow.value
-                val previousHistories = if (previous.groupId == groupId) previous.histories else emptyMap()
+                // Round 24: retained histories are filtered to
+                // the fresh member ids (and re-sanitized)
+                // BEFORE the loading state publishes — a
+                // removed member's days no longer ride the
+                // reload (or a failed reload's settle).
+                val previousHistories = if (previous.groupId == groupId) {
+                    freshPeriodHistories(
+                        previous.histories, group, actorUserId
+                    ) ?: emptyMap()
+                } else {
+                    emptyMap()
+                }
                 groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, histories = previousHistories, isLoading = true)
                 val histories = LinkedHashMap<String, MemberHistoryDoc>()
                 var failures = 0
-                val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+                val profile = runCatching { repository.getProfileOnce(actorUserId) }.getOrNull()
+                if (!stillCurrent()) return@launch
+                if (!actorFencePassed()) return@launch
                 // Fix 322 Step 5: seed today's missing delta BEFORE reading
                 // the ledger, so history shows the counts added on the old
                 // build right away (not only after the next mirror push).
-                GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
+                GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, actorUserId)
                 val (selfDays, selfFetchOk) = selfGroupDaysWithDocFallback(group, groupId)
                 // P3-15: self-fetch failure = not clean (see above).
                 if (!selfFetchOk) failures++
-                histories[currentUserId] = MemberHistoryDoc(
-                    userId = currentUserId,
+                if (!stillCurrent()) return@launch
+                // Round 24: viewer removed / auth switched
+                // during the self fetch — clear and stop
+                // before fetching everyone else's docs.
+                if (!actorFencePassed()) return@launch
+                if (GroupRepository.getGroupsForUser(appContext, actorUserId)
+                        .none { it.id == groupId }
+                ) {
+                    clearHistories()
+                    return@launch
+                }
+                histories[actorUserId] = MemberHistoryDoc(
+                    userId = actorUserId,
                     displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName,
                     dailyTarget = profile?.dailyTarget ?: 0,
                     // Fix 321: creation-date guard (see openMemberHistory).
@@ -6286,7 +6389,7 @@ class MainViewModel(
                 // (duplicates included) on every detail open.
                 val fetchGate = Semaphore(8)
                 val fetched = group.members
-                    .filter { it.userId != currentUserId }
+                    .filter { it.userId != actorUserId }
                     .distinctBy { it.userId }
                     .map { member ->
                         async {
@@ -6320,17 +6423,18 @@ class MainViewModel(
                 // aggregates moved) — sanitize/filter/judge
                 // against the FRESH group, restarting the load
                 // (bounded) when membership/rows changed.
-                val freshGroup = userGroupsFlow.value
+                // Round 24: fresh = getGroupsForUser under
+                // the actor fence, as at load start — the
+                // flow/getGroupById copies could still list
+                // a viewer/member removed during the fetch.
+                if (!actorFencePassed()) return@launch
+                val freshGroup = GroupRepository
+                    .getGroupsForUser(appContext, actorUserId)
                     .firstOrNull { it.id == groupId }
-                    ?: GroupRepository.getGroupById(appContext, groupId)
                 if (freshGroup == null ||
-                    freshGroup.type != GroupType.MAIN_DUROOD ||
-                    freshGroup.members.none { it.userId == currentUserId }
+                    freshGroup.type != GroupType.MAIN_DUROOD
                 ) {
-                    if (stillCurrent()) {
-                        groupPeriodHistoriesFlow.value =
-                            GroupPeriodHistoriesUiState(groupId = groupId)
-                    }
+                    if (stillCurrent()) clearHistories()
                     return@launch
                 }
                 fun memberSignature(g: com.example.groups.GroupItem) =
@@ -6354,23 +6458,20 @@ class MainViewModel(
                 // Final attempt (or unchanged): filter to fresh
                 // members and re-sanitize with fresh rows; a
                 // fresh member with no fetched history is a
-                // failure, never a clean load.
-                val freshMemberIds = freshGroup.members.map { it.userId }.toSet()
-                histories.keys.retainAll(freshMemberIds)
-                for (member in freshGroup.members) {
-                    val doc = histories[member.userId]
-                    if (doc == null) {
-                        failures++
-                    } else {
-                        val cleanDays = filterDaysFromGroupAndJoin(
-                            doc.days, freshGroup.createdAtMillis,
-                            member.joinedAtMillis
-                        )
-                        histories[member.userId] = doc.copy(
-                            days = sanitizeGroupMemberDays(cleanDays, member)
-                        )
-                    }
+                // failure, never a clean load. Round 24: the
+                // shared fresh-roster judge (key + doc userId
+                // must both be a fresh member).
+                val freshHistories = freshPeriodHistories(
+                    histories, freshGroup, actorUserId
+                )
+                if (freshHistories == null) {
+                    if (stillCurrent()) clearHistories()
+                    return@launch
                 }
+                failures += freshGroup.members
+                    .distinctBy { it.userId }.size - freshHistories.size
+                histories.clear()
+                histories.putAll(freshHistories)
                 // Fix 324 Item 3: invariant — docs sum must not exceed
                 // members[] lifetimes on clean data. Log only; the
                 // display still uses the docs.
@@ -6378,6 +6479,7 @@ class MainViewModel(
                     Log.w("MainViewModel", "Group $groupId: member_history docs sum exceeds members[] lifetime total — possible leak (Fix 324 Item 3).")
                 }
                 if (!stillCurrent()) return@launch
+                if (!actorFencePassed()) return@launch
                 groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(
                     groupId = groupId,
                     histories = histories,
@@ -6389,7 +6491,8 @@ class MainViewModel(
                 // open — never guessed from weekly totals at app open.
                 // Clean load only; deterministic id + seen store show
                 // it once.
-                if (failures == 0 && freshGroup.targetPeriodKind != GroupPeriodKind.WEEK) {
+                if (failures == 0 && groupActorStillCurrent(actorUserId) &&
+                    freshGroup.targetPeriodKind != GroupPeriodKind.WEEK) {
                     val (periodStart, periodEnd, _) = targetPeriodRange(freshGroup)
                     val periodTotal = histories.values.sumOf { doc ->
                         doc.days.entries.sumOf { (dateKey, count) ->
@@ -6403,7 +6506,7 @@ class MainViewModel(
                     }
                     val notice = GroupLogic.periodTargetCompleteNotice(freshGroup, periodTotal)
                     if (notice != null &&
-                        notice.id !in GroupCelebrationStore.getSeenIds(appContext, currentUserId) &&
+                        notice.id !in GroupCelebrationStore.getSeenIds(appContext, actorUserId) &&
                         pendingGroupCelebrationFlow.value == null
                     ) {
                         pendingGroupCelebrationFlow.value = notice
