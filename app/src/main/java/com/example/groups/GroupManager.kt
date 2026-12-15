@@ -2132,10 +2132,20 @@ object GroupRepository {
     // come from the ledger only.
     private const val KEY_GROUP_LEDGER_SCOPED_SINCE = "group_ledger_scoped_since"
 
-    /** This user's group-only days for one group (dateKey -> count). */
+    /**
+     * This user's group-only days for one group (dateKey -> count).
+     * Round 11 Area B P3-7: future days are excluded HERE
+     * (display / mirror / sanitize consumers), not at storage
+     * read — the old read-drop meant the next whole-ledger
+     * rewrite erased a future day (clock skew / restored
+     * ledger) for good, even after that day arrived.
+     */
     fun readGroupDailyLedgerForGroup(context: Context, groupId: String, userId: String): Map<String, Long> {
         if (groupId.isBlank() || userId.isBlank()) return emptyMap()
-        return readGroupDailyLedger(context)[userId]?.get(groupId) ?: emptyMap()
+        val todayKey = LocalDate.now().toString()
+        return readGroupDailyLedger(context)[userId]?.get(groupId)
+            ?.filterKeys { it <= todayKey }
+            ?: emptyMap()
     }
 
     // Fix 322 Step 7: whole-ledger snapshot for backup export (a safe
@@ -2244,13 +2254,18 @@ object GroupRepository {
                         val dateKey = dateKeys.next()
                         dayCount++
                         if (!isValidGroupDateKey(dateKey)) continue
-                        // Round 10 Area B P3-15: future days
-                        // (clock skew / restored ledger) drop
-                        // at read, exactly as group history
-                        // and the history push already treat
-                        // them — they used to survive here and
-                        // appear in the self view.
-                        if (dateKey > LocalDate.now().toString()) continue
+                        // Round 11 Area B P3-7 (supersedes the
+                        // Round 10 P3-15 read-drop): future days
+                        // (clock skew / restored ledger) are
+                        // PRESERVED in storage — every ledger
+                        // write rewrites the whole JSON, so
+                        // dropping here erased them permanently
+                        // on the next tap. They stay out of the
+                        // self view / mirror via
+                        // readGroupDailyLedgerForGroup's filter
+                        // and sanitizeGroupMemberDays, and join
+                        // the visible days when their date
+                        // arrives.
                         val rawCount = daysObj.opt(dateKey)
                         val count = (rawCount as? Number)?.toLong() ?: continue
                         if (count in 1L..100_000_000L) days[dateKey] = count
@@ -2304,10 +2319,11 @@ object GroupRepository {
         userId: String
     ): Map<String, Long> {
         if (userId.isBlank()) return emptyMap()
-        // P3-15: never write a future day the read drops.
-        if (!isValidGroupDateKey(dateKey) ||
-            dateKey > LocalDate.now().toString()
-        ) {
+        // Round 11 Area B P3-7: a future day (clock skew) is
+        // written and preserved in storage; display/mirror
+        // exclude it until its date arrives (see
+        // readGroupDailyLedgerForGroup).
+        if (!isValidGroupDateKey(dateKey)) {
             return readGroupDailyLedgerForGroup(context, groupId, userId)
         }
         val ledger = readGroupDailyLedger(context)
@@ -3191,8 +3207,10 @@ object GroupRepository {
         // dropping the joiner as "pending removed".
         clearPendingRemovalSync(context, updatedGroup.id, userId)
         clearGroupDeletedLocally(context, updatedGroup.id, userId)
+        // Round 11 Area B P3-6: local outcome — never advance
+        // other members' baselines to these non-cloud rows.
         val mergedLocalJoin = mergeOutcomePreservingLocalIntent(
-            context, updatedGroup, userId
+            context, updatedGroup, userId, outcomeFromCloud = false
         )
         // Fix 324 Item 2 + P2-12: join starts clean (ledger,
         // baseline, dirty). The pending-join retry does NOT
@@ -4319,14 +4337,20 @@ object GroupRepository {
      * locked for the final put — a tap landing in between was
      * overwritten by the stale merged snapshot.
      */
-    private fun mergeOutcomePreservingLocalIntent(
+    // Round 11 Area B P3-6: [outcomeFromCloud] = false for a
+    // purely local outcome (offline local join) — its rows are
+    // NOT on the server, so advancing other members' baselines
+    // to them would make their next stats push diff to zero
+    // and their counts would never reach the cloud.
+    internal fun mergeOutcomePreservingLocalIntent(
         context: Context,
         outcome: GroupItem,
         actorUserId: String,
         preserveName: Boolean = true,
         preserveWeeklyTarget: Boolean = true,
         preserveTargetPeriod: Boolean = true,
-        preserveOwners: Boolean = true
+        preserveOwners: Boolean = true,
+        outcomeFromCloud: Boolean = true
     ): GroupItem = synchronized(registryLock) {
         val local = getGroupById(context, outcome.id)
         val dirtyUserIds = readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
@@ -4381,7 +4405,13 @@ object GroupRepository {
         // cloud-base rows it did not preserve — their
         // baselines advance too, or the next stats push
         // re-sends the adopted values as a fresh delta.
-        advanceBaselinesForAdoptedMembers(context, outcome.id, local, outcome, merged)
+        // Round 11 Area B P3-6: only for a cloud outcome —
+        // a local outcome's rows are not server truth.
+        if (outcomeFromCloud) {
+            advanceBaselinesForAdoptedMembers(
+                context, outcome.id, local, outcome, merged
+            )
+        }
         merged
     }
 
@@ -5362,6 +5392,21 @@ object GroupRepository {
         }
         val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
         val hasMember = group.members.any { it.userId == userId }
+        // Round 11 Area B P2-2: seed today's ledger from the
+        // member row BEFORE the delta, inside the lock. The
+        // seed used to run only on mirror/history paths, so
+        // after a reinstall (todayCount 500 restored from the
+        // cloud, ledger empty) the first floating tap read
+        // ledgerToday = 0, wrote ledger 1, and the mirror then
+        // overwrote member_history 500 -> 1; a reduce clamped
+        // to 0 the same way. Seeding here (max-only,
+        // idempotent) makes ledgerToday agree with the row
+        // before cappedGroupCountDelta judges the delta.
+        if (hasMember) {
+            seedGroupDailyLedgerTodayIfMissing(
+                context, groupId, group, userId, todayDateKey
+            )
+        }
         val resolvedNow = maxOf(group.updatedAtMillis + 1L, nowMillis)
         // Round 9 Area B P3: the delta actually applied, capped
         // at add time (see cappedGroupCountDelta) — the ledger
@@ -5412,6 +5457,16 @@ object GroupRepository {
         if (delta < 0L && appliedDelta == 0L) {
             return Result.failure(
                 IllegalStateException("Nothing to reduce today.")
+            )
+        }
+        // Round 11 Area B P3-8: same for an add at the 100M
+        // day cap — zero applied used to report success,
+        // mark dirty and pulse as if the count landed.
+        if (delta > 0L && appliedDelta == 0L) {
+            return Result.failure(
+                IllegalStateException(
+                    "Today's count is already at the maximum."
+                )
             )
         }
 
@@ -5548,6 +5603,15 @@ object GroupRepository {
         if (delta < 0L && appliedDelta == 0L) {
             return Result.failure(
                 IllegalStateException("Nothing to reduce today.")
+            )
+        }
+        // Round 11 Area B P3-8: zero-applied add at the cap
+        // is a clear failure here too (see Main Durood path).
+        if (delta > 0L && appliedDelta == 0L) {
+            return Result.failure(
+                IllegalStateException(
+                    "Today's count is already at the maximum."
+                )
             )
         }
         val newSum = newMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
@@ -8127,6 +8191,57 @@ object GroupRepository {
         data object Failed : MemberStatsTxResult
     }
 
+    /**
+     * Round 11 Area B P2-1: exact counted-field match between
+     * the server row and the row the transaction attempted to
+     * write — proof the commit landed even though await()
+     * never returned (timeout, or the caller cancelling
+     * mid-push, e.g. closeGroupDetail).
+     */
+    internal fun statsPushCommittedOnServer(
+        serverMember: GroupMemberProgress?,
+        attempted: GroupMemberProgress?
+    ): Boolean =
+        serverMember != null && attempted != null &&
+            serverMember.lifetimeTotalCount == attempted.lifetimeTotalCount &&
+            serverMember.todayCount == attempted.todayCount &&
+            serverMember.todayDateKey == attempted.todayDateKey &&
+            serverMember.weeklyCount == attempted.weeklyCount &&
+            serverMember.weeklyDateKey == attempted.weeklyDateKey
+
+    /**
+     * Re-read the group doc from the SERVER (a cached read
+     * could only show the old values) in NonCancellable, so a
+     * genuine cancellation cannot interrupt the check either.
+     * Returns the verified group only when the pushed member
+     * matches exactly; null when the commit did not land or
+     * the check itself could not complete.
+     */
+    private suspend fun verifyStatsPushCommitted(
+        db: FirebaseFirestore,
+        groupId: String,
+        member: GroupMemberProgress,
+        attempted: GroupMemberProgress?
+    ): GroupItem? {
+        if (attempted == null) return null
+        val verified = runCatching {
+            withContext(NonCancellable) {
+                withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                    db.collection("groups").document(groupId)
+                        .get(Source.SERVER).await()
+                }?.takeIf { it.exists() }
+                    ?.let { parseFirestoreGroupDoc(it.id, it.data) }
+            }
+        }.getOrNull() ?: return null
+        val serverMember = verified.members
+            .firstOrNull { it.userId == member.userId }
+        return if (statsPushCommittedOnServer(serverMember, attempted)) {
+            verified
+        } else {
+            null
+        }
+    }
+
     private suspend fun upsertMemberStatsTransactionBestEffort(
         context: Context,
         groupId: String,
@@ -8306,22 +8421,10 @@ object GroupRepository {
             // values), in NonCancellable so a genuine cancellation
             // cannot interrupt the check either: an exact match on the
             // pushed member means the commit landed.
-            val verified = runCatching {
-                withContext(NonCancellable) {
-                    withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
-                        db.collection("groups").document(groupId).get(Source.SERVER).await()
-                    }?.takeIf { it.exists() }?.let { parseFirestoreGroupDoc(it.id, it.data) }
-                }
-            }.getOrNull()
-            val serverMember = verified?.members?.firstOrNull { it.userId == member.userId }
-            val attempted = attemptedMember.get()
-            if (verified != null && serverMember != null && attempted != null &&
-                serverMember.lifetimeTotalCount == attempted.lifetimeTotalCount &&
-                serverMember.todayCount == attempted.todayCount &&
-                serverMember.todayDateKey == attempted.todayDateKey &&
-                serverMember.weeklyCount == attempted.weeklyCount &&
-                serverMember.weeklyDateKey == attempted.weeklyDateKey
-            ) {
+            val verified = verifyStatsPushCommitted(
+                db, groupId, member, attemptedMember.get()
+            )
+            if (verified != null) {
                 lastMemberStatsError = null
                 verified
             } else {
@@ -8350,6 +8453,39 @@ object GroupRepository {
             Log.w(LOG_TAG, "Group $groupId stats push failed (${e.code})", e)
             null
         } catch (e: CancellationException) {
+            // Round 11 Area B P2-1: cancelling an in-flight
+            // push (closeGroupDetail cancels the flush job)
+            // used to rethrow with no commit check — the
+            // transaction could still commit on the server,
+            // the baseline stayed stale, and the next push
+            // re-sent the same delta (double-count). Same
+            // verify-reconcile as the timeout path, in
+            // NonCancellable, then rethrow so the caller
+            // still sees its cancellation. No attempted row
+            // (cancelled before the tx wrote) = nothing could
+            // have committed, plain rethrow.
+            val attempted = attemptedMember.get()
+            if (attempted != null) {
+                val verified = verifyStatsPushCommitted(
+                    db, groupId, member, attempted
+                )
+                val verifiedMember = verified?.members
+                    ?.firstOrNull { it.userId == member.userId }
+                if (verified != null && verifiedMember != null &&
+                    !deletionBlocked(context, member.userId)
+                ) {
+                    withContext(NonCancellable) {
+                        writeLastSyncedMemberIfNewer(
+                            context, groupId, verifiedMember
+                        )
+                        upsertRemoteGroupLocally(
+                            context, verified,
+                            pushedSnapshotMember = member
+                        )
+                    }
+                    lastMemberStatsError = null
+                }
+            }
             throw e
         } catch (e: Exception) {
             lastMemberStatsError = "Group sync failed — will retry automatically."
@@ -9279,7 +9415,6 @@ object GroupRepository {
             readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS), userId
         ) + readPendingRemovedUserIdsByGroup(context)
             .filterValues { userId in it }.keys
-        val todayKey = LocalDate.now().toString()
         // Fix 324 Item 1: restore into the restoring user's scope —
         // an old backup (written unscoped) lands under this user only.
         val userLedger = ledger.getOrPut(userId) { linkedMapOf() }
@@ -9290,10 +9425,13 @@ object GroupRepository {
             if (groupId in pendingOut) continue
             if (local.members.none { it.userId == userId }) continue
             val days = userLedger.getOrPut(groupId) { linkedMapOf() }
-            // Round 6 P3: bounded days — valid past/today
-            // date keys only, sane counts, capped map size.
+            // Round 6 P3: bounded days — valid date keys
+            // only, sane counts, capped map size. Round 11
+            // Area B P3-7: future days restore into storage
+            // too (display/mirror exclude them until their
+            // date arrives) instead of being dropped here.
             for ((dateKey, backupCount) in backupDays.entries.take(4_000)) {
-                if (!isValidGroupDateKey(dateKey) || dateKey > todayKey) continue
+                if (!isValidGroupDateKey(dateKey)) continue
                 if (backupCount !in 1L..100_000_000L) continue
                 if (dateKey !in days && days.size >= 4_000) continue
                 val merged = maxOf(days[dateKey] ?: 0L, backupCount)

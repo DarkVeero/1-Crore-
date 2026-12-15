@@ -319,6 +319,16 @@ object GroupLogic {
         Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
     private val SCHEME_JOIN_LINK =
         Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
+    // Round 11 Area B P3-2: the query form the landing page
+    // and InviteLink already accept — /join?code=CODE (and
+    // /join/?code=CODE) pasted into the manual join box used
+    // to extract nothing. Param name stays exact "code"
+    // (InviteLink/landing parity); a second code= param
+    // rejects the match, exactly as both of those do.
+    private val HTTPS_JOIN_QUERY_LINK =
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-])(?!(?:&[^&\s]*)*&(?-i:code)=)""")
+    private val SCHEME_JOIN_QUERY_LINK =
+        Regex("""(?i)onecrore://join/?\?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-])(?!(?:&[^&\s]*)*&(?-i:code)=)""")
     // Exactly six alphanumeric characters after "Invite Code:"
     // — a hyphenated ABC-234 no longer normalizes into a valid
     // code here (the link/landing shape is strict; a bare
@@ -341,10 +351,14 @@ object GroupLogic {
         // starts with the group NAME, and a name containing a
         // fake link / "Invite Code:" line used to extract the
         // fake code ahead of the genuine one below it.
-        HTTPS_JOIN_LINK.findAll(trimmed).lastOrNull()
-            ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
-            ?.takeIf { it.length == 6 }?.let { return it }
-        SCHEME_JOIN_LINK.findAll(trimmed).lastOrNull()
+        // P3-2: path and query forms compete on position —
+        // the LAST invite link in the pasted text wins,
+        // whichever form it takes.
+        listOf(
+            HTTPS_JOIN_LINK, SCHEME_JOIN_LINK,
+            HTTPS_JOIN_QUERY_LINK, SCHEME_JOIN_QUERY_LINK
+        ).flatMap { it.findAll(trimmed) }
+            .maxByOrNull { it.range.first }
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
             ?.takeIf { it.length == 6 }?.let { return it }
         val afterColon = INVITE_CODE_LABEL

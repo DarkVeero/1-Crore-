@@ -62,11 +62,24 @@
                     android:scheme="https"
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
                     android:pathPrefix="/__/auth/action" />
-                <!-- Group invite link: tap -> app opens -> joins group -->
+                <!-- Group invite link: tap -> app opens -> joins group.
+                     Round 11 Area B P3-1: pathPrefix is
+                     case-sensitive, so /JOIN/CODE and /Join/CODE
+                     need their own entries (the in-app parser
+                     and landing page already accept any case;
+                     other mixed cases still land in the browser). -->
                 <data
                     android:scheme="https"
                     android:host="gen-lang-client-0318050933.firebaseapp.com"
                     android:pathPrefix="/join" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:pathPrefix="/JOIN" />
+                <data
+                    android:scheme="https"
+                    android:host="gen-lang-client-0318050933.firebaseapp.com"
+                    android:pathPrefix="/Join" />
             </intent-filter>
 
             <!-- Custom-scheme fallback used by the invite landing page

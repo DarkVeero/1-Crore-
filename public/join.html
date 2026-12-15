@@ -115,6 +115,28 @@
   var wasHidden = false;
   var intentAttempted = false;
   var autoTimers = [];
+  // Round 11 P3-3: which auto phase is pending ("intent"
+  // or "download"), so a hide BEFORE the intent attempt
+  // can resume the same phase on return instead of
+  // killing the whole auto-flow.
+  var autoPhase = "";
+  // Round 11 P3-5: manual download after a copy failure
+  // needs one acknowledging tap (the failure + code are
+  // shown first); the next tap downloads anyway.
+  var copyFailureAcknowledged = false;
+  function stampTried() {
+    // Round 11 P3-4: when the intent was last attempted,
+    // so a later same-tab revisit can tell the immediate
+    // no-app fallback reload (seconds) from a revisit
+    // after installing (retry the intent first).
+    if (!code) return;
+    try {
+      sessionStorage.setItem("inviteTried:" + code, "1");
+      sessionStorage.setItem(
+        "inviteTriedAt:" + code, String(Date.now())
+      );
+    } catch (e) {}
+  }
   function cancelAuto() {
     autoTimers.forEach(function (t) { clearTimeout(t); });
     autoTimers = [];
@@ -146,8 +168,22 @@
     appOpened = true;
     cancelAuto();
   }
+  // Round 11 P3-3: resume a pending auto phase whose
+  // timers fired (guarded) while the page was hidden
+  // before any intent attempt — notification shade, tab
+  // switch or screen lock in the first 600ms used to
+  // cancel the flow AND persist a false "opened".
+  function resumeAuto() {
+    if (!code || appOpened || intentAttempted || !autoPhase) return;
+    if (autoPhase === "intent") scheduleIntentFlow();
+    else if (autoPhase === "download") scheduleDownloadFlow();
+  }
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
+      // P3-3: only a hide AFTER the intent attempt counts
+      // as the app opening. A hide before it changes
+      // nothing; resumeAuto restarts the phase on return.
+      if (!intentAttempted) return;
       wasHidden = true;
       stampHidden();
       markOpened();
@@ -155,20 +191,31 @@
       // Back from the app: remember for this tab session.
       persistOpened();
       if (code) statusEl.textContent = "";
+    } else {
+      resumeAuto();
     }
   });
   window.addEventListener("pagehide", function () {
     // P2-2: pagehide also fires on the no-app fallback
     // navigation — it is NOT app-open evidence. Only the
     // hidden stamp is recorded (see stampHidden).
+    // P3-3: before any intent attempt it is not evidence
+    // of anything — leave the auto phase resumable.
+    if (!intentAttempted) return;
     stampHidden();
     markOpened();
+  });
+  window.addEventListener("pageshow", function (event) {
+    // bfcache restore after leaving before the intent
+    // attempt: the script does not re-run, so resume here.
+    if (event.persisted) resumeAuto();
   });
   openEl.addEventListener("click", function (event) {
     if (!code) { event.preventDefault(); return; }
     // P2-2: an Open tap before the app exists must not
     // persist opened — the fallback reload auto-downloads.
     intentAttempted = true;
+    stampTried();
     markOpened();
   });
   // Deferred join: copy the invite link BEFORE the download
@@ -177,11 +224,26 @@
   // the click is held until the copy settles — navigating
   // immediately could cancel the clipboard write and the
   // deferred join silently never happened.
+  function copyFailureMessage() {
+    return "Could not copy the invite link. After installing, " +
+      "paste this code in Groups → Join with code: " + code;
+  }
   downloadEl.addEventListener("click", function (event) {
     cancelAuto();
+    autoPhase = "";
     if (!code) return; // plain manual download, nothing to copy
     event.preventDefault();
-    copyText(inviteLink).then(function () {
+    copyText(inviteLink).then(function (copied) {
+      // Round 11 P3-5: a failed copy used to proceed
+      // silently — the deferred join then never happened
+      // and nobody knew why. Surface it with the code to
+      // paste manually; one more tap downloads anyway.
+      if (!copied && !copyFailureAcknowledged) {
+        copyFailureAcknowledged = true;
+        statusEl.textContent = copyFailureMessage();
+        downloadEl.textContent = "Download anyway";
+        return;
+      }
       location.href = DOWNLOAD_URL;
     });
   });
@@ -201,20 +263,49 @@
   function autoDownload() {
     if (!code || appOpened || document.hidden) return;
     statusEl.textContent = "App not found — download starting…";
-    copyText(inviteLink).then(function () {
+    copyText(inviteLink).then(function (copied) {
       // The app may have opened while the copy was in flight.
       if (appOpened || document.hidden) return;
+      // Round 11 P3-5: surface a failed copy (with the
+      // code to paste manually) and give it time to be
+      // read before the download starts, instead of
+      // proceeding silently.
+      if (!copied) statusEl.textContent = copyFailureMessage();
       autoTimers.push(setTimeout(function () {
-        if (!appOpened && !document.hidden) location.href = DOWNLOAD_URL;
-      }, 400));
+        if (!appOpened && !document.hidden) {
+          autoPhase = "";
+          location.href = DOWNLOAD_URL;
+        }
+      }, copied ? 400 : 3000));
     });
+  }
+  function scheduleIntentFlow() {
+    cancelAuto();
+    autoPhase = "intent";
+    autoTimers.push(setTimeout(function () {
+      if (!appOpened && !document.hidden) {
+        intentAttempted = true;
+        stampTried();
+        location.href = intentUrl;
+      }
+    }, 600));
+    autoTimers.push(setTimeout(autoDownload, 3000));
+  }
+  function scheduleDownloadFlow() {
+    cancelAuto();
+    autoPhase = "download";
+    autoTimers.push(setTimeout(autoDownload, 800));
   }
   if (/Android/i.test(navigator.userAgent) && code) {
     var triedKey = "inviteTried:" + code;
     var alreadyTried = false;
+    var triedAt = 0;
     var alreadyOpened = false;
     try {
       alreadyTried = sessionStorage.getItem(triedKey) === "1";
+      triedAt = parseInt(
+        sessionStorage.getItem("inviteTriedAt:" + code) || "0", 10
+      );
       alreadyOpened = sessionStorage.getItem("inviteOpened:" + code) === "1";
       if (!alreadyOpened) {
         var hiddenAt = parseInt(
@@ -232,22 +323,24 @@
       // manual buttons only, never auto-download.
       appOpened = true;
       statusEl.textContent = "";
-    } else if (alreadyTried) {
-      // Android fell back here: the app is not installed.
-      // Clear the hidden stamp so a later manual reload of
-      // this tab still auto-downloads instead of reading
-      // as a discarded already-opened tab.
+    } else if (alreadyTried && triedAt > 0 &&
+               Date.now() - triedAt <= 15000) {
+      // Android just fell back here: the app is not
+      // installed. Clear the hidden stamp so a later
+      // manual reload of this tab still auto-downloads
+      // instead of reading as a discarded already-opened
+      // tab.
       try { sessionStorage.removeItem("inviteHiddenAt:" + code); } catch (e) {}
-      autoTimers.push(setTimeout(autoDownload, 800));
+      scheduleDownloadFlow();
     } else {
-      try { sessionStorage.setItem(triedKey, "1"); } catch (e) {}
-      autoTimers.push(setTimeout(function () {
-        if (!appOpened && !document.hidden) {
-          intentAttempted = true;
-          location.href = intentUrl;
-        }
-      }, 600));
-      autoTimers.push(setTimeout(autoDownload, 3000));
+      // First visit, or (Round 11 P3-4) a same-tab revisit
+      // well after the last attempt — the user may have
+      // installed the app meanwhile, so retry the intent
+      // before any download instead of re-downloading.
+      // stampTried() at attempt time makes the immediate
+      // no-app fallback reload take the download branch
+      // above, so this cannot loop.
+      scheduleIntentFlow();
     }
   } else if (code) {
     statusEl.textContent = "";

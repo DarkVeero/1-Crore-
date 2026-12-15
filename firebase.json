@@ -33,6 +33,22 @@
       {
         "source": "/join/**",
         "destination": "/join.html"
+      },
+      {
+        "source": "/JOIN",
+        "destination": "/join.html"
+      },
+      {
+        "source": "/JOIN/**",
+        "destination": "/join.html"
+      },
+      {
+        "source": "/Join",
+        "destination": "/join.html"
+      },
+      {
+        "source": "/Join/**",
+        "destination": "/join.html"
       }
     ],
     "headers": [
@@ -69,6 +85,42 @@
       },
       {
         "source": "/join/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/JOIN",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/JOIN/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/Join",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/Join/**",
         "headers": [
           {
             "key": "Cache-Control",
