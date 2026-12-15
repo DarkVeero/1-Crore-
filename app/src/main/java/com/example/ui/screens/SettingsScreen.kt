@@ -130,6 +130,31 @@ internal fun settingsErrorDetail(error: Throwable?): String =
         ?: error?.message?.takeIf { it.isNotBlank() }
         ?: "unknown error"
 
+/**
+ * Round 23 Area A P3: dismissing the Settings banner
+ * clears ONLY the source that was shown. The banner
+ * shows the local notice in preference to the status
+ * message, so a status arriving underneath a local
+ * notice is still unseen — the X used to clear both
+ * and wipe it, while the auto-dismiss timer already
+ * cleared the shown source only. Timer and X now share
+ * this one rule; after the shown source clears, the
+ * other (if any) becomes the banner and gets its own
+ * timer / X.
+ */
+internal fun dismissSettingsBanner(
+    shownLocalNotice: String?,
+    shownGeneration: Long,
+    clearNoticeIfCurrent: (String, Long) -> Unit,
+    clearStatusMessage: () -> Unit
+) {
+    if (shownLocalNotice != null) {
+        clearNoticeIfCurrent(shownLocalNotice, shownGeneration)
+    } else {
+        clearStatusMessage()
+    }
+}
+
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
@@ -484,16 +509,16 @@ fun SettingsScreen(
                 bannerText, localNotice != null, localNoticeGeneration
             ) {
                 if (bannerText != null) {
-                    val wasLocalNotice = localNotice != null
+                    val shownLocalNotice =
+                        if (localNotice != null) bannerText else null
                     val shownGeneration = localNoticeGeneration
                     delay(4000L)
-                    if (wasLocalNotice) {
-                        transfer.clearNoticeIfCurrent(
-                            bannerText, shownGeneration
-                        )
-                    } else {
-                        onClearStatusMessage()
-                    }
+                    dismissSettingsBanner(
+                        shownLocalNotice,
+                        shownGeneration,
+                        transfer::clearNoticeIfCurrent,
+                        onClearStatusMessage
+                    )
                 }
             }
             if (bannerText != null) {
@@ -518,13 +543,20 @@ fun SettingsScreen(
                         )
                         IconButton(
                             onClick = {
-                                if (localNotice != null) {
-                                    transfer.clearNoticeIfCurrent(
-                                        localNotice,
-                                        localNoticeGeneration
-                                    )
-                                }
-                                onClearStatusMessage()
+                                // Round 23 Area A P3: X clears
+                                // only the shown source, like
+                                // the timer — never the unseen
+                                // status under a local notice.
+                                dismissSettingsBanner(
+                                    if (localNotice != null) {
+                                        bannerText
+                                    } else {
+                                        null
+                                    },
+                                    localNoticeGeneration,
+                                    transfer::clearNoticeIfCurrent,
+                                    onClearStatusMessage
+                                )
                             },
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()

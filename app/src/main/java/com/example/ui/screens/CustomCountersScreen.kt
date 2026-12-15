@@ -662,7 +662,6 @@ private fun CreateOrEditCustomCounterDialog(
     var targetTouched by remember(initialTarget) { mutableStateOf(false) }
     var countTouched by remember(initialCount) { mutableStateOf(false) }
     var submitAttempted by remember { mutableStateOf(false) }
-    val attemptInteraction = remember { MutableInteractionSource() }
     val showNameError = showFieldError(
         cleanName.isEmpty(), nameTouched, submitAttempted
     )
@@ -780,12 +779,14 @@ private fun CreateOrEditCustomCounterDialog(
                 // P3-2: disabled Save still takes the tap
                 // as a submit attempt via the wrapper, so
                 // untouched blank fields reveal why.
-                Box(
-                    modifier = Modifier.clickable(
-                        interactionSource = attemptInteraction,
-                        indication = null,
-                        enabled = !saveEnabled
-                    ) { submitAttempted = true }
+                // Round 23 Area A P3: labeled Role.Button
+                // wrapper, one semantics node (see
+                // SubmitAttemptWrapper).
+                SubmitAttemptWrapper(
+                    actionLabel = confirmLabel,
+                    attemptEnabled = !saveEnabled,
+                    testTag = "save_custom_counter_button",
+                    onAttempt = { submitAttempted = true }
                 ) {
                     BlackPillButton(
                         text = confirmLabel,
@@ -795,7 +796,10 @@ private fun CreateOrEditCustomCounterDialog(
                                 onSave(cleanName, parsedTarget, parsedCount)
                             }
                         },
-                        modifier = Modifier.testTag("save_custom_counter_button")
+                        modifier = Modifier.submitAttemptInnerModifier(
+                            attemptEnabled = !saveEnabled,
+                            testTag = "save_custom_counter_button"
+                        )
                     )
                 }
             }

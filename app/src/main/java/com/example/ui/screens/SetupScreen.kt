@@ -30,6 +30,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -101,6 +105,96 @@ internal fun showFieldError(
     submitAttempted: Boolean
 ): Boolean = invalid && (touched || submitAttempted)
 
+/**
+ * Round 23 Area A P3: label for the disabled-confirm
+ * submit-attempt wrapper — it names the action the
+ * user sees ("Save" / "Create" / "Start Journey")
+ * and what tapping it actually does while the confirm
+ * is disabled: reveal the missing/invalid fields.
+ */
+internal fun submitAttemptContentDescription(
+    actionLabel: String
+): String = "$actionLabel, show what's missing"
+
+/**
+ * Round 23 Area A P3: the Round 22 touched-only
+ * wrappers (Custom counter, Log a Date, Setup) were
+ * unlabeled clickables — TalkBack landed on a
+ * nameless node next to the disabled "Save" button.
+ * While the confirm is disabled this wrapper is the
+ * ONE actionable node: Role.Button, merged
+ * descendants, content description
+ * "<action>, show what's missing", on-click label
+ * "Show what's missing", and it carries the confirm
+ * testTag so the tag always sits on the node that
+ * takes the tap. The disabled inner button clears
+ * its semantics in that state (see
+ * [submitAttemptInnerModifier]) so there is no second
+ * disabled duplicate. Once the confirm is enabled the
+ * wrapper adds no clickable/semantics at all and the
+ * inner button is the sole node, tag included.
+ */
+@Composable
+internal fun SubmitAttemptWrapper(
+    actionLabel: String,
+    attemptEnabled: Boolean,
+    modifier: Modifier = Modifier,
+    testTag: String? = null,
+    onAttempt: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val attemptInteraction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier.then(
+            if (attemptEnabled) {
+                Modifier
+                    .semantics(mergeDescendants = true) {
+                        contentDescription =
+                            submitAttemptContentDescription(actionLabel)
+                    }
+                    .clickable(
+                        interactionSource = attemptInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClickLabel = "Show what's missing",
+                        onClick = onAttempt
+                    )
+                    .then(
+                        if (testTag != null) {
+                            Modifier.testTag(testTag)
+                        } else {
+                            Modifier
+                        }
+                    )
+            } else {
+                Modifier
+            }
+        )
+    ) {
+        content()
+    }
+}
+
+/**
+ * Round 23 Area A P3: semantics for the confirm button
+ * inside [SubmitAttemptWrapper]. While the attempt
+ * wrapper is active the button is disabled and its
+ * semantics are cleared — the wrapper speaks for it,
+ * so TalkBack gets one labeled node, not a labeled
+ * wrapper plus a disabled duplicate. When enabled the
+ * button keeps its own semantics and testTag.
+ */
+internal fun Modifier.submitAttemptInnerModifier(
+    attemptEnabled: Boolean,
+    testTag: String? = null
+): Modifier = then(
+    when {
+        attemptEnabled -> Modifier.clearAndSetSemantics {}
+        testTag != null -> Modifier.testTag(testTag)
+        else -> Modifier
+    }
+)
+
 /** P3-4 summary daily line: the TYPED daily value, never
  *  the clamped one; invalid years edit shows invalid. */
 internal fun setupSummaryDailyText(
@@ -145,7 +239,6 @@ fun SetupScreen(
     var nameTouched by remember { mutableStateOf(false) }
     var dailyTouched by remember { mutableStateOf(false) }
     var submitAttempted by remember { mutableStateOf(false) }
-    val attemptInteraction = remember { MutableInteractionSource() }
     // C-P3-2: typed 0 must stay 0 (Start disabled) — the old coerceIn
     // turned 0 into 1 and enabled Start with a 1/day plan.
     val parsedDaily = dailyInput.toIntOrNull()?.takeIf { it > 0 }?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
@@ -467,14 +560,15 @@ fun SetupScreen(
             // P3-2: while Start is disabled the wrapper
             // still takes the tap as a submit attempt, so
             // the untouched invalid fields reveal why.
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(
-                        interactionSource = attemptInteraction,
-                        indication = null,
-                        enabled = !startEnabled
-                    ) { submitAttempted = true }
+            // Round 23 Area A P3: labeled Role.Button
+            // wrapper, one semantics node (see
+            // SubmitAttemptWrapper).
+            SubmitAttemptWrapper(
+                actionLabel = "Start Journey",
+                attemptEnabled = !startEnabled,
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "setup_start_button",
+                onAttempt = { submitAttempted = true }
             ) {
                 BlackPillButton(
                     text = "Start Journey",
@@ -484,7 +578,10 @@ fun SetupScreen(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("setup_start_button")
+                        .submitAttemptInnerModifier(
+                            attemptEnabled = !startEnabled,
+                            testTag = "setup_start_button"
+                        )
                 )
             }
         }

@@ -1,8 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -563,7 +561,6 @@ private fun AddPastDateDialog(
     var dateTouched by remember(today) { mutableStateOf(false) }
     var countTouched by remember { mutableStateOf(false) }
     var submitAttempted by remember { mutableStateOf(false) }
-    val attemptInteraction = remember { MutableInteractionSource() }
     val showDateError = showFieldError(
         dateError != null, dateTouched, submitAttempted
     )
@@ -656,12 +653,13 @@ private fun AddPastDateDialog(
                 // P3-2: disabled Save still takes the tap
                 // as a submit attempt via the wrapper, so
                 // the untouched blank count reveals why.
-                Box(
-                    modifier = Modifier.clickable(
-                        interactionSource = attemptInteraction,
-                        indication = null,
-                        enabled = !saveEnabled
-                    ) { submitAttempted = true }
+                // Round 23 Area A P3: labeled Role.Button
+                // wrapper, one semantics node (see
+                // SubmitAttemptWrapper).
+                SubmitAttemptWrapper(
+                    actionLabel = "Save",
+                    attemptEnabled = !saveEnabled,
+                    onAttempt = { submitAttempted = true }
                 ) {
                     BlackPillButton(
                         text = "Save",
@@ -670,7 +668,10 @@ private fun AddPastDateDialog(
                             if (validDate && isMeaningfulSave && parsedCount != null) {
                                 onSave(dateInput.trim(), parsedCount)
                             }
-                        }
+                        },
+                        modifier = Modifier.submitAttemptInnerModifier(
+                            attemptEnabled = !saveEnabled
+                        )
                     )
                 }
             }
