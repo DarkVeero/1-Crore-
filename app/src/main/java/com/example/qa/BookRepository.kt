@@ -693,13 +693,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
 
     // Fix 295: Urdu/Arabic-Indic digits -> Western digits, for every
     // number parser above ("درجہ ۳", "پیپر ۲۰۲۳").
-    internal fun normalizeDigits(text: String): String = text.map { ch ->
-        when (ch) {
-            in '۰'..'۹' -> ('0' + (ch - '۰'))
-            in '٠'..'٩' -> ('0' + (ch - '٠'))
-            else -> ch
-        }
-    }.joinToString("")
+    // Round 30 Area C (P3): delegate to the shared
+    // fullwidth-aware fold — this local copy was
+    // fullwidth-blind, so "درجہ ３" / "２０２３ paper"
+    // hard-filter parses failed while the tokenizer
+    // (shared fold) read them fine.
+    internal fun normalizeDigits(text: String): String =
+        normalizeUrduDigits(text)
 
     // Fix 295: does this entry belong to the parsed darja? The stored
     // `darja` field wins; then the already-stored `yearUr` / `year`
@@ -1433,13 +1433,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Fix 282 (R12-B-P3-3): Urdu/Arabic digits are normalised
         // FIRST, so "جلد ۳" strips like "jild 3" (the old \d was
         // ASCII-only and the jild regex never matched it).
-        val digitsNormalised = entry.title.lowercase().map { ch ->
-            when (ch) {
-                in '۰'..'۹' -> ('0' + (ch - '۰'))
-                in '٠'..'٩' -> ('0' + (ch - '٠'))
-                else -> ch
-            }
-        }.joinToString("")
+        // Round 30 Area C (P3): shared fold — the local
+        // map was fullwidth-blind, so "Bahar Jild ２"
+        // never stripped its volume and dedup missed.
+        val digitsNormalised =
+            normalizeUrduDigits(entry.title.lowercase())
         var base = digitsNormalised
             // Round 29 Area C (P3): strip a decimal volume
             // whole — "Jild 2.5" left ".5" behind and the 5
@@ -1637,14 +1635,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 Regex("(?i)(jild|جلد|vol\\.?|volume)").containsMatchIn(clean)
             ) return null
         }
-        val text = entry.volume ?: entry.title
-        val normalized = text.map { ch ->
-            when (ch) {
-                in '۰'..'۹' -> ('0' + (ch - '۰'))
-                in '٠'..'٩' -> ('0' + (ch - '٠'))
-                else -> ch
-            }
-        }.joinToString("")
+        // Round 30 Area C (P3): a non-numeric volume LABEL
+        // ("Hissa Awwal") blocked the title parse — text
+        // was the label, so a title "… Jild 2" was never
+        // read and the entry sorted/filtered unnumbered.
+        // The volume field has already had its chance
+        // above (bare/prefixed via boundedBookVolumeNumber,
+        // invalid-numeric refused); a label that yields no
+        // number falls back to the title. Shared digit
+        // fold too — the local map was fullwidth-blind
+        // ("Jild ２" in a title read unnumbered).
+        val normalized = normalizeUrduDigits(entry.title)
         // Round 28 Area C (P3): a title "… Jild 2.5" must not
         // sort as Jild 2 either — capture the decimal whole
         // and accept only an integral volume, exactly like

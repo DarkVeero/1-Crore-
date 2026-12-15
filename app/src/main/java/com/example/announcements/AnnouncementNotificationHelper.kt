@@ -333,10 +333,32 @@ object AnnouncementNotificationHelper {
      * which also catches legacy untagged hash-id copies)
      * or the tagged id-4000 form; other notifications
      * (reminders 2001/2002) are untouched.
+     *
+     * Round 30 Area C (P3): below API 26 there is no
+     * channel identity (minSdk 23), so a legacy untagged
+     * hash-id copy whose id had left the schedule store
+     * survived sign-out on API 23-25. It is now cancelled
+     * by deriving the hash id from every persisted copy
+     * of an announcement id — schedule store, history
+     * entries/tombstones (all users), dispatched guard.
+     * NotificationManager.cancelAll() was rejected: this
+     * also runs on the account-switch path
+     * (ensureStoreOwner), where the NEW account's
+     * reminder/Top-3 tray items may already be live, and
+     * the update tray (7001) is device-level even at
+     * sign-out. A legacy copy whose id is persisted
+     * NOWHERE is underivable pre-26 and remains — the
+     * documented residual; every announcement this
+     * build dispatches is recorded in history/store, so
+     * only a pre-history-era copy can be in that state.
+     * The failed-delete restore path never reaches here:
+     * ensureStoreOwner blocks without clearing while a
+     * deletion is in progress.
      */
     fun cancelAllTrayNotifications(context: Context) {
         runCatching {
-            val nm = context.applicationContext
+            val appContext = context.applicationContext
+            val nm = appContext
                 .getSystemService(Context.NOTIFICATION_SERVICE)
                 as? NotificationManager ?: return
             for (active in nm.activeNotifications) {
@@ -346,6 +368,31 @@ object AnnouncementNotificationHelper {
                         (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                             active.notification.channelId == CHANNEL_ID)
                 if (isAnnouncement) nm.cancel(active.tag, active.id)
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                val knownIds = buildSet {
+                    addAll(
+                        AnnouncementScheduleStore
+                            .getAllAnnouncements(appContext)
+                            .map { it.id }
+                    )
+                    addAll(
+                        AnnouncementScheduleStore
+                            .allDispatchedAnnouncementIds(appContext)
+                    )
+                    addAll(
+                        AnnouncementHistoryStore
+                            .allKnownAnnouncementIds(appContext)
+                    )
+                }
+                for (id in knownIds) {
+                    if (id.isBlank()) continue
+                    nm.cancel(
+                        announcementTrayTag(id),
+                        ANNOUNCEMENT_TRAY_NOTIFICATION_ID
+                    )
+                    nm.cancel(legacyAnnouncementTrayNotificationId(id))
+                }
             }
         }
     }

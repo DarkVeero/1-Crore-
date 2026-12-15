@@ -127,6 +127,48 @@ object AnnouncementHistoryStore {
         }
     }
 
+    /**
+     * Round 30 Area C (P3): every announcement id this
+     * phone still knows from history — entries and
+     * tombstones, across all users on the device. The
+     * pre-API-26 tray sweep has no channel identity, so
+     * a legacy untagged hash-id tray copy can only be
+     * cancelled by deriving its id from a persisted
+     * copy; history is where a dispatched announcement
+     * whose schedule-store copy was pruned still lives.
+     */
+    fun allKnownAnnouncementIds(context: Context): Set<String> {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val ids = mutableSetOf<String>()
+        for (key in prefs.all.keys) {
+            when {
+                key.startsWith("history_items_") -> {
+                    val raw = prefs.getString(key, null) ?: continue
+                    try {
+                        val arr = JSONArray(raw)
+                        for (i in 0 until arr.length()) {
+                            val annObj = arr.optJSONObject(i)
+                                ?.optJSONObject("announcement")
+                                ?: continue
+                            AnnouncementItem.fromJsonObject(annObj)
+                                ?.id?.takeIf { it.isNotBlank() }
+                                ?.let { ids.add(it) }
+                        }
+                    } catch (_: Exception) {
+                        // Corrupted list: no ids to derive.
+                    }
+                }
+                key.startsWith("history_tombstones_") ->
+                    OrderedIdListStore.read(prefs, key)
+                        .map { tombstoneEntryId(it) }
+                        .filter { it.isNotBlank() }
+                        .forEach { ids.add(it) }
+            }
+        }
+        return ids
+    }
+
     fun isTombstoned(
         context: Context,
         userId: String,
@@ -510,14 +552,32 @@ object AnnouncementHistoryStore {
                     // recorded time, so a user who saw v1 does not keep
                     // reading the superseded title/body in history.
                     val cloudItem = distinctCloud.first { it.id == id }
+                    // Round 30 Area C (P3): version-compare
+                    // like the record path — a stale cloud
+                    // fetch (v1) reverted a newer local copy
+                    // (v2 title/body) wholesale. The newer
+                    // updatedAtMillis wins; a tie keeps the
+                    // cloud-wins correction behaviour above.
+                    val winner = if (
+                        entry.announcement.updatedAtMillis >
+                        cloudItem.updatedAtMillis
+                    ) {
+                        entry.announcement
+                    } else {
+                        cloudItem
+                    }
                     // Fix 128 (Round 8 A-P3-3 + owner decision 13:21 PKT
                     // Nov 30): an expired announcement leaves Messages
                     // History on expiry — the timer deletes from EVERYWHERE
                     // including history. Milestones have no timer and are
                     // never dropped here. (This reverses Fix 117's full
                     // archive for expired entries only.)
-                    if (cloudItem.endAtMillis > 0L && nowMillis > cloudItem.endAtMillis) return@forEach
-                    add(entry.copy(announcement = cloudItem))
+                    // Round 30: expiry judged on the WINNER —
+                    // a newer local extension survives a
+                    // stale expired cloud copy, and a newer
+                    // local copy that itself expired prunes.
+                    if (winner.endAtMillis > 0L && nowMillis > winner.endAtMillis) return@forEach
+                    add(entry.copy(announcement = winner))
                 }
             }
         }

@@ -112,6 +112,29 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
  * a keyword wrapped in them is not glued to them in
  * the fetch text (expanding the stop marks to their
  * letter names قح/نح would invent a searchable token).
+ *
+ * Round 30 Area C (P3): izafat/hamza letter forms in the
+ * starter data fold to the plain letters a query carries:
+ * ۂ (U+06C2, مقدمۂ x25 keywords) and ۀ (U+06C0, سورۀ) to
+ * ہ, ۓ (U+06D3, خلفاۓ) to اے (hamza + yeh barree: the
+ * query خلفائے folds ئ->ا, so a bare ے landing would
+ * read خلفاے and miss), and ٸ (U+0678, ماٸة) to ا —
+ * the same landing as ئ (U+0626) above, so ماٸة and the
+ * query مائة (ئ->ا, ة->ہ) both read مااہ. Honorific and
+ * bidi marks are removed like ZWNJ/ZWJ: U+0611 in the
+ * title قراؑت shattered it into قرا + ت, and the bare
+ * hamza ء (U+0621) drops with it — قراءت and قراؑت both
+ * read قرات, طلباء and طلبا\u200fء both طلبا (Urdu
+ * typing omits the hamza as often as it writes it;
+ * دعا/دعاء are one word, and both sides fold alike).
+ * U+0613/U+0614/U+0615 are the same
+ * family in the data (راشدینؓ, عطارؔ, verse-end ؕ), and
+ * LRM/RLM (U+200E/U+200F, طلبا\u200fء) plus the bidi
+ * controls/isolates (U+202A-U+202E, U+202C in data;
+ * U+2066-U+2069) and variation selectors U+FE0E/U+FE0F
+ * (one in data) shattered tokens the same way. The
+ * date/verse separators U+0601/U+060D/U+060E stay
+ * separators — removing them would glue a year to ھ.
  */
 internal fun stripArabicDiacritics(text: String): String =
     buildString(text.length) {
@@ -125,7 +148,16 @@ internal fun stripArabicDiacritics(text: String): String =
                     ch.code in 0x06E7..0x06E8 ||
                     ch.code in 0x06EA..0x06ED ||
                     ch.code == 0x200C || // ZWNJ (Round 28)
-                    ch.code == 0x200D -> Unit // ZWJ (Round 29)
+                    ch.code == 0x200D || // ZWJ (Round 29)
+                    // Round 30 Area C (P3): honorific marks
+                    // (U+0610-U+0615), bidi marks/controls/
+                    // isolates, variation selectors.
+                    ch.code in 0x0610..0x0615 ||
+                    ch.code == 0x200E || ch.code == 0x200F ||
+                    ch.code in 0x202A..0x202E ||
+                    ch.code in 0x2066..0x2069 ||
+                    ch.code == 0xFE0E || ch.code == 0xFE0F ||
+                    ch.code == 0x0621 -> Unit // ء bare hamza
                 // Round 29 Area C (P3): presentation forms.
                 ch == '\uFDF2' -> append("\u0627\u0644\u0644\u06C1") // ﷲ -> اللہ
                 ch == '\uFDFA' -> append("\u0635\u0644\u0648\u06C1") // ﷺ -> صلوہ
@@ -135,10 +167,20 @@ internal fun stripArabicDiacritics(text: String): String =
                 ch == '\u0643' -> append('\u06A9') // ك -> ک
                 ch == '\u064A' || ch == '\u0649' -> append('\u06CC') // ي / ى -> ی
                 ch == '\u0647' || ch == '\u0629' ||
-                    ch == '\u06C3' -> append('\u06C1') // ه / ة / ۃ -> ہ
+                    ch == '\u06C3' ||
+                    // Round 30 Area C (P3): ۂ / ۀ -> ہ.
+                    ch == '\u06C2' || ch == '\u06C0' ->
+                    append('\u06C1') // ه / ة / ۃ / ۂ / ۀ -> ہ
+                // Round 30 Area C (P3): ۓ -> اے (see above).
+                ch == '\u06D3' -> append("\u0627\u06D2")
                 ch == '\u0622' || ch == '\u0623' ||
                     ch == '\u0625' || ch == '\u0671' ||
-                    ch == '\u0626' -> append('\u0627') // آ/أ/إ/ٱ/ئ -> ا (ئ: Round 28)
+                    ch == '\u0626' ||
+                    // Round 30 Area C (P3): ٸ lands where
+                    // ئ lands (ا), never a bare ئ the query
+                    // side would fold further.
+                    ch == '\u0678' ->
+                    append('\u0627') // آ/أ/إ/ٱ/ئ/ٸ -> ا (ئ: Round 28)
                 ch == '\u0624' -> append('\u0648') // ؤ -> و (Round 28)
                 else -> append(ch)
             }

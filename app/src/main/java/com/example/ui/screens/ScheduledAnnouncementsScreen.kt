@@ -242,6 +242,27 @@ fun ScheduledAnnouncementsScreen(
     }
 }
 
+// Round 30 Area C (P3): audience label wording —
+// "Incomplete today" read as the announcement being
+// incomplete; the audience is users whose daily target
+// is incomplete. "Inactive 1 days" gets its singular.
+internal fun scheduledAudienceLabel(
+    audience: AnnouncementAudience,
+    inactiveDaysThreshold: Int
+): String = when (audience) {
+    AnnouncementAudience.ALL -> "Everyone"
+    AnnouncementAudience.INCOMPLETE_DAILY_TARGET ->
+        "Daily target incomplete"
+    AnnouncementAudience.INACTIVE_DAYS ->
+        if (inactiveDaysThreshold == 1) {
+            "Inactive 1 day"
+        } else {
+            "Inactive $inactiveDaysThreshold days"
+        }
+    AnnouncementAudience.UNKNOWN ->
+        "Unknown audience (not shown)"
+}
+
 @Composable
 private fun ScheduledAnnouncementCard(
     item: AnnouncementItem,
@@ -252,12 +273,9 @@ private fun ScheduledAnnouncementCard(
     val formattedStart = remember(item.effectiveStartAtMillis) {
         formatHistoryTimestamp(item.effectiveStartAtMillis)
     }
-    val audienceLabel = when (item.targetAudience) {
-        AnnouncementAudience.ALL -> "Everyone"
-        AnnouncementAudience.INCOMPLETE_DAILY_TARGET -> "Incomplete today"
-        AnnouncementAudience.INACTIVE_DAYS -> "Inactive ${item.inactiveDaysThreshold} days"
-        AnnouncementAudience.UNKNOWN -> "Unknown audience (not shown)"
-    }
+    val audienceLabel = scheduledAudienceLabel(
+        item.targetAudience, item.inactiveDaysThreshold
+    )
     val linkifiedBody = remember(item.body, palette.accent) {
         buildLinkifiedAnnouncementBody(item.body, linkColor = palette.accent)
     }

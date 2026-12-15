@@ -1971,6 +1971,21 @@ object AnnouncementScheduleStore {
         return set.any { entry -> dispatchedEntryMatches(entry, announcementId, versionMillis) }
     }
 
+    /**
+     * Round 30 Area C (P3): ids in the dispatched guard —
+     * a dispatched announcement whose store copy was
+     * pruned still names itself here, which is what the
+     * pre-API-26 legacy tray sweep derives hash ids from.
+     */
+    fun allDispatchedAnnouncementIds(context: Context): Set<String> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        return set.map { dispatchedEntryId(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+
+
     // Round 6 Area C (P3): dispatched-guard entries written under a
     // legacy milestone id ("milestone_0100000[:version]") belong to
     // the canonical id — compare canonically so the guard still

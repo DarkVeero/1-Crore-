@@ -227,14 +227,24 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // a one-word "durud" query flooded through the
         // single-keyword floor exactly as "durood" did before
         // Round 19. dard stays out: a real word, not generic.
+        // Round 30 Area C (P3): same hole, other spellings —
+        // drood/paak/fazaail skeletonize onto drd/pk/fzl but
+        // were missing raw, so "drood khwab" scored the
+        // generic word as distinctive signal (matched 2 vs
+        // durood's 1) and a one-word drood could pass the
+        // floor; صلوات (x2 keywords) was outside the set
+        // while صلوٰة/صلوۃ/صلاۃ were in. All four join;
+        // the set folds each entry, so صلوات is stored in
+        // its folded form like its sisters.
         private val GENERIC_MATCH_RAW_TOKENS = listOf(
             "durood", "darood", "dorood", "durud", "darud",
-            "dorud", "fazilat", "fazeelat",
-            "fazail", "sharif", "shareef", "pak", "salat",
+            "dorud", "drood", "fazilat", "fazeelat",
+            "fazail", "fazaail", "sharif", "shareef", "pak",
+            "paak", "salat",
             "salaat", "salawat", "salam", "salaam", "virtue",
             "blessing", "blessings",
             "درود", "فضیلت", "فضائل", "شریف", "پاک",
-            "صلوٰة", "صلوۃ", "صلاۃ", "سلام"
+            "صلوٰة", "صلوۃ", "صلاۃ", "صلوات", "سلام"
         ).map { stripArabicDiacritics(it.lowercase()) }.toSet()
         private val GENERIC_MATCH_TOKENS =
             GENERIC_MATCH_RAW_TOKENS

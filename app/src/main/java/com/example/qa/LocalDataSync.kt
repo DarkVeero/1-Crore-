@@ -968,7 +968,13 @@ object LocalDataSync {
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
-            val id = obj.strOr("id", "")
+            // Round 30 Area C (P3): trim the id like every
+            // other identity field — a padded " qa_1 "
+            // imported verbatim, missed every exact-match
+            // lookup, and read as distinct from "qa_1" in
+            // the duplicate check. Blank-after-trim drops
+            // the row (count mismatch rejects the file).
+            val id = obj.strOr("id", "").trim()
             val nameUr = obj.strOr("nameUr", "")
             if (id.isBlank() || nameUr.isBlank()) continue
             // Roman-Urdu name (owner order 12 Dec 2026 — Roman mein
@@ -1543,7 +1549,10 @@ object LocalDataSync {
             // Round 1 Area C: a blank-id row can never be searched or
             // opened; dropping it makes the manifest count check
             // reject the file instead of importing a dead row.
-            if (obj.strOr("id", "").isBlank()) continue
+            // Round 30 Area C (P3): id trimmed (see
+            // parseDuroodArray); blank-after-trim drops.
+            val qaId = obj.strOr("id", "").trim()
+            if (qaId.isBlank()) continue
             // Round 24 Area C (P2): derived ONCE (the JSON and
             // the fetch text can never drift) and the Arabic
             // title/question are derivation sources — excluded
@@ -1565,7 +1574,7 @@ object LocalDataSync {
             )
             out.add(
                 LocalQaEntity(
-                    id = obj.strOr("id", ""),
+                    id = qaId,
                     question = obj.strOr("question", ""),
                     answer = obj.strOr("answer", ""),
                     answerEn = obj.strOr("answerEn", ""),
@@ -1608,13 +1617,17 @@ object LocalDataSync {
         val out = ArrayList<LocalBookEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
-            if (obj.strOr("docId", "").isBlank() && obj.strOr("id", "").isBlank()) continue
+            // Round 30 Area C (P3): id/docId trimmed (see
+            // parseDuroodArray); blank-after-trim drops.
+            val bookId = obj.strOr("docId", "").trim()
+                .ifBlank { obj.strOr("id", "").trim() }
+            if (bookId.isBlank()) continue
             val keywords = stringList(obj.optJSONArray("keywords"))
             out.add(
                 LocalBookEntity(
                     // Firestore mode writes docId; the dumps carry
                     // docId too — fall back to "id" just in case.
-                    id = obj.strOr("docId", "").ifBlank { obj.strOr("id", "") },
+                    id = bookId,
                     title = obj.strOr("title", ""),
                     // Round 3 Area C: normalize type — "Notes" /
                     // " notes " rows were invisible to the exact
