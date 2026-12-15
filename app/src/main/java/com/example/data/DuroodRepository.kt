@@ -3252,6 +3252,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // The publish path is the only cloud writer, so every stamped doc
         // went through here; an edit keeps the original author.
         val authoredItem = item.copy(authorEmail = item.authorEmail.ifBlank { auth.currentUser?.email.orEmpty() })
+        // Round 4 Area C (P1): snapshot of the stored copy before
+        // the cloud write. An edit/pause/delete landing locally
+        // while the write is in flight must survive the outcome
+        // save below (see saveAnnouncementIfStoreUnchanged).
+        val storeBaseline = com.example.announcements.AnnouncementScheduleStore
+            .getAnnouncementById(appContext, authoredItem.id)
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
         val cloudWrite = if (isOnline) {
             runCatching {
@@ -3301,8 +3307,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
         }
         val finalItem = authoredItem.copy(cloudPublished = success, needsRepush = resolvedNeedsRepush)
-        com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, finalItem)
-        if (editOfDeletedDoc) {
+        // Round 4 Area C (P1): apply the outcome only if the store
+        // still holds the baseline. A concurrent edit/pause is
+        // preserved exactly (its own flags drive its cloud write);
+        // a concurrent delete stays deleted — the snapshot is not
+        // resurrected or dispatched.
+        val preservedItem = com.example.announcements.AnnouncementScheduleStore
+            .saveAnnouncementIfStoreUnchanged(appContext, storeBaseline, finalItem)
+        val storeChangedConcurrently = preservedItem != finalItem
+        if (storeChangedConcurrently) {
+            Log.i(
+                ANNOUNCEMENT_LOG_TAG,
+                "publish outcome preserved concurrent local change: ${item.id}"
+            )
+            if (preservedItem == null) {
+                com.example.announcements.AnnouncementScheduledDispatcher
+                    .cancelAlarmOnly(appContext, item.id)
+            }
+        } else if (editOfDeletedDoc) {
             // Fix R5-A-P3-6: the doc is deleted — cancel any alarm for
             // the stale edit instead of scheduling it.
             com.example.announcements.AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
@@ -3334,10 +3356,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix R5-A-P3-6 (Round 5): editing a tombstoned doc used to report
         // success while the doc stayed deleted — the merge write preserves
         // deleted: true. Fail visibly instead.
-        if (editOfDeletedDoc) {
+        if (editOfDeletedDoc && !storeChangedConcurrently) {
             return Result.failure(IllegalStateException("This announcement was deleted"))
         }
-        return Result.success(finalItem)
+        // Round 4 Area C (P1): report the preserved concurrent
+        // copy, not the stale snapshot, when one won.
+        return Result.success(preservedItem ?: finalItem)
     }
 
     suspend fun retryPendingAnnouncementCloudWrites(
@@ -3374,6 +3398,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // read the marker while offline, and a failed clear leaves the
         // flag on the saved item).
         for (item in pending) {
+            // Round 4 Area C (P1): the pending list is a snapshot —
+            // an item edited/paused/deleted since it was taken must
+            // not be written to the cloud from the stale copy. Its
+            // current copy carries its own pending flags for the
+            // next pass.
+            if (com.example.announcements.AnnouncementScheduleStore
+                    .getAnnouncementById(appContext, item.id) != item
+            ) {
+                Log.i(ANNOUNCEMENT_LOG_TAG, "retry skipped concurrently changed item: ${item.id}")
+                continue
+            }
             var published = item.cloudPublished
             if (!published) {
                 // Fix 119 (Round 7 A-P2-4): the first write may have
@@ -3448,11 +3483,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
                 // edit was offline — the edit is dead; drop the stale
                 // local copy instead of retrying it forever.
-                com.example.announcements.AnnouncementScheduleStore.removeAnnouncement(appContext, item.id, item.updatedAtMillis)
-                Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id}")
+                // Round 4 Area C (P1): only when the stored copy is
+                // still this snapshot — a concurrent edit/pause
+                // made during the retry write is preserved and
+                // judged by its own path, not deleted here.
+                val removed = com.example.announcements.AnnouncementScheduleStore
+                    .removeAnnouncementIfStoreUnchanged(appContext, item)
+                Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id} removed=$removed")
             } else if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
+                // Round 4 Area C (P1): version-checked outcome save
+                // — a concurrent edit/pause/delete during the retry
+                // write wins over this snapshot's flags.
                 val updatedItem = item.copy(cloudPublished = published, needsRepush = stillNeedsRepush)
-                com.example.announcements.AnnouncementScheduleStore.saveAnnouncement(appContext, updatedItem)
+                val preserved = com.example.announcements.AnnouncementScheduleStore
+                    .saveAnnouncementIfStoreUnchanged(appContext, item, updatedItem)
+                if (preserved != updatedItem) {
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "retry outcome preserved concurrent local change: ${item.id}")
+                }
             }
         }
         // Fix R5-A-P3-2 (Round 5): replay owner deletes that failed
@@ -3462,6 +3509,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // the next retry.
         val pendingDeletes = com.example.announcements.AnnouncementScheduleStore.getPendingDeletes(appContext)
         for (deleteId in pendingDeletes) {
+            // Round 4 Area C (P1): a pending local edit now holding
+            // this id is newer intent than the queued delete —
+            // replaying the tombstone would delete the edit's doc
+            // under it. Drop the queued delete; the edit publishes
+            // on its own path.
+            val currentCopy = com.example.announcements.AnnouncementScheduleStore
+                .getAnnouncementById(appContext, deleteId)
+            if (currentCopy != null && (!currentCopy.cloudPublished || currentCopy.needsRepush)) {
+                com.example.announcements.AnnouncementScheduleStore
+                    .removePendingDelete(appContext, deleteId)
+                Log.i(ANNOUNCEMENT_LOG_TAG, "pending delete dropped for concurrent edit: $deleteId")
+                continue
+            }
             val deleted = writeAnnouncementTombstone(deleteId).isSuccess
             if (deleted) {
                 com.example.announcements.AnnouncementScheduleStore.removePendingDelete(appContext, deleteId)

@@ -183,6 +183,28 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             data = message.data
         ) ?: return
 
+        // Round 4 Area C (P3): tombstone check before anything is
+        // stored or armed. FCM order is not guaranteed — a
+        // redelivered pre-delete push arriving after the delete
+        // push re-saved the announcement, re-armed its retry
+        // worker, and the handler posted it again; only the
+        // history record was tombstone-guarded. A deleted id is
+        // dropped here (and any stored copy removed), exactly
+        // like the delete branch above.
+        val currentUserId = Firebase.auth.currentUser?.uid.orEmpty()
+        if (parsedItem.id in AnnouncementHistoryStore.getTombstonedIds(
+                applicationContext, currentUserId
+            )
+        ) {
+            runCatching { cancelTrayNotification(applicationContext, parsedItem.id) }
+            runCatching {
+                AnnouncementScheduleStore.removeAnnouncement(
+                    applicationContext, parsedItem.id, syncCommit = true
+                )
+            }
+            return
+        }
+
         // Fix 165 (Round 10 L4-P2-1): persist the receipt synchronously,
         // BEFORE the coroutine below — the handler runs on an IO
         // coroutine with no goAsync() (unavailable on

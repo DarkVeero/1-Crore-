@@ -260,10 +260,34 @@ internal fun isAllowedAskLink(url: String): Boolean {
     if (clean.isEmpty() || clean.any { it.isWhitespace() || it.isISOControl() }) {
         return false
     }
-    if (!clean.startsWith("https://", ignoreCase = true)) return false
-    val host = clean.substring(8).substringBefore('/').substringBefore('?')
-        .substringBefore('#').substringAfter('@').substringBefore(':')
-    return host.isNotBlank() && host.contains('.')
+    // Round 4 Area C (P3): strict host parse. The old substring
+    // host check passed userinfo spoofs
+    // (https://dawateislami.net@evil.example), bad ports,
+    // underscore/percent/backslash hosts and empty labels
+    // ("a..b", ".com", "-bad-.com"). Parse with java.net.URI and
+    // validate every label; no userinfo, no backslash anywhere
+    // (browsers treat it as a path separator).
+    if ('\\' in clean) return false
+    val uri = try {
+        java.net.URI(clean)
+    } catch (_: Exception) {
+        return false
+    }
+    if (!uri.scheme.equals("https", ignoreCase = true)) return false
+    if (uri.userInfo != null) return false
+    if (uri.port != -1 && uri.port !in 1..65535) return false
+    val host = uri.host?.lowercase() ?: return false
+    if (host.length > 253 || host.startsWith(".") || host.endsWith(".")) return false
+    val labels = host.split(".")
+    if (labels.size < 2) return false
+    val labelPattern = Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+    if (labels.any { it.isEmpty() || it.length > 63 || !labelPattern.matches(it) }) {
+        return false
+    }
+    // Final label: a real TLD (letters, 2+) or an IPv4 tail.
+    val last = labels.last()
+    return last.all { it.isDigit() } ||
+        (last.length >= 2 && last.all { it in 'a'..'z' })
 }
 
 // Fix 251: **bold** markers in an answer render bold; share/copy text

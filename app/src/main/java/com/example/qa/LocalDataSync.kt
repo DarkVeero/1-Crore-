@@ -28,6 +28,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -215,19 +216,30 @@ object LocalDataSync {
                 db.localQaDao().countExcludingCategory(DUROOD_CATEGORY) > 0 &&
                 db.localBookDao().countByType("notes") > 0 &&
                 db.localBookDao().countNonNotes() > 0
-        }.getOrDefault(false)
+        }.getOrElse { e ->
+            // Round 4 Area C (P3): cancellation is not "not ready".
+            if (e is CancellationException) throw e
+            false
+        }
 
     suspend fun isBooksReady(db: AppDatabase): Boolean =
         runCatching {
             db.localDataMetaDao().getMeta(KEY_BOOKS) != null &&
                 db.localBookDao().countNonNotes() > 0
-        }.getOrDefault(false)
+        }.getOrElse { e ->
+            // Round 4 Area C (P3): cancellation is not "not ready".
+            if (e is CancellationException) throw e
+            false
+        }
 
     suspend fun isDuroodReady(db: AppDatabase): Boolean =
         runCatching {
             db.localDataMetaDao().getMeta(KEY_DUROOD) != null &&
                 db.localQaDao().countByCategory(DUROOD_CATEGORY) > 0
-        }.getOrDefault(false)
+        }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            false
+        }
 
     private suspend fun isFileReady(db: AppDatabase, key: String): Boolean = when (key) {
         KEY_STARTER -> isStarterReady(db)
@@ -251,7 +263,10 @@ object LocalDataSync {
     fun refresh(context: Context) {
         scope.launch {
             runCatching { syncNow(context.applicationContext) }
-                .onFailure { Log.w(TAG, "Local data sync failed", it) }
+                .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Local data sync failed", e)
+                }
         }
     }
 
@@ -277,7 +292,11 @@ object LocalDataSync {
             // below can still provide the starter.
             if (!isStarterReady(db)) {
                 runCatching { importBundledStarter(appContext, db) }
-                    .onFailure { Log.w(TAG, "Bundled starter import failed", it) }
+                    .onFailure { e ->
+                        // Round 4 Area C (P3): never swallow cancellation.
+                        if (e is CancellationException) throw e
+                        Log.w(TAG, "Bundled starter import failed", e)
+                    }
             }
             // Fix 319: backfill KEY_BOOKS for phones that imported a
             // starter before this fix (their KEY_BOOKS row is missing,
@@ -285,24 +304,44 @@ object LocalDataSync {
             // manifest fetch, so it works even offline / when the
             // fetch fails — it only touches the local DB.
             runCatching { backfillBooksMeta(db) }
-                .onFailure { Log.w(TAG, "Books meta backfill failed", it) }
+                .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Books meta backfill failed", e)
+                }
             val manifest = try {
                 fetchManifest()
+            } catch (e: CancellationException) {
+                // Round 4 Area C (P3): cancellation rethrows.
+                throw e
             } catch (e: Exception) {
                 // FALLBACK (owner spec 15:23 — manifest check fails):
                 // the old data keeps working untouched, and the
                 // reconnect job is queued so the check retries as soon
                 // as the net returns (plus the 30-minute worker and
                 // the next open).
+                // Round 4 Area C (P2): a failed manifest check is
+                // NOT complete, however ready the old data is — the
+                // listed updates are unknown, so completeness cannot
+                // be claimed. Before, a ready phone returned true,
+                // the worker succeeded, and no retry was queued:
+                // the update waited for the next open/30-min tick.
                 Log.w(TAG, "Manifest fetch failed", e)
                 finishStatus(db)
-                if (!fromRetryWorker) scheduleRetryIfIncomplete(appContext, db)
-                return isStarterReady(db)
+                if (!fromRetryWorker) {
+                    runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
+                        .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+                }
+                return false
             }
             if (manifest == null) {
+                // Round 4 Area C (P2): same as a failed fetch — an
+                // unreadable manifest proves nothing about updates.
                 finishStatus(db)
-                if (!fromRetryWorker) scheduleRetryIfIncomplete(appContext, db)
-                return isStarterReady(db)
+                if (!fromRetryWorker) {
+                    runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
+                        .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+                }
+                return false
             }
             // Round 2 Area C: a manifest whose starter entry was
             // rejected (e.g. a non-https URL — see parseManifest)
@@ -336,14 +375,25 @@ object LocalDataSync {
             // Since v8 the manifest lists the starter only (it carries
             // the whole catalog) — the books line below is a no-op
             // when the manifest has no books entry.
-            manifest.starter?.let { file -> syncFile(appContext, db, KEY_STARTER, file) }
-            manifest.books?.let { file -> syncFile(appContext, db, KEY_BOOKS, file) }
+            // Round 4 Area C (P2): capture each listed file's
+            // outcome. Completeness below requires every listed
+            // update to have LANDED — readiness of the OLD version
+            // used to claim complete when the new download failed,
+            // so the worker succeeded and no retry was queued.
+            val starterLanded = manifest.starter?.let { file ->
+                syncFile(appContext, db, KEY_STARTER, file)
+            } ?: false
+            val booksLanded = manifest.books?.let { file ->
+                syncFile(appContext, db, KEY_BOOKS, file)
+            } ?: true
             // Durood second file last (owner order 12 Dec 2026): Ask
             // already works on the starter alone, so this download
             // never blocks a search — the durood entries simply join
             // the results once the file lands, and the resumable
             // download + retry chain keep trying until it does.
-            manifest.durood?.let { file -> syncFile(appContext, db, KEY_DUROOD, file) }
+            val duroodLanded = manifest.durood?.let { file ->
+                syncFile(appContext, db, KEY_DUROOD, file)
+            } ?: true
             val booksRequired = manifest.books != null
             finishStatus(db, booksRequired)
             // Round 3 Area C: a REJECTED books/durood entry (bad
@@ -351,13 +401,23 @@ object LocalDataSync {
             // chain exactly like a rejected starter — before, an
             // already-ready phone saw "complete" and the rejected
             // update silently never arrived.
-            val complete = manifest.starter != null &&
-                manifest.rejectedKeys.isEmpty() &&
-                isStarterReady(db) &&
-                (!booksRequired || isBooksReady(db)) &&
-                (manifest.durood == null || isDuroodReady(db))
+            // Round 4 Area C (P2): complete only when every listed
+            // update landed (starter/books/durood syncFile true),
+            // not merely when the previous version is readable.
+            val complete = isSyncComplete(
+                hasStarterEntry = manifest.starter != null,
+                rejectedKeysEmpty = manifest.rejectedKeys.isEmpty(),
+                starterLanded = starterLanded,
+                booksLanded = booksLanded,
+                duroodLanded = duroodLanded,
+                starterReady = isStarterReady(db),
+                booksRequired = booksRequired,
+                booksReady = isBooksReady(db),
+                duroodRequired = manifest.durood != null,
+                duroodReady = isDuroodReady(db)
+            )
             if (!fromRetryWorker) {
-                if (manifest.starter == null || manifest.rejectedKeys.isNotEmpty()) {
+                if (!complete) {
                     runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
                         .onFailure { Log.w(TAG, "Retry schedule failed", it) }
                 } else {
@@ -493,6 +553,33 @@ object LocalDataSync {
     // A failure here does NOT end the retry chain: syncNow queues the
     // reconnect job (see scheduleRetryIfIncomplete), so the next
     // attempt resumes from the part file instead of restarting.
+    // Round 4 Area C (P2): completeness = every listed update
+    // landed AND the data is readable. Readiness alone (the old
+    // version still works) never counts as complete.
+    internal fun isSyncComplete(
+        hasStarterEntry: Boolean,
+        rejectedKeysEmpty: Boolean,
+        starterLanded: Boolean,
+        booksLanded: Boolean,
+        duroodLanded: Boolean,
+        starterReady: Boolean,
+        booksRequired: Boolean,
+        booksReady: Boolean,
+        duroodRequired: Boolean,
+        duroodReady: Boolean
+    ): Boolean = hasStarterEntry && rejectedKeysEmpty &&
+        starterLanded && booksLanded && duroodLanded &&
+        starterReady &&
+        (!booksRequired || booksReady) &&
+        (!duroodRequired || duroodReady)
+
+    // Round 4 Area C (P2): see the downgrade guard in syncFile.
+    internal fun isDowngradeBlocked(
+        localVersion: Int?,
+        fileVersion: Int,
+        fileReady: Boolean
+    ): Boolean = localVersion != null && fileVersion < localVersion && fileReady
+
     private suspend fun syncFile(
         context: Context,
         db: AppDatabase,
@@ -508,6 +595,19 @@ object LocalDataSync {
             // (imported before this fix) seeds from the manifest
             // so the NEXT change is caught.
             if (local != null && local.version >= file.version && isFileReady(db, key)) {
+                // Round 4 Area C (P2): downgrade guard. A manifest
+                // listing an OLDER version than the phone (rolled-
+                // back manifest, stale mirror) must never replace
+                // newer data — the sha-difference re-import below
+                // did exactly that and downgraded the meta too.
+                // The phone is ahead: that counts as landed. (A
+                // same-version sha change still re-imports, and a
+                // not-ready phone still restores from the listed
+                // file below — old data beats no data.)
+                if (isDowngradeBlocked(local.version, file.version, fileReady = true)) {
+                    Log.i(TAG, "File $key manifest v${file.version} older than local v${local.version}; keeping local")
+                    return true
+                }
                 val storedSha = storedSha256(context, key)
                 if (storedSha == null) {
                     rememberSha256(context, key, file.sha256)
@@ -544,6 +644,9 @@ object LocalDataSync {
                 runCatching { partFileFor(context, key, file).delete() }
             }
             imported
+        } catch (e: CancellationException) {
+            // Round 4 Area C (P3): cancellation is not a sync failure.
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "File $key sync failed", e)
             false
@@ -1102,6 +1205,10 @@ object LocalDataSync {
                     // from the part file.
                     Log.i(TAG, "File $key short: $downloaded/${file.bytes}, will resume")
                 }
+            } catch (e: CancellationException) {
+                // Round 4 Area C (P3): a cancelled download stops —
+                // it does not burn the remaining attempts.
+                throw e
             } catch (e: Exception) {
                 // The net dropped mid-download (or the server failed) —
                 // the part file keeps what arrived; the next attempt
@@ -1303,7 +1410,12 @@ object LocalDataSync {
             // the chain died until the 30-min periodic tick.
             val complete = runCatching {
                 syncNow(applicationContext, fromRetryWorker = true)
-            }.getOrDefault(false)
+            }.getOrElse { e ->
+                // Round 4 Area C (P3): a cancelled worker is
+                // cancelled, not a retryable incomplete sync.
+                if (e is CancellationException) throw e
+                false
+            }
             return if (complete) Result.success() else Result.retry()
         }
 

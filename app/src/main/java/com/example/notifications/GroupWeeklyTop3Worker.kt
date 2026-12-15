@@ -159,11 +159,19 @@ class GroupWeeklyTop3Worker(
             }
         }
         if (unfiredBeforeRefresh) {
-            runCatching {
+            val refreshOutcome = runCatching {
                 GroupRepository.refreshGroupsFromServer(context, currentUser.uid)
-            }.onFailure { err ->
+            }
+            refreshOutcome.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
-                Log.w(TAG, "Top 3 pre-rank refresh deferred (${err.message})")
+                Log.w(TAG, "Top 3 pre-rank refresh failed (${err.message})")
+            }
+            // Round 4 Area C (P2): a failed refresh must RETRY, not
+            // rank on the stale registry. Ranking stale data posted
+            // a wrong Top 3 and marked the week fired, so the
+            // correct one never went out.
+            if (refreshOutcome.isFailure) {
+                return Result.retry()
             }
         }
         val groups = top3EligibleGroups(
@@ -181,7 +189,8 @@ class GroupWeeklyTop3Worker(
                 if (isFired(context, firedKey)) continue
                 val outcome = runCatching {
                     notifyTopThreeForGroup(
-                        context, group, weekStart, weekEnd, currentUser.uid, firedKey
+                        context, group, closedWeekKey, weekStart, weekEnd,
+                        currentUser.uid, firedKey
                     )
                 }
                 outcome.onFailure { err ->
@@ -221,6 +230,7 @@ class GroupWeeklyTop3Worker(
     private suspend fun notifyTopThreeForGroup(
         context: Context,
         group: GroupItem,
+        closedWeekKey: String,
         weekStart: LocalDate,
         weekEnd: LocalDate,
         currentUserId: String,
@@ -272,12 +282,20 @@ class GroupWeeklyTop3Worker(
         // actual crash between mark and post can lose the week,
         // which is the accepted trade against duplicates.
         markFired(context, firedKey)
-        val posted = postNotification(context, group, formatTopThreeMessage(topThree))
+        val posted = postNotification(
+            context, group, closedWeekKey, currentUserId, formatTopThreeMessage(topThree)
+        )
         if (!posted) unmarkFired(context, firedKey)
         return posted
     }
 
-    private fun postNotification(context: Context, group: GroupItem, message: String): Boolean {
+    private fun postNotification(
+        context: Context,
+        group: GroupItem,
+        closedWeekKey: String,
+        currentUserId: String,
+        message: String
+    ): Boolean {
         val appContext = context.applicationContext
         // Round 2 Area C: recheck the channel AT POST TIME. The
         // doWork gate ran before the (slow) member-history fetches;
@@ -304,7 +322,9 @@ class GroupWeeklyTop3Worker(
             .setAutoCancel(true)
             .build()
         return try {
-            NotificationManagerCompat.from(appContext).notify(notificationIdFor(group), notification)
+            NotificationManagerCompat.from(appContext).notify(
+                top3NotificationId(group.id, closedWeekKey, currentUserId), notification
+            )
             true
         } catch (_: SecurityException) {
             // Permission revoked between the check and the post — not
@@ -334,9 +354,16 @@ class GroupWeeklyTop3Worker(
         private const val PREFS_NAME = "one_crore_group_top3_prefs"
         private const val NOTIFICATION_REQUEST_CODE = 0
 
-        // One notification per group (a new week's Top 3 replaces the old one).
-        private fun notificationIdFor(group: GroupItem): Int =
-            "group_top3_${group.id}".hashCode()
+        // Round 4 Area C (P2): one notification per group PER WEEK
+        // (and per account). The old per-group id meant the two
+        // closed weeks checked in one run replaced each other in
+        // the tray — the older week's Top 3 was marked fired but
+        // never actually seen.
+        internal fun top3NotificationId(
+            groupId: String,
+            closedWeekKey: String,
+            userId: String
+        ): Int = "group_top3_${userId}_${groupId}_$closedWeekKey".hashCode()
 
         // Round 2 Area C: the post-time channel check (see
         // postNotification) — own channel, rechecked right before

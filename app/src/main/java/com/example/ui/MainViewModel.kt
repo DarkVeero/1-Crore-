@@ -20,6 +20,7 @@ import com.example.announcements.AnnouncementLaunchRequest
 import com.example.announcements.AnnouncementScheduleStore
 import com.example.announcements.AnnouncementScheduledDispatcher
 import com.example.announcements.MilestoneAnnouncementManager
+import com.example.announcements.SeenAnnouncementAction
 import com.example.badges.MilestoneBadge
 import com.example.badges.MilestoneBadgeManager
 import com.example.badges.MilestoneBadgeProgress
@@ -473,7 +474,9 @@ class MainViewModel(
     // direct popup is queued here and executed only when the
     // live fetch confirms the announcement — never from the
     // optimistic local copy alone.
-    private var pendingDirectActionId: String? = null
+    // Round 4 Area C (P3): the queue holds the SEEN action
+    // snapshot, not just the id (see SeenAnnouncementAction).
+    private var pendingDirectAction: SeenAnnouncementAction? = null
     // Fix 163 (Round 10 L3-P3-3): the 100-tap batch counter is persisted,
     // not in-memory — a process kill used to reset the countdown (delay
     // only, not loss; pending rows still sync via the 5-min loop /
@@ -2108,16 +2111,26 @@ class MainViewModel(
                     // dispatch at that version, so a later FCM re-push of
                     // the same version stays blocked.
                     val storedNow = AnnouncementScheduleStore.getAnnouncementById(appContext, saved.id)
-                    if (saved.cloudPublished && storedNow?.updatedAtMillis == 0L &&
+                    if (saved.cloudPublished && storedNow != null &&
+                        storedNow.updatedAtMillis == 0L &&
                         AnnouncementScheduleStore.wasPushDispatched(appContext, saved.id, 0L)
                     ) {
-                        val stamped = saved.copy(updatedAtMillis = System.currentTimeMillis())
-                        AnnouncementScheduleStore.saveAnnouncement(appContext, stamped)
-                        AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
-                            context = appContext,
-                            item = stamped,
-                            nowMillis = System.currentTimeMillis()
+                        // Round 4 Area C (P1): stamp the STORED copy,
+                        // version-checked — stamping the publish
+                        // snapshot overwrote a concurrent edit/pause
+                        // (and resurrected a concurrent delete).
+                        val stamped = storedNow.copy(
+                            updatedAtMillis = System.currentTimeMillis()
                         )
+                        val applied = AnnouncementScheduleStore
+                            .saveAnnouncementIfStoreUnchanged(appContext, storedNow, stamped)
+                        if (applied == stamped) {
+                            AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
+                                context = appContext,
+                                item = stamped,
+                                nowMillis = System.currentTimeMillis()
+                            )
+                        }
                     }
                     // Fix R5-A-P2-1 (Round 5): an edit can move an item
                     // into or out of the future window — refresh the
@@ -2747,7 +2760,7 @@ class MainViewModel(
     fun openAnnouncementFromNotification(request: AnnouncementLaunchRequest) {
         val directToken = directAnnouncementToken.incrementAndGet()
         directAnnouncementJob?.cancel()
-        pendingDirectActionId = null
+        pendingDirectAction = null
         directAnnouncementJob = viewModelScope.launch {
             announcementRetryJob?.cancel()
             announcementRetryJob = null
@@ -2841,7 +2854,38 @@ class MainViewModel(
                         else -> Unit
                     }
                 }
-                if (pendingDirectActionId == item.id) pendingDirectActionId = null
+                if (pendingDirectAction?.announcementId == item.id) {
+                    pendingDirectAction = null
+                    // Round 4 Area C (P3): the queued tap is dropped
+                    // — tell the user instead of silence.
+                    statusMessageFlow.value =
+                        "This announcement is no longer available."
+                }
+            }
+
+            // Round 4 Area C (P3): a queued action executes ONLY
+            // when the confirmed announcement still carries the
+            // exact action the user saw. A changed button/link
+            // drops the queue with feedback and leaves the updated
+            // popup up for a fresh tap; a fetch that never
+            // confirms (offline) also drops it with feedback
+            // instead of silently swallowing the tap forever.
+            fun executeQueuedActionIfSeen(item: AnnouncementItem) {
+                val queued = pendingDirectAction ?: return
+                if (queued.announcementId != item.id) return
+                pendingDirectAction = null
+                if (queued.matches(item)) {
+                    onAnnouncementActionClicked(item)
+                } else {
+                    statusMessageFlow.value =
+                        "This announcement was updated. Please tap again."
+                }
+            }
+            fun dropQueuedActionWithFeedback(message: String) {
+                if (pendingDirectAction?.announcementId == request.announcementId) {
+                    pendingDirectAction = null
+                    statusMessageFlow.value = message
+                }
             }
 
             val localSaved = AnnouncementScheduleStore.getAnnouncementById(appContext, request.announcementId)
@@ -2861,7 +2905,20 @@ class MainViewModel(
             // expired announcement as shown. The popup still displays
             // offline; the history write waits for confirmation (see
             // onAnnouncementShown).
-            if (localSaved != null &&
+            // Round 4 Area C (P1): milestone tap validation —
+            // threshold must be real AND crossed (global total or
+            // a stored copy proves it). A fake/uncrossed milestone
+            // id never flashes, never builds, never records.
+            val isMilestoneTap = MilestoneAnnouncementManager
+                .hasMilestoneIdPrefix(request.announcementId)
+            val milestoneTapValid = !isMilestoneTap ||
+                MilestoneAnnouncementManager.isValidMilestoneTap(
+                    announcementId = request.announcementId,
+                    globalTotalCount = (globalStatsFlow.value
+                        ?: GlobalStatsCache.getCached(appContext))?.totalCount,
+                    hasStoredCopy = localSaved != null
+                )
+            if (localSaved != null && milestoneTapValid &&
                 refusalFor(localSaved) ==
                 AnnouncementFrequencyStore.DirectTapRefusal.NONE
             ) {
@@ -2893,8 +2950,21 @@ class MainViewModel(
             // TOMBSTONED the milestone history entry. Completed
             // milestones refuse quietly; uncompleted ones show
             // the locally built announcement as confirmed.
-            if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(request.announcementId)) {
-                if (MilestoneAnnouncementManager.isMilestoneCompletedForUser(
+            if (isMilestoneTap) {
+                // Round 4 Area C (P1): invalid threshold, uncrossed
+                // milestone, completed milestone, or a stored copy
+                // the refusal check rejects — all refuse quietly.
+                // In particular a refused stored copy is NOT
+                // replaced by a freshly built one (that reset the
+                // 30-day window and bypassed the refusal), and no
+                // announcement is ever built for a fake threshold.
+                val threshold = MilestoneAnnouncementManager
+                    .parseMilestoneThresholdFromId(request.announcementId)
+                val storedRefused = localSaved != null &&
+                    refusalFor(localSaved) !=
+                    AnnouncementFrequencyStore.DirectTapRefusal.NONE
+                if (!milestoneTapValid || threshold == null || storedRefused ||
+                    MilestoneAnnouncementManager.isMilestoneCompletedForUser(
                         appContext, currentUserId, request.announcementId
                     )
                 ) {
@@ -2902,26 +2972,16 @@ class MainViewModel(
                         isDirectAnnouncementFlow.value = false
                         activeAnnouncementFlow.value = null
                     }
-                    pendingDirectActionId = null
+                    pendingDirectAction = null
                     return@launch
                 }
-                val threshold = MilestoneAnnouncementManager
-                    .parseMilestoneThresholdFromId(request.announcementId)
-                val milestoneItem = localSaved?.takeIf {
-                    refusalFor(it) == AnnouncementFrequencyStore.DirectTapRefusal.NONE
-                } ?: threshold?.let {
-                    MilestoneAnnouncementManager.buildMilestoneAnnouncement(it)
-                }
-                if (milestoneItem != null) {
-                    isDirectAnnouncementFlow.value = true
-                    activeAnnouncementFlow.value = milestoneItem
-                    isDirectAnnouncementLiveConfirmed = true
-                    recordDisplayedDirectAnnouncement(milestoneItem)
-                    if (pendingDirectActionId == milestoneItem.id) {
-                        pendingDirectActionId = null
-                        onAnnouncementActionClicked(milestoneItem)
-                    }
-                }
+                val milestoneItem = localSaved
+                    ?: MilestoneAnnouncementManager.buildMilestoneAnnouncement(threshold)
+                isDirectAnnouncementFlow.value = true
+                activeAnnouncementFlow.value = milestoneItem
+                isDirectAnnouncementLiveConfirmed = true
+                recordDisplayedDirectAnnouncement(milestoneItem)
+                executeQueuedActionIfSeen(milestoneItem)
                 return@launch
             }
 
@@ -2963,11 +3023,9 @@ class MainViewModel(
                         "Notification open Loaded id=${fetched.id} hasButton=${fetched.hasActionButton}"
                     )
                     // Round 3 Area C: queued action executes only
-                    // now, after live confirmation.
-                    if (pendingDirectActionId == fetched.id) {
-                        pendingDirectActionId = null
-                        onAnnouncementActionClicked(fetched)
-                    }
+                    // now, after live confirmation. Round 4: and
+                    // only the exact action the user saw.
+                    executeQueuedActionIfSeen(fetched)
                 }
             } else if (byIdResult is DuroodRepository.AnnouncementByIdResult.Missing ||
                 byIdResult is DuroodRepository.AnnouncementByIdResult.Tombstoned ||
@@ -2987,7 +3045,9 @@ class MainViewModel(
                     isDirectAnnouncementFlow.value = false
                     activeAnnouncementFlow.value = null
                 }
-                pendingDirectActionId = null
+                dropQueuedActionWithFeedback(
+                    "This announcement is no longer available."
+                )
                 AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
                 // Fix R3-A-P2-4 (Round 3): the deleted content was already
                 // put on screen and recorded SHOWN above, before the server
@@ -3033,18 +3093,26 @@ class MainViewModel(
                             DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                             "Notification open retry Loaded id=${retryFetched.id} hasButton=${retryFetched.hasActionButton}"
                         )
-                        if (pendingDirectActionId == retryFetched.id) {
-                            pendingDirectActionId = null
-                            onAnnouncementActionClicked(retryFetched)
-                        }
+                        executeQueuedActionIfSeen(retryFetched)
                     }
                 } else {
+                    // Round 4 Area C (P3): offline/unconfirmed — the
+                    // queued action cannot execute; say so.
+                    dropQueuedActionWithFeedback(
+                        "Internet is not available. Please tap again when online."
+                    )
                     Log.w(
                         DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                         "Notification open Failed: could not load id=${request.announcementId}"
                     )
                 }
             } else {
+                // Round 4 Area C (P3): live upgrade failed (offline)
+                // — drop the queued action with feedback; the local
+                // popup stays for a fresh tap when online.
+                dropQueuedActionWithFeedback(
+                    "Internet is not available. Please tap again when online."
+                )
                 Log.w(
                     DuroodRepository.ANNOUNCEMENT_LOG_TAG,
                     "Notification open Failed live upgrade for id=${request.announcementId} (showing fallback=${hasFallbackContent || localSaved != null})"
@@ -3143,7 +3211,7 @@ class MainViewModel(
             directAnnouncementToken.incrementAndGet()
             directAnnouncementJob?.cancel()
             directAnnouncementJob = null
-            pendingDirectActionId = null
+            pendingDirectAction = null
         }
         val nowMillis = System.currentTimeMillis()
         if (current != null) {
@@ -3212,14 +3280,19 @@ class MainViewModel(
         // the confirmation branch executes it, a refusal drops
         // it. The popup stays until the fetch decides.
         if (wasDirect && !isDirectAnnouncementLiveConfirmed) {
-            pendingDirectActionId = announcement.id
+            // Round 4 Area C (P3): queue the seen action snapshot
+            // and tell the user it is waiting on confirmation —
+            // offline, the fetch-failure branch drops it with
+            // feedback instead of the tap vanishing silently.
+            pendingDirectAction = SeenAnnouncementAction.from(announcement)
+            statusMessageFlow.value = "Please wait…"
             return
         }
         if (wasDirect) {
             directAnnouncementToken.incrementAndGet()
             directAnnouncementJob?.cancel()
             directAnnouncementJob = null
-            pendingDirectActionId = null
+            pendingDirectAction = null
         }
         val nowMillis = System.currentTimeMillis()
         if (!wasDirect && !isCurrentAnnouncementShownRecorded) {

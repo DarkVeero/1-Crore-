@@ -31,6 +31,58 @@ internal object AnnouncementStoreLock {
     inline fun <T> withLock(block: () -> T): T = synchronized(lock) { block() }
 }
 
+// Round 4 Area C (P3): bounded id sets must evict the OLDEST
+// entry. SharedPreferences StringSets are unordered, so the old
+// "convert to list, removeAt(0), save back as a set" evicted an
+// arbitrary entry — a fresh tombstone / pending delete could be
+// dropped while a years-old one stayed. These lists are stored as
+// a JSON array string in insertion order; a legacy StringSet value
+// is read once and rewritten in the ordered form on the next save.
+internal object OrderedIdListStore {
+    fun read(prefs: SharedPreferences, key: String): List<String> {
+        return when (val raw = prefs.all[key]) {
+            is Set<*> -> raw.filterIsInstance<String>().distinct()
+            is String -> try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val value = arr.optString(i)
+                        if (value.isNotEmpty() && value !in this) add(value)
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            else -> emptyList()
+        }
+    }
+
+    fun write(editor: SharedPreferences.Editor, key: String, ids: List<String>) {
+        val arr = JSONArray()
+        ids.distinct().forEach { arr.put(it) }
+        editor.putString(key, arr.toString())
+    }
+
+    /** Append [id] (no-op if present), evicting oldest-first past [maxSize]. */
+    fun addBounded(
+        prefs: SharedPreferences,
+        key: String,
+        id: String,
+        maxSize: Int,
+        syncCommit: Boolean = false
+    ): List<String> {
+        val current = read(prefs, key).toMutableList()
+        if (id !in current) {
+            current.add(id)
+            while (current.size > maxSize) current.removeAt(0)
+        }
+        val editor = prefs.edit()
+        write(editor, key, current)
+        if (syncCommit) editor.commit() else editor.apply()
+        return current
+    }
+}
+
 enum class AnnouncementAction(val wireValue: String) {
     NONE("none"),
     UPDATE("update"),
@@ -80,6 +132,30 @@ enum class AnnouncementAudience(val wireValue: String) {
                 else -> UNKNOWN
             }
         }
+    }
+}
+
+// Round 4 Area C (P3): the action the user actually SAW on an
+// unconfirmed direct popup, queued until live confirmation. The
+// queued tap may only execute when the confirmed announcement
+// still carries exactly this action/button/link — an edit landing
+// between the tap and the fetch must not silently swap the
+// destination the user agreed to open.
+data class SeenAnnouncementAction(
+    val announcementId: String,
+    val action: AnnouncementAction,
+    val buttonText: String?,
+    val buttonUrl: String?
+) {
+    fun matches(item: AnnouncementItem): Boolean =
+        item.id == announcementId &&
+            item.buttonAction == action &&
+            item.buttonText?.trim() == buttonText?.trim() &&
+            item.buttonUrl?.trim() == buttonUrl?.trim()
+
+    companion object {
+        fun from(item: AnnouncementItem): SeenAnnouncementAction =
+            SeenAnnouncementAction(item.id, item.buttonAction, item.buttonText, item.buttonUrl)
     }
 }
 
@@ -732,29 +808,30 @@ object AnnouncementScheduleStore {
     fun addPendingDelete(context: Context, announcementId: String) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val current = (prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet())
-            .toMutableList()
-        if (announcementId !in current) {
-            while (current.size >= MAX_PENDING_DELETES) current.removeAt(0)
-            current.add(announcementId)
-            prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current.toSet()).apply()
-        }
+        // Round 4 Area C (P3): ordered storage — eviction drops
+        // the oldest pending delete, never an arbitrary one.
+        OrderedIdListStore.addBounded(
+            prefs, KEY_PENDING_DELETE_IDS, announcementId, MAX_PENDING_DELETES
+        )
         }
     }
 
     fun removePendingDelete(context: Context, announcementId: String) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val current = prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
+        val current = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS)
         if (announcementId in current) {
-            prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current - announcementId).apply()
+            val editor = prefs.edit()
+            OrderedIdListStore.write(editor, KEY_PENDING_DELETE_IDS, current - announcementId)
+            editor.apply()
         }
         }
     }
 
+    /** Pending deletes oldest-first (replay order). */
     fun getPendingDeletes(context: Context): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
+        return LinkedHashSet(OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS))
     }
 
     fun saveAnnouncement(
@@ -796,6 +873,44 @@ object AnnouncementScheduleStore {
         val updated = capStoredAnnouncements(candidates, MAX_STORED_ANNOUNCEMENTS)
         writeItems(prefs, updated)
         pruneDispatchedIds(prefs, updated.map { it.id }.toSet())
+        }
+    }
+
+    // Round 4 Area C (P1): publish/retry snapshot guard. The cloud
+    // write takes seconds; in that window the owner can edit, pause
+    // or delete the same announcement locally. Saving the write's
+    // snapshot afterwards overwrote that concurrent edit/pause and
+    // resurrected a deleted item. [baseline] is the stored copy as
+    // it was when the write started (null = not stored yet, a fresh
+    // create); the outcome is applied only when the stored copy is
+    // still exactly that baseline. On a mismatch the CURRENT stored
+    // copy is preserved untouched and returned (null when it was
+    // deleted meanwhile) so the caller can leave its alarm/flags
+    // to the concurrent change's own path.
+    fun saveAnnouncementIfStoreUnchanged(
+        context: Context,
+        baseline: AnnouncementItem?,
+        updated: AnnouncementItem
+    ): AnnouncementItem? = AnnouncementStoreLock.withLock {
+        val current = getAnnouncementById(context, updated.id)
+        if (current != baseline) {
+            current
+        } else {
+            saveAnnouncement(context, updated)
+            updated
+        }
+    }
+
+    /** Remove only when the stored copy is still [snapshot] (see above). */
+    fun removeAnnouncementIfStoreUnchanged(
+        context: Context,
+        snapshot: AnnouncementItem
+    ): Boolean = AnnouncementStoreLock.withLock {
+        if (getAnnouncementById(context, snapshot.id) != snapshot) {
+            false
+        } else {
+            removeAnnouncement(context, snapshot.id, snapshot.updatedAtMillis)
+            true
         }
     }
 
@@ -1242,6 +1357,14 @@ object AnnouncementFrequencyStore {
             announcementId = announcement.id,
             record = current.copy(
                 impressionTimestamps = updatedTimestamps,
+                // Round 4 Area C (P3): stamp the show itself. A
+                // stamped show-once record carried only
+                // lastSeenVersionMillis, so pruneFrequencyRecords
+                // read it as never-shown (staleness 0) and evicted
+                // it FIRST past the cap — the show-once promise
+                // then broke and the announcement showed again.
+                lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis),
+                lastShownAtElapsedRealtime = SystemClock.elapsedRealtime(),
                 lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, announcement.updatedAtMillis)
             )
         )
@@ -2055,7 +2178,20 @@ object AnnouncementFrequencyStore {
         if (stateKeys.size <= MAX_FREQUENCY_RECORDS) return
         fun staleness(key: String): Long = try {
             val obj = JSONObject(prefs.getString(key, null) ?: "")
-            maxOf(obj.optLong("lastShownAtMillis", 0L), obj.optLong("dismissedAtMillis", 0L))
+            // Round 4 Area C (P3): a show-once/acted-on record
+            // written before the show stamp existed may carry
+            // only its version stamps — count those as activity
+            // too, or the records that must never be forgotten
+            // (show-once shown, acted-on) evict first.
+            maxOf(
+                obj.optLong("lastShownAtMillis", 0L),
+                obj.optLong("dismissedAtMillis", 0L),
+                obj.optLong("lastSeenVersionMillis", 0L),
+                obj.optLong("actedOnVersionMillis", 0L),
+                obj.optJSONArray("timestamps")?.let { arr ->
+                    (0 until arr.length()).maxOfOrNull { arr.optLong(it, 0L) } ?: 0L
+                } ?: 0L
+            )
         } catch (_: Exception) {
             0L
         }

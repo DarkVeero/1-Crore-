@@ -236,6 +236,11 @@ object AnnouncementScheduledDispatcher {
     // one alarm had already fired. Retries at +11 min, +1 h, +6 h
     // per id+version, then stops (app-open reschedule remains).
     private const val RETRY_PREFS_NAME = "one_crore_announcement_dispatch_retry"
+    // Round 4 Area C (P3): insertion order of the retry keys, so
+    // cap eviction drops the OLDEST key. prefs.all.keys is
+    // unordered — the old take() could evict a live retry (attempt
+    // 1 of 3, armed minutes ago) and keep spent keys forever.
+    private const val KEY_RETRY_ORDER = "__retry_order"
     internal const val MAX_RETRY_KEYS = 100
     private val RETRY_DELAYS_MILLIS = longArrayOf(
         11L * 60L * 1000L, 60L * 60L * 1000L, 6L * 60L * 60L * 1000L
@@ -259,11 +264,19 @@ object AnnouncementScheduledDispatcher {
         // id+version accumulated forever (only a successful post
         // cleared its own). Past the cap, other ids' spent keys
         // drop; the current key always lands.
-        val retryKeys = prefs.all.keys.filter { it.startsWith("retry_") && it != key }
-        if (retryKeys.size >= MAX_RETRY_KEYS) {
-            retryKeys.take(retryKeys.size - MAX_RETRY_KEYS + 1)
-                .forEach { editor.remove(it) }
+        // Round 4 Area C (P3): evict oldest-first by the recorded
+        // order (re-arming a key moves it to the newest end);
+        // legacy keys with no order entry sort oldest.
+        val liveKeys = prefs.all.keys.filter { it.startsWith("retry_") }.toSet()
+        val order = OrderedIdListStore.read(prefs, KEY_RETRY_ORDER)
+            .filter { it in liveKeys && it != key }
+            .toMutableList()
+        val unordered = liveKeys.filter { it != key && it !in order }
+        val evictionQueue = (unordered + order).toMutableList()
+        while (evictionQueue.size >= MAX_RETRY_KEYS) {
+            editor.remove(evictionQueue.removeAt(0))
         }
+        OrderedIdListStore.write(editor, KEY_RETRY_ORDER, evictionQueue + key)
         editor.apply()
         scheduleAlarmManagerTrigger(
             appContext, announcementId, nowMillis + RETRY_DELAYS_MILLIS[attempt]
@@ -276,9 +289,13 @@ object AnnouncementScheduledDispatcher {
         val prefs = context.applicationContext
             .getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
-        prefs.all.keys
+        val removed = prefs.all.keys
             .filter { it.startsWith("retry_${announcementId}_") }
-            .forEach { editor.remove(it) }
+        removed.forEach { editor.remove(it) }
+        OrderedIdListStore.write(
+            editor, KEY_RETRY_ORDER,
+            OrderedIdListStore.read(prefs, KEY_RETRY_ORDER).filter { it !in removed }
+        )
         editor.apply()
         }
     }
@@ -417,8 +434,13 @@ object AnnouncementScheduledDispatcher {
             nowMillis = nowMillis
         )
 
+        // Round 4 Area C (P3): a tombstoned (deleted) announcement
+        // never dispatches, however its copy got back into the
+        // store (redelivered pre-delete push, stale retry worker).
+        val tombstonedIds = AnnouncementHistoryStore.getTombstonedIds(appContext, userId)
+
         var dispatchedCount = 0
-        for (item in dueCandidates.sortedWith(
+        for (item in dueCandidates.filter { it.id !in tombstonedIds }.sortedWith(
             compareByDescending<AnnouncementItem> { it.isUrgent }
                 .thenByDescending { it.priority }
                 .thenByDescending { it.effectiveStartAtMillis }

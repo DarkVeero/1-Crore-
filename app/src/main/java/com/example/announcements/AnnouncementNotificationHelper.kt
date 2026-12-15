@@ -492,6 +492,28 @@ object AnnouncementNotificationHelper {
         audienceContextOverride: AnnouncementAudienceContext? = null
     ): Boolean {
         val appContext = context.applicationContext
+        val (resolvedUserId, resolvedAudience) = if (userIdOverride != null && audienceContextOverride != null) {
+            userIdOverride to audienceContextOverride
+        } else {
+            val (dbUserId, dbAudience) = AnnouncementScheduledDispatcher.resolveAudienceContextFromDatabase(
+                context = appContext,
+                userIdOverride = userIdOverride,
+                nowMillis = nowMillis
+            )
+            dbUserId to (audienceContextOverride ?: dbAudience)
+        }
+
+        // Round 4 Area C (P3): a tombstoned (deleted) announcement
+        // is never saved, armed or posted — a redelivered
+        // pre-delete push used to resurrect it through every path
+        // below (future save included). The service checks too;
+        // this covers direct handler calls and the race where the
+        // delete lands between the service check and here.
+        if (item.id in AnnouncementHistoryStore.getTombstonedIds(appContext, resolvedUserId)) {
+            AnnouncementScheduleStore.removeAnnouncement(appContext, item.id)
+            return false
+        }
+
         // R4-D6: do NOT save the announcement before the decision. Saving first
         // persisted announcements that were never eligible (wrong audience) or
         // already done (milestone), so they lingered in the store and could be
@@ -504,17 +526,6 @@ object AnnouncementNotificationHelper {
                 nowMillis = nowMillis
             )
             return false
-        }
-
-        val (resolvedUserId, resolvedAudience) = if (userIdOverride != null && audienceContextOverride != null) {
-            userIdOverride to audienceContextOverride
-        } else {
-            val (dbUserId, dbAudience) = AnnouncementScheduledDispatcher.resolveAudienceContextFromDatabase(
-                context = appContext,
-                userIdOverride = userIdOverride,
-                nowMillis = nowMillis
-            )
-            dbUserId to (audienceContextOverride ?: dbAudience)
         }
 
         // Fix 168 (Round 10 L4-P3-2): the whole check-then-mark sequence

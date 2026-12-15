@@ -71,18 +71,18 @@ object AnnouncementHistoryStore {
 
     fun getTombstonedIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getStringSet(tombstoneKey(userId), emptySet())?.toSet() ?: emptySet()
+        return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId)))
     }
 
     private fun addTombstone(context: Context, userId: String, announcementId: String) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = getTombstonedIds(context, userId).toMutableList()
-        if (announcementId !in updated) {
-            while (updated.size >= MAX_TOMBSTONES) updated.removeAt(0)
-            updated.add(announcementId)
-        }
-        prefs.edit().putStringSet(tombstoneKey(userId), updated.toSet()).apply()
+        // Round 4 Area C (P3): ordered storage — past the cap the
+        // OLDEST tombstone drops. The unordered StringSet evicted
+        // an arbitrary one, possibly the delete that just landed.
+        OrderedIdListStore.addBounded(
+            prefs, tombstoneKey(userId), announcementId, MAX_TOMBSTONES
+        )
         }
     }
 

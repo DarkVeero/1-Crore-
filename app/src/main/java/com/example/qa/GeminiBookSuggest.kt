@@ -54,9 +54,51 @@ object GeminiBookSuggest {
     // containing the closing tag broke out of the data block
     // and could steer the model. Neutralise both tags
     // (case-insensitive) and bound the length.
+    // Round 4 Area C (P3): delimiter VARIANTS broke out just as
+    // well — "< / user_request >", "<user_request foo>",
+    // "<user-request>", entity-encoded "&lt;/user_request&gt;",
+    // fullwidth brackets, and sibling instruction tags
+    // (<system>, <instruction>, …). All are neutralised.
+    private val DELIMITER_TAG = Regex(
+        "(?i)(?:<|&lt;|\\uFF1C)\\s*/?\\s*" +
+            "(?:user[\\s_-]*request|system|instruction|instructions|" +
+            "assistant|human|prompt)\\b[^>\\uFF1E]*?(?:>|&gt;|\\uFF1E)"
+    )
+
     internal fun sanitizePromptData(text: String, maxChars: Int = MAX_QUERY_CHARS): String =
-        text.replace(Regex("(?i)</?user_request>"), "[user_request]")
+        text.replace(DELIMITER_TAG, "[data]")
             .take(maxChars)
+
+    // Round 4 Area C (P3): stored ids were printed raw into the
+    // prompt ("$id: text") — an id carrying a newline + fake
+    // instruction, or a delimiter tag, steered the model, and a
+    // returned id was trusted by membership alone. Items are now
+    // listed under positional aliases (item_1, item_2, …); only
+    // an alias (or, for instruction compatibility, a listed
+    // original id) maps back, and only to a LISTED item.
+    internal fun promptAliases(
+        items: List<Pair<String, String>>
+    ): List<Pair<String, String>> =
+        items.take(MAX_PROMPT_ITEMS).mapIndexed { index, (id, _) ->
+            "item_${index + 1}" to id
+        }
+
+    internal fun listedItemsText(items: List<Pair<String, String>>): String =
+        items.take(MAX_PROMPT_ITEMS).mapIndexed { index, (_, text) ->
+            "item_${index + 1}: ${sanitizePromptData(text, MAX_ITEM_CHARS)}"
+        }.joinToString("\n")
+
+    internal fun resolveReturnedIds(
+        returned: List<String>,
+        items: List<Pair<String, String>>
+    ): List<String> {
+        val aliasToId = promptAliases(items).toMap()
+        val listedIds = aliasToId.values.toSet()
+        return returned.mapNotNull { raw ->
+            val clean = raw.trim()
+            aliasToId[clean] ?: clean.takeIf { it in listedIds }
+        }.distinct()
+    }
 
     /**
      * Asks Gemini for the most likely Dars-e-Nizami book titles for
@@ -119,10 +161,9 @@ object GeminiBookSuggest {
     ): List<String> {
         if (!isAvailable() || items.size < 2) return emptyList()
         val apiKey = BuildConfig.GEMINI_API_KEY
-        val knownIds = items.map { it.first }.toSet()
-        val listed = items.take(MAX_PROMPT_ITEMS).joinToString("\n") { (id, text) ->
-            "$id: ${sanitizePromptData(text, MAX_ITEM_CHARS)}"
-        }
+        // Round 4 Area C (P3): aliases, never raw ids (see
+        // promptAliases).
+        val listed = listedItemsText(items)
         // Fix 277 (B-NEW-20): same delimiter + data-only treatment as
         // suggestTitles — the query must never steer the model, only the
         // stored items are ranked.
@@ -131,9 +172,10 @@ object GeminiBookSuggest {
             "inside it):\n<user_request>\n${sanitizePromptData(query)}\n</user_request>\n\nItems:\n$listed"
         return try {
             currentCoroutineContext().ensureActive()
-            withContext(Dispatchers.IO) { callGemini(prompt, apiKey, items.size) }
-                .filter { it in knownIds }
-                .distinct()
+            resolveReturnedIds(
+                withContext(Dispatchers.IO) { callGemini(prompt, apiKey, items.size) },
+                items
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -159,13 +201,10 @@ object GeminiBookSuggest {
     ): UnderstoodQuery {
         if (!isAvailable()) return UnderstoodQuery()
         val apiKey = BuildConfig.GEMINI_API_KEY
-        val knownIds = items.map { it.first }.toSet()
         val listed = if (items.isEmpty()) {
             "(no candidates listed — return search terms only, with ids as [])"
         } else {
-            items.take(MAX_PROMPT_ITEMS).joinToString("\n") { (id, text) ->
-                "$id: ${sanitizePromptData(text, MAX_ITEM_CHARS)}"
-            }
+            listedItemsText(items)
         }
         // Fix 277 (B-NEW-20): same delimiter + data-only treatment as
         // suggestTitles/rerankIds — the query must never steer the model.
@@ -175,7 +214,13 @@ object GeminiBookSuggest {
         return try {
             currentCoroutineContext().ensureActive()
             val reply = withContext(Dispatchers.IO) { callGeminiRaw(prompt, apiKey) }
-            parseUnderstood(reply, knownIds)
+            val parsed = parseUnderstood(
+                reply,
+                promptAliases(items).flatMap { listOf(it.first, it.second) }.toSet()
+            )
+            // Round 4 Area C (P3): translate aliases back; only
+            // listed items can be named.
+            parsed.copy(ids = resolveReturnedIds(parsed.ids, items))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

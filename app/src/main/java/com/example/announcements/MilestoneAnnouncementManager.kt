@@ -14,13 +14,43 @@ object MilestoneAnnouncementManager {
 
     fun milestoneAnnouncementId(threshold: Long): String = "$MILESTONE_ID_PREFIX$threshold"
 
-    fun isMilestoneAnnouncementId(announcementId: String): Boolean {
+    // Round 4 Area C (P1): a milestone id is only a milestone when
+    // its threshold is one of THRESHOLDS. The old prefix-only check
+    // let any "milestone_<number>" (a spoofed launch extra, a stale
+    // tray copy) build a fake milestone popup for a threshold that
+    // does not exist and was never crossed.
+    fun hasMilestoneIdPrefix(announcementId: String): Boolean {
         return announcementId.startsWith(MILESTONE_ID_PREFIX)
     }
 
+    fun isMilestoneAnnouncementId(announcementId: String): Boolean {
+        return parseMilestoneThresholdFromId(announcementId) != null
+    }
+
     fun parseMilestoneThresholdFromId(announcementId: String): Long? {
-        if (!isMilestoneAnnouncementId(announcementId)) return null
-        return announcementId.removePrefix(MILESTONE_ID_PREFIX).toLongOrNull()
+        if (!hasMilestoneIdPrefix(announcementId)) return null
+        val threshold = announcementId.removePrefix(MILESTONE_ID_PREFIX).toLongOrNull()
+            ?: return null
+        return threshold.takeIf { it in THRESHOLDS }
+    }
+
+    /**
+     * Round 4 Area C (P1): may a tray tap on [announcementId] show
+     * a milestone? Only when the threshold is real AND actually
+     * crossed — proven by the global total, or by a stored copy
+     * (the app only stores a milestone it dispatched after the
+     * crossing, and the stats cache can be cold/stale on a
+     * notification cold start). Anything else is refused: no fake
+     * announcement is built for it.
+     */
+    fun isValidMilestoneTap(
+        announcementId: String,
+        globalTotalCount: Long?,
+        hasStoredCopy: Boolean
+    ): Boolean {
+        val threshold = parseMilestoneThresholdFromId(announcementId) ?: return false
+        if (hasStoredCopy) return true
+        return globalTotalCount != null && globalTotalCount >= threshold
     }
 
     fun crossedMilestones(totalCount: Long): List<Long> {
@@ -34,6 +64,9 @@ object MilestoneAnnouncementManager {
         linkUrl: String? = null,
         buttonText: String? = null
     ): AnnouncementItem {
+        // Round 4 Area C (P1): never build a milestone for a
+        // threshold that does not exist (see isValidMilestoneTap).
+        require(threshold in THRESHOLDS) { "Unknown milestone threshold: $threshold" }
         val cleanUrl = linkUrl?.trim()?.takeIf {
             it.startsWith("https://", ignoreCase = true) ||
                 it.startsWith("http://", ignoreCase = true)
@@ -55,8 +88,8 @@ object MilestoneAnnouncementManager {
             }
 
             else -> {
-                "$threshold Durood Milestone!" to
-                    "الْحَمْدُ لِلَّهِ! Our community has reached $threshold Durood Pak together."
+                "1 Crore Durood Milestone! 🌙" to
+                    "الْحَمْدُ لِلَّهِ! Everyone together has crossed 10,000,000 Durood Pak. The 1 Crore goal is complete!"
             }
         }
         val priority = if (threshold >= MILESTONE_TEN_LAKH) 21 else 20
