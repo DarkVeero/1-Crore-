@@ -87,7 +87,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -1097,6 +1100,20 @@ fun FloatingCounterBubbleComposable(
         }
 
         val isGroupMode = state.mode == FloatingTargetMode.GROUP
+        // Round 27 Area A F1: one tap action shared by the
+        // pointer gesture below and the semantics onClick —
+        // touch fires only the gesture, TalkBack activation
+        // fires only the semantics action, never both.
+        val onBubbleTap: () -> Unit = {
+            scope.launch {
+                FloatingCounterManager.onFloatingButtonTapped(
+                    context = context,
+                    db = db ?: AppDatabase.getInstance(context),
+                    userIdOverride = userIdOverride,
+                    dragSurface = FloatingDragSurface.COMPOSE
+                )
+            }
+        }
         val bubbleShape = if (isGroupMode) CircleShape else RoundedCornerShape(15.dp)
         val sizeModifier = if (isGroupMode) {
             Modifier
@@ -1125,16 +1142,7 @@ fun FloatingCounterBubbleComposable(
                 .border(1.5.dp, palette.onAccent, bubbleShape)
                 .pointerInput(stageWidthPx, stageHeightPx, state.mode, state.activeGroupId) {
                     detectTapGestures(
-                        onTap = {
-                            scope.launch {
-                                FloatingCounterManager.onFloatingButtonTapped(
-                                    context = context,
-                                    db = db ?: AppDatabase.getInstance(context),
-                                    userIdOverride = userIdOverride,
-                                    dragSurface = FloatingDragSurface.COMPOSE
-                                )
-                            }
-                        }
+                        onTap = { onBubbleTap() }
                     )
                 }
                 .pointerInput(stageWidthPx, stageHeightPx, measuredBubbleW, measuredBubbleH) {
@@ -1201,11 +1209,28 @@ fun FloatingCounterBubbleComposable(
                     )
                 }
                 .semantics {
+                    // Round 27 Area A F1: the bubble was a raw
+                    // tap gesture with a name only — TalkBack
+                    // could focus it but not activate it.
+                    // Role.Button + OnClick make it a real
+                    // button; the action is the same tap the
+                    // gesture fires (see onBubbleTap).
+                    role = Role.Button
                     contentDescription = if (isGroupMode) {
                         val name = state.activeGroupName ?: "Group"
                         "$name floating button total ${formatNumber(state.activeGroupTotal)}"
                     } else {
                         "1 Crore floating button"
+                    }
+                    onClick(
+                        label = if (isGroupMode) {
+                            "Tap to add 1 to ${state.activeGroupName ?: "Group"}"
+                        } else {
+                            "Tap to add 1 Durood Pak"
+                        }
+                    ) {
+                        onBubbleTap()
+                        true
                     }
                 }
                 .testTag("floating_counter_button")

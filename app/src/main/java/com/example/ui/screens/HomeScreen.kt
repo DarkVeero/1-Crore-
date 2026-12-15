@@ -704,7 +704,12 @@ fun HomeScreen(
                                     fontWeight = FontWeight.Medium,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable(onClick = onOpenCustomCounters)
+                                        // Round 27 Area A F3: announce
+                                        // as a button, not plain text.
+                                        .clickable(
+                                            role = Role.Button,
+                                            onClick = onOpenCustomCounters
+                                        )
                                         .minimumInteractiveComponentSize()
                                         .padding(horizontal = 18.dp, vertical = 14.dp)
                                         .testTag("home_custom_counters_view_all")
@@ -1189,6 +1194,16 @@ internal fun AppUpdateDialog(
                     .heightIn(max = 600.dp)
                     .fillMaxWidth()
                     .border(1.dp, palette.strongBorder, RoundedCornerShape(16.dp))
+                    // Round 27 Area A F2: consume taps on the
+                    // card itself — without this, a tap on the
+                    // card's empty area / changelog fell
+                    // through to the scrim and dismissed the
+                    // dialog (mid-download that marked it
+                    // dismissed-for-later). Same consume-tap
+                    // as the milestone / group-celebration
+                    // cards; buttons inside still get their
+                    // own taps first.
+                    .pointerInput(Unit) { detectTapGestures { } }
                     .testTag("app_update_dialog")
             ) {
                 Column(
@@ -1355,7 +1370,13 @@ private fun HomeCustomCounterRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            // Round 27 Area A F3: button role + named action
+            // so TalkBack announces what the row opens.
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "Open ${counter.name}",
+                onClick = onClick
+            )
             .minimumInteractiveComponentSize()
             .padding(horizontal = 18.dp, vertical = 14.dp)
             .testTag("home_custom_counter_${counter.id}"),

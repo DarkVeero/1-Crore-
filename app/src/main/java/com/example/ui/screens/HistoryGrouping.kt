@@ -1,16 +1,17 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -18,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.DailyCountEntity
@@ -166,7 +168,19 @@ fun HistoryGroupHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            // Round 27 Area A F3: button role + state-aware
+            // action label; the chevron below is visual
+            // only now (its old contentDescription repeated
+            // this label as a second TalkBack node).
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (expanded) {
+                    "Collapse $title"
+                } else {
+                    "Expand $title"
+                },
+                onClick = onClick
+            )
             .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
@@ -194,7 +208,9 @@ fun HistoryGroupHeader(
             )
             Icon(
                 imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                // Visual only — the row's onClickLabel
+                // already says Expand/Collapse $title.
+                contentDescription = null,
                 tint = palette.onCard
             )
         }
@@ -222,7 +238,20 @@ fun HistoryDayRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (onEdit != null) Modifier.clickable(onClick = onEdit) else Modifier)
+            // Round 27 Area A F3: the row is the ONE
+            // actionable node (button role + named edit
+            // action); the pencil below is visual only.
+            .then(
+                if (onEdit != null) {
+                    Modifier.clickable(
+                        role = Role.Button,
+                        onClickLabel = "Edit count for ${day.dateKey}",
+                        onClick = onEdit
+                    )
+                } else {
+                    Modifier
+                }
+            )
             .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 12.dp)
             .testTag("history_row_${day.dateKey}"),
@@ -253,15 +282,23 @@ fun HistoryDayRow(
                 fontWeight = FontWeight.Bold
             )
             if (onEdit != null) {
-                IconButton(
-                    onClick = onEdit,
+                // Round 27 Area A F3: visual only — this was
+                // a second actionable node doing the exact
+                // same edit as the row tap, so TalkBack
+                // landed on two controls for one action.
+                // Same 40dp slot inside the 48dp minimum, so
+                // the row looks identical; taps here still
+                // reach the row's clickable.
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
+                        .size(40.dp)
                         .testTag("edit_day_${day.dateKey}")
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
-                        contentDescription = "Edit count for ${day.dateKey}",
+                        contentDescription = null,
                         tint = palette.onCard
                     )
                 }

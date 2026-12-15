@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -696,7 +697,13 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
+                            // Round 27 Area A F3: button role —
+                            // TalkBack announced plain text for
+                            // this tappable warning row.
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "Enable reminders"
+                            ) {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                                     ContextCompat.checkSelfPermission(
                                         context,
@@ -1701,7 +1708,12 @@ private fun SupportHalfButton(
         border = BorderStroke(1.dp, palette.hairline),
         modifier = modifier
             .testTag(testTag)
-            .clickable(onClick = onClick)
+            // Round 27 Area A F3: button role + named action.
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "$actionLabel $title",
+                onClick = onClick
+            )
             .minimumInteractiveComponentSize()
     ) {
         Column(
@@ -1751,7 +1763,20 @@ private fun SettingsActionRow(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
-            .clickable(onClick = onClick)
+            // Round 27 Area A F3: button role + named action
+            // ("Edit Display Name"); the guard avoids a
+            // doubled verb ("Delete Delete Account").
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (
+                    title.startsWith(actionLabel, ignoreCase = true)
+                ) {
+                    title
+                } else {
+                    "$actionLabel $title"
+                },
+                onClick = onClick
+            )
             .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.SpaceBetween,

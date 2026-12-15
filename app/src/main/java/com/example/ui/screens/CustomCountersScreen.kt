@@ -318,7 +318,14 @@ private fun CustomCounterListItem(
             .fillMaxWidth()
             .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            // Round 27 Area A F3: button role + named action
+            // (rename/delete IconButtons inside stay their
+            // own separate actions).
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "Open ${counter.name}",
+                onClick = onClick
+            )
             .testTag("custom_counter_card_${counter.id}")
     ) {
         Column(
