@@ -16,6 +16,11 @@ data class AnnouncementHistoryEntry(
 object AnnouncementHistoryStore {
     private const val PREFS_NAME = "one_crore_announcement_history_prefs"
     private const val MAX_HISTORY_ITEMS = 100
+    // Round 3 Area C: tombstones are bounded (they were kept
+    // forever). Past the cap the oldest drop — a re-created
+    // announcement gets a new id and the poller hard-deletes the
+    // doc in 30 days, so a very old tombstone guards nothing.
+    internal const val MAX_TOMBSTONES = 200
 
     const val STATUS_SHOWN = "shown"
     const val STATUS_DISMISSED = "dismissed"
@@ -70,9 +75,15 @@ object AnnouncementHistoryStore {
     }
 
     private fun addTombstone(context: Context, userId: String, announcementId: String) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = getTombstonedIds(context, userId) + announcementId
-        prefs.edit().putStringSet(tombstoneKey(userId), updated).apply()
+        val updated = getTombstonedIds(context, userId).toMutableList()
+        if (announcementId !in updated) {
+            while (updated.size >= MAX_TOMBSTONES) updated.removeAt(0)
+            updated.add(announcementId)
+        }
+        prefs.edit().putStringSet(tombstoneKey(userId), updated.toSet()).apply()
+        }
     }
 
     fun recordAnnouncement(
@@ -82,6 +93,7 @@ object AnnouncementHistoryStore {
         status: String,
         recordedAtMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         if (announcement.id.isBlank()) return
         // Fix 147 (Round 9 L4-P1-4): never re-record a tombstoned id —
         // a late FCM/scheduled delivery of a deleted announcement must
@@ -128,9 +140,11 @@ object AnnouncementHistoryStore {
         }
         prefs.edit().putString(historyKey(userId), arr.toString()).apply()
         _historyUpdates.tryEmit(userId)
+        }
     }
 
     fun removeAnnouncementById(context: Context, userId: String, announcementId: String) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         // Fix R4-A-P3-5 (Round 4): emit the deleted id unconditionally.
         // The old code emitted only when a history entry was actually
@@ -161,6 +175,7 @@ object AnnouncementHistoryStore {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(historyKey(userId), arr.toString()).apply()
         _historyUpdates.tryEmit(userId)
+        }
     }
 
     fun getHistoryNewestFirst(
@@ -214,6 +229,7 @@ object AnnouncementHistoryStore {
     // loop after one confirming pass, and a real change still persists
     // + notifies exactly once.
     fun saveHistory(context: Context, userId: String, entries: List<AnnouncementHistoryEntry>) {
+        AnnouncementStoreLock.withLock {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
@@ -235,6 +251,7 @@ object AnnouncementHistoryStore {
         if (prefs.getString(historyKey(userId), null) == newRaw) return
         prefs.edit().putString(historyKey(userId), newRaw).apply()
         _historyUpdates.tryEmit(userId)
+        }
     }
 
     fun mergeWithCloudAnnouncements(

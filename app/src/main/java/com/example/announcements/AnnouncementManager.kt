@@ -15,6 +15,22 @@ import java.time.ZoneOffset
 import java.util.Date
 import java.util.Locale
 
+// Round 3 Area C (P2): ONE lock for every announcement store's
+// read-modify-write. Schedule / frequency / history / milestone /
+// retry stores each did get-then-put on SharedPreferences from
+// several threads (FCM service, dispatcher alarm, ViewModel,
+// workers) with no synchronisation, so two overlapping RMWs lost
+// one update (a pending edit, a dispatched mark, a tombstone).
+// Every RMW in those stores now runs under this single monitor;
+// synchronized is reentrant, so nested store calls are safe.
+internal object AnnouncementStoreLock {
+    // @PublishedApi: the inline withLock body is copied to call
+    // sites in other files, so the monitor must be visible there.
+    @PublishedApi
+    internal val lock = Any()
+    inline fun <T> withLock(block: () -> T): T = synchronized(lock) { block() }
+}
+
 enum class AnnouncementAction(val wireValue: String) {
     NONE("none"),
     UPDATE("update"),
@@ -689,6 +705,10 @@ object AnnouncementScheduleStore {
     // R3-P2-44: the store is a SharedPreferences JSON array — bound it, or every
     // announcement ever received lives here forever.
     private const val MAX_STORED_ANNOUNCEMENTS = 50
+    // Round 3 Area C: pending-delete ids are bounded — the set
+    // grew forever when deletes kept failing offline. Oldest
+    // entries drop first; the newest delete always lands.
+    internal const val MAX_PENDING_DELETES = 100
 
     private fun writeItems(prefs: SharedPreferences, items: List<AnnouncementItem>) {
         val arr = JSONArray()
@@ -710,18 +730,25 @@ object AnnouncementScheduleStore {
     // retry loop. A success removes the id; a failure leaves it for the
     // next retry.
     fun addPendingDelete(context: Context, announcementId: String) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val current = prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
+        val current = (prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet())
+            .toMutableList()
         if (announcementId !in current) {
-            prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current + announcementId).apply()
+            while (current.size >= MAX_PENDING_DELETES) current.removeAt(0)
+            current.add(announcementId)
+            prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current.toSet()).apply()
+        }
         }
     }
 
     fun removePendingDelete(context: Context, announcementId: String) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = prefs.getStringSet(KEY_PENDING_DELETE_IDS, emptySet()) ?: emptySet()
         if (announcementId in current) {
             prefs.edit().putStringSet(KEY_PENDING_DELETE_IDS, current - announcementId).apply()
+        }
         }
     }
 
@@ -739,6 +766,7 @@ object AnnouncementScheduleStore {
         // true; the owner's own local saves pass nothing.
         preservePendingLocalEdit: Boolean = false
     ) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val nowMillis = System.currentTimeMillis()
         if (preservePendingLocalEdit) {
@@ -768,6 +796,7 @@ object AnnouncementScheduleStore {
         val updated = capStoredAnnouncements(candidates, MAX_STORED_ANNOUNCEMENTS)
         writeItems(prefs, updated)
         pruneDispatchedIds(prefs, updated.map { it.id }.toSet())
+        }
     }
 
     // Round 2 Area C: pending items are exempt from cap eviction —
@@ -803,6 +832,7 @@ object AnnouncementScheduleStore {
      * dispatcher window check means a kept item can never fire
      * locally); the next prune after a successful publish drops them. */
     fun deleteExpiredAnnouncements(context: Context, nowMillis: Long = System.currentTimeMillis()): Int {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val all = getAllAnnouncements(context)
         val kept = all.filter { it.endAtMillis >= nowMillis || !it.cloudPublished || it.needsRepush }
@@ -810,6 +840,7 @@ object AnnouncementScheduleStore {
         writeItems(prefs, kept)
         pruneDispatchedIds(prefs, kept.map { it.id }.toSet())
         return all.size - kept.size
+        }
     }
 
     fun getAllAnnouncements(context: Context): List<AnnouncementItem> {
@@ -853,6 +884,7 @@ object AnnouncementScheduleStore {
     }
 
     fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
@@ -860,9 +892,11 @@ object AnnouncementScheduleStore {
         kept.add(if (versionMillis > 0L) "$announcementId:$versionMillis" else announcementId)
         val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
         if (syncCommit) editor.commit() else editor.apply()
+        }
     }
 
     fun clearPushDispatched(context: Context, announcementId: String, syncCommit: Boolean = false) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
@@ -870,6 +904,7 @@ object AnnouncementScheduleStore {
         if (kept.size != current.size) {
             val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
             if (syncCommit) editor.commit() else editor.apply()
+        }
         }
     }
 
@@ -885,6 +920,7 @@ object AnnouncementScheduleStore {
     }
 
     fun removeAnnouncement(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = getAllAnnouncements(context)
@@ -919,6 +955,51 @@ object AnnouncementScheduleStore {
             markPushDispatched(context, announcementId, version, syncCommit = syncCommit)
         } else {
             clearPushDispatched(context, announcementId, syncCommit = syncCommit)
+        }
+        }
+    }
+
+    // Round 3 Area C (P1): a PAUSE must never delete a pending
+    // offline edit. The pause paths (dispatcher, FCM retract,
+    // cloud sync) used removeAnnouncement, so an owner who edited
+    // offline and then paused (or whose edit was still unpublished
+    // when a pause push/cloud copy arrived) lost the edit for
+    // good — it never reached the cloud. A pending copy is kept,
+    // marked paused so it cannot fire and its eventual re-push
+    // publishes the edited-but-paused version; a fully published
+    // copy is removed exactly as before (dispatched guard
+    // re-marked by removeAnnouncement). Returns true when a
+    // pending copy was preserved.
+    fun removeAnnouncementPreservingPending(
+        context: Context,
+        announcementId: String,
+        versionMillis: Long = 0L,
+        syncCommit: Boolean = false
+    ): Boolean = AnnouncementStoreLock.withLock {
+        if (announcementId.isBlank()) return@withLock false
+        val stored = getAnnouncementById(context, announcementId)
+        if (stored != null && (!stored.cloudPublished || stored.needsRepush)) {
+            if (stored.active) {
+                val prefs = context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val kept = getAllAnnouncements(context).map {
+                    if (it.id == announcementId) it.copy(active = false) else it
+                }
+                val arr = JSONArray()
+                kept.forEach { arr.put(it.toJsonObject()) }
+                val editor = prefs.edit().putString(KEY_ITEMS, arr.toString())
+                if (syncCommit) editor.commit() else editor.apply()
+            }
+            // Same dispatched guard as a removal: a redelivered
+            // pre-pause push of this version must not re-post.
+            val version = if (versionMillis > 0L) versionMillis else stored.updatedAtMillis
+            if (version > 0L) {
+                markPushDispatched(context, announcementId, version, syncCommit = syncCommit)
+            }
+            true
+        } else {
+            removeAnnouncement(context, announcementId, versionMillis, syncCommit)
+            false
         }
     }
 
@@ -957,6 +1038,13 @@ object AnnouncementScheduleStore {
 object AnnouncementFrequencyStore {
     private const val PREFS_NAME = "one_crore_announcements_prefs"
     private const val KEY_DAILY_CAP = "configured_max_shows_per_day"
+    // Round 3 Area C: frequency records are bounded. One
+    // ann_state_* key per announcement ever shown accumulated
+    // forever; past the cap the stalest records (oldest
+    // last-shown/dismissed) drop. Their announcements' windows
+    // have long ended, so no live suppression is lost.
+    internal const val MAX_FREQUENCY_RECORDS = 200
+    private const val MAX_IMPRESSION_TIMESTAMPS = 50
     const val SEVEN_DAYS_MILLIS = 7L * 24L * 60L * 60L * 1000L
     const val MIN_SHOW_INTERVAL_MILLIS = AnnouncementItem.MIN_SHOW_INTERVAL_MILLIS
     const val MIN_CONFIGURABLE_DAILY_CAP = AnnouncementItem.MIN_CONFIGURABLE_DAILY_CAP
@@ -979,9 +1067,11 @@ object AnnouncementFrequencyStore {
     }
 
     fun setConfiguredMaxShowsPerDay(context: Context, value: Int) {
+        AnnouncementStoreLock.withLock {
         configuredMaxShowsPerDay = value
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putInt(KEY_DAILY_CAP, configuredMaxShowsPerDay).apply()
+        }
     }
 
     // Fix 167 (Round 10 L4-P3-1): the 10-min gap must not be bypassed
@@ -1010,7 +1100,15 @@ object AnnouncementFrequencyStore {
             return maxOf(wallDelta, 0L)
         }
         val elapsedDelta = SystemClock.elapsedRealtime() - lastShownAtElapsedRealtime
-        return maxOf(wallDelta, elapsedDelta)
+        // Round 3 Area C: after a reboot elapsedRealtime restarts
+        // near 0, so a pre-reboot stamp yields a NEGATIVE elapsed
+        // delta; with the wall clock also moved back both deltas
+        // are negative and the old max() fell outside
+        // `0 until minInterval`, opening the gap at once. A
+        // negative delta is never evidence the gap passed — clamp
+        // at 0 (within gap). A correct wall clock still opens the
+        // gap after a reboot via wallDelta.
+        return maxOf(wallDelta, elapsedDelta, 0L)
     }
 
     private fun isWithinGap(
@@ -1124,6 +1222,7 @@ object AnnouncementFrequencyStore {
         userId: String,
         announcement: AnnouncementItem
     ) {
+        AnnouncementStoreLock.withLock {
         if (!announcement.showOnce) return
         val current = readRecord(context, userId, announcement.id)
         val nowMillis = System.currentTimeMillis()
@@ -1146,6 +1245,7 @@ object AnnouncementFrequencyStore {
                 lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, announcement.updatedAtMillis)
             )
         )
+        }
     }
 
     private fun stateKey(userId: String, announcementId: String): String {
@@ -1219,6 +1319,7 @@ object AnnouncementFrequencyStore {
         nowMillis: Long = System.currentTimeMillis(),
         zoneId: ZoneId = ZoneId.systemDefault()
     ) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val obj = JSONObject().apply {
             put("todayCount", audienceContext.todayCount)
@@ -1234,6 +1335,7 @@ object AnnouncementFrequencyStore {
             )
         }
         prefs.edit().putString(audienceContextKey(userId), obj.toString()).apply()
+        }
     }
 
     fun readCachedAudienceContext(
@@ -1336,7 +1438,13 @@ object AnnouncementFrequencyStore {
         // covers both the popup and the push. The start day is the
         // PKT calendar day (Fix 298), not UTC.
         if (announcement.showOnce) {
-            if (pktLocalDate(showOnceDayMillis(announcement)) != pktLocalDate(nowMillis)) {
+            // Round 3 Area C: unknown start (<= 0) is consistent
+            // with isShowOnceExpired / the direct-tap path — it
+            // never blocks on the day check (the version/impression
+            // check below is the once-ever guard). Before, this
+            // branch compared pktLocalDate(0) to today and blocked
+            // forever while the tap path allowed it.
+            if (isShowOnceExpired(announcement, nowMillis)) {
                 return false
             }
             val shownThisVersion = if (announcement.updatedAtMillis > 0L) {
@@ -1576,6 +1684,7 @@ object AnnouncementFrequencyStore {
         userId: String,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         val cutoffMillis = nowMillis - SEVEN_DAYS_MILLIS
         val current = readPushGlobalRecord(context, userId)
         val updated = (current.impressionTimestamps + nowMillis).filter { it >= cutoffMillis }
@@ -1590,6 +1699,7 @@ object AnnouncementFrequencyStore {
                 lastShownAtElapsedRealtime = SystemClock.elapsedRealtime()
             )
         )
+        }
     }
 
     // Fix 73 (Round 2): a push show must count toward the announcement's
@@ -1605,6 +1715,7 @@ object AnnouncementFrequencyStore {
         announcement: AnnouncementItem,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         val cutoffMillis = nowMillis - SEVEN_DAYS_MILLIS
         val currentDoc = readRecord(context, userId, announcement.id)
         val updatedDocTimestamps = (currentDoc.impressionTimestamps + nowMillis)
@@ -1627,6 +1738,7 @@ object AnnouncementFrequencyStore {
             return
         }
         recordPushSent(context, userId, nowMillis)
+        }
     }
 
     fun selectNextEligibleAnnouncement(
@@ -1664,6 +1776,7 @@ object AnnouncementFrequencyStore {
         announcement: AnnouncementItem,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         val cutoffMillis = nowMillis - SEVEN_DAYS_MILLIS
 
         val currentDoc = readRecord(context, userId, announcement.id)
@@ -1703,6 +1816,7 @@ object AnnouncementFrequencyStore {
                 lastShownAtElapsedRealtime = SystemClock.elapsedRealtime()
             )
         )
+        }
     }
 
     fun markActedOn(
@@ -1718,6 +1832,7 @@ object AnnouncementFrequencyStore {
         actedOnVersionMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val current = readRecord(context, userId, announcementId)
         val updatedTimestamps = if (current.impressionTimestamps.isEmpty()) {
@@ -1746,6 +1861,7 @@ object AnnouncementFrequencyStore {
                 actedOnVersionMillis = maxOf(current.actedOnVersionMillis, actedOnVersionMillis)
             )
         )
+        }
     }
 
     /**
@@ -1761,6 +1877,7 @@ object AnnouncementFrequencyStore {
         announcementId: String,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val current = readRecord(context, userId, announcementId)
         writeRecord(
@@ -1775,6 +1892,7 @@ object AnnouncementFrequencyStore {
                 lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis)
             )
         )
+        }
     }
 
     // Fix 119 (Round 7 A-P3-8): the version-blind hasActedOn is dead —
@@ -1813,12 +1931,14 @@ object AnnouncementFrequencyStore {
     // look "active" for up to one threshold after upgrading. Clearing once
     // makes the first vC7 resolution derive purely from counted days.
     fun clearCachedAudienceContextsOnce(context: Context) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.getBoolean("ann_audience_ctx_migrated_vc7", false)) return
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith("ann_audience_ctx_") }.forEach { editor.remove(it) }
         editor.putBoolean("ann_audience_ctx_migrated_vc7", true)
         editor.apply()
+        }
     }
 
     fun resetForTest(context: Context) {
@@ -1907,7 +2027,10 @@ object AnnouncementFrequencyStore {
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        record.impressionTimestamps.forEach { arr.put(it) }
+        // Round 3 Area C: bound the stored list (the newest
+        // stamps are the ones caps/gaps read).
+        record.impressionTimestamps.sorted().takeLast(MAX_IMPRESSION_TIMESTAMPS)
+            .forEach { arr.put(it) }
         val obj = JSONObject().apply {
             put("timestamps", arr)
             put("actedOn", record.actedOn)
@@ -1921,6 +2044,26 @@ object AnnouncementFrequencyStore {
         prefs.edit()
             .putString(stateKey(userId, announcementId), obj.toString())
             .apply()
+        pruneFrequencyRecords(context)
+    }
+
+    // Round 3 Area C: see MAX_FREQUENCY_RECORDS. Runs under the
+    // store lock via every writeRecord caller.
+    internal fun pruneFrequencyRecords(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val stateKeys = prefs.all.keys.filter { it.startsWith("ann_state_") }
+        if (stateKeys.size <= MAX_FREQUENCY_RECORDS) return
+        fun staleness(key: String): Long = try {
+            val obj = JSONObject(prefs.getString(key, null) ?: "")
+            maxOf(obj.optLong("lastShownAtMillis", 0L), obj.optLong("dismissedAtMillis", 0L))
+        } catch (_: Exception) {
+            0L
+        }
+        val editor = prefs.edit()
+        stateKeys.sortedBy { staleness(it) }
+            .take(stateKeys.size - MAX_FREQUENCY_RECORDS)
+            .forEach { editor.remove(it) }
+        editor.apply()
     }
 
     private fun readGlobalRecord(context: Context, userId: String): GlobalStoredRecord {
@@ -1954,7 +2097,8 @@ object AnnouncementFrequencyStore {
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        record.impressionTimestamps.forEach { arr.put(it) }
+        record.impressionTimestamps.sorted().takeLast(MAX_IMPRESSION_TIMESTAMPS)
+            .forEach { arr.put(it) }
         val obj = JSONObject().apply {
             put("timestamps", arr)
             put("lastShownAtMillis", record.lastShownAtMillis)
@@ -1996,7 +2140,8 @@ object AnnouncementFrequencyStore {
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        record.impressionTimestamps.forEach { arr.put(it) }
+        record.impressionTimestamps.sorted().takeLast(MAX_IMPRESSION_TIMESTAMPS)
+            .forEach { arr.put(it) }
         val obj = JSONObject().apply {
             put("timestamps", arr)
             put("lastShownAtMillis", record.lastShownAtMillis)

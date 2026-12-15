@@ -100,11 +100,13 @@ object MilestoneAnnouncementManager {
         userId: String,
         announcementId: String
     ) {
+        AnnouncementStoreLock.withLock {
         if (!isMilestoneAnnouncementId(announcementId)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = (prefs.getStringSet(completedKey(userId), emptySet()) ?: emptySet()).toMutableSet()
         if (current.add(announcementId)) {
             prefs.edit().putStringSet(completedKey(userId), current).apply()
+        }
         }
     }
 

@@ -420,7 +420,11 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             } else {
                 val stage2 = runCatching {
                     qaDao.searchByTokens(
-                        buildTokenQuery("local_qa", "keywordsNormText", tokens, MAX_RESULTS - stage1.size)
+                        buildTokenQuery(
+                            "local_qa", "keywordsNormText", tokens,
+                            MAX_RESULTS - stage1.size,
+                            excludeIds = stage1.map { it.id }
+                        )
                     ).map { it.toQaEntry() }
                 }.getOrDefault(emptyList())
                 (stage1 + stage2).distinctBy { it.id }
@@ -453,7 +457,8 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                             buildTokenQueryForCategory(
                                 "local_qa", "keywordsNormText",
                                 LocalDataSync.DUROOD_CATEGORY, tokens,
-                                MAX_RESULTS - andFetch.size, matchAll = false
+                                MAX_RESULTS - andFetch.size, matchAll = false,
+                                excludeIds = andFetch.map { it.id }
                             )
                         ).map { it.toQaEntry() }
                     }.getOrDefault(emptyList())
@@ -682,6 +687,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val byId = ranked.associateBy { it.id }
             val picked = found.ids.mapNotNull { byId[it] }
             picked + ranked.filter { it.id !in found.ids.toSet() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Round 3 Area C: never swallow cancellation.
+            throw e
         } catch (e: Exception) {
             entries
         }

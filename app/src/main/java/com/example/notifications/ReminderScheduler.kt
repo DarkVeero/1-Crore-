@@ -289,6 +289,15 @@ object ReminderScheduler {
         scheduleWorkManagerBackup(appContext, slot = 1, triggerMillis = trigger1Millis, nowMillis = nowMillis)
         if (!sameSlotTime) {
             scheduleWorkManagerBackup(appContext, slot = 2, triggerMillis = trigger2Millis, nowMillis = nowMillis)
+        } else {
+            // Round 3 Area C: same-time slot 2 — cancel a backup
+            // armed by an earlier (different-times) schedule, not
+            // just skip arming a new one. The stale backup fired
+            // slot 2 at the old time; the evaluate stand-down was
+            // the only guard.
+            runCatching {
+                WorkManager.getInstance(appContext).cancelUniqueWork(WORK_SLOT_2)
+            }
         }
         ensurePeriodicSafeguardWork(appContext)
     }
@@ -572,6 +581,35 @@ object ReminderScheduler {
 
         val activeSlot = slotOverride ?: findDueCatchUpSlot(appContext, now)
 
+        // Round 3 Area C (P2): capture today's due marker before
+        // scheduleReminders advances it to tomorrow. If this
+        // evaluation is BLOCKED (notifications off, target
+        // complete, quota, catch-up not allowed, notify threw),
+        // the marker is restored below — before, the advance
+        // consumed it, so enabling notifications / editing the
+        // count down later that day never caught up.
+        val schedPrefsBefore = appContext
+            .getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
+        val prevDueMarker = when (activeSlot) {
+            1 -> schedPrefsBefore.getLong(KEY_DUE_SLOT_1_MILLIS, 0L)
+            2 -> schedPrefsBefore.getLong(KEY_DUE_SLOT_2_MILLIS, 0L)
+            else -> 0L
+        }
+        fun restoreDueMarkerIfBlocked() {
+            val slot = activeSlot ?: return
+            if (!enabled || !setupCompleted) return
+            val nowMillis = now.toInstant().toEpochMilli()
+            if (prevDueMarker !in 1L..nowMillis) return
+            if (!isSameLocalDate(prevDueMarker, now)) return
+            appContext.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(
+                    if (slot == 1) KEY_DUE_SLOT_1_MILLIS else KEY_DUE_SLOT_2_MILLIS,
+                    prevDueMarker
+                )
+                .apply()
+        }
+
         // Reschedule upcoming reminders; advance past today's window for the slot that just fired
         // so minor RTC wakeups (e.g. 17:59:59) don't re-trigger the same slot a second later.
         scheduleReminders(
@@ -589,7 +627,10 @@ object ReminderScheduler {
 
         if (!enabled || !setupCompleted) return@withLock false
         val slot = activeSlot ?: return@withLock false
-        if (slotOverride == null && !allowCatchUp) return@withLock false
+        if (slotOverride == null && !allowCatchUp) {
+            restoreDueMarkerIfBlocked()
+            return@withLock false
+        }
 
         // C-P3-5: both slots set to the same time used to fire two identical
         // notifications at once. Slot 1 owns that time; slot 2 stands down.
@@ -631,11 +672,15 @@ object ReminderScheduler {
 
         // Correct condition: NO reminder if today's daily target is already complete
         if (!isTargetIncomplete(todayCount, dailyTarget)) {
+            restoreDueMarkerIfBlocked()
             return@withLock false
         }
 
         ensureNotificationChannel(appContext)
-        if (!areNotificationsAllowed(appContext)) return@withLock false
+        if (!areNotificationsAllowed(appContext)) {
+            restoreDueMarkerIfBlocked()
+            return@withLock false
+        }
 
         // C-P3-4: check the per-slot + max-2-per-day quota BEFORE notifying,
         // but only CONSUME it after the notification actually shows. The old
@@ -643,6 +688,7 @@ object ReminderScheduler {
         // (permission revoked in between) silently ate one of the 2 daily
         // reminders even though nothing was shown.
         if (!canSendSlotToday(appContext, todayKey, slot)) {
+            restoreDueMarkerIfBlocked()
             return@withLock false
         }
 
@@ -677,9 +723,16 @@ object ReminderScheduler {
             // C-P3-4: spend the quota only now that the notification is shown.
             // runCatching: if the DataStore write itself fails, the shown
             // notification still counts — never crash the worker over the mark.
-            runCatching { markSlotSentToday(appContext, todayKey, slot) }
+            try {
+                markSlotSentToday(appContext, todayKey, slot)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Shown notification still counts; never crash over the mark.
+            }
             true
         } catch (_: SecurityException) {
+            restoreDueMarkerIfBlocked()
             false
         }
     }

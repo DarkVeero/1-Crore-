@@ -90,7 +90,13 @@ object AnnouncementScheduledDispatcher {
         // and any alarm set before the pause is cancelled, or it would
         // still fire at its scheduled time.
         if (!item.active) {
-            cancelScheduledAnnouncement(appContext, item.id)
+            // Round 3 Area C (P1): cancel the ALARM only and
+            // preserve a pending offline edit — the old
+            // cancelScheduledAnnouncement deleted the stored
+            // copy, so pausing offline (the repository saves the
+            // pending paused edit, then calls here) destroyed the
+            // very edit that still owed the cloud a write.
+            pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
             return
         }
         // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
@@ -175,6 +181,32 @@ object AnnouncementScheduledDispatcher {
         if (announcementId.isBlank()) return
         val appContext = context.applicationContext
         AnnouncementScheduleStore.removeAnnouncement(appContext, announcementId)
+        cancelAlarmOnly(appContext, announcementId)
+    }
+
+    // Round 3 Area C (P1): the pause twin of
+    // cancelScheduledAnnouncement — alarm cancelled, tray copy
+    // is the caller's job, and a pending offline edit survives
+    // (marked paused) instead of being deleted with the stored
+    // copy. FCM retract + cloud-sync pause route here too.
+    fun pauseScheduledAnnouncement(
+        context: Context,
+        announcementId: String,
+        versionMillis: Long = 0L,
+        syncCommit: Boolean = false
+    ) {
+        if (announcementId.isBlank()) return
+        val appContext = context.applicationContext
+        AnnouncementScheduleStore.removeAnnouncementPreservingPending(
+            appContext, announcementId, versionMillis, syncCommit
+        )
+        cancelAlarmOnly(appContext, announcementId)
+    }
+
+    // AlarmManager cancel only — the stored copy is untouched.
+    fun cancelAlarmOnly(context: Context, announcementId: String) {
+        if (announcementId.isBlank()) return
+        val appContext = context.applicationContext
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(appContext, ScheduledAnnouncementReceiver::class.java).apply {
             action = ACTION_DISPATCH_SCHEDULED_ANNOUNCEMENT
@@ -204,6 +236,7 @@ object AnnouncementScheduledDispatcher {
     // one alarm had already fired. Retries at +11 min, +1 h, +6 h
     // per id+version, then stops (app-open reschedule remains).
     private const val RETRY_PREFS_NAME = "one_crore_announcement_dispatch_retry"
+    internal const val MAX_RETRY_KEYS = 100
     private val RETRY_DELAYS_MILLIS = longArrayOf(
         11L * 60L * 1000L, 60L * 60L * 1000L, 6L * 60L * 60L * 1000L
     )
@@ -214,19 +247,32 @@ object AnnouncementScheduledDispatcher {
         versionMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
         val key = "retry_${announcementId}_$versionMillis"
         val attempt = prefs.getInt(key, 0)
         if (attempt >= RETRY_DELAYS_MILLIS.size) return
-        prefs.edit().putInt(key, attempt + 1).apply()
+        val editor = prefs.edit().putInt(key, attempt + 1)
+        // Round 3 Area C: retry keys are bounded — one key per
+        // id+version accumulated forever (only a successful post
+        // cleared its own). Past the cap, other ids' spent keys
+        // drop; the current key always lands.
+        val retryKeys = prefs.all.keys.filter { it.startsWith("retry_") && it != key }
+        if (retryKeys.size >= MAX_RETRY_KEYS) {
+            retryKeys.take(retryKeys.size - MAX_RETRY_KEYS + 1)
+                .forEach { editor.remove(it) }
+        }
+        editor.apply()
         scheduleAlarmManagerTrigger(
             appContext, announcementId, nowMillis + RETRY_DELAYS_MILLIS[attempt]
         )
+        }
     }
 
     private fun clearRetryAttempts(context: Context, announcementId: String) {
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext
             .getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
@@ -234,6 +280,7 @@ object AnnouncementScheduledDispatcher {
             .filter { it.startsWith("retry_${announcementId}_") }
             .forEach { editor.remove(it) }
         editor.apply()
+        }
     }
 
     private fun scheduleAlarmManagerTrigger(

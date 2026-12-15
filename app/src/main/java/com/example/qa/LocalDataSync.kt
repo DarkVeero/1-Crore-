@@ -158,6 +158,21 @@ object LocalDataSync {
     private val dataVersion = AtomicLong(0L)
     fun currentDataVersion(): Long = dataVersion.get()
 
+    // Round 3 Area C: the SHA-256 of the last imported file per
+    // key. Meta carries only the version, so a same-version
+    // re-export (fixed content, version not bumped) was skipped
+    // forever by syncFile's version check.
+    private const val SHA_PREFS_NAME = "one_crore_local_data_sha"
+    internal fun storedSha256(context: Context, key: String): String? =
+        context.applicationContext.getSharedPreferences(SHA_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key, null)?.takeIf { it.isNotBlank() }
+
+    internal fun rememberSha256(context: Context, key: String, sha256: String) {
+        if (sha256.isBlank()) return
+        context.applicationContext.getSharedPreferences(SHA_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(key, sha256.lowercase()).apply()
+    }
+
     private val started = AtomicBoolean(false)
     private val syncInFlight = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -177,7 +192,12 @@ object LocalDataSync {
         val version: Int,
         val starter: ManifestFile?,
         val books: ManifestFile?,
-        val durood: ManifestFile? = null
+        val durood: ManifestFile? = null,
+        // Round 3 Area C: keys present in the manifest but
+        // REJECTED by parseFile (bad URL/version/hash). Absent
+        // and rejected both read as null above; only rejected
+        // must queue the retry chain (see syncNow).
+        val rejectedKeys: Set<String> = emptySet()
     )
 
     // Round 1 Area C: readiness is meta AND non-empty tables. Meta
@@ -239,8 +259,14 @@ object LocalDataSync {
     // logged and the status goes to ERROR (when the data is still
     // incomplete), so the next trigger retries. Old data stays usable
     // throughout.
-    suspend fun syncNow(context: Context) {
-        if (!syncInFlight.compareAndSet(false, true)) return
+    // Round 3 Area C: returns true when everything the manifest
+    // lists is on the phone (the retry worker self-chains on
+    // false via Result.retry — see LocalDataSyncWorker).
+    // fromRetryWorker: the worker's own backoff IS the retry
+    // chain, so it must not also enqueue scheduleRetry (REPLACE
+    // would cancel the running worker and loop).
+    suspend fun syncNow(context: Context, fromRetryWorker: Boolean = false): Boolean {
+        if (!syncInFlight.compareAndSet(false, true)) return false
         try {
             val appContext = context.applicationContext
             val db = AppDatabase.getInstance(appContext)
@@ -270,13 +296,13 @@ object LocalDataSync {
                 // the next open).
                 Log.w(TAG, "Manifest fetch failed", e)
                 finishStatus(db)
-                scheduleRetryIfIncomplete(appContext, db)
-                return
+                if (!fromRetryWorker) scheduleRetryIfIncomplete(appContext, db)
+                return isStarterReady(db)
             }
             if (manifest == null) {
                 finishStatus(db)
-                scheduleRetryIfIncomplete(appContext, db)
-                return
+                if (!fromRetryWorker) scheduleRetryIfIncomplete(appContext, db)
+                return isStarterReady(db)
             }
             // Round 2 Area C: a manifest whose starter entry was
             // rejected (e.g. a non-https URL — see parseManifest)
@@ -286,8 +312,10 @@ object LocalDataSync {
             if (manifest.starter == null) {
                 Log.w(TAG, "Manifest has no usable starter entry; queueing retry")
                 finishStatus(db, booksRequired = manifest.books != null)
-                runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
-                    .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+                if (!fromRetryWorker) {
+                    runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
+                        .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+                }
                 // Books/durood entries may still be usable below.
             }
             // FALLBACK (owner spec 15:23): drop part files that belong
@@ -318,15 +346,28 @@ object LocalDataSync {
             manifest.durood?.let { file -> syncFile(appContext, db, KEY_DUROOD, file) }
             val booksRequired = manifest.books != null
             finishStatus(db, booksRequired)
-            if (manifest.starter == null) {
-                runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
-                    .onFailure { Log.w(TAG, "Retry schedule failed", it) }
-            } else {
-                scheduleRetryIfIncomplete(
-                    appContext, db, booksRequired,
-                    duroodRequired = manifest.durood != null
-                )
+            // Round 3 Area C: a REJECTED books/durood entry (bad
+            // URL/version/hash in the manifest) queues the retry
+            // chain exactly like a rejected starter — before, an
+            // already-ready phone saw "complete" and the rejected
+            // update silently never arrived.
+            val complete = manifest.starter != null &&
+                manifest.rejectedKeys.isEmpty() &&
+                isStarterReady(db) &&
+                (!booksRequired || isBooksReady(db)) &&
+                (manifest.durood == null || isDuroodReady(db))
+            if (!fromRetryWorker) {
+                if (manifest.starter == null || manifest.rejectedKeys.isNotEmpty()) {
+                    runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
+                        .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+                } else {
+                    scheduleRetryIfIncomplete(
+                        appContext, db, booksRequired,
+                        duroodRequired = manifest.durood != null
+                    )
+                }
             }
+            return complete
         } finally {
             syncInFlight.set(false)
         }
@@ -440,6 +481,7 @@ object LocalDataSync {
         }.bufferedReader(Charsets.UTF_8).readText()
         val imported = importStarterData(db, jsonText, file)
         if (imported) {
+            rememberSha256(context, KEY_STARTER, file.sha256)
             dataVersion.incrementAndGet()
             Log.i(TAG, "Bundled starter v${file.version} imported")
         }
@@ -461,7 +503,19 @@ object LocalDataSync {
             val local = db.localDataMetaDao().getMeta(key)
             // Round 1 Area C: a current version with empty tables is
             // NOT done — fall through and re-download/re-import.
-            if (local != null && local.version >= file.version && isFileReady(db, key)) return true
+            // Round 3 Area C: same version but a CHANGED sha is a
+            // re-export — re-import it. A missing stored sha
+            // (imported before this fix) seeds from the manifest
+            // so the NEXT change is caught.
+            if (local != null && local.version >= file.version && isFileReady(db, key)) {
+                val storedSha = storedSha256(context, key)
+                if (storedSha == null) {
+                    rememberSha256(context, key, file.sha256)
+                    return true
+                }
+                if (storedSha == file.sha256.lowercase()) return true
+                Log.i(TAG, "File $key sha changed at v${file.version}; re-importing")
+            }
             val gzBytes = downloadResumable(context, key, file) ?: return false
             if (gzBytes.size != file.bytes) {
                 Log.w(TAG, "File $key size mismatch: ${gzBytes.size} != ${file.bytes}")
@@ -479,6 +533,7 @@ object LocalDataSync {
                 else -> false
             }
             if (imported) {
+                rememberSha256(context, key, file.sha256)
                 dataVersion.incrementAndGet()
                 Log.i(TAG, "File $key v${file.version} imported")
             } else {
@@ -533,6 +588,33 @@ object LocalDataSync {
             Log.w(TAG, "Starter import rejected: empty qa=${qa.size} notes=${notes.size} books=${books.size}")
             return false
         }
+        // Round 3 Area C: mismatched rows reject the file. A
+        // starter Q&A claiming the durood category would be
+        // preserved/replaced as a durood row; a notes-array row
+        // typed as a book (or a books-array row typed notes)
+        // breaks the merge + readiness counts the same way.
+        if (qa.any { it.category.equals(DUROOD_CATEGORY, ignoreCase = true) } ||
+            notes.any { it.type != "notes" } ||
+            books.any { it.type == "notes" }
+        ) {
+            Log.w(TAG, "Starter import rejected: category/type mismatch")
+            return false
+        }
+        // Round 3 Area C: empty-category consistency with
+        // isStarterReady (qa + notes + non-notes all present).
+        // An import that leaves a category empty on a phone with
+        // none already must not bump meta — before, meta bumped,
+        // readiness stayed false, and every sync re-downloaded
+        // the same file. A category already on the phone is
+        // preserved by the merges, so that import may proceed.
+        if (notes.isEmpty() && db.localBookDao().countByType("notes") == 0) {
+            Log.w(TAG, "Starter import rejected: no notes in file or on phone")
+            return false
+        }
+        if (books.isEmpty() && db.localBookDao().countNonNotes() == 0) {
+            Log.w(TAG, "Starter import rejected: no books in file or on phone")
+            return false
+        }
         if (qa.distinctBy { it.id }.size != qa.size ||
             (notes + books).distinctBy { it.id }.size != notes.size + books.size
         ) {
@@ -578,9 +660,17 @@ object LocalDataSync {
             // stays false forever and Ask shows "Downloading, please
             // wait." on every search (QaRepository + BookRepository
             // both gate their downloading flag on it).
-            db.localDataMetaDao().upsert(
-                LocalDataMetaEntity(KEY_BOOKS, file.version, System.currentTimeMillis(), books.size)
-            )
+            // Round 3 Area C: never bump KEY_BOOKS meta for an
+            // empty books category (meta said current while
+            // isBooksReady's count said otherwise).
+            if (books.isNotEmpty() || db.localBookDao().countNonNotes() > 0) {
+                db.localDataMetaDao().upsert(
+                    LocalDataMetaEntity(
+                        KEY_BOOKS, file.version, System.currentTimeMillis(),
+                        if (books.isNotEmpty()) books.size else db.localBookDao().countNonNotes()
+                    )
+                )
+            }
         }
         return true
     }
@@ -601,6 +691,13 @@ object LocalDataSync {
         }
         if (books.isEmpty() || books.distinctBy { it.id }.size != books.size) {
             Log.w(TAG, "Books import rejected: empty or duplicate ids (${books.size})")
+            return false
+        }
+        // Round 3 Area C: a notes-typed row in the books file
+        // would survive mergeBooks as a "note" and break the
+        // catalog counts — reject like the starter side.
+        if (books.any { it.type == "notes" }) {
+            Log.w(TAG, "Books import rejected: notes-typed row")
             return false
         }
         // FALLBACK (owner spec 15:23 — corrupt delta): one
@@ -763,7 +860,15 @@ object LocalDataSync {
         val version = root.optInt("version", 0)
         if (version <= 0) return null
         val files = root.optJSONObject("files") ?: return null
+        val rejected = mutableSetOf<String>()
         fun parseFile(key: String): ManifestFile? {
+            // Round 3 Area C: present-but-invalid is tracked as
+            // rejected (absent stays absent) so syncNow retries
+            // books/durood rejections too, not only starter.
+            fun reject(): ManifestFile? {
+                rejected.add(key)
+                return null
+            }
             val obj = files.optJSONObject(key) ?: return null
             val url = obj.strOr("url", "")
             // The bundled manifest has no URL (the file is an asset);
@@ -773,36 +878,51 @@ object LocalDataSync {
             // the remote manifest — it was the one file whose URL
             // was never checked, so a downgraded http starter URL
             // would have been downloaded as-is.
+            // Round 3 Area C: scheme compare is case-insensitive
+            // ("HTTPS://…" is a valid https URL the old check
+            // rejected, silently dropping the update).
             if ((requireHttpsUrls || key == KEY_BOOKS || key == KEY_DUROOD) &&
-                !url.startsWith("https://")
-            ) return null
+                !url.startsWith("https://", ignoreCase = true)
+            ) return reject()
             val entries = obj.optJSONObject("entries")
             // Round 1 Area C: a manifest entry with no/oversized byte
             // count or a malformed hash is not downloadable — reject
             // the entry instead of trusting it as a size bound.
             val declaredBytes = obj.optInt("bytes", 0)
             val declaredSha = obj.strOr("sha256", "")
-            if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return null
-            if (!declaredSha.matches(Regex("[0-9a-fA-F]{64}"))) return null
+            if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return reject()
+            if (!declaredSha.matches(Regex("[0-9a-fA-F]{64}"))) return reject()
+            // Round 3 Area C: per-file version must be positive
+            // (an explicit 0/negative version imported as
+            // "version 0" and then never updated), and entry
+            // counts must not be negative (a negative count
+            // skipped every count check).
+            val fileVersion = obj.optInt("version", version)
+            if (fileVersion <= 0) return reject()
+            val counts = listOf(
+                entries?.optInt("qa", 0) ?: 0,
+                entries?.optInt("notes", 0) ?: 0,
+                entries?.optInt("books", 0) ?: 0,
+                entries?.optInt("durood", 0) ?: 0
+            )
+            if (counts.any { it < 0 }) return reject()
             return ManifestFile(
                 url = url,
                 sha256 = obj.strOr("sha256", ""),
                 bytes = obj.optInt("bytes", 0),
                 // Per-file version when the manifest carries one,
                 // otherwise the manifest's own version.
-                version = obj.optInt("version", version),
+                version = fileVersion,
                 qaCount = entries?.optInt("qa", 0) ?: 0,
                 notesCount = entries?.optInt("notes", 0) ?: 0,
                 booksCount = entries?.optInt("books", 0) ?: 0,
                 duroodCount = entries?.optInt("durood", 0) ?: 0
             )
         }
-        return Manifest(
-            version,
-            parseFile(KEY_STARTER),
-            parseFile(KEY_BOOKS),
-            parseFile(KEY_DUROOD)
-        )
+        val starter = parseFile(KEY_STARTER)
+        val books = parseFile(KEY_BOOKS)
+        val durood = parseFile(KEY_DUROOD)
+        return Manifest(version, starter, books, durood, rejected.toSet())
     }
 
     private fun httpGetText(url: String): String? {
@@ -1064,7 +1184,10 @@ object LocalDataSync {
                     titleAr = obj.strOr("titleAr", ""),
                     bookName = obj.strOr("bookName", ""),
                     reference = obj.strOr("reference", ""),
-                    category = obj.strOr("category", ""),
+                    // Round 3 Area C: trim — " Durood " / "Madani
+                    // Muzakra " variants broke category equality
+                    // (readiness counts, durood preservation).
+                    category = obj.strOr("category", "").trim(),
                     duroodTextAr = obj.strOr("duroodTextAr", ""),
                     linkedDuroodId = obj.strOr("linkedDuroodId", ""),
                     linkedDuroodLabel = obj.strOr("linkedDuroodLabel", ""),
@@ -1098,7 +1221,11 @@ object LocalDataSync {
                     // docId too — fall back to "id" just in case.
                     id = obj.strOr("docId", "").ifBlank { obj.strOr("id", "") },
                     title = obj.strOr("title", ""),
-                    type = obj.strOr("type", "book").ifBlank { "book" },
+                    // Round 3 Area C: normalize type — "Notes" /
+                    // " notes " rows were invisible to the exact
+                    // type='notes' readiness/merge queries.
+                    type = obj.strOr("type", "book").trim().lowercase()
+                        .ifBlank { "book" },
                     source = obj.strOr("source", "drive").ifBlank { "drive" },
                     driveUrl = obj.strOr("driveUrl", ""),
                     downloadUrl = obj.strOr("downloadUrl", ""),
@@ -1167,12 +1294,17 @@ object LocalDataSync {
         params: WorkerParameters
     ) : CoroutineWorker(appContext, params) {
         override suspend fun doWork(): Result {
-            return try {
-                syncNow(applicationContext)
-                Result.success()
-            } catch (_: Exception) {
-                Result.success()
-            }
+            // Round 3 Area C: self-chain — an incomplete sync
+            // returns Result.retry() so WorkManager's backoff
+            // re-runs THIS worker. Before, doWork always
+            // succeeded and relied on syncNow enqueueing a fresh
+            // retry; with KEEP that enqueue was dropped while
+            // this run was still the pending unique work, and
+            // the chain died until the 30-min periodic tick.
+            val complete = runCatching {
+                syncNow(applicationContext, fromRetryWorker = true)
+            }.getOrDefault(false)
+            return if (complete) Result.success() else Result.retry()
         }
 
         companion object {
@@ -1184,8 +1316,12 @@ object LocalDataSync {
             // and retries with exponential backoff. The worker calls
             // syncNow; if the data is still incomplete, syncNow
             // queues this again — the chain only ends on success.
-            // KEEP: one pending retry is enough, a second failure
-            // while one is queued does not stack another.
+            // Round 3 Area C: REPLACE, not KEEP — a fresh failure
+            // replaces the pending retry (new backoff/constraint
+            // evaluation) instead of being dropped because an
+            // older retry is still queued. The running worker
+            // never calls this for itself (fromRetryWorker), so
+            // REPLACE cannot cancel a live sync into a loop.
             fun scheduleRetry(context: Context) {
                 val appContext = context.applicationContext
                 val constraints = Constraints.Builder()
@@ -1201,7 +1337,7 @@ object LocalDataSync {
                 try {
                     WorkManager.getInstance(appContext).enqueueUniqueWork(
                         UNIQUE_LOCAL_DATA_SYNC_RETRY,
-                        ExistingWorkPolicy.KEEP,
+                        ExistingWorkPolicy.REPLACE,
                         request
                     )
                 } catch (_: IllegalStateException) {

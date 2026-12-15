@@ -137,7 +137,7 @@ private fun configuredAnswerLangs(config: QaConfig): List<QaAnswerLang> {
 
 // Fix 251: the popup opens with a mode chooser — Question (answers) or
 // Book (PDFs). The mode decides which cloud collection is searched.
-private enum class AskMode {
+internal enum class AskMode {
     NONE,
     QUESTION,
     BOOK
@@ -145,16 +145,56 @@ private enum class AskMode {
 
 // Fix 251: Ask history — local only (SharedPreferences, never the cloud).
 // Every search is saved, newest first, max 20, deduped. Tap re-runs it.
-private data class AskHistoryItem(val mode: AskMode, val query: String)
+internal data class AskHistoryItem(val mode: AskMode, val query: String)
 
-private object AskHistoryStore {
+internal object AskHistoryStore {
     private const val PREFS_NAME = "ask_history_prefs"
-    private const val KEY_HISTORY = "history_v1"
+    private const val KEY_HISTORY = "history_v2"
+    private const val KEY_HISTORY_V1 = "history_v1"
     private const val MAX_HISTORY = 20
+    // Round 3 Area C: per-query length cap (a pasted essay was
+    // stored whole, 20 times).
+    internal const val MAX_QUERY_CHARS = 500
+
+    // Round 3 Area C: escape the record separators. A query
+    // containing a newline or \u0001 split into fake history
+    // entries (or swallowed the next one) on reload.
+    internal fun encodeQuery(query: String): String = query
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\u0001", "\\u0001")
+
+    internal fun decodeQuery(raw: String): String {
+        val out = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            if (raw[i] == '\\' && i + 1 < raw.length) {
+                when (raw[i + 1]) {
+                    'n' -> { out.append('\n'); i += 2 }
+                    'r' -> { out.append('\r'); i += 2 }
+                    '\\' -> { out.append('\\'); i += 2 }
+                    'u' -> {
+                        if (raw.startsWith("\\u0001", i)) {
+                            out.append('\u0001'); i += 6
+                        } else {
+                            out.append(raw[i]); i++
+                        }
+                    }
+                    else -> { out.append(raw[i]); i++ }
+                }
+            } else {
+                out.append(raw[i]); i++
+            }
+        }
+        return out.toString()
+    }
 
     fun load(context: Context): List<AskHistoryItem> {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_HISTORY, "") ?: ""
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // v2 (escaped) wins; v1 (raw) migrates on first persist.
+        val v2 = prefs.getString(KEY_HISTORY, null)
+        val raw = v2 ?: prefs.getString(KEY_HISTORY_V1, "") ?: ""
         if (raw.isBlank()) return emptyList()
         return raw.split("\n").mapNotNull { line ->
             val parts = line.split("\u0001", limit = 2)
@@ -164,21 +204,23 @@ private object AskHistoryStore {
                 "B" -> AskMode.BOOK
                 else -> return@mapNotNull null
             }
-            val query = parts[1].trim()
+            val query = (if (v2 != null) decodeQuery(parts[1]) else parts[1])
+                .trim().take(MAX_QUERY_CHARS)
             if (query.isEmpty()) null else AskHistoryItem(mode, query)
-        }
+        }.take(MAX_HISTORY)
     }
 
     private fun persist(context: Context, items: List<AskHistoryItem>) {
-        val raw = items.joinToString("\n") { item ->
-            "${if (item.mode == AskMode.QUESTION) "Q" else "B"}\u0001${item.query}"
+        val raw = items.take(MAX_HISTORY).joinToString("\n") { item ->
+            "${if (item.mode == AskMode.QUESTION) "Q" else "B"}\u0001" +
+                encodeQuery(item.query.take(MAX_QUERY_CHARS))
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putString(KEY_HISTORY, raw).apply()
+            .edit().putString(KEY_HISTORY, raw).remove(KEY_HISTORY_V1).apply()
     }
 
     fun save(context: Context, mode: AskMode, query: String): List<AskHistoryItem> {
-        val clean = query.trim()
+        val clean = query.trim().take(MAX_QUERY_CHARS)
         if (clean.isEmpty() || mode == AskMode.NONE) return load(context)
         val items = (listOf(AskHistoryItem(mode, clean)) + load(context))
             .distinctBy { it.mode to it.query }
@@ -195,7 +237,7 @@ private object AskHistoryStore {
 
     fun clear(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().remove(KEY_HISTORY).apply()
+            .edit().remove(KEY_HISTORY).remove(KEY_HISTORY_V1).apply()
     }
 
     // Fix 277 (B-NEW-24): clear only one mode's history — the "Clear
@@ -206,6 +248,22 @@ private object AskHistoryStore {
         persist(context, items)
         return items
     }
+}
+
+// Round 3 Area C: Ask links are https-only. Book/page URLs come
+// from the data file; a poisoned or mistyped entry (http,
+// javascript:, intent:, file:) must never reach ACTION_VIEW.
+// Host must be present and the URL must carry no whitespace or
+// control characters.
+internal fun isAllowedAskLink(url: String): Boolean {
+    val clean = url.trim()
+    if (clean.isEmpty() || clean.any { it.isWhitespace() || it.isISOControl() }) {
+        return false
+    }
+    if (!clean.startsWith("https://", ignoreCase = true)) return false
+    val host = clean.substring(8).substringBefore('/').substringBefore('?')
+        .substringBefore('#').substringAfter('@').substringBefore(':')
+    return host.isNotBlank() && host.contains('.')
 }
 
 // Fix 251: **bold** markers in an answer render bold; share/copy text
@@ -612,9 +670,14 @@ fun AskQuestionDialog(
             Toast.makeText(context, "Internet is not available", Toast.LENGTH_SHORT).show()
             return
         }
+        // Round 3 Area C: https allowlist (see isAllowedAskLink).
+        if (!isAllowedAskLink(url)) {
+            Toast.makeText(context, "Could not open this link", Toast.LENGTH_SHORT).show()
+            return
+        }
         val opened = runCatching {
             context.startActivity(
-                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url.trim())).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
@@ -889,6 +952,11 @@ fun AskQuestionDialog(
                     }
                     history = AskHistoryStore.save(context, askMode, question)
                     isSearching = false
+                    // Round 3 Area C: this search's OWN final
+                    // entries for the unanswered decision below —
+                    // the shared `results` state may already hold
+                    // a newer search's outcome when Stage 2 lands.
+                    var finalEntries = outcome.entries
                     // Fix 303 (offline rule, owner 15:10): Stage 2
                     // (AI find) is skipped offline — the keyword
                     // match shows directly.
@@ -904,8 +972,11 @@ fun AskQuestionDialog(
                         val found = runCatching {
                             qaRepository.aiFindAnswers(question, outcome.entries)
                         }.getOrNull()
-                        if (found != null && token == searchToken && page == 0) {
-                            results = found
+                        if (found != null) {
+                            finalEntries = found
+                            if (token == searchToken && page == 0) {
+                                results = found
+                            }
                         }
                     }
                     // A normal empty result logs — after Stage 2, so a
@@ -916,7 +987,9 @@ fun AskQuestionDialog(
                     // Once the download is complete, a genuine miss is
                     // logged (type=question) and the empty state shows
                     // the 40-minute promise below.
-                    if (!outcome.searchFailed && !outcome.dataNotReady && !outcome.downloading && results.isEmpty()) {
+                    if (!outcome.searchFailed && !outcome.dataNotReady &&
+                        !outcome.downloading && finalEntries.isEmpty()
+                    ) {
                         qaRepository.logUnanswered(question)
                     }
                 }

@@ -139,7 +139,10 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                 // paused-id emit for any on-screen popup).
                 runCatching { cancelTrayNotification(applicationContext, pausedId) }
                 runCatching {
-                    AnnouncementScheduleStore.removeAnnouncement(
+                    // Round 3 Area C (P1): preserve a pending
+                    // offline edit — a pause retract must not
+                    // delete an unpublished edit with the copy.
+                    AnnouncementScheduleStore.removeAnnouncementPreservingPending(
                         applicationContext, pausedId, syncCommit = true
                     )
                 }
@@ -152,7 +155,9 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     // below were unguarded — a throw in either crashed
                     // the process on push receipt.
                     runCatching {
-                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                        // Round 3 Area C (P1): pause twin — alarm
+                        // cancelled, pending edit preserved.
+                        AnnouncementScheduledDispatcher.pauseScheduledAnnouncement(
                             applicationContext, pausedId
                         )
                     }

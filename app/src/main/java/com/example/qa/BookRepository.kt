@@ -781,7 +781,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val stage1 = fetchBooksStage(tokens, stage1Limit, filters, matchAll = true)
         if (tokens.size <= 1 || stage1.size >= limit) return stage1
         val stage2 = runCatching {
-            fetchBooksStage(tokens, limit - stage1.size, filters, matchAll = false)
+            fetchBooksStage(
+                tokens, limit - stage1.size, filters, matchAll = false,
+                excludeIds = stage1.map { it.id }
+            )
         }.getOrDefault(emptyList())
         return (stage1 + stage2).distinctBy { it.id }
     }
@@ -790,7 +793,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         tokens: List<String>,
         limit: Int,
         filters: SmartFilters,
-        matchAll: Boolean
+        matchAll: Boolean,
+        excludeIds: List<String> = emptyList()
     ): List<BookEntry> {
         return if (filters.typeIsHard && filters.requestedType != null) {
             bookDao.searchByTokensForType(
@@ -800,12 +804,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     filters.requestedType,
                     tokens,
                     limit,
-                    matchAll
+                    matchAll,
+                    excludeIds
                 )
             ).map { it.toBookEntry() }
         } else {
             bookDao.searchByTokens(
-                buildTokenQuery("local_books", "keywordsText", tokens, limit, matchAll)
+                buildTokenQuery(
+                    "local_books", "keywordsText", tokens, limit, matchAll, excludeIds
+                )
             ).map { it.toBookEntry() }
         }
     }

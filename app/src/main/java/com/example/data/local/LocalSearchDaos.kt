@@ -28,7 +28,12 @@ fun buildTokenQuery(
     // tokens (AND), so the exact book/answer reaches the scorer instead
     // of being crowded out of the LIMIT by single-token matches in file
     // order. The OR fill (matchAll=false, the old behaviour) runs second.
-    matchAll: Boolean = false
+    matchAll: Boolean = false,
+    // Round 3 Area C: stage-1 ids excluded from the OR fill.
+    // Without this the fill's LIMIT (MAX - stage1.size) was spent
+    // re-fetching stage-1 rows in file order, distinctBy dropped
+    // them, and the fill added few or no new candidates.
+    excludeIds: List<String> = emptyList()
 ): SupportSQLiteQuery {
     // Empty token list must return nothing (never "all rows") — the
     // callers fall back to the raw tokens first (same guard as the
@@ -37,10 +42,15 @@ fun buildTokenQuery(
         return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
     }
     val where = tokens.joinToString(if (matchAll) " AND " else " OR ") { "$column LIKE ?" }
-    val args = tokens.map { "% $it %" }.toTypedArray()
+    val args = tokens.map { "% $it %" }.toMutableList<Any>()
+    val excludeClause = if (excludeIds.isEmpty()) "" else {
+        args.addAll(excludeIds)
+        " AND id NOT IN (${excludeIds.joinToString(",") { "?" }})"
+    }
+    args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE ($where) LIMIT ?",
-        arrayOf(*args, limit)
+        "SELECT * FROM $table WHERE ($where)$excludeClause LIMIT ?",
+        args.toTypedArray()
     )
 }
 
@@ -58,16 +68,24 @@ fun buildTokenQueryForType(
     tokens: List<String>,
     limit: Int,
     // Fix 322 Step 10: same ALL-tokens exact pass as buildTokenQuery.
-    matchAll: Boolean = false
+    matchAll: Boolean = false,
+    // Round 3 Area C: stage-1 exclusion, as buildTokenQuery.
+    excludeIds: List<String> = emptyList()
 ): SupportSQLiteQuery {
     if (tokens.isEmpty()) {
         return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
     }
     val where = tokens.joinToString(if (matchAll) " AND " else " OR ") { "$column LIKE ?" }
-    val args = tokens.map { "% $it %" }.toTypedArray()
+    val args = mutableListOf<Any>(type)
+    args.addAll(tokens.map { "% $it %" })
+    val excludeClause = if (excludeIds.isEmpty()) "" else {
+        args.addAll(excludeIds)
+        " AND id NOT IN (${excludeIds.joinToString(",") { "?" }})"
+    }
+    args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE type = ? AND ($where) LIMIT ?",
-        arrayOf(type, *args, limit)
+        "SELECT * FROM $table WHERE type = ? AND ($where)$excludeClause LIMIT ?",
+        args.toTypedArray()
     )
 }
 
@@ -87,16 +105,24 @@ fun buildTokenQueryForCategory(
     // AND by default; the OR form fills when the AND pass is short
     // (a filler word like "wala" in "shifa wala durood" must not
     // keep Durood-e-Shifa out of the fetch).
-    matchAll: Boolean = true
+    matchAll: Boolean = true,
+    // Round 3 Area C: stage-1 exclusion, as buildTokenQuery.
+    excludeIds: List<String> = emptyList()
 ): SupportSQLiteQuery {
     if (tokens.isEmpty()) {
         return SimpleSQLiteQuery("SELECT * FROM $table WHERE 1 = 0 LIMIT 0")
     }
     val where = tokens.joinToString(if (matchAll) " AND " else " OR ") { "$column LIKE ?" }
-    val args = tokens.map { "% $it %" }.toTypedArray()
+    val args = mutableListOf<Any>(category)
+    args.addAll(tokens.map { "% $it %" })
+    val excludeClause = if (excludeIds.isEmpty()) "" else {
+        args.addAll(excludeIds)
+        " AND id NOT IN (${excludeIds.joinToString(",") { "?" }})"
+    }
+    args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE category = ? AND ($where) LIMIT ?",
-        arrayOf(category, *args, limit)
+        "SELECT * FROM $table WHERE category = ? AND ($where)$excludeClause LIMIT ?",
+        args.toTypedArray()
     )
 }
 
