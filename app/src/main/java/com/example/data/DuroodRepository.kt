@@ -188,16 +188,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             startedAtMillis = preservedStartedAt,
             pendingSync = true,
             updatedAtMillis = now,
-            // Round 6 Area A P2: field stamps — keep any existing
-            // evidence, stamp the rest at completion.
+            // Round 7 Area A P2: no fabricated stamps — this
+            // path edits no field, so keep existing evidence
+            // (or none); stamping completion time made every
+            // field look just-edited and beat genuine edits
+            // from another phone in the field merge.
             displayNameUpdatedAtMillis =
-                freshExisting?.displayNameUpdatedAtMillis?.takeIf { it > 0L } ?: now,
+                freshExisting?.displayNameUpdatedAtMillis ?: 0L,
             dailyTargetUpdatedAtMillis =
-                freshExisting?.dailyTargetUpdatedAtMillis?.takeIf { it > 0L } ?: now,
+                freshExisting?.dailyTargetUpdatedAtMillis ?: 0L,
             remindersUpdatedAtMillis =
-                freshExisting?.remindersUpdatedAtMillis?.takeIf { it > 0L } ?: now,
+                freshExisting?.remindersUpdatedAtMillis ?: 0L,
             themeUpdatedAtMillis =
-                freshExisting?.themeUpdatedAtMillis?.takeIf { it > 0L } ?: now
+                freshExisting?.themeUpdatedAtMillis ?: 0L
         )
         profileDao.upsertProfile(updated)
         }
@@ -234,12 +237,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             startedAtMillis = preservedStartedAt,
             pendingSync = true,
             updatedAtMillis = now,
+            // Name/target are entered here — stamp them.
+            // Reminders/theme are not edited by setup: keep
+            // their evidence, never fabricate a stamp.
             displayNameUpdatedAtMillis = now,
             dailyTargetUpdatedAtMillis = now,
             remindersUpdatedAtMillis =
-                existing?.remindersUpdatedAtMillis?.takeIf { it > 0L } ?: now,
+                existing?.remindersUpdatedAtMillis ?: 0L,
             themeUpdatedAtMillis =
-                existing?.themeUpdatedAtMillis?.takeIf { it > 0L } ?: now
+                existing?.themeUpdatedAtMillis ?: 0L
         )
         profileDao.upsertProfile(updated)
         }
@@ -533,17 +539,31 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // A fresh / not-setup profile takes the backup as
             // before. Kept-back fields raise the outcome warning.
             var staleBackupKeptLocal = false
-            fun backupFieldApplies(backupStamp: Long, localStamp: Long): Boolean {
+            fun backupFieldApplies(
+                backupStamp: Long,
+                localStamp: Long,
+                valuesEqual: Boolean = false
+            ): Boolean {
                 if (existingProfile == null || !existingProfile.setupCompleted) {
                     return true
                 }
+                // Round 7 Area A P2 (profile compare): an equal
+                // value is not a stale overwrite — applying it
+                // changes nothing and must not raise the stale
+                // warning. And a legacy local row with no field
+                // stamp still carries its row updatedAt as
+                // evidence; comparing against 0 let any stale
+                // backup revert its fields.
+                if (valuesEqual) return true
+                val localEvidence = localStamp.takeIf { it > 0L }
+                    ?: existingProfile.updatedAtMillis
                 val evidence = backupStamp.takeIf { it > 0L }
                     ?: payload.exportedAtMillis.takeIf { it > 0L }
                 if (evidence == null) {
                     staleBackupKeptLocal = true
                     return false
                 }
-                if (evidence < localStamp) {
+                if (evidence < localEvidence) {
                     staleBackupKeptLocal = true
                     return false
                 }
@@ -551,11 +571,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
             val applyName = payload.displayName != null && backupFieldApplies(
                 payload.displayNameUpdatedAtMillis,
-                existingProfile?.displayNameUpdatedAtMillis ?: 0L
+                existingProfile?.displayNameUpdatedAtMillis ?: 0L,
+                valuesEqual = payload.displayName == existingProfile?.displayName
             )
             val applyTarget = payload.dailyTarget != null && backupFieldApplies(
                 payload.dailyTargetUpdatedAtMillis,
-                existingProfile?.dailyTargetUpdatedAtMillis ?: 0L
+                existingProfile?.dailyTargetUpdatedAtMillis ?: 0L,
+                valuesEqual = payload.dailyTarget == existingProfile?.dailyTarget
             )
             val applyReminders = (payload.reminder1Hour != null ||
                 payload.reminder1Minute != null ||
@@ -563,22 +585,42 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 payload.reminder2Minute != null ||
                 payload.remindersEnabled != null) && backupFieldApplies(
                 payload.remindersUpdatedAtMillis,
-                existingProfile?.remindersUpdatedAtMillis ?: 0L
+                existingProfile?.remindersUpdatedAtMillis ?: 0L,
+                valuesEqual = existingProfile != null &&
+                    (payload.reminder1Hour ?: existingProfile.reminder1Hour) ==
+                        existingProfile.reminder1Hour &&
+                    (payload.reminder1Minute ?: existingProfile.reminder1Minute) ==
+                        existingProfile.reminder1Minute &&
+                    (payload.reminder2Hour ?: existingProfile.reminder2Hour) ==
+                        existingProfile.reminder2Hour &&
+                    (payload.reminder2Minute ?: existingProfile.reminder2Minute) ==
+                        existingProfile.reminder2Minute &&
+                    (payload.remindersEnabled ?: existingProfile.remindersEnabled) ==
+                        existingProfile.remindersEnabled
             )
             val applyTheme = payload.themeMode != null && backupFieldApplies(
                 payload.themeUpdatedAtMillis,
-                existingProfile?.themeUpdatedAtMillis ?: 0L
+                existingProfile?.themeUpdatedAtMillis ?: 0L,
+                valuesEqual = payload.themeMode?.let {
+                    com.example.ui.theme.AppThemeMode.fromStorageKey(it).storageKey
+                } == existingProfile?.themeMode
             )
+            // Round 7 Area A P2: never fabricate a stamp from
+            // exportedAt (the field existed then; it was not
+            // edited then). An applied field keeps the later
+            // real stamp; with no real stamp on either side of
+            // an already-setup profile, the deliberate restore
+            // itself is the edit event (now), so the restored
+            // value actually uploads instead of losing the next
+            // merge to absent evidence.
             fun mergedStamp(backupStamp: Long, localStamp: Long, applied: Boolean): Long =
-                maxOf(
-                    localStamp,
-                    if (applied) {
-                        backupStamp.takeIf { it > 0L }
-                            ?: payload.exportedAtMillis.takeIf { it > 0L } ?: 0L
-                    } else {
-                        0L
-                    }
-                )
+                when {
+                    !applied -> localStamp
+                    backupStamp > 0L || localStamp > 0L ->
+                        maxOf(backupStamp, localStamp)
+                    existingProfile?.setupCompleted == true -> now
+                    else -> 0L
+                }
             val mergedProfile = (existingProfile ?: UserProfileEntity(
                 userId = userId,
                 displayName = payload.displayName ?: "Friend"
@@ -678,6 +720,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             var restoreSkippedCounters = 0
             var staleReductionsKept = 0
             val expectedDayCounts = mutableMapOf<String, Long>()
+            val expectedCounters = mutableMapOf<String, Triple<String, Long, Long>>()
             localDb.withTransaction {
             profileDao.upsertProfile(mergedProfile)
             for ((dateKey, backupCount) in payload.days) {
@@ -718,11 +761,37 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // a backup carrying dailyTarget=3100 but days
                     // without their own target restored those days
                     // judged by 2600 on a fresh phone.
-                    val restoredTarget = payload.dayDailyTargets[dateKey]?.takeIf { it > 0 }
-                        ?: localExisting?.dailyTarget?.takeIf { it > 0 }
-                        ?: payload.dailyTarget?.takeIf { it > 0 }
-                        ?: existingProfile?.dailyTarget?.takeIf { it > 0 }
-                        ?: DEFAULT_DAILY_TARGET
+                    // Round 7 Area A P2 (stale backup day
+                    // target): the backup's day target applies
+                    // only when it is not older than the local
+                    // row (and never over a metadata-pending
+                    // local target); the profile-target fallback
+                    // likewise uses the backup profile target
+                    // only when that field actually applied —
+                    // a stale backup re-judged restored days by
+                    // its old target.
+                    val backupDayTarget = payload.dayDailyTargets[dateKey]
+                        ?.takeIf { it > 0 }
+                    val localDayTarget = localExisting?.dailyTarget
+                        ?.takeIf { it > 0 }
+                    val backupTargetStale = localExisting != null &&
+                        localDayTarget != null && backupDayTarget != null &&
+                        backupDayTarget != localDayTarget &&
+                        (localExisting.metadataPendingSync ||
+                            backupEvidenceMillis == null ||
+                            localExisting.updatedAtMillis > backupEvidenceMillis)
+                    if (backupTargetStale) staleBackupKeptLocal = true
+                    val restoredTarget = when {
+                        backupTargetStale -> localDayTarget ?: DEFAULT_DAILY_TARGET
+                        backupDayTarget != null -> backupDayTarget
+                        localDayTarget != null -> localDayTarget
+                        applyTarget -> payload.dailyTarget?.takeIf { it > 0 }
+                            ?: existingProfile?.dailyTarget?.takeIf { it > 0 }
+                            ?: DEFAULT_DAILY_TARGET
+                        else -> existingProfile?.dailyTarget?.takeIf { it > 0 }
+                            ?: payload.dailyTarget?.takeIf { it > 0 }
+                            ?: DEFAULT_DAILY_TARGET
+                    }
                     dailyDao.upsertDay(
                         DailyCountEntity(
                             userId = userId,
@@ -798,9 +867,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 } else {
                     maxOf(localExisting?.currentCount ?: 0L, counter.currentCount)
                 }
+                // Round 7 Area A P2: a metadata-pending local
+                // rename/target is un-uploaded local intent —
+                // backup meta never overwrites it; a stale
+                // backup meta kept back raises the warning
+                // instead of silently keeping either side.
                 val applyCounterMeta = localExisting == null ||
-                    (counterEvidenceMillis != null &&
+                    (!localExisting.metadataPendingSync &&
+                        counterEvidenceMillis != null &&
                         counterEvidenceMillis >= localExisting.updatedAtMillis)
+                if (!applyCounterMeta && localExisting != null &&
+                    (counter.name != localExisting.name ||
+                        counter.targetCount != localExisting.targetCount)
+                ) {
+                    staleBackupKeptLocal = true
+                }
                 val resolvedCounterName = if (applyCounterMeta) {
                     counter.name
                 } else {
@@ -844,28 +925,62 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             backupUpdatedAtMillis = counter.updatedAtMillis,
                             exportedAtMillis = payload.exportedAtMillis
                         ),
+                        // Round 7 Area A P2 (fresh counter
+                        // metadata): a counter with no local row
+                        // is metadata-pending — its name/target
+                        // have never uploaded from this phone,
+                        // and with the flag clear a cloud copy
+                        // under the same id won the merge and
+                        // the restored rename/target was lost.
                         metadataPendingSync =
-                            (localExisting?.metadataPendingSync ?: false) ||
-                                resolvedCounterName != (localExisting?.name ?: resolvedCounterName) ||
-                                resolvedCounterTarget != (localExisting?.targetCount ?: resolvedCounterTarget)
+                            localExisting == null ||
+                                localExisting.metadataPendingSync ||
+                                resolvedCounterName != localExisting.name ||
+                                resolvedCounterTarget != localExisting.targetCount
                     )
+                )
+                expectedCounters[counter.id] = Triple(
+                    resolvedCounterName, resolvedCounterTarget, mergedCount
                 )
                 restoredItems++
             }
-            } // withTransaction
-
-            // 2. Post-restore verification gate: confirm Room state matches expected restored records and Started date
+            // Round 7 Area A P2 (profile compare): verify
+            // INSIDE the transaction, comparing the whole
+            // merged profile and every restored counter — the
+            // old post-commit gate checked only startedAt +
+            // day counts, so a profile/counter mismatch
+            // reported success, and a gate failure after commit
+            // left the half-verified restore in place while
+            // reporting failure. Throwing here rolls back.
             val verifiedProfile = profileDao.getProfile(userId)
-                ?: return Result.failure(IllegalStateException("Restore verification failed: profile missing after restore."))
-            if (verifiedProfile.startedAtMillis != resolvedStartedAt) {
-                return Result.failure(IllegalStateException("Restore verification failed: Started date was not preserved."))
+                ?: throw IllegalStateException(
+                    "Restore verification failed: profile missing after restore."
+                )
+            if (verifiedProfile != mergedProfile) {
+                throw IllegalStateException(
+                    "Restore verification failed: profile was not preserved."
+                )
             }
             for ((dateKey, expectedCount) in expectedDayCounts) {
                 val savedDay = dailyDao.getDay(userId, dateKey)
                 if (savedDay == null || savedDay.count < expectedCount) {
-                    return Result.failure(IllegalStateException("Restore verification failed for $dateKey."))
+                    throw IllegalStateException(
+                        "Restore verification failed for $dateKey."
+                    )
                 }
             }
+            for ((counterId, expected) in expectedCounters) {
+                val saved = customDao.getCounter(counterId)
+                if (saved == null || saved.name != expected.first ||
+                    saved.targetCount != expected.second ||
+                    saved.currentCount < expected.third
+                ) {
+                    throw IllegalStateException(
+                        "Restore verification failed for counter $counterId."
+                    )
+                }
+            }
+            } // withTransaction
 
             Result.success(
                 RestoreOutcome(
@@ -1119,16 +1234,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 val cloudRemindersStamp = cloudStamp("remindersUpdatedAtMillis")
                 val cloudThemeStamp = cloudStamp("themeUpdatedAtMillis")
                 val local = freshLocalProfile
+                // Legacy whole-row win only when NEITHER side
+                // carries stamps and the local row is newer than
+                // the cloud doc — a stamped cloud field must not
+                // lose to an unstamped local row wholesale.
                 val legacyLocalWins = local != null && local.pendingSync &&
                     local.setupCompleted &&
                     local.displayNameUpdatedAtMillis <= 0L &&
                     local.dailyTargetUpdatedAtMillis <= 0L &&
                     local.remindersUpdatedAtMillis <= 0L &&
-                    local.themeUpdatedAtMillis <= 0L
+                    local.themeUpdatedAtMillis <= 0L &&
+                    cloudNameStamp == null && cloudTargetStamp == null &&
+                    cloudRemindersStamp == null && cloudThemeStamp == null &&
+                    local.updatedAtMillis > cloudUpdatedMillis
                 fun localFieldWins(localStamp: Long, cloudStamp: Long?): Boolean =
-                    local != null && local.pendingSync && local.setupCompleted &&
-                        (legacyLocalWins || cloudStamp == null ||
-                            localStamp > cloudStamp)
+                    local != null && local.setupCompleted &&
+                        (legacyLocalWins && local.pendingSync ||
+                            profileFieldLocalWins(
+                                localPending = local.pendingSync,
+                                localStamp = localStamp,
+                                cloudStamp = cloudStamp,
+                                cloudUpdatedMillis = cloudUpdatedMillis
+                            ))
                 val nameLocalWins = localFieldWins(
                     local?.displayNameUpdatedAtMillis ?: 0L, cloudNameStamp
                 )
@@ -1230,17 +1357,40 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     } else {
                         cloudTheme
                     },
-                    displayNameUpdatedAtMillis = maxOf(
-                        cloudNameStamp ?: 0L, local?.displayNameUpdatedAtMillis ?: 0L
+                    // Round 7 Area A P2: winning side's stamp
+                    // only (see mergedProfileStamp).
+                    displayNameUpdatedAtMillis = mergedProfileStamp(
+                        localWins = nameLocalWins,
+                        valuesEqual = local != null &&
+                            local.displayName.ifBlank { "Friend" }.take(80) == cloudName,
+                        localStamp = local?.displayNameUpdatedAtMillis ?: 0L,
+                        cloudStamp = cloudNameStamp
                     ),
-                    dailyTargetUpdatedAtMillis = maxOf(
-                        cloudTargetStamp ?: 0L, local?.dailyTargetUpdatedAtMillis ?: 0L
+                    dailyTargetUpdatedAtMillis = mergedProfileStamp(
+                        localWins = targetLocalWins,
+                        valuesEqual = local != null &&
+                            local.dailyTarget.coerceIn(1, ONE_CRORE.toInt()) == cloudTarget,
+                        localStamp = local?.dailyTargetUpdatedAtMillis ?: 0L,
+                        cloudStamp = cloudTargetStamp
                     ),
-                    remindersUpdatedAtMillis = maxOf(
-                        cloudRemindersStamp ?: 0L, local?.remindersUpdatedAtMillis ?: 0L
+                    remindersUpdatedAtMillis = mergedProfileStamp(
+                        localWins = remindersLocalWins,
+                        valuesEqual = local != null &&
+                            local.reminder1Hour == cloudR1Hour &&
+                            local.reminder1Minute == cloudR1Minute &&
+                            local.reminder2Hour == cloudR2Hour &&
+                            local.reminder2Minute == cloudR2Minute &&
+                            local.remindersEnabled == cloudRemindersEnabled,
+                        localStamp = local?.remindersUpdatedAtMillis ?: 0L,
+                        cloudStamp = cloudRemindersStamp
                     ),
-                    themeUpdatedAtMillis = maxOf(
-                        cloudThemeStamp ?: 0L, local?.themeUpdatedAtMillis ?: 0L
+                    themeUpdatedAtMillis = mergedProfileStamp(
+                        localWins = themeLocalWins,
+                        valuesEqual = local != null &&
+                            com.example.ui.theme.AppThemeMode
+                                .fromStorageKey(local.themeMode).storageKey == cloudTheme,
+                        localStamp = local?.themeUpdatedAtMillis ?: 0L,
+                        cloudStamp = cloudThemeStamp
                     )
                 )
                 val mergedNeedsPush =
@@ -1253,6 +1403,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         merged.remindersEnabled != cloudRemindersEnabled ||
                         merged.themeMode != cloudTheme ||
                         merged.startedAtMillis != (cloudStarted ?: 0L) ||
+                        // Stamp-only heal: merged stamps the cloud
+                        // doc lacks (or holds older) must upload,
+                        // or every later merge re-judges the field
+                        // against absent evidence.
+                        merged.displayNameUpdatedAtMillis != (cloudNameStamp ?: 0L) ||
+                        merged.dailyTargetUpdatedAtMillis != (cloudTargetStamp ?: 0L) ||
+                        merged.remindersUpdatedAtMillis != (cloudRemindersStamp ?: 0L) ||
+                        merged.themeUpdatedAtMillis != (cloudThemeStamp ?: 0L) ||
                         !cloudProfile.setupCompleted
                 val mergedPending = merged.copy(pendingSync = mergedNeedsPush)
                 // Compare-and-upsert against the fresh read — an
@@ -2826,7 +2984,41 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
         }
 
-    suspend fun deleteAllUserData(userId: String): Result<Unit> =
+    /**
+     * Await a Task with a timeout that respects landing: on
+     * timeout, a completed task yields its real result; an
+     * incomplete one throws [DeleteLandingUnknownException]
+     * (the write may still land — see companion).
+     */
+    private suspend fun <T> awaitLanding(
+        task: com.google.android.gms.tasks.Task<T>,
+        timeoutMs: Long,
+        phase: String
+    ): T {
+        if (timeoutMs <= 0L) {
+            throw DeleteLandingUnknownException(
+                "$phase did not start before the delete deadline"
+            )
+        }
+        val result = withTimeoutOrNull(timeoutMs) { task.await() }
+        if (result != null || task.isComplete) {
+            // await() again on a completed task returns/throws
+            // its real outcome without suspending materially.
+            return task.await()
+        }
+        throw DeleteLandingUnknownException(
+            "$phase timed out and may still land — please retry delete to finish."
+        )
+    }
+
+    suspend fun deleteAllUserData(
+        userId: String,
+        // Round 7 Area A P1: absolute deadline for the whole
+        // delete (VM passes guard-begin + total budget, under
+        // the guard expiry); every phase draws from it.
+        deadlineMillis: Long = System.currentTimeMillis() +
+            com.example.widget.WidgetAndFloatingBridge.DELETE_TOTAL_BUDGET_MILLIS
+    ): Result<Unit> =
         // Round 4 Area A P1: delete runs under syncMutex — the same
         // lock as sync/export/restore. Before, a sync in flight (or
         // starting mid-delete) could push counts back after the
@@ -2837,12 +3029,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // also cancels its sync job first), and every sync/export/
         // restore starting during the delete queues behind it (sync
         // tryLock fails fast and retries later, by then signed out).
-        syncMutex.withLock { deleteAllUserDataLocked(userId) }
+        syncMutex.withLock { deleteAllUserDataLocked(userId, deadlineMillis) }
 
-    private suspend fun deleteAllUserDataLocked(userId: String): Result<Unit> {
+    private suspend fun deleteAllUserDataLocked(userId: String, deadlineMillis: Long): Result<Unit> {
         return try {
             val uid = requireUserId()
             require(uid == userId) { "Authenticated UID mismatch." }
+            fun phaseBudget(cap: Long = DELETE_PHASE_TIMEOUT_MS): Long =
+                deletePhaseBudgetMillis(deadlineMillis, cap)
 
             // Fix 121 (Round 7 delete redesign — PROVEN broken 30 Nov by the
             // owner's own phone test): the old order deleted the Auth
@@ -2917,7 +3111,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // delete phase is timeout-bounded so a hung network
             // call cannot hold the deletion guard forever.
             val profileExists: Boolean? = try {
-                val snap = withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
+                val snap = withTimeoutOrNull(phaseBudget()) {
                     userDocRef.get(Source.SERVER).await()
                 } ?: throw TimeoutException("profile existence check timed out")
                 if (snap.exists()) {
@@ -2931,21 +3125,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             } catch (_: Exception) {
                 null
             }
+            var tombstoneMillis = 0L
             if (profileExists != false) {
                 try {
-                    withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
+                    tombstoneMillis = System.currentTimeMillis()
+                    awaitLanding(
                         userDocRef.set(
                             mapOf(
                                 "deleted" to true,
-                                "deletedAtMillis" to System.currentTimeMillis(),
+                                "deletedAtMillis" to tombstoneMillis,
                                 "setupCompleted" to false,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             ),
                             SetOptions.merge()
-                        ).await()
-                    } ?: throw TimeoutException("tombstone write timed out")
+                        ),
+                        phaseBudget(),
+                        "tombstone write"
+                    )
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: DeleteLandingUnknownException) {
+                    // May still land: no plain-failure restore.
+                    return Result.failure(e)
                 } catch (e: Exception) {
                     // Fix 125 (Round 8 S-P2-4): a rules denial is not a
                     // connection problem — say so instead of blaming the
@@ -2967,13 +3168,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             try {
                 val ownerEmail = firebaseUser.email?.trim().orEmpty()
                 if (ownerEmail.isNotBlank()) {
-                    val owned = withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
+                    val owned = withTimeoutOrNull(phaseBudget()) {
                         firestore.collection("announcements")
                             .whereEqualTo("authorEmail", ownerEmail)
                             .get(Source.SERVER).await()
                     } ?: throw TimeoutException("announcement lookup timed out")
                     for (doc in owned.documents) {
-                        writeAnnouncementTombstone(doc.id)
+                        // Each tombstone draws from the same
+                        // total budget — an unbounded per-doc
+                        // loop summed past the guard expiry.
+                        val remaining = phaseBudget(4_000L)
+                        if (remaining <= 0L) break
+                        writeAnnouncementTombstone(doc.id, remaining)
                     }
                 }
             } catch (e: CancellationException) {
@@ -3013,13 +3219,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             for (attempt in 0..1) {
                 try {
                     val docsToDelete = mutableListOf<DocumentReference>()
-                    val snapshot = withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
+                    val snapshot = withTimeoutOrNull(phaseBudget()) {
                         countsRef.get(Source.SERVER).await()
                     } ?: throw TimeoutException("cloud wipe list timed out")
                     for (doc in snapshot.documents) {
                         docsToDelete.add(doc.reference)
                     }
-                    val customSnap = withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
+                    val customSnap = withTimeoutOrNull(phaseBudget()) {
                         customRef.get(Source.SERVER).await()
                     } ?: throw TimeoutException("cloud wipe list timed out")
                     for (doc in customSnap.documents) {
@@ -3037,9 +3243,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         for (ref in chunk) {
                             batch.delete(ref)
                         }
-                        withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
-                            batch.commit().await()
-                        } ?: throw TimeoutException("cloud wipe commit timed out")
+                        // Landing-unknown wipe is still just
+                        // residue (cleanup cron) — caught below
+                        // as cloudWipeError, Auth delete proceeds.
+                        awaitLanding(batch.commit(), phaseBudget(), "cloud wipe commit")
                     }
                     cloudWipeError = null
                     break
@@ -3048,6 +3255,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 } catch (e: Exception) {
                     handleFirestoreError(e, OperationType.DELETE, userDocRef.path, auth)
                     cloudWipeError = e
+                    if (e is DeleteLandingUnknownException ||
+                        phaseBudget() <= 0L
+                    ) break
                 }
             }
             if (cloudWipeError != null) {
@@ -3063,11 +3273,26 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
 
             try {
-                withTimeoutOrNull(DELETE_AUTH_TIMEOUT_MS) {
-                    firebaseUser.delete().await()
-                } ?: throw TimeoutException("auth delete timed out")
+                awaitLanding(
+                    firebaseUser.delete(),
+                    phaseBudget(DELETE_AUTH_TIMEOUT_MS),
+                    "auth delete"
+                )
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DeleteLandingUnknownException) {
+                // The Auth account may already be gone: rolling
+                // the tombstone back / re-marking repush would
+                // resurrect a deleted account's profile. Retry
+                // delete finishes idempotently if it did not land.
+                if (auth.currentUser == null) {
+                    dailyDao.deleteAllForUser(uid)
+                    customDao.deleteAllForUser(uid)
+                    profileDao.deleteProfile(uid)
+                    clearAllManualEditConflicts(uid)
+                    return Result.success(Unit)
+                }
+                return Result.failure(e)
             } catch (e: Exception) {
                 // Fix 322 Step 2: the tombstone above stands while the
                 // user is still signed in — the next sync would hit the
@@ -3085,17 +3310,37 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 customDao.markAllCountersForRepush(uid)
                 if (profileExists != false) {
                     try {
-                        withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
-                            userDocRef.set(
-                                mapOf(
-                                    "deleted" to false,
-                                    // Original value, not hardcoded true.
-                                    "setupCompleted" to originalSetupCompleted,
-                                    "deletedAtMillis" to FieldValue.delete()
-                                ),
-                                SetOptions.merge()
-                            ).await()
-                        }
+                        // Conditional rollback: only undo OUR
+                        // tombstone (same deletedAtMillis). A
+                        // plain merge-set landing late — after a
+                        // retry delete wrote a fresh tombstone —
+                        // would un-delete the account mid-retry;
+                        // the transaction re-checks at commit.
+                        awaitLanding(
+                            firestore.runTransaction { tx ->
+                                val snap = tx.get(userDocRef)
+                                val currentDeletedAt =
+                                    runCatching { snap.getLong("deletedAtMillis") }
+                                        .getOrNull() ?: 0L
+                                if (snap.exists() &&
+                                    currentDeletedAt == tombstoneMillis
+                                ) {
+                                    tx.set(
+                                        userDocRef,
+                                        mapOf(
+                                            "deleted" to false,
+                                            // Original value, not hardcoded true.
+                                            "setupCompleted" to originalSetupCompleted,
+                                            "deletedAtMillis" to FieldValue.delete()
+                                        ),
+                                        SetOptions.merge()
+                                    )
+                                }
+                                null
+                            },
+                            phaseBudget(),
+                            "tombstone rollback"
+                        )
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -3800,7 +4045,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
         // cache — a stale cached doc must never decide a re-push).
         val snap = runCatching {
-            withTimeoutOrNull(4_000L) {
+            withTimeoutOrNull(timeoutMs) {
                 firestore.collection("announcements")
                     .document(announcementId)
                     .get(Source.SERVER).await()
@@ -4270,7 +4515,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     // Fix R5-A-P3-2 (Round 5): the single tombstone write, shared by the
     // delete path and the retry loop's pending-delete replay.
-    private suspend fun writeAnnouncementTombstone(announcementId: String): Result<Unit> {
+    private suspend fun writeAnnouncementTombstone(announcementId: String, timeoutMs: Long = 4_000L): Result<Unit> {
         val cloudTombstone = runCatching {
             withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
@@ -4581,6 +4826,34 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         const val DELETE_PHASE_TIMEOUT_MS = 20_000L
         const val DELETE_AUTH_TIMEOUT_MS = 30_000L
 
+        /**
+         * Round 7 Area A P1 (delete timeout landing semantics):
+         * a timeout awaiting a Firestore/Auth Task does NOT
+         * cancel the underlying write — it may still land.
+         * Treating it as a plain failure released the guard,
+         * restored the pill/groups and rolled the tombstone
+         * back while the tombstone/Auth delete landed behind
+         * the user's back. This failure means "may have
+         * landed": no rollback, no restore; retry delete to
+         * finish (idempotent) instead.
+         */
+        class DeleteLandingUnknownException(
+            message: String,
+            cause: Throwable? = null
+        ) : TimeoutException(message) {
+            init { if (cause != null) initCause(cause) }
+        }
+
+        /** Remaining slice of the total delete budget for one
+         *  phase: never more than the phase cap, never past
+         *  the deadline (guard expiry bound). */
+        internal fun deletePhaseBudgetMillis(
+            deadlineMillis: Long,
+            phaseCapMillis: Long,
+            nowMillis: Long = System.currentTimeMillis()
+        ): Long = minOf(phaseCapMillis, deadlineMillis - nowMillis)
+            .coerceAtLeast(0L)
+
         // Fix 112 (Round 6 S6-P1-1): surfaced when a sync finds the cloud
         // profile missing for an account that has synced before — the
         // account was deleted on another device. Kept under 80 chars so
@@ -4703,7 +4976,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
 
         internal fun sanitizeCloudName(name: String, fallback: String): String =
-            name.trim().take(80).ifBlank { fallback }
+            name.trim().take(80).trimEnd().ifBlank { fallback }
 
         internal fun sanitizeCloudTarget(target: Long): Long =
             target.coerceIn(1L, MAX_COUNT)
@@ -4725,6 +4998,49 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             cloudUpdatedMillis: Long,
             lastSyncedAtMillis: Long
         ): Boolean = !localMetadataPending && cloudUpdatedMillis > lastSyncedAtMillis
+
+        /**
+         * Round 7 Area A P2 (profile stamp fabrication): does a
+         * pending local profile field win over the cloud field?
+         * Round 6 let any pending row win a field whose cloud
+         * stamp was absent (legacy doc) or older than the local
+         * stamp — but setup/restore stamped fields the user
+         * never edited, so a fabricated stamp beat a genuine
+         * newer edit from a legacy client. Now: a stamped cloud
+         * field is beaten only by a newer local stamp; an
+         * unstamped (legacy) cloud field is beaten only by a
+         * local stamp newer than the cloud doc's own updatedAt;
+         * no local stamp never wins on its own (the legacy
+         * whole-row case is handled by the caller).
+         */
+        internal fun profileFieldLocalWins(
+            localPending: Boolean,
+            localStamp: Long,
+            cloudStamp: Long?,
+            cloudUpdatedMillis: Long
+        ): Boolean {
+            if (!localPending) return false
+            if (cloudStamp != null) return localStamp > cloudStamp
+            return localStamp > 0L && localStamp > cloudUpdatedMillis
+        }
+
+        /**
+         * The stamp the merged field carries: the winning
+         * side's stamp, never max(both) — max attached the
+         * losing side's edit time to the winner's value, and
+         * that fabricated stamp then beat genuine edits in
+         * later merges. Equal values keep the later evidence.
+         */
+        internal fun mergedProfileStamp(
+            localWins: Boolean,
+            valuesEqual: Boolean,
+            localStamp: Long,
+            cloudStamp: Long?
+        ): Long = when {
+            valuesEqual -> maxOf(localStamp, cloudStamp ?: 0L)
+            localWins -> localStamp
+            else -> cloudStamp ?: 0L
+        }
 
         /**
          * Pure conflict resolution rule for daily counts:
@@ -4769,9 +5085,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     lastSyncedCount = safeCloudCount
                 )
             }
-            // R4-C9: keep the day's recorded target; adopt the cloud's target only
-            // when this device never recorded one for the day.
-            val resolvedTarget = local.dailyTarget.takeIf { it > 0 } ?: safeCloudTarget
+            // R4-C9 + Round 7 Area A P2 (day-target adoption):
+            // a metadata-pending local target is this device's
+            // un-uploaded edit and stays; otherwise the cloud
+            // target is adopted. Round 6 split the pending
+            // flags so a tap-pending row stopped RE-UPLOADING
+            // its stale target, but the row kept the stale
+            // target locally forever — History judged the day
+            // by it and every later sync re-compared against
+            // it. Adopting the cloud target completes the split.
+            val resolvedTarget = when {
+                local.metadataPendingSync && local.dailyTarget > 0 ->
+                    local.dailyTarget
+                safeCloudTarget > 0 -> safeCloudTarget
+                else -> local.dailyTarget
+            }
             // Round 5 Area A P2: pending target metadata must
             // upload. A day whose only change was its dailyTarget
             // (count == baseline == cloud) had pendingSync cleared

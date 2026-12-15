@@ -226,6 +226,28 @@ object ReminderScheduler {
         minAdvanceSecondsSlot1: Long = 0L,
         minAdvanceSecondsSlot2: Long = 0L,
         now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault())
+    ) = WidgetAndFloatingBridge.withDeletionGuardLock {
+        scheduleRemindersLocked(
+            context, enabled, r1Hour, r1Minute, r2Hour, r2Minute,
+            userId, minAdvanceSecondsSlot1, minAdvanceSecondsSlot2, now
+        )
+    }
+
+    // Round 7 Area A P2: check+arm runs under the deletion
+    // guard lock (this body never suspends), so begin/delete
+    // cancelAll cannot interleave between the guard check and
+    // the alarm/work arming.
+    private fun scheduleRemindersLocked(
+        context: Context,
+        enabled: Boolean,
+        r1Hour: Int,
+        r1Minute: Int,
+        r2Hour: Int,
+        r2Minute: Int,
+        userId: String? = null,
+        minAdvanceSecondsSlot1: Long = 0L,
+        minAdvanceSecondsSlot2: Long = 0L,
+        now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault())
     ) {
         val appContext = context.applicationContext
         // Round 6 Area A P1: scheduling refuses during account
@@ -755,8 +777,23 @@ object ReminderScheduler {
             .setAutoCancel(true)
             .build()
 
+        // Round 7 Area A P2: re-check immediately before
+        // notifying — the entry check was before profile/day
+        // reads and the reschedule, so a delete starting in
+        // between still got its reminder shown (and quota
+        // spent). The reschedule above already refused under
+        // the guard lock; this closes the notify side.
+        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid)) {
+            return@withLock false
+        }
         return@withLock try {
             NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
+            if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid)) {
+                runCatching {
+                    NotificationManagerCompat.from(appContext).cancel(2000 + slot)
+                }
+                return@withLock false
+            }
             // C-P3-4: spend the quota only now that the notification is shown.
             // runCatching: if the DataStore write itself fails, the shown
             // notification still counts — never crash the worker over the mark.
@@ -830,11 +867,14 @@ object ReminderScheduler {
         slot: Int
     ) {
         if (!isValidSlot(slot)) return
-        val prefs = context.reminderPrefs.data.first()
         val slotKey = if (slot == 1) KEY_LAST_SENT_SLOT_1_DATE else KEY_LAST_SENT_SLOT_2_DATE
-        val storedDate = prefs[KEY_SENT_DATE] ?: ""
-        val currentCount = if (storedDate == todayKey) prefs[KEY_SENT_COUNT] ?: 0 else 0
+        // Round 7 Area A P2: read-modify-write inside the
+        // DataStore edit — the old read-then-edit lost a
+        // concurrent mark (quota under-counted, extra reminder).
         context.reminderPrefs.edit { mutable ->
+            val storedDate = mutable[KEY_SENT_DATE] ?: ""
+            val currentCount =
+                if (storedDate == todayKey) mutable[KEY_SENT_COUNT] ?: 0 else 0
             mutable[KEY_SENT_DATE] = todayKey
             mutable[KEY_SENT_COUNT] = currentCount + 1
             mutable[slotKey] = todayKey

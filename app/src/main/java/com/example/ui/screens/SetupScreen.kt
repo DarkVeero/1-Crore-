@@ -122,7 +122,7 @@ fun SetupScreen(
                         // warning below says it must come down to
                         // 60 before Start (no silent truncation).
                         onValueChange = {
-                            if (it.length <= 60 || it.length < nameInput.length) {
+                            if (it.trim().length <= 60 || it.length < nameInput.length) {
                                 nameInput = it
                             }
                         },

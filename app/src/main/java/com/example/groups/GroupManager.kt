@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import com.example.R
 import com.example.data.DuroodRepository
+import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -331,6 +332,23 @@ object GroupCelebrationStore {
 }
 
 object GroupRepository {
+
+    // Round 7 Area A P1: account-deletion guard for the group
+    // layer. The persisted guard blocked repository/widget/
+    // reminder paths, but GroupManager mutations (create/join/
+    // rename/target/owner/remove/adjust/flush/refresh/push/
+    // restore) never checked it — a group write landing during
+    // the delete could resurrect a left group in the registry
+    // or re-push the deleting member. The delete's own
+    // discovery refresh and leave loop are the only exempt
+    // paths (allowDuringDeletion / requireCloudLeave).
+    internal fun deletionBlocked(context: Context, userId: String?): Boolean =
+        WidgetAndFloatingBridge.isDeletionInProgress(
+            context, userId?.trim()?.takeIf { it.isNotBlank() }
+        )
+
+    private fun deletionFailure(): IllegalStateException =
+        IllegalStateException("Account deletion in progress — please wait.")
     private val groupWriteMutex = Mutex()
 
     // Adversarial trace fix (15 Dec 2026): taps hold groupWriteMutex,
@@ -1413,6 +1431,7 @@ object GroupRepository {
     // account's unpushed taps must never be flushed/cleared by
     // another account signing in on the same phone.
     fun markGroupDirtyForSync(context: Context, groupId: String, userId: String = "") {
+        if (deletionBlocked(context, userId)) return
         markPendingEntry(context, KEY_DIRTY_GROUP_SYNC_IDS, groupId, userId, pending = true)
     }
 
@@ -1586,6 +1605,7 @@ object GroupRepository {
 
     suspend fun flushDirtyGroupsToCloud(context: Context, userId: String) {
         if (userId.isBlank()) return
+        if (deletionBlocked(context, userId)) return
         // P1-3: only THIS user's dirty entries (plus legacy bare).
         val dirtyIds = getDirtyGroupSyncIds(context, userId).toList()
         // R3-P2-23: only reset the floating batch counter when every dirty
@@ -2252,6 +2272,9 @@ object GroupRepository {
         targetPeriodStartDateKey: String = "",
         targetPeriodEndDateKey: String = ""
     ): Result<GroupItem> {
+        if (deletionBlocked(context, creatorUserId)) {
+            return Result.failure(deletionFailure())
+        }
         val cleanName = name.trim().take(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
@@ -2465,6 +2488,9 @@ object GroupRepository {
         todayDateKey: String = LocalDate.now().toString(),
         nowMillis: Long = System.currentTimeMillis()
     ): Result<GroupItem> {
+        if (deletionBlocked(context, userId)) {
+            return Result.failure(deletionFailure())
+        }
         val code = GroupLogic.extractInviteCodeInput(rawInviteCode)
         // Round 6 Area B P2 (invalid code pending): codes are
         // exactly six alphanumeric characters (rules shape).
@@ -2888,6 +2914,9 @@ object GroupRepository {
         newName: String,
         nowMillis: Long = System.currentTimeMillis()
     ): Result<GroupItem> {
+        if (deletionBlocked(context, userId)) {
+            return Result.failure(deletionFailure())
+        }
         val cleanName = newName.trim().take(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
@@ -2993,6 +3022,9 @@ object GroupRepository {
         targetPeriodStartDateKey: String = "",
         targetPeriodEndDateKey: String = ""
     ): Result<GroupItem> {
+        if (deletionBlocked(context, userId)) {
+            return Result.failure(deletionFailure())
+        }
         if (targetCount != null && (targetCount < 1L || targetCount > 100_000_000L)) {
             return Result.failure(IllegalArgumentException("Enter a target between 1 and 100,000,000."))
         }
@@ -3271,6 +3303,9 @@ object GroupRepository {
         userId: String,
         groupId: String
     ): Result<Unit> {
+        if (deletionBlocked(context, userId)) {
+            return Result.failure(deletionFailure())
+        }
         val allGroups = readAllGroups(context)
         val existing = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found"))
@@ -3483,6 +3518,13 @@ object GroupRepository {
         allowOwnerLeave: Boolean = false,
         requireCloudLeave: Boolean = false
     ): Result<GroupItem?> {
+        // Exempt only for the account-delete leave loop
+        // (allowOwnerLeave + requireCloudLeave together).
+        if (!(allowOwnerLeave && requireCloudLeave) &&
+            deletionBlocked(context, userId)
+        ) {
+            return Result.failure(deletionFailure())
+        }
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
         // Fix 320 (9 Dec 2026, owner order): an owner can never
@@ -3641,6 +3683,9 @@ object GroupRepository {
         targetUserId: String,
         nowMillis: Long = System.currentTimeMillis()
     ): Result<GroupItem> {
+        if (deletionBlocked(context, ownerUserId)) {
+            return Result.failure(deletionFailure())
+        }
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
         if (!group.isOwner(ownerUserId)) {
@@ -4156,6 +4201,9 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis()
     ): Result<GroupItem> {
         return groupWriteMutex.withLock {
+            if (deletionBlocked(context, userId)) {
+                return@withLock Result.failure(deletionFailure())
+            }
             val allGroups = readAllGroups(context)
             val group = allGroups[groupId]
                 ?: return@withLock Result.failure(IllegalStateException("Group not found."))
@@ -4282,6 +4330,9 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis()
     ): Result<GroupItem> {
         return groupWriteMutex.withLock {
+            if (deletionBlocked(context, userId)) {
+                return@withLock Result.failure(deletionFailure())
+            }
             var allGroups = readAllGroups(context)
             var group = allGroups[groupId]
                 ?: return@withLock Result.failure(IllegalStateException("Group not found."))
@@ -4453,6 +4504,9 @@ object GroupRepository {
         groupId: String
     ): GroupStatsPushOutcome {
         if (userId.isBlank() || groupId.isBlank()) return GroupStatsPushOutcome.SYNCED
+        // FAILED (not SYNCED) so the dirty flag survives for a
+        // post-delete-failure retry instead of being cleared.
+        if (deletionBlocked(context, userId)) return GroupStatsPushOutcome.FAILED
         return statsPushMutex.withLock {
             val group = getGroupById(context, groupId) ?: return@withLock GroupStatsPushOutcome.SYNCED
             val member = group.members.firstOrNull { it.userId == userId } ?: return@withLock GroupStatsPushOutcome.SYNCED
@@ -4496,6 +4550,7 @@ object GroupRepository {
     ): Boolean {
         if (!GROUPS_CLOUD_SYNC_ENABLED) return false
         if (userId.isBlank() || groupId.isBlank()) return false
+        if (deletionBlocked(context, userId)) return false
         val db = firestoreOrNull(context) ?: return false
         return try {
             val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
@@ -4670,6 +4725,7 @@ object GroupRepository {
         groupId: String,
         fallbackDisplayName: String = ""
     ) {
+        if (deletionBlocked(context, userId)) return
         var group = getGroupById(context, groupId) ?: run {
             markPendingMirrorSync(context, groupId, userId, pending = false)
             return
@@ -4859,6 +4915,9 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis(),
         pushToCloud: Boolean = false
     ): Result<GroupItem> {
+        if (deletionBlocked(context, userId)) {
+            return Result.failure(deletionFailure())
+        }
         if (delta == 0L) {
             return Result.failure(IllegalArgumentException("Enter an amount greater than 0."))
         }
@@ -4985,6 +5044,9 @@ object GroupRepository {
         nowMillis: Long = System.currentTimeMillis(),
         pushToCloud: Boolean = false
     ): Result<GroupItem> {
+        if (deletionBlocked(context, userId)) {
+            return Result.failure(deletionFailure())
+        }
         if (delta == 0L) {
             return Result.failure(IllegalArgumentException("Enter an amount greater than 0."))
         }
@@ -5067,6 +5129,9 @@ object GroupRepository {
         groupId: String
     ): Pair<GroupItem?, Boolean> {
         if (groupId.isBlank()) return getGroupById(context, groupId) to false
+        if (deletionBlocked(context, null)) {
+            return getGroupById(context, groupId) to false
+        }
         // Fix R5-S-P3-5 (Round 5): groups cloud sync is off (no groups
         // rule, 0 group docs) — skip the doomed Firestore read and serve
         // the local copy, as every failure path below already does.
@@ -5153,6 +5218,7 @@ object GroupRepository {
         onError: ((String) -> Unit)? = null
     ): (() -> Unit)? {
         if (groupId.isBlank()) return null
+        if (deletionBlocked(context, null)) return null
         // Fix R5-S-P3-5 (Round 5): groups cloud sync is off — there is no
         // groups rule, so attaching a listener only fails
         // PERMISSION_DENIED. No listener, nothing to detach.
@@ -5309,8 +5375,16 @@ object GroupRepository {
      * on the result (Top 3 ranking) must retry instead of ranking
      * when this is false; other callers may ignore it.
      */
-    suspend fun refreshGroupsFromServer(context: Context, userId: String): Boolean {
+    suspend fun refreshGroupsFromServer(
+        context: Context,
+        userId: String,
+        // Round 7 Area A P1: only the account-delete discovery
+        // refresh passes true; every other refresh refuses
+        // while that account's deletion runs.
+        allowDuringDeletion: Boolean = false
+    ): Boolean {
         if (userId.isBlank()) return false
+        if (!allowDuringDeletion && deletionBlocked(context, userId)) return false
         // Round 2 Area B P1-2: refresh retries are serialized with
         // group ops on the SAME mutex. The old refresh ran unlocked:
         // a rename/target/owner change landing mid-retry could be
@@ -8452,6 +8526,7 @@ object GroupRepository {
      */
     fun restoreGroupsFromBackup(context: Context, userId: String, backupGroups: List<GroupItem>): Int {
         if (userId.isBlank() || backupGroups.isEmpty()) return 0
+        if (deletionBlocked(context, userId)) return 0
         return synchronized(registryLock) {
         val all = readAllGroups(context)
         var restored = 0
@@ -8510,6 +8585,7 @@ object GroupRepository {
         backupLedger: Map<String, Map<String, Long>>
     ): Int {
         if (userId.isBlank() || backupLedger.isEmpty()) return 0
+        if (deletionBlocked(context, userId)) return 0
         return synchronized(registryLock) {
         val all = readAllGroups(context)
         val ledger = readGroupDailyLedger(context)

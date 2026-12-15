@@ -234,7 +234,13 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'userId', 'displayName', 'dailyTarget', 'setupCompleted',
                          'reminder1Hour', 'reminder1Minute', 'reminder2Hour', 'reminder2Minute',
-                         'remindersEnabled', 'themeMode', 'startedAtMillis', 'createdAt', 'updatedAt'
+                         'remindersEnabled', 'themeMode', 'startedAtMillis', 'createdAt', 'updatedAt',
+                         // Round 7 Area A P1: per-field profile edit
+                         // stamps — isValidUserProfile allowed them
+                         // but this allowlist did not, so every
+                         // create carrying stamps was denied.
+                         'displayNameUpdatedAtMillis', 'dailyTargetUpdatedAtMillis',
+                         'remindersUpdatedAtMillis', 'themeUpdatedAtMillis'
                        ]) &&
                        isValidUserProfile(incoming(), userId);
 
@@ -248,6 +254,10 @@ service cloud.firestore {
                          'displayName', 'dailyTarget', 'setupCompleted',
                          'reminder1Hour', 'reminder1Minute', 'reminder2Hour', 'reminder2Minute',
                          'remindersEnabled', 'themeMode', 'startedAtMillis', 'updatedAt',
+                         // Round 7 Area A P1: stamp keys in the
+                         // update allowlist too (see create above).
+                         'displayNameUpdatedAtMillis', 'dailyTargetUpdatedAtMillis',
+                         'remindersUpdatedAtMillis', 'themeUpdatedAtMillis',
                          // Fix 121 (Round 7 delete redesign): the deletion tombstone.
                          'deleted', 'deletedAtMillis'
                        ]);

@@ -661,7 +661,7 @@ private fun CreateOrEditCustomCounterDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = nameInput,
-                    onValueChange = { if (it.length <= 80) nameInput = it },
+                    onValueChange = { if (it.trim().length <= 80 || it.length < nameInput.length) nameInput = it },
                     label = { Text("Counter Name") },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),

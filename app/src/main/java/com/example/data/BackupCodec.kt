@@ -189,7 +189,7 @@ object BackupCodec {
             "Cannot export backup: too many group histories."
         }
         if (profile != null) {
-            require(profile.displayName.isNotBlank() && profile.displayName.length <= MAX_DISPLAY_NAME_LENGTH) {
+            require(profile.displayName.isNotBlank() && profile.displayName.trim().length <= MAX_DISPLAY_NAME_LENGTH) {
                 "Cannot export backup: display name is invalid."
             }
             require(profile.dailyTarget in 1..10_000_000) {
@@ -280,7 +280,7 @@ object BackupCodec {
             put("exportedAtMillis", System.currentTimeMillis())
             if (profile != null) {
                 put("profile", JSONObject().apply {
-                    put("displayName", profile.displayName)
+                    put("displayName", profile.displayName.trim())
                     put("dailyTarget", profile.dailyTarget)
                     put("reminder1Hour", profile.reminder1Hour)
                     put("reminder1Minute", profile.reminder1Minute)
@@ -379,6 +379,12 @@ object BackupCodec {
         // double-counted restoredItems and let the last copy win the
         // expected-count verification).
         val dayCountsByKey = linkedMapOf<String, Long>()
+        // Round 7 Area A P3 (codec duplicates): duplicate days
+        // merged field-by-field (max count, max stamp, max
+        // baseline, last target) into a Frankenstein row no
+        // export ever held. The whole entry now wins by
+        // (updatedAt, count) and every field comes from it.
+        val dayWinnerStampByKey = mutableMapOf<String, Long>()
         // Round 2 Area A P3-9: only INVALID entries count as dropped;
         // a valid duplicate collapsing into one row is not a skip.
         var invalidDays = 0
@@ -391,35 +397,37 @@ object BackupCodec {
             val dateKey = item.optString("dateKey", "").trim()
             val count = item.optLong("count", -1L)
             if (isValidDateKey(dateKey) && count in 0L..MAX_COUNT) {
-                val previous = dayCountsByKey[dateKey]
-                if (previous == null || count > previous) {
+                val updatedAt = item.optLong("updatedAtMillis", 0L)
+                    .takeIf { isAllowedMillis(it) } ?: 0L
+                val previousCount = dayCountsByKey[dateKey]
+                val previousStamp = dayWinnerStampByKey[dateKey] ?: -1L
+                val wins = previousCount == null ||
+                    updatedAt > previousStamp ||
+                    (updatedAt == previousStamp && count > previousCount)
+                if (wins) {
                     dayCountsByKey[dateKey] = count
-                }
-                if (item.has("updatedAtMillis")) {
-                    val updatedAt = item.optLong("updatedAtMillis", 0L)
-                    // A future edit time would poison manual-edit
-                    // conflict comparisons after restore; drop it.
-                    if (isAllowedMillis(updatedAt)) {
-                        val previousUpdatedAt = dayUpdatedAtMillisMap[dateKey] ?: 0L
-                        if (updatedAt > previousUpdatedAt) {
-                            dayUpdatedAtMillisMap[dateKey] = updatedAt
-                        }
+                    dayWinnerStampByKey[dateKey] = updatedAt
+                    if (updatedAt > 0L) {
+                        dayUpdatedAtMillisMap[dateKey] = updatedAt
+                    } else {
+                        dayUpdatedAtMillisMap.remove(dateKey)
                     }
-                }
-                if (item.has("lastSyncedCount")) {
                     val baseline = item.optLong("lastSyncedCount", -1L)
-                    if (baseline in 0L..MAX_COUNT) {
-                        val previousBaseline = dayLastSyncedCountsMap[dateKey] ?: -1L
-                        if (baseline > previousBaseline) {
-                            dayLastSyncedCountsMap[dateKey] = baseline
-                        }
+                    if (item.has("lastSyncedCount") &&
+                        baseline in 0L..MAX_COUNT
+                    ) {
+                        dayLastSyncedCountsMap[dateKey] = baseline
+                    } else {
+                        dayLastSyncedCountsMap.remove(dateKey)
                     }
-                }
-                // R4-C9: a day's own target, when the backup recorded one.
-                if (item.has("dailyTarget")) {
+                    // R4-C9: a day's own target, when recorded.
                     val dayTarget = item.optInt("dailyTarget", 0)
-                    if (dayTarget in 1..10_000_000) {
+                    if (item.has("dailyTarget") &&
+                        dayTarget in 1..10_000_000
+                    ) {
                         dayDailyTargetsMap[dateKey] = dayTarget
+                    } else {
+                        dayDailyTargetsMap.remove(dateKey)
                     }
                 }
             } else {
@@ -453,8 +461,15 @@ object BackupCodec {
                 val candidate = BackupCustomCounter(
                     id, name.take(80), target, current, counterBaseline, counterUpdatedAt
                 )
+                // Whole-entry winner by (updatedAt, count) —
+                // an equal-count newer rename/target used to
+                // lose to the first copy.
                 val previous = countersById[id]
-                if (previous == null || current > previous.currentCount) {
+                if (previous == null ||
+                    candidate.updatedAtMillis > previous.updatedAtMillis ||
+                    (candidate.updatedAtMillis == previous.updatedAtMillis &&
+                        current > previous.currentCount)
+                ) {
                     countersById[id] = candidate
                 }
             } else {
@@ -471,18 +486,27 @@ object BackupCodec {
         if (groupsArr.length() > MAX_BACKUP_GROUPS) {
             invalidGroups += groupsArr.length() - MAX_BACKUP_GROUPS
         }
-        val groups = buildList {
-            for (i in 0 until minOf(groupsArr.length(), MAX_BACKUP_GROUPS)) {
-                val item = groupsArr.optJSONObject(i)
-                val gid = item?.optString("id", "")?.trim().orEmpty()
-                if (item != null && isValidId(gid)) {
-                    // Duplicate group ids collapse (not a skip, P3-9).
-                    if (seenGroupIds.add(gid)) add(item)
-                } else {
-                    invalidGroups++
+        val groupsById = linkedMapOf<String, JSONObject>()
+        for (i in 0 until minOf(groupsArr.length(), MAX_BACKUP_GROUPS)) {
+            val item = groupsArr.optJSONObject(i)
+            val gid = item?.optString("id", "")?.trim().orEmpty()
+            if (item != null && isValidId(gid)) {
+                // Duplicate group ids collapse to the newest
+                // copy (not a skip, P3-9) — first-wins kept a
+                // stale registry entry over a newer one.
+                seenGroupIds.add(gid)
+                val previous = groupsById[gid]
+                if (previous == null ||
+                    item.optLong("updatedAtMillis", 0L) >=
+                        previous.optLong("updatedAtMillis", 0L)
+                ) {
+                    groupsById[gid] = item
                 }
+            } else {
+                invalidGroups++
             }
         }
+        val groups = groupsById.values.toList()
         // Fix 322 Step 7: the group daily ledger — groupId -> dateKey ->
         // count. Invalid group ids, dates or counts are dropped (and
         // counted) rather than failing the whole restore.
@@ -601,6 +625,12 @@ object BackupCodec {
                 reminder2Minute = firstPass.reminder2Minute ?: 0,
                 remindersEnabled = firstPass.remindersEnabled ?: true,
                 startedAtMillis = firstPass.startedAtMillis ?: 0L,
+                // Round 7 Area A P3: theme rides the synthetic
+                // profile — it defaulted to bw, so a red-theme
+                // backup passed the gate while the gate's own
+                // re-encode silently dropped the theme.
+                themeMode = firstPass.themeMode
+                    ?: com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE.storageKey,
                 displayNameUpdatedAtMillis = firstPass.displayNameUpdatedAtMillis,
                 dailyTargetUpdatedAtMillis = firstPass.dailyTargetUpdatedAtMillis,
                 remindersUpdatedAtMillis = firstPass.remindersUpdatedAtMillis,
@@ -667,6 +697,27 @@ object BackupCodec {
             }
             if (firstPass.startedAtMillis != secondPass.startedAtMillis) {
                 return Result.failure(IllegalStateException("Backup restore-test gate failed: startedAtMillis mismatch."))
+            }
+            // Round 7 Area A P3 (profile roundtrip): compare
+            // the profile fields themselves, not only stamps —
+            // name/target/reminders/theme loss passed the gate.
+            // Absent fields re-encode as the synthetic defaults,
+            // so compare against those defaults.
+            val profileRoundTrips =
+                secondPass.displayName ==
+                    (firstPass.displayName ?: "Friend") &&
+                secondPass.dailyTarget ==
+                    (firstPass.dailyTarget ?: DuroodRepository.DEFAULT_DAILY_TARGET) &&
+                secondPass.reminder1Hour == (firstPass.reminder1Hour ?: 18) &&
+                secondPass.reminder1Minute == (firstPass.reminder1Minute ?: 0) &&
+                secondPass.reminder2Hour == (firstPass.reminder2Hour ?: 21) &&
+                secondPass.reminder2Minute == (firstPass.reminder2Minute ?: 0) &&
+                secondPass.remindersEnabled ==
+                    (firstPass.remindersEnabled ?: true) &&
+                secondPass.themeMode == (firstPass.themeMode
+                    ?: com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE.storageKey)
+            if (!profileRoundTrips) {
+                return Result.failure(IllegalStateException("Backup restore-test gate failed: profile mismatch."))
             }
             Result.success(firstPass)
         } catch (e: Exception) {

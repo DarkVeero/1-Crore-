@@ -270,6 +270,14 @@ fun HistoryScreen(
         }
     }
 
+    // Round 7 Area A P2 (history reduction confirm live):
+    // reduction detection/quoting must use the LIVE day count,
+    // not the dialog-open snapshot — a tap/sync moving the day
+    // while the dialog was open made a typed value a reduction
+    // with no confirmation (or quoted the wrong total).
+    fun liveDayCount(dateKey: String): Long =
+        sortedDays.firstOrNull { it.dateKey == dateKey }?.count ?: 0L
+
     val activeEditKey = editingDateKey
     // Fix 246 (2 Dec 2026): after a date is added or edited, reveal it —
     // expand its month, its week and (when it belongs to a past year) its
@@ -292,18 +300,19 @@ fun HistoryScreen(
             onDismiss = { editingDateKey = null },
             onSave = { newCount ->
                 val safeNew = newCount.coerceAtLeast(0L)
-                if (safeNew < editingInitialCount) {
+                val liveOld = liveDayCount(activeEditKey)
+                if (safeNew < liveOld) {
                     val oldTotal = uiState.totalCount
-                    val newTotal = (oldTotal - editingInitialCount + safeNew).coerceAtLeast(0L)
+                    val newTotal = (oldTotal - liveOld + safeNew).coerceAtLeast(0L)
                     pendingReduction = PendingReduction(
                         dateKey = activeEditKey,
-                        oldCount = editingInitialCount,
+                        oldCount = liveOld,
                         newCount = safeNew,
                         oldTotal = oldTotal,
                         newTotal = newTotal
                     )
                 } else {
-                    onEditDayCount(activeEditKey, safeNew, editingInitialCount)
+                    onEditDayCount(activeEditKey, safeNew, liveOld)
                     revealDate(activeEditKey)
                     editingDateKey = null
                 }
@@ -319,7 +328,7 @@ fun HistoryScreen(
             onDismiss = { showAddDateDialog = false },
             onSave = { dateKey, count ->
                 val safeNew = count.coerceAtLeast(0L)
-                val oldDayCount = existingByDate[dateKey] ?: 0L
+                val oldDayCount = liveDayCount(dateKey)
                 if (safeNew < oldDayCount) {
                     val oldTotal = uiState.totalCount
                     val newTotal = (oldTotal - oldDayCount + safeNew).coerceAtLeast(0L)
@@ -354,8 +363,9 @@ fun HistoryScreen(
                 )
             },
             text = {
+                val liveOld = liveDayCount(reduction.dateKey)
                 Text(
-                    text = "Are you sure? This will reduce your total from ${formatNumber(uiState.totalCount)} to ${formatNumber((uiState.totalCount - reduction.oldCount + reduction.newCount).coerceAtLeast(0L))}",
+                    text = "Are you sure? This will reduce your total from ${formatNumber(uiState.totalCount)} to ${formatNumber((uiState.totalCount - liveOld + reduction.newCount).coerceAtLeast(0L))}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.onCard
                 )
@@ -371,7 +381,25 @@ fun HistoryScreen(
                     BlackPillButton(
                         text = "Yes, reduce",
                         onClick = {
-                            onEditDayCount(reduction.dateKey, reduction.newCount, reduction.oldCount)
+                            // The day moved while this dialog was
+                            // open: re-quote with live numbers and
+                            // require a fresh confirmation instead
+                            // of applying a different reduction
+                            // than the one confirmed. If it is no
+                            // longer a reduction, apply directly.
+                            val liveOld = liveDayCount(reduction.dateKey)
+                            if (liveOld != reduction.oldCount &&
+                                reduction.newCount < liveOld
+                            ) {
+                                pendingReduction = reduction.copy(
+                                    oldCount = liveOld,
+                                    oldTotal = uiState.totalCount,
+                                    newTotal = (uiState.totalCount - liveOld +
+                                        reduction.newCount).coerceAtLeast(0L)
+                                )
+                                return@BlackPillButton
+                            }
+                            onEditDayCount(reduction.dateKey, reduction.newCount, liveOld)
                             revealDate(reduction.dateKey)
                             pendingReduction = null
                             editingDateKey = null

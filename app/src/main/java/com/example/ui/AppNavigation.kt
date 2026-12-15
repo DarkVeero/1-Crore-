@@ -903,10 +903,26 @@ internal fun MainTabScaffold(
     // as a snackbar on those routes (Settings/Groups keep their
     // banner, no double display), then clear it.
     val statusHasBanner = currentRoute == AppTab.SETTINGS.route || isGroupsRoute
+    // Round 7 Area A P3 (snackbar stale): a message shown as a
+    // Settings/Groups banner was never cleared, so navigating
+    // to a snackbar route popped it again as a stale snackbar
+    // long after the action. Track the consumed message: a
+    // banner display consumes it, and only a NEW message
+    // snackbars. Clearing (null) re-arms the same text.
+    var consumedStatusMessage by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(uiState.statusMessage, statusHasBanner, canPresentPopups) {
-        if (!canPresentPopups || statusHasBanner) return@LaunchedEffect
         val msg = uiState.statusMessage?.takeIf { it.isNotBlank() }
-            ?: return@LaunchedEffect
+        if (msg == null) {
+            consumedStatusMessage = null
+            return@LaunchedEffect
+        }
+        if (statusHasBanner) {
+            consumedStatusMessage = msg
+            return@LaunchedEffect
+        }
+        if (!canPresentPopups) return@LaunchedEffect
+        if (msg == consumedStatusMessage) return@LaunchedEffect
+        consumedStatusMessage = msg
         snackbarHostState.showSnackbar(msg)
         if (uiState.statusMessage == msg) {
             viewModel.clearStatusMessage()

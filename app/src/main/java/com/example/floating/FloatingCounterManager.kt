@@ -185,6 +185,12 @@ object FloatingCounterManager {
         openSettingsIfNeeded: Boolean = true
     ): Boolean {
         val appContext = context.applicationContext
+        // Round 7 Area A P1: no pill start (or pending-start
+        // arming) during account deletion — hasRealUserId was
+        // guarded, but the direct start paths were not, so a
+        // widget/group toggle mid-delete resurrected the pill
+        // the delete had just stopped.
+        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext)) return false
         if (canDrawOverlays(appContext)) {
             setPendingStartAfterPermission(appContext, false)
             return startFloatingButton(appContext)
@@ -207,6 +213,7 @@ object FloatingCounterManager {
         openSettingsIfNeeded: Boolean = true
     ): Boolean {
         val appContext = context.applicationContext
+        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext)) return false
         if (canDrawOverlays(appContext)) {
             setPendingStartAfterPermission(appContext, false)
             return startGroupFloatingButton(appContext, group)
@@ -304,6 +311,16 @@ object FloatingCounterManager {
     private fun startFloatingButton(
         context: Context,
         restorePriorOnFailure: Boolean
+    ): Boolean = WidgetAndFloatingBridge.withDeletionGuardLock {
+        if (WidgetAndFloatingBridge.isDeletionInProgress(context.applicationContext)) {
+            return@withDeletionGuardLock false
+        }
+        startFloatingButtonLocked(context, restorePriorOnFailure)
+    }
+
+    private fun startFloatingButtonLocked(
+        context: Context,
+        restorePriorOnFailure: Boolean
     ): Boolean {
         // Round 4 Area A P3: switching pills (group -> main) that
         // FAILED tore down the old pill too, leaving nothing running.
@@ -389,6 +406,17 @@ object FloatingCounterManager {
         startGroupFloatingButton(context, group, restorePriorOnFailure = true)
 
     private fun startGroupFloatingButton(
+        context: Context,
+        group: GroupItem,
+        restorePriorOnFailure: Boolean
+    ): Boolean = WidgetAndFloatingBridge.withDeletionGuardLock {
+        if (WidgetAndFloatingBridge.isDeletionInProgress(context.applicationContext)) {
+            return@withDeletionGuardLock false
+        }
+        startGroupFloatingButtonLocked(context, group, restorePriorOnFailure)
+    }
+
+    private fun startGroupFloatingButtonLocked(
         context: Context,
         group: GroupItem,
         restorePriorOnFailure: Boolean
@@ -616,6 +644,16 @@ object FloatingCounterManager {
         if (current.mode == FloatingTargetMode.GROUP && !current.activeGroupId.isNullOrBlank()) {
             val groupId = current.activeGroupId
             val userId = WidgetAndFloatingBridge.resolveUserId(appContext, db, userIdOverride)
+            // Round 7 Area A P1: group pill taps refuse during
+            // account deletion (only the MAIN path was guarded,
+            // via the bridge) — a group tap mid-delete wrote
+            // into the registry/ledger the delete was leaving.
+            if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, userId)) {
+                val snap = WidgetAndFloatingBridge.readCountsFromDatabase(
+                    appContext, db, userIdOverride, todayKey
+                )
+                return current.activeGroupTotal to snap.copy(accepted = false)
+            }
             val existingGroup = GroupRepository.getGroupById(appContext, groupId)
             if (existingGroup == null) {
                 if (generation == tapGeneration) stopFloatingButton(appContext)

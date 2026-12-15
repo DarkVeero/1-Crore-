@@ -285,8 +285,15 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
 
         fun updateAllWidgetsState(context: Context) {
             val appContext = context.applicationContext
-            val (cachedToday, cachedTotal) = WidgetAndFloatingBridge.getCachedCounts(appContext)
-            updateAllWidgetsWithCounts(appContext, cachedToday, cachedTotal)
+            // Round 7 Area A P3: read+push under the push lock
+            // (reentrant) — reading the cache outside let a
+            // stale snapshot land after a newer counts push
+            // and dedup then froze it on screen.
+            synchronized(pushLock) {
+                val (cachedToday, cachedTotal) =
+                    WidgetAndFloatingBridge.getCachedCounts(appContext)
+                updateAllWidgetsWithCounts(appContext, cachedToday, cachedTotal)
+            }
         }
 
         fun updateAllWidgetsWithCounts(

@@ -10,6 +10,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 
 data class WidgetCountsSnapshot(
@@ -52,24 +55,55 @@ object WidgetAndFloatingBridge {
     private const val KEY_DELETING_USER_ID = "deleting_user_id"
     private const val KEY_DELETING_SINCE_MILLIS = "deleting_since_millis"
     const val DELETION_GUARD_EXPIRY_MILLIS = 10L * 60L * 1000L
+    // Round 7 Area A P1: the WHOLE delete (mutation wait +
+    // group refresh/leaves + repository phases) runs inside
+    // this budget, strictly under the guard expiry above —
+    // per-phase timeouts alone summed past the expiry (wipe
+    // chunks x attempts, one leave per group), so the guard
+    // could expire mid-delete and taps/reminders resumed
+    // under the account being wiped.
+    const val DELETE_TOTAL_BUDGET_MILLIS = 7L * 60L * 1000L
+
+    // Round 7 Area A P2: check-write races. A bare
+    // isDeletionInProgress check followed by a write let the
+    // guard land between them (widget tap / cache / reminder
+    // arming / pill start writing under the deleting uid).
+    // Synchronous check+write sections run under this lock and
+    // begin/end take it too; the suspend widget-tap write
+    // runs under deletionWriteMutex, which begin waits for.
+    internal val deletionGuardLock = Any()
+    private val deletionWriteMutex = Mutex()
+
+    /** Run a synchronous check+write section atomically
+     *  against begin/endAccountDeletion. */
+    internal fun <T> withDeletionGuardLock(block: () -> T): T =
+        synchronized(deletionGuardLock, block)
 
     fun beginAccountDeletion(context: Context, userId: String) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_DELETING_USER_ID, userId)
-            .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
-            .commit()
+        // Wait out an in-flight widget-tap write (a short Room
+        // increment on IO) so its check+write cannot straddle
+        // the guard. The holder never needs the main thread.
+        runBlocking { deletionWriteMutex.withLock { } }
+        synchronized(deletionGuardLock) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DELETING_USER_ID, userId)
+                .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
+                .commit()
+        }
     }
 
     fun endAccountDeletion(context: Context, userId: String) {
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return
-        prefs.edit()
-            .remove(KEY_DELETING_USER_ID)
-            .remove(KEY_DELETING_SINCE_MILLIS)
-            .commit()
+        synchronized(deletionGuardLock) {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return
+            prefs.edit()
+                .remove(KEY_DELETING_USER_ID)
+                .remove(KEY_DELETING_SINCE_MILLIS)
+                .commit()
+        }
     }
 
     /** The uid whose deletion is in progress, or null. An expired
@@ -77,20 +111,20 @@ object WidgetAndFloatingBridge {
     fun deletingUserId(
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
-    ): String? {
+    ): String? = synchronized(deletionGuardLock) {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val uid = prefs.getString(KEY_DELETING_USER_ID, null)
-            ?.takeIf { it.isNotBlank() } ?: return null
+            ?.takeIf { it.isNotBlank() } ?: return@synchronized null
         val since = prefs.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
         if (since <= 0L || nowMillis - since > DELETION_GUARD_EXPIRY_MILLIS) {
             prefs.edit()
                 .remove(KEY_DELETING_USER_ID)
                 .remove(KEY_DELETING_SINCE_MILLIS)
                 .commit()
-            return null
+            return@synchronized null
         }
-        return uid
+        uid
     }
 
     fun isDeletionInProgress(context: Context, userId: String? = null): Boolean {
@@ -141,7 +175,10 @@ object WidgetAndFloatingBridge {
             ?: FALLBACK_USER_ID
     }
 
-    fun setActiveUserId(context: Context, userId: String?) {
+    fun setActiveUserId(context: Context, userId: String?) =
+        synchronized(deletionGuardLock) { setActiveUserIdLocked(context, userId) }
+
+    private fun setActiveUserIdLocked(context: Context, userId: String?) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 1 Area A: the cached counts belong to one user. Sign-out
         // (userId == null, called from the sign-out path) and switching
@@ -223,6 +260,16 @@ object WidgetAndFloatingBridge {
         // active user. With no owner the counts are not cached at all —
         // anonymous counts would leak to whoever signs in next.
         userId: String? = null
+    ) = synchronized(deletionGuardLock) {
+        cacheLatestCountsLocked(context, todayCount, totalCount, dateKey, userId)
+    }
+
+    private fun cacheLatestCountsLocked(
+        context: Context,
+        todayCount: Long,
+        totalCount: Long,
+        dateKey: String,
+        userId: String?
     ) {
         if (userId?.trim() == FALLBACK_USER_ID) return
         // Round 6 Area A P1: never cache counts for the account
@@ -384,20 +431,39 @@ object WidgetAndFloatingBridge {
         }
         val dailyDao = db.dailyCountDao()
         if (delta > 0L) {
-            // Round 1 Area A: stamp the day with the target in force,
-            // like DuroodRepository.incrementCount — pill/widget taps
-            // created the day with target 0, so History judged it by
-            // whatever target was set later (R4-C9).
-            val target = runCatching { db.userProfileDao().getProfile(userId)?.dailyTarget }
-                .getOrNull()?.takeIf { it > 0 }
-                ?: com.example.data.DuroodRepository.DEFAULT_DAILY_TARGET
-            dailyDao.incrementDay(
-                userId = userId,
-                dateKey = todayKey,
-                delta = delta,
-                nowMillis = nowMillis,
-                target = target
-            )
+            // Round 7 Area A P2: check+write under the deletion
+            // write mutex — beginAccountDeletion waits for this
+            // section, so the guard cannot land between the
+            // check and the Room write (the tap then either
+            // lands before the guard and is wiped with the
+            // account, or sees the guard and refuses).
+            val accepted = deletionWriteMutex.withLock {
+                if (isDeletionInProgress(appContext, userId)) {
+                    false
+                } else {
+                    // Round 1 Area A: stamp the day with the target in force,
+                    // like DuroodRepository.incrementCount — pill/widget taps
+                    // created the day with target 0, so History judged it by
+                    // whatever target was set later (R4-C9).
+                    val target = runCatching { db.userProfileDao().getProfile(userId)?.dailyTarget }
+                        .getOrNull()?.takeIf { it > 0 }
+                        ?: com.example.data.DuroodRepository.DEFAULT_DAILY_TARGET
+                    dailyDao.incrementDay(
+                        userId = userId,
+                        dateKey = todayKey,
+                        delta = delta,
+                        nowMillis = nowMillis,
+                        target = target
+                    )
+                    true
+                }
+            }
+            if (!accepted) {
+                return WidgetCountsSnapshot(
+                    userId = userId, todayCount = 0L,
+                    totalCount = 0L, accepted = false
+                )
+            }
         }
         val todayCount = dailyDao.getDay(userId, todayKey)?.count ?: 0L
         val totalCount = dailyDao.getTotalCountOnce(userId)

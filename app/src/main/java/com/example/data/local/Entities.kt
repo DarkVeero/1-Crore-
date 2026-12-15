@@ -86,5 +86,11 @@ data class CustomCounterEntity(
      * written before this field existed): the first sync treats the
      * current cloud count as the baseline, so nothing double-counts.
      */
-    val lastSyncedCount: Long = -1L
+    val lastSyncedCount: Long = -1L,
+    // Round 6 Area A P2 / Round 7 Area A P0: metadata-pending
+    // split (name/target not yet uploaded), mirroring
+    // DailyCountEntity. The Room v9 migration added this column
+    // and Daos/repository read it, but the entity field itself
+    // was missing — the module did not compile.
+    val metadataPendingSync: Boolean = false
 )

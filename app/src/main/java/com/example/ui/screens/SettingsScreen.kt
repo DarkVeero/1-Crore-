@@ -1317,7 +1317,7 @@ private fun EditNameDialog(
                 // edit, even deleting a character, stayed over 60
                 // and was rejected. Shortening is always allowed.
                 onValueChange = {
-                    if (it.length <= 60 || it.length < name.length) name = it
+                    if (it.trim().length <= 60 || it.length < name.length) name = it
                 },
                 label = { Text("Display Name") },
                 singleLine = true,
