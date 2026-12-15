@@ -137,14 +137,23 @@
     // either parser: ?code=ABC234;foo keeps the semicolon
     // in the value and strictCode rejects it. Duplicate
     // code= parameters reject, as in the app.
+    // Round 28 Area B F3 (parser parity): a BARE code
+    // parameter (no "=") carries no value and is
+    // ignored, exactly as the app parser counts only
+    // code= pairs — ?code=ABC234&code joins ABC234 in
+    // both. Counting the bare name as a second empty
+    // value rejected it here while the app accepted.
+    // Ignoring it cannot join a wrong group: the one
+    // code= value is still exact-validated below, and
+    // a bare ?code alone still yields no value.
     var rawQuery = location.search.replace(/^\?/, "");
     var codeValues = [];
     if (rawQuery) {
       rawQuery.split("&").forEach(function (pair) {
         var eq = pair.indexOf("=");
-        var name = eq === -1 ? pair : pair.slice(0, eq);
-        if (name === "code") {
-          codeValues.push(eq === -1 ? "" : pair.slice(eq + 1));
+        if (eq === -1) return;
+        if (pair.slice(0, eq) === "code") {
+          codeValues.push(pair.slice(eq + 1));
         }
       });
     }

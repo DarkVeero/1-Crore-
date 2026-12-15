@@ -475,6 +475,31 @@ object GroupRepository {
 
     private fun deletionFailure(): IllegalStateException =
         IllegalStateException("Account deletion in progress — please wait.")
+
+    // Round 28 Area B F1: queued group ops (rename, target/
+    // period, leave, remove-member, delete, add/remove
+    // owner) checked the actor only in the ViewModel BEFORE
+    // queueing on groupWriteMutex. A refresh holds that
+    // mutex across network calls; a sign-out / account
+    // switch meanwhile (the queued job is not cancelled)
+    // then ran the op signed-out or under the other
+    // session — local registry write + pending flag +
+    // masked success, leave/delete wiping the actor's
+    // ledger/baseline/dirty. Every Locked entry now
+    // re-judges the strict actorStillSignedIn fence at
+    // mutex acquisition and fails honestly with NO local
+    // residue. The one exemption is the delete-account
+    // leave (allowOwnerLeave + requireCloudLeave): it
+    // runs signed-in during the delete flow, and its
+    // cloud-first requirement still guards local state.
+    // Adjust-counts are deliberately NOT fenced: the tap
+    // was already made by the actor, the count is the
+    // actor's own dirty-flagged local row, and fencing a
+    // queued tap would silently lose a legitimately-made
+    // count; the cloud push keeps its own actor fence.
+    private fun accountChangedFailure(): IllegalStateException =
+        IllegalStateException("Account changed — please try again.")
+
     private val groupWriteMutex = Mutex()
 
     // Round 18 Area A P2-1: bounded group-write lock wait
@@ -4841,6 +4866,10 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
         }
+        // Round 28 F1: strict actor fence at mutex entry.
+        if (!actorStillSignedIn(userId)) {
+            return Result.failure(accountChangedFailure())
+        }
         val cleanName = newName.trim().truncateSurrogateSafe(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
@@ -4948,6 +4977,10 @@ object GroupRepository {
     ): Result<GroupItem> {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
+        }
+        // Round 28 F1: strict actor fence at mutex entry.
+        if (!actorStillSignedIn(userId)) {
+            return Result.failure(accountChangedFailure())
         }
         if (targetCount != null && (targetCount < 1L || targetCount > 100_000_000L)) {
             return Result.failure(IllegalArgumentException("Enter a target between 1 and 100,000,000."))
@@ -5312,6 +5345,10 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
         }
+        // Round 28 F1: strict actor fence at mutex entry.
+        if (!actorStillSignedIn(userId)) {
+            return Result.failure(accountChangedFailure())
+        }
         val allGroups = readAllGroups(context)
         val existing = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found"))
@@ -5531,6 +5568,18 @@ object GroupRepository {
         ) {
             return Result.failure(deletionFailure())
         }
+        // Round 28 F1: strict actor fence at mutex entry.
+        // Exempt only the delete-account leave loop
+        // (allowOwnerLeave + requireCloudLeave together):
+        // it runs signed-in during the delete flow, and
+        // requireCloudLeave still attempts the cloud
+        // removal first, so local state is untouched on
+        // failure even if the session died meanwhile.
+        if (!(allowOwnerLeave && requireCloudLeave) &&
+            !actorStillSignedIn(userId)
+        ) {
+            return Result.failure(accountChangedFailure())
+        }
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
         // Fix 320 (9 Dec 2026, owner order): an owner can never
@@ -5597,6 +5646,13 @@ object GroupRepository {
                             IllegalStateException("Could not remove you from group ${group.name} — the server did not confirm. Please check your connection and retry delete.")
                         )
                     }
+                    // Round 28 F1: the fetch awaited — a
+                    // sign-out/switch during it must not
+                    // park a pending leave + local removal
+                    // under no/other session.
+                    if (!actorStillSignedIn(userId)) {
+                        return Result.failure(accountChangedFailure())
+                    }
                     markPendingLeaveSync(context, groupId, userId, pending = true)
                     removeGroupLocally(context, groupId, userId)
                     com.example.floating.FloatingCounterManager
@@ -5604,6 +5660,15 @@ object GroupRepository {
                     return Result.success(null)
                 }
             }
+        }
+        // Round 28 F1: re-judge the actor after the
+        // sole-member cloud fetch await (same exemption
+        // as the entry fence) before any local removal,
+        // ledger/baseline/dirty wipe or pending flag.
+        if (!(allowOwnerLeave && requireCloudLeave) &&
+            !actorStillSignedIn(userId)
+        ) {
+            return Result.failure(accountChangedFailure())
         }
         if (remainingMembers.isEmpty()) {
             // Last member out — the group ends instead of stranding empty.
@@ -5714,6 +5779,10 @@ object GroupRepository {
     ): Result<GroupItem> {
         if (deletionBlocked(context, ownerUserId)) {
             return Result.failure(deletionFailure())
+        }
+        // Round 28 F1: strict actor fence at mutex entry.
+        if (!actorStillSignedIn(ownerUserId)) {
+            return Result.failure(accountChangedFailure())
         }
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId] ?: return Result.failure(IllegalStateException("Group not found"))
@@ -5855,23 +5924,48 @@ object GroupRepository {
         synchronized(registryLock) {
             val all = readAllGroups(context)
             val local = all[groupId] ?: return
-            val localByUid = local.members.associateBy { it.userId }
-            val members = cloudGroup.members.map { cloudMember ->
-                val localMember = localByUid[cloudMember.userId]
-                if (localMember != null && localMember.updatedAtMillis > cloudMember.updatedAtMillis) {
-                    localMember
-                } else {
-                    cloudMember
-                }
-            }
-            all[groupId] = local.copy(
-                members = members,
-                ownerUserIds = cloudGroup.effectiveOwnerUserIds(),
-                creatorUserId = healedCreatorUserId(cloudGroup),
-                serverTotalCount = members.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
-            )
+            all[groupId] = rolledBackRemovalGroup(local, cloudGroup)
             writeAllGroups(context, all)
         }
+    }
+
+    /**
+     * Pure form of [rollbackLocalRemoval] for tests (the
+     * NotOwnerInCloud arm that calls it needs a live
+     * cloud transaction, and rawExtraMemberRows does not
+     * ride the local registry JSON, so it is only
+     * observable on the object itself).
+     */
+    internal fun rolledBackRemovalGroup(
+        local: GroupItem,
+        cloudGroup: GroupItem
+    ): GroupItem {
+        val localByUid = local.members.associateBy { it.userId }
+        val members = cloudGroup.members.map { cloudMember ->
+            val localMember = localByUid[cloudMember.userId]
+            if (localMember != null && localMember.updatedAtMillis > cloudMember.updatedAtMillis) {
+                localMember
+            } else {
+                cloudMember
+            }
+        }
+        return local.copy(
+            members = members,
+            ownerUserIds = cloudGroup.effectiveOwnerUserIds(),
+            creatorUserId = healedCreatorUserId(cloudGroup),
+            // Round 28 Area B F2: the optimistic removal
+            // also added the target to removedUserIds
+            // and filtered their rawExtraMemberRows.
+            // Restoring members alone left a CURRENT
+            // member on the revocation list (owner saw
+            // "Allow removed members to rejoin" for
+            // them) and dropped the extra rows a
+            // full-set write must re-emit. Both come
+            // back from the cloud snapshot.
+            removedUserIds = cloudGroup.removedUserIds,
+            rawExtraMemberRows = cloudGroup.rawExtraMemberRows,
+            serverTotalCount = members.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
+        )
     }
 
     // Adversarial trace fix (15 Dec 2026): a pending target/period
@@ -6363,6 +6457,10 @@ object GroupRepository {
             if (deletionBlocked(context, userId)) {
                 return@withLock Result.failure(deletionFailure())
             }
+            // Round 28 F1: strict actor fence at mutex entry.
+            if (!actorStillSignedIn(userId)) {
+                return@withLock Result.failure(accountChangedFailure())
+            }
             val allGroups = readAllGroups(context)
             val group = allGroups[groupId]
                 ?: return@withLock Result.failure(IllegalStateException("Group not found."))
@@ -6495,6 +6593,10 @@ object GroupRepository {
             if (deletionBlocked(context, userId)) {
                 return@withLock Result.failure(deletionFailure())
             }
+            // Round 28 F1: strict actor fence at mutex entry.
+            if (!actorStillSignedIn(userId)) {
+                return@withLock Result.failure(accountChangedFailure())
+            }
             var allGroups = readAllGroups(context)
             var group = allGroups[groupId]
                 ?: return@withLock Result.failure(IllegalStateException("Group not found."))
@@ -6511,6 +6613,13 @@ object GroupRepository {
             // returns the local copy, so the same failure comes back.
             if (!group.isOwner(userId) || memberUserId !in group.effectiveOwnerUserIds()) {
                 refreshSingleGroupFromServer(context, groupId)
+                // Round 28 F1: the refresh awaited — a
+                // sign-out/switch during it must not run
+                // the local owner removal + pending flag
+                // under no/other session.
+                if (!actorStillSignedIn(userId)) {
+                    return@withLock Result.failure(accountChangedFailure())
+                }
                 allGroups = readAllGroups(context)
                 group = allGroups[groupId]
                     ?: return@withLock Result.failure(IllegalStateException("Group not found."))
@@ -7431,6 +7540,13 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
         }
+        // Round 28 F1: deliberately NO actorStillSignedIn
+        // entry fence here (unlike rename/leave/delete):
+        // the tap was already made by the actor and this
+        // writes only the actor's own dirty-flagged local
+        // row — fencing a queued tap behind a refresh
+        // would silently lose a legitimately-made count
+        // on sign-out. The cloud push fences itself.
         if (delta == 0L) {
             return Result.failure(IllegalArgumentException("Enter an amount greater than 0."))
         }
@@ -7666,6 +7782,8 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
         }
+        // Round 28 F1: no actor entry fence — same
+        // made-tap reasoning as adjustMainGroupCountLocked.
         if (delta == 0L) {
             return Result.failure(IllegalArgumentException("Enter an amount greater than 0."))
         }
