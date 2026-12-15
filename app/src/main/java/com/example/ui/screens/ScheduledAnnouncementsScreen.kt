@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.announcements.AnnouncementAudience
 import com.example.announcements.AnnouncementItem
+import com.example.qa.truncateSurrogateSafe
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.ScheduleAnnouncementDialog
 import com.example.ui.components.buildLinkifiedAnnouncementBody
@@ -54,6 +55,14 @@ import com.example.ui.theme.AppThemeColors
 // cloud fetch as the active list, and reuses the existing edit dialog
 // (existingItem) and deleteAnnouncement + cancelScheduledAnnouncement
 // paths, so an edit or a cancel takes effect before the alarm fires.
+
+// Round 14 Area C (P3-2): the delete-confirm preview routes
+// through this helper — a plain body.take(80) split a
+// surrogate pair at the boundary (broken glyph in the dialog).
+internal fun scheduledAnnouncementPreview(item: AnnouncementItem): String =
+    item.title.ifBlank { item.body.truncateSurrogateSafe(80) }
+        .ifBlank { "This announcement" }
+
 @Composable
 fun ScheduledAnnouncementsScreen(
     items: List<AnnouncementItem>,
@@ -177,7 +186,7 @@ fun ScheduledAnnouncementsScreen(
             },
             text = {
                 Text(
-                    text = target.title.ifBlank { target.body.take(80) }.ifBlank { "This announcement" },
+                    text = scheduledAnnouncementPreview(target),
                     color = palette.onCardSubtext
                 )
             },

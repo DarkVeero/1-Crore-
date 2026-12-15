@@ -226,10 +226,16 @@ class AreaCRound4Test {
         val retryPrefs = context.getSharedPreferences(
             "one_crore_announcement_dispatch_retry", Context.MODE_PRIVATE
         )
-        val retryKeys = retryPrefs.all.keys.filter { it.startsWith("retry_") }
+        val retryKeys = retryPrefs.all.keys.filter {
+            AnnouncementScheduledDispatcher.parseRetryKey(it) != null
+        }
         assertTrue(retryKeys.size <= AnnouncementScheduledDispatcher.MAX_RETRY_KEYS)
-        assertFalse("retry_r0_1" in retryKeys)
-        assertTrue("retry_r104_1" in retryKeys)
+        assertFalse(
+            AnnouncementScheduledDispatcher.encodeRetryKey("r0", 1L) in retryKeys
+        )
+        assertTrue(
+            AnnouncementScheduledDispatcher.encodeRetryKey("r104", 1L) in retryKeys
+        )
     }
 
     // P3: frequency show-once stamp — the record is not pruned

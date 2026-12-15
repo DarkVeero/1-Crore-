@@ -37,6 +37,12 @@ private const val MAX_RESPONSE_BYTES = 256 * 1024
 private const val MAX_QUERY_CHARS = 500
 private const val MAX_ITEM_CHARS = 300
 private const val MAX_PROMPT_ITEMS = 30
+// Round 14 Area C (P2-3): TOTAL call deadline. The per-read
+// timeout alone never bounds a trickle (a byte inside every
+// read window held the search's AI stage indefinitely); the
+// read loop checks this monotonic deadline, disconnects in
+// the finally, and falls back to the keyword results.
+internal const val GEMINI_TOTAL_DEADLINE_MILLIS = 15_000L
 
 object GeminiBookSuggest {
 
@@ -67,7 +73,9 @@ object GeminiBookSuggest {
 
     internal fun sanitizePromptData(text: String, maxChars: Int = MAX_QUERY_CHARS): String =
         text.replace(DELIMITER_TAG, "[data]")
-            .take(maxChars)
+            // Round 14 Area C (P3-2): surrogate-safe — a plain
+            // take split an emoji pair at the boundary.
+            .truncateSurrogateSafe(maxChars)
 
     // Round 4 Area C (P3): stored ids were printed raw into the
     // prompt ("$id: text") — an id carrying a newline + fake
@@ -244,7 +252,7 @@ object GeminiBookSuggest {
                 (0 until array.length())
                     .filter { !array.isNull(it) }
                     .mapNotNull {
-                        array.optString(it).trim().take(80).takeIf { t -> t.isNotEmpty() }
+                        array.optString(it).trim().truncateSurrogateSafe(80).takeIf { t -> t.isNotEmpty() }
                     }
             }.orEmpty()
             val ids = obj.optJSONArray("ids")?.let { array ->
@@ -270,6 +278,9 @@ object GeminiBookSuggest {
     // cannot go through parseTitles (array extraction). Same HTTP
     // call, same 5s connect / 8s read budget (Fix 288).
     private fun callGeminiRaw(prompt: String, apiKey: String): String {
+        // Round 14 Area C (P2-3): monotonic total deadline.
+        val deadlineElapsedMillis =
+            android.os.SystemClock.elapsedRealtime() + GEMINI_TOTAL_DEADLINE_MILLIS
         val url = URL("$GEMINI_ENDPOINT?key=${URLEncoder.encode(apiKey, "UTF-8")}")
         val body = JSONObject().apply {
             put("contents", org.json.JSONArray().put(
@@ -294,11 +305,20 @@ object GeminiBookSuggest {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return ""
             // Round 3 Area C: bounded body read (readText was
             // unbounded).
+            if (android.os.SystemClock.elapsedRealtime() >= deadlineElapsedMillis) {
+                return ""
+            }
             val bytes = connection.inputStream.use { input ->
                 val out = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 var read: Int
                 while (input.read(buffer).also { read = it } != -1) {
+                    // Trickle guard: past the total deadline the
+                    // call aborts (finally disconnects) and the
+                    // caller keeps its keyword results.
+                    if (android.os.SystemClock.elapsedRealtime() >=
+                        deadlineElapsedMillis
+                    ) return ""
                     if (out.size() + read > MAX_RESPONSE_BYTES) return ""
                     out.write(buffer, 0, read)
                 }
@@ -329,7 +349,7 @@ object GeminiBookSuggest {
             (0 until array.length())
                 .filter { !array.isNull(it) }
                 .mapNotNull {
-                    array.optString(it).trim().take(200).takeIf { t -> t.isNotEmpty() }
+                    array.optString(it).trim().truncateSurrogateSafe(200).takeIf { t -> t.isNotEmpty() }
                 }
                 .distinct()
                 .take(maxItems)

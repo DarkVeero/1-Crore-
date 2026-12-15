@@ -2,7 +2,10 @@ package com.example.qa
 
 import android.content.Context
 import com.example.data.local.AppDatabase
+import com.example.data.local.MAX_BOOK_VOLUME
+import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
+import com.example.data.local.normalizeKeywords
 import com.example.data.local.buildTokenQueryForType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -1331,8 +1334,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         }.joinToString("")
         val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)").find(normalized)
             ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
-        return match?.groupValues?.getOrNull(2)?.toIntOrNull()
-            ?: match?.groupValues?.getOrNull(1)?.toIntOrNull()
+        // Round 14 Area C (P3-5): bounded — "jild 9999999999"
+        // overflowed toIntOrNull to null (read as "all volumes")
+        // and "jild 0" filtered to a volume that cannot exist.
+        val digits = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotEmpty() }
+            ?: match?.groupValues?.getOrNull(1)
+        return digits?.toLongOrNull()
+            ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }
 
     // Fix 277 (B-NEW-4): keep only the requested volume when at least
@@ -1377,8 +1385,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         }.joinToString("")
         val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+)").find(normalized)
             ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
-        return match?.groupValues?.getOrNull(2)?.toIntOrNull()
-            ?: match?.groupValues?.getOrNull(1)?.toIntOrNull()
+        // Round 14 Area C (P3-5): bounded — "jild 9999999999"
+        // overflowed toIntOrNull to null (read as "all volumes")
+        // and "jild 0" filtered to a volume that cannot exist.
+        val digits = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotEmpty() }
+            ?: match?.groupValues?.getOrNull(1)
+        return digits?.toLongOrNull()
+            ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }
 
     // Fix 270: a set is the named book's volumes only (not its sharh /
@@ -1410,7 +1423,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // never matched and every unnumbered volume sorted as unnumbered
     // (Int.MAX_VALUE), putting jild-10 before jild-2.
     internal fun volumeNumber(entry: BookEntry): Int? {
-        entry.volume?.trim()?.toIntOrNull()?.let { return it }
+        // Round 14 Area C (P3-5): bounded on sort too — a stored
+        // "-5" sorted before jild 1 and "999999999999" displayed
+        // raw; both now read as unnumbered (last).
+        boundedBookVolumeNumber(entry.volume)?.let { return it }
+        if (!entry.volume.isNullOrBlank()) {
+            // A present-but-invalid numeric volume must not fall
+            // through to a title number it does not carry.
+            val clean = entry.volume.trim()
+            if (clean.toLongOrNull() != null ||
+                Regex("(?i)(jild|جلد|vol\\.?|volume)").containsMatchIn(clean)
+            ) return null
+        }
         val text = entry.volume ?: entry.title
         val normalized = text.map { ch ->
             when (ch) {
@@ -1419,8 +1443,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 else -> ch
             }
         }.joinToString("")
-        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)").find(normalized)
-        return match?.groupValues?.getOrNull(2)?.toIntOrNull()
+        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+)").find(normalized)
+        return match?.groupValues?.getOrNull(2)?.toLongOrNull()
+            ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }
 
     // Fix 253: AI rerank — when the AI is on and available, Gemini
@@ -1586,7 +1611,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             .size
     }
 
-    private fun scoreEntries(
+    internal fun scoreEntries(
         entries: List<BookEntry>,
         tokens: List<String>,
         requested: String?
@@ -1598,8 +1623,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             if (!entry.active || entry.title.isEmpty() || !hasLink) {
                 return@mapNotNull null
             }
-            val matched = entry.keywords.count { kw ->
-                tokens.any { tok -> kw == tok || kw.startsWith(tok) || tok.startsWith(kw) }
+            // Round 14 Area C (P2-2): normalize keywords AND
+            // tokens on read — " Hidayah " never equalled the
+            // lowercase token, duplicates inflated the count,
+            // and an empty keyword/token prefix-matches
+            // everything (startsWith("") is always true).
+            val cleanTokens = normalizeKeywords(tokens)
+            val matched = normalizeKeywords(entry.keywords).count { kw ->
+                cleanTokens.any { tok ->
+                    kw == tok || kw.startsWith(tok) || tok.startsWith(kw)
+                }
             }
             if (matched <= 0) return@mapNotNull null
             entry to matched

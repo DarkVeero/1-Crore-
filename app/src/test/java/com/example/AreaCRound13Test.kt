@@ -225,9 +225,17 @@ class AreaCRound13Test {
         assertEquals(max, AnnouncementParser.parseTimestampMillis(Long.MAX_VALUE - 1, 0L))
         assertEquals(min, AnnouncementParser.parseTimestampMillis(12345L, 0L))
         assertEquals(0L, AnnouncementParser.parseTimestampMillis(0L, 0L))
+        // Round 14 Area C (P3-1): the Long.MAX_VALUE sentinel
+        // survives ONLY for the open-ended end field.
         assertEquals(
             Long.MAX_VALUE,
-            AnnouncementParser.parseTimestampMillis(Long.MAX_VALUE, Long.MAX_VALUE)
+            AnnouncementParser.parseTimestampMillis(
+                Long.MAX_VALUE, Long.MAX_VALUE, preserveOpenEnded = true
+            )
+        )
+        assertEquals(
+            max,
+            AnnouncementParser.parseTimestampMillis(Long.MAX_VALUE, 0L)
         )
         assertEquals(
             max,

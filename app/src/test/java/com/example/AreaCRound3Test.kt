@@ -301,7 +301,9 @@ class AreaCRound3Test {
             "one_crore_announcement_dispatch_retry", Context.MODE_PRIVATE
         )
         assertTrue(
-            retryPrefs.all.keys.count { it.startsWith("retry_") } <=
+            retryPrefs.all.keys.count {
+                    AnnouncementScheduledDispatcher.parseRetryKey(it) != null
+                } <=
                 AnnouncementScheduledDispatcher.MAX_RETRY_KEYS
         )
 

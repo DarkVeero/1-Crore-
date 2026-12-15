@@ -67,6 +67,13 @@ object AnnouncementNotificationHelper {
     // a failure was swallowed entirely and the next attempt only happened on
     // the next Home open.
     private const val MAX_TOPIC_SUBSCRIBE_RETRIES = 3
+    // Round 14 Area C (P2-3): TOTAL banner-download deadline.
+    // The per-read timeout alone never bounds a trickle (a
+    // byte inside every read window held the notification
+    // path indefinitely); the read loop checks this monotonic
+    // deadline, disconnects in the finally, and falls back to
+    // the text-only notification.
+    internal const val BANNER_TOTAL_DEADLINE_MILLIS = 15_000L
     private val topicRetryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun ensureNotificationChannel(context: Context) {
@@ -586,6 +593,9 @@ object AnnouncementNotificationHelper {
                 isValidHttpUrlWithHost(it)
         } ?: return null
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
+        // Round 14 Area C (P2-3): monotonic total deadline.
+        val deadlineElapsedMillis =
+            android.os.SystemClock.elapsedRealtime() + BANNER_TOTAL_DEADLINE_MILLIS
         return runCatching {
             val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             // Round 12 Area C (P3-4): disconnect on EVERY path —
@@ -600,12 +610,21 @@ object AnnouncementNotificationHelper {
                 if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) {
                     return@runCatching null
                 }
+                if (android.os.SystemClock.elapsedRealtime() >=
+                    deadlineElapsedMillis
+                ) {
+                    return@runCatching null
+                }
                 val bytes = connection.inputStream.use { stream ->
                     val buffer = ByteArray(8192)
                     val out = java.io.ByteArrayOutputStream()
                     var read: Int
                     var total = 0
                     while (stream.read(buffer).also { read = it } != -1) {
+                        // Trickle guard (see deadline above).
+                        if (android.os.SystemClock.elapsedRealtime() >=
+                            deadlineElapsedMillis
+                        ) return@runCatching null
                         total += read
                         if (total > 4 * 1024 * 1024) return@runCatching null
                         out.write(buffer, 0, read)

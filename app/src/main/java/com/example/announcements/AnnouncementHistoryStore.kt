@@ -173,10 +173,16 @@ object AnnouncementHistoryStore {
         // Round 6 Area C (P3): an expiry purge ALWAYS writes the
         // versioned form — even at version 0 (unstamped expired
         // copy). The bare form is reserved for genuine deletes.
+        // Round 14 Area C (P3-4): structured (escaped) entry —
+        // a bare delete id ending in ":digits" ("a:123") used
+        // to parse back as id "a" at version 123, so the
+        // deleted announcement flowed again and "a" blocked.
         val entry = if (isExpiryPurge || expiryVersionMillis > 0L) {
-            "$announcementId:${expiryVersionMillis.coerceAtLeast(0L)}"
+            encodeVersionedIdEntry(
+                announcementId, expiryVersionMillis.coerceAtLeast(0L)
+            )
         } else {
-            announcementId
+            encodeVersionedIdEntry(announcementId, null)
         }
         OrderedIdListStore.addBounded(
             prefs, tombstoneKey(userId), entry, MAX_TOMBSTONES

@@ -138,7 +138,13 @@ interface LocalBookDao {
     @Query(
         "SELECT * FROM local_books WHERE TRIM(darja) = :darja " +
             "AND (:type IS NULL OR LOWER(TRIM(type)) = :type) " +
-            "ORDER BY createdAtMillis DESC LIMIT :limit"
+            // Round 14 Area C (P3-5): an out-of-window stored
+            // stamp (Long.MAX_VALUE from a broken file, imported
+            // before the import clamp) sorts as "no date", not
+            // pinned first forever.
+            "ORDER BY CASE WHEN createdAtMillis BETWEEN " +
+            "946684800000 AND 4102444800000 " +
+            "THEN createdAtMillis ELSE 0 END DESC LIMIT :limit"
     )
     suspend fun getByDarja(darja: String, type: String?, limit: Int): List<LocalBookEntity>
 

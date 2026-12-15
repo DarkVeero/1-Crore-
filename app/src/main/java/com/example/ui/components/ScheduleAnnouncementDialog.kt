@@ -1050,10 +1050,22 @@ internal fun buildAnnouncementItemFromForm(
     } else {
         nowMillis
     }
+    // Round 14 Area C (P3-1/P3-3): bounded window — a
+    // pass-through Long.MAX start/scheduled clamps to 2100
+    // (only an existing end keeps the open-ended sentinel),
+    // and durationDays is capped so start + duration cannot
+    // overflow into a negative end.
+    val boundedStart = effectiveStart.coerceAtMost(
+        com.example.announcements.AnnouncementParser.MAX_TIMESTAMP_MILLIS
+    )
     val effectiveEnd = if (existingId != null && existingEndAtMillis > 0L) {
         existingEndAtMillis
     } else {
-        effectiveStart + durationDays.toLong().coerceAtLeast(1) * AnnouncementItem.ONE_DAY_MILLIS
+        (boundedStart +
+            durationDays.toLong().coerceIn(1L, 365L) *
+            AnnouncementItem.ONE_DAY_MILLIS).coerceAtMost(
+            com.example.announcements.AnnouncementParser.MAX_TIMESTAMP_MILLIS
+        )
     }
 
     // Round 2 Area C: on an edit, the existing action wins — the
@@ -1079,14 +1091,30 @@ internal fun buildAnnouncementItemFromForm(
         buttonUrl = if (resolvedAction == AnnouncementAction.LINK &&
             isValidHttpUrl(cleanLink)
         ) cleanLink else null,
-        startAtMillis = effectiveStart,
+        startAtMillis = boundedStart,
         endAtMillis = effectiveEnd,
-        maxShowsPerDay = existingMaxShowsPerDay ?: AnnouncementFrequencyStore.configuredMaxShowsPerDay,
-        maxShowsPerWeek = existingMaxShowsPerWeek ?: AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK,
-        priority = existingPriority ?: (if (isUrgent) 100 else 10),
-        scheduledAtMillis = if (existingId != null) existingScheduledAtMillis else scheduledAtMillis,
+        maxShowsPerDay = (existingMaxShowsPerDay
+            ?: AnnouncementFrequencyStore.configuredMaxShowsPerDay)
+            .coerceIn(1, AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT),
+        maxShowsPerWeek = (existingMaxShowsPerWeek
+            ?: AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK)
+            .coerceIn(1, AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT),
+        priority = (existingPriority ?: (if (isUrgent) 100 else 10))
+            .coerceIn(
+                AnnouncementItem.MIN_PRIORITY,
+                AnnouncementItem.MAX_PRIORITY
+            ),
+        scheduledAtMillis = (if (existingId != null) {
+            existingScheduledAtMillis
+        } else {
+            scheduledAtMillis
+        }).coerceAtMost(
+            com.example.announcements.AnnouncementParser.MAX_TIMESTAMP_MILLIS
+        ),
         targetAudience = targetAudience,
-        inactiveDaysThreshold = inactiveDaysThreshold.coerceAtLeast(1),
+        inactiveDaysThreshold = inactiveDaysThreshold.coerceIn(
+            1, AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD
+        ),
         isUrgent = isUrgent,
         // Fix 297: carry the "sirf ek martaba" option.
         showOnce = showOnce,

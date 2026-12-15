@@ -644,6 +644,72 @@ object AnnouncementScheduledDispatcher {
     // 1 of 3, armed minutes ago) and keep spent keys forever.
     private const val KEY_RETRY_ORDER = "__retry_order"
     internal const val MAX_RETRY_KEYS = 100
+
+    // Round 14 Area C (P3-4): structured retry identity. The
+    // legacy key "retry_<id>_<version>" plus a PREFIX clear
+    // (startsWith("retry_<id>_")) meant clearing id "a" also
+    // wiped the retry attempts of id "a_1" (and any id that
+    // merely starts with another). New keys escape the id
+    // (\\ and \_) under a "retry2_" prefix, and clearing
+    // parses each key and compares the id EXACTLY — legacy
+    // keys parse by their last underscore, so they clear
+    // exactly too, and a legacy attempt count migrates to
+    // the new key instead of resetting the bounded retries.
+    internal fun encodeRetryKey(announcementId: String, versionMillis: Long): String {
+        val escaped = announcementId
+            .replace("\\", "\\\\").replace("_", "\\_")
+        return "retry2_${escaped}_${versionMillis.coerceAtLeast(0L)}"
+    }
+
+    internal fun legacyRetryKey(announcementId: String, versionMillis: Long): String =
+        "retry_${announcementId}_$versionMillis"
+
+    /** (id, version) for a retry key, new or legacy; null
+     * for any other prefs key (incl. the order list). */
+    internal fun parseRetryKey(key: String): Pair<String, Long>? {
+        if (key.startsWith("retry2_")) {
+            val body = key.removePrefix("retry2_")
+            var idx = -1
+            var i = 0
+            while (i < body.length) {
+                when {
+                    body[i] == '\\' && i + 1 < body.length &&
+                        (body[i + 1] == '\\' || body[i + 1] == '_') -> i += 2
+                    body[i] == '_' -> { idx = i; i++ }
+                    else -> i++
+                }
+            }
+            if (idx <= 0 || idx == body.lastIndex) return null
+            val version = body.substring(idx + 1).toLongOrNull() ?: return null
+            if (version < 0L) return null
+            val rawId = body.substring(0, idx)
+            val out = StringBuilder(rawId.length)
+            var j = 0
+            while (j < rawId.length) {
+                if (rawId[j] == '\\' && j + 1 < rawId.length &&
+                    (rawId[j + 1] == '\\' || rawId[j + 1] == '_')
+                ) {
+                    out.append(rawId[j + 1])
+                    j += 2
+                } else {
+                    out.append(rawId[j])
+                    j++
+                }
+            }
+            return out.toString() to version
+        }
+        if (key.startsWith("retry_")) {
+            val body = key.removePrefix("retry_")
+            val idx = body.lastIndexOf('_')
+            if (idx <= 0 || idx == body.lastIndex) return null
+            val version = body.substring(idx + 1).toLongOrNull() ?: return null
+            return body.substring(0, idx) to version
+        }
+        return null
+    }
+
+    internal fun retryKeyBelongsTo(key: String, announcementId: String): Boolean =
+        parseRetryKey(key)?.first == announcementId
     private val RETRY_DELAYS_MILLIS = longArrayOf(
         11L * 60L * 1000L, 60L * 60L * 1000L, 6L * 60L * 60L * 1000L
     )
@@ -663,10 +729,17 @@ object AnnouncementScheduledDispatcher {
         // signed-out guard (or the next account) for nothing.
         if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
         val prefs = appContext.getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
-        val key = "retry_${announcementId}_$versionMillis"
-        val attempt = prefs.getInt(key, 0)
+        val key = encodeRetryKey(announcementId, versionMillis)
+        val legacyKey = legacyRetryKey(announcementId, versionMillis)
+        // Migrate a legacy attempt count — the bounded retry
+        // budget must not reset just because the key shape did.
+        val attempt = maxOf(
+            prefs.getInt(key, 0),
+            if (legacyKey != key) prefs.getInt(legacyKey, 0) else 0
+        )
         if (attempt >= RETRY_DELAYS_MILLIS.size) return
         val editor = prefs.edit().putInt(key, attempt + 1)
+        if (legacyKey != key) editor.remove(legacyKey)
         // Round 3 Area C: retry keys are bounded — one key per
         // id+version accumulated forever (only a successful post
         // cleared its own). Past the cap, other ids' spent keys
@@ -674,11 +747,14 @@ object AnnouncementScheduledDispatcher {
         // Round 4 Area C (P3): evict oldest-first by the recorded
         // order (re-arming a key moves it to the newest end);
         // legacy keys with no order entry sort oldest.
-        val liveKeys = prefs.all.keys.filter { it.startsWith("retry_") }.toSet()
+        val liveKeys = prefs.all.keys
+            .filter { parseRetryKey(it) != null }.toSet()
         val order = OrderedIdListStore.read(prefs, KEY_RETRY_ORDER)
-            .filter { it in liveKeys && it != key }
+            .filter { it in liveKeys && it != key && it != legacyKey }
             .toMutableList()
-        val unordered = liveKeys.filter { it != key && it !in order }
+        val unordered = liveKeys.filter {
+            it != key && it != legacyKey && it !in order
+        }
         val evictionQueue = (unordered + order).toMutableList()
         while (evictionQueue.size >= MAX_RETRY_KEYS) {
             editor.remove(evictionQueue.removeAt(0))
@@ -691,13 +767,15 @@ object AnnouncementScheduledDispatcher {
         }
     }
 
-    private fun clearRetryAttempts(context: Context, announcementId: String) {
+    internal fun clearRetryAttempts(context: Context, announcementId: String) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext
             .getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
+        // Exact-id parse, never a prefix: clearing "a" must
+        // not wipe "a_1"'s attempts (P3-4).
         val removed = prefs.all.keys
-            .filter { it.startsWith("retry_${announcementId}_") }
+            .filter { retryKeyBelongsTo(it, announcementId) }
         removed.forEach { editor.remove(it) }
         OrderedIdListStore.write(
             editor, KEY_RETRY_ORDER,

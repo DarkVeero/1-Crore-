@@ -248,14 +248,69 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
  * is a plain non-negative number; otherwise the whole entry
  * is a bare id (permanent tombstone / version-less guard).
  * Returns id to version (null = bare).
+ *
+ * Round 14 Area C (P3-4): that encoding is still ambiguous —
+ * a BARE id ending in ":digits" ("a:123", a permanent
+ * tombstone / version-less guard) parsed as id "a" at
+ * version 123, so the real "a:123" was never blocked and a
+ * different announcement "a" was. New writes ESCAPE the id
+ * (\\ and \:) via encodeVersionedIdEntry, so a bare
+ * "a:123" stores as "a\\:123" and a versioned one as
+ * "a\\:123:456" — the separator is the last UNESCAPED colon.
+ * Legacy unescaped entries parse exactly as before (last
+ * colon), so existing guards/tombstones keep matching.
  */
+internal fun escapeVersionedId(id: String): String =
+    id.replace("\\", "\\\\").replace(":", "\\:")
+
+internal fun unescapeVersionedId(raw: String): String {
+    if ('\\' !in raw) return raw
+    val out = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        if (raw[i] == '\\' && i + 1 < raw.length &&
+            (raw[i + 1] == '\\' || raw[i + 1] == ':')
+        ) {
+            out.append(raw[i + 1])
+            i += 2
+        } else {
+            out.append(raw[i])
+            i++
+        }
+    }
+    return out.toString()
+}
+
+/** Structured write form: escaped id, plus ":version" when
+ * [version] is non-null (0 is a real versioned entry). */
+internal fun encodeVersionedIdEntry(id: String, version: Long?): String =
+    if (version == null) escapeVersionedId(id)
+    else "${escapeVersionedId(id)}:${version.coerceAtLeast(0L)}"
+
 internal fun parseVersionedIdEntry(entry: String): Pair<String, Long?> {
-    val idx = entry.lastIndexOf(':')
-    if (idx <= 0 || idx == entry.lastIndex) return entry to null
+    // Last UNESCAPED colon separates the version; escaped
+    // colons belong to the id. Legacy entries carry no
+    // escapes, so this is their last colon, as before.
+    var idx = -1
+    var i = 0
+    while (i < entry.length) {
+        when {
+            entry[i] == '\\' && i + 1 < entry.length &&
+                (entry[i + 1] == '\\' || entry[i + 1] == ':') -> i += 2
+            entry[i] == ':' -> { idx = i; i++ }
+            else -> i++
+        }
+    }
+    if (idx <= 0 || idx == entry.lastIndex) {
+        return unescapeVersionedId(entry) to null
+    }
     val tail = entry.substring(idx + 1)
-    if (tail.isEmpty() || !tail.all { it.isDigit() }) return entry to null
-    val version = tail.toLongOrNull() ?: return entry to null
-    return entry.substring(0, idx) to version
+    if (tail.isEmpty() || !tail.all { it.isDigit() }) {
+        return unescapeVersionedId(entry) to null
+    }
+    val version = tail.toLongOrNull()
+        ?: return unescapeVersionedId(entry) to null
+    return unescapeVersionedId(entry.substring(0, idx)) to version
 }
 
 data class AnnouncementItem(
@@ -369,11 +424,20 @@ data class AnnouncementItem(
             "startAtMillis" to effectiveStart,
             "endAt" to com.google.firebase.Timestamp(Date(effectiveEnd)),
             "endAtMillis" to effectiveEnd,
-            "maxShowsPerDay" to maxShowsPerDay,
-            "maxShowsPerWeek" to maxShowsPerWeek,
-            "priority" to priority,
+            // Round 14 Area C (P3-3): bounded on write too — a
+            // directly-constructed item never persists an
+            // out-of-range cap/priority for other phones.
+            "maxShowsPerDay" to maxShowsPerDay.coerceIn(
+                1, MAX_SHOWS_PER_DAY_LIMIT
+            ),
+            "maxShowsPerWeek" to maxShowsPerWeek.coerceIn(
+                1, MAX_SHOWS_PER_WEEK_LIMIT
+            ),
+            "priority" to priority.coerceIn(MIN_PRIORITY, MAX_PRIORITY),
             "targetAudience" to targetAudience.wireValue,
-            "inactiveDays" to inactiveDaysThreshold.coerceAtLeast(1),
+            "inactiveDays" to inactiveDaysThreshold.coerceIn(
+                1, MAX_INACTIVE_DAYS_THRESHOLD
+            ),
             "isUrgent" to isUrgent,
             // Fix 297: persist the "sirf ek martaba" option.
             "showOnce" to showOnce
@@ -438,12 +502,21 @@ data class AnnouncementItem(
             if (!buttonUrl.isNullOrBlank()) put("buttonUrl", buttonUrl)
             put("startAtMillis", startAtMillis)
             put("endAtMillis", endAtMillis)
-            put("maxShowsPerDay", maxShowsPerDay)
-            put("maxShowsPerWeek", maxShowsPerWeek)
-            put("priority", priority)
+            put(
+                "maxShowsPerDay",
+                maxShowsPerDay.coerceIn(1, MAX_SHOWS_PER_DAY_LIMIT)
+            )
+            put(
+                "maxShowsPerWeek",
+                maxShowsPerWeek.coerceIn(1, MAX_SHOWS_PER_WEEK_LIMIT)
+            )
+            put("priority", priority.coerceIn(MIN_PRIORITY, MAX_PRIORITY))
             put("scheduledAtMillis", scheduledAtMillis)
             put("targetAudience", targetAudience.wireValue)
-            put("inactiveDaysThreshold", inactiveDaysThreshold.coerceAtLeast(1))
+            put(
+                "inactiveDaysThreshold",
+                inactiveDaysThreshold.coerceIn(1, MAX_INACTIVE_DAYS_THRESHOLD)
+            )
             put("isUrgent", isUrgent)
             // Fix 297: round-trip the "sirf ek martaba" option.
             put("showOnce", showOnce)
@@ -469,6 +542,17 @@ data class AnnouncementItem(
         const val MAX_CONFIGURABLE_DAILY_CAP = 5
         const val DEFAULT_MAX_SHOWS_PER_DAY = 3
         const val DEFAULT_MAX_SHOWS_PER_WEEK = 21
+        // Round 14 Area C (P3-3): hard numeric bounds. A doc
+        // carrying maxShowsPerDay=1000000 / priority=Int.MAX /
+        // inactiveDays=1000000 was honoured verbatim — the
+        // caps, ordering and audience gate all bent to it.
+        // Product caps are 5/day and 21/week; priority and
+        // the inactive threshold get generous sane ranges.
+        const val MAX_SHOWS_PER_DAY_LIMIT = 5
+        const val MAX_SHOWS_PER_WEEK_LIMIT = 21
+        const val MIN_PRIORITY = -1000
+        const val MAX_PRIORITY = 1000
+        const val MAX_INACTIVE_DAYS_THRESHOLD = 365
         const val MIN_SHOW_INTERVAL_MILLIS = 10L * 60L * 1000L
         const val DEFAULT_INACTIVE_DAYS_THRESHOLD = 3
         const val ONE_DAY_MILLIS = 24L * 60L * 60L * 1000L
@@ -498,19 +582,25 @@ data class AnnouncementItem(
                 "buttonUrl" to str("buttonUrl").takeIf { it.isNotBlank() },
                 "startAtMillis" to obj.optLong("startAtMillis", 0L),
                 "endAtMillis" to obj.optLong("endAtMillis", Long.MAX_VALUE),
-                "maxShowsPerDay" to obj.optInt("maxShowsPerDay", DEFAULT_MAX_SHOWS_PER_DAY),
-                "maxShowsPerWeek" to obj.optInt("maxShowsPerWeek", DEFAULT_MAX_SHOWS_PER_WEEK),
-                "priority" to obj.optInt("priority", 0),
+                // Round 14 Area C (P3-3): raw values to the
+                // parser, which bounds them — optInt saturated
+                // a mega value to Int.MAX and the parser then
+                // honoured it as a cap/priority.
+                "maxShowsPerDay" to obj.opt("maxShowsPerDay"),
+                "maxShowsPerWeek" to obj.opt("maxShowsPerWeek"),
+                "priority" to obj.opt("priority"),
                 "scheduledAtMillis" to obj.optLong("scheduledAtMillis", 0L),
                 "targetAudience" to str("targetAudience", AnnouncementAudience.ALL.wireValue),
-                "inactiveDaysThreshold" to obj.optInt("inactiveDaysThreshold", DEFAULT_INACTIVE_DAYS_THRESHOLD),
-                "isUrgent" to obj.optBoolean("isUrgent", false),
+                "inactiveDaysThreshold" to obj.opt("inactiveDaysThreshold"),
+                "isUrgent" to obj.opt("isUrgent"),
                 // Fix 297: round-trip the "sirf ek martaba" option.
-                "showOnce" to obj.optBoolean("showOnce", false),
+                "showOnce" to obj.opt("showOnce"),
                 // Fix 113 (Round 6 P2-1/P2-3): the parser reads data["active"]
                 // and data["updatedAtMillis"] — without these keys a stored
                 // copy reloads as active with version 0.
-                "active" to obj.optBoolean("active", true),
+                // Raw: a malformed stored flag fails closed in
+                // the parser instead of optBoolean's default.
+                "active" to if (obj.has("active")) obj.opt("active") else true,
                 "updatedAtMillis" to obj.optLong("updatedAtMillis", 0L),
                 "authorEmail" to str("authorEmail")
             )
@@ -531,10 +621,102 @@ data class AnnouncementItem(
 object AnnouncementParser {
 
     // Fix 71: central tombstone check — a doc the owner deleted.
+    // Round 14 Area C (P3-3): fail CLOSED on a malformed flag —
+    // deleted=1 / "yes" / a list used to read as not-deleted
+    // and resurrect the announcement. Only a recognised
+    // false form (false / 0 / "false" / "no" / "off") is live.
     fun isDeletedDocument(data: Map<String, Any?>?): Boolean {
-        val deletedFlag = data?.get("deleted") ?: return false
-        return deletedFlag == true ||
-            (deletedFlag as? String)?.trim()?.lowercase(Locale.US) == "true"
+        if (data == null || !data.containsKey("deleted")) return false
+        return when (val deletedFlag = data["deleted"]) {
+            null -> false
+            is Boolean -> deletedFlag
+            is Number -> deletedFlag.toDouble() != 0.0
+            is String -> deletedFlag.trim().lowercase(Locale.US) !in
+                setOf("", "false", "0", "no", "off")
+            else -> true
+        }
+    }
+
+    // Round 14 Area C (P3-3): active fails CLOSED. Every
+    // present flag (active/isActive/enabled) is examined: a
+    // malformed value ("paused", 2, a list) or any explicit
+    // inactive form makes the item inactive; only recognised
+    // true forms (or no flag at all, the legacy meaning) are
+    // active. Before, the first non-null flag won and every
+    // unrecognised value read as active.
+    internal fun isExplicitlyInactive(data: Map<String, Any?>): Boolean {
+        val flags = listOf("active", "isActive", "enabled")
+            .filter { data.containsKey(it) && data[it] != null }
+            .map { data[it] }
+        if (flags.isEmpty()) return false
+        return flags.any { flag ->
+            when (flag) {
+                is Boolean -> !flag
+                is Number -> flag.toDouble() != 1.0
+                is String -> flag.trim().lowercase(Locale.US) !in
+                    setOf("true", "1", "yes", "on", "active", "enabled")
+                else -> true
+            }
+        }
+    }
+
+    // Round 14 Area C (P3-3): audience fails CLOSED. A
+    // present-but-malformed audience (number, list, a
+    // targeting map with no type, conflicting targeted
+    // values) is UNKNOWN (never eligible), never ALL. Blank
+    // values keep the legacy meaning; a targeted value wins
+    // over a stray "all" beside it.
+    internal fun parseTargetAudience(data: Map<String, Any?>): AnnouncementAudience {
+        val targetMap = (data["targeting"] as? Map<*, *>)
+            ?: (data["audience"] as? Map<*, *>)
+        val present = mutableListOf<Any?>()
+        if (targetMap != null) {
+            listOf("type", "targetAudience").forEach { key ->
+                if (targetMap.containsKey(key) && targetMap[key] != null) {
+                    present.add(targetMap[key])
+                }
+            }
+        }
+        listOf(
+            "targetAudience", "target_audience", "audience",
+            "targetType", "target_type"
+        ).forEach { key ->
+            val value = data[key]
+            // The audience MAP itself is the targeting map,
+            // already read above — not a malformed scalar.
+            if (data.containsKey(key) && value != null && value !is Map<*, *>) {
+                present.add(value)
+            }
+        }
+        // A targeting container with no readable type is a
+        // targeted announcement we cannot classify.
+        val hasTargetingContainer = data["targeting"] != null ||
+            data["audience"] is Map<*, *>
+        if (present.isEmpty()) {
+            return if (hasTargetingContainer) {
+                AnnouncementAudience.UNKNOWN
+            } else {
+                AnnouncementAudience.ALL
+            }
+        }
+        val parsed = present.map { raw ->
+            when (raw) {
+                is String -> if (raw.isBlank()) null
+                    else AnnouncementAudience.fromString(raw)
+                else -> AnnouncementAudience.UNKNOWN
+            }
+        }.filterNotNull().distinct()
+        return when {
+            parsed.isEmpty() -> AnnouncementAudience.ALL
+            AnnouncementAudience.UNKNOWN in parsed ->
+                AnnouncementAudience.UNKNOWN
+            parsed.size == 1 -> parsed.single()
+            // "all" beside a targeted value: targeted wins.
+            parsed.count { it != AnnouncementAudience.ALL } == 1 ->
+                parsed.single { it != AnnouncementAudience.ALL }
+            // Two different targeted audiences conflict.
+            else -> AnnouncementAudience.UNKNOWN
+        }
     }
 
     fun parseAnnouncementDocument(
@@ -550,16 +732,7 @@ object AnnouncementParser {
         // as absent, exactly like a hard-deleted doc.
         if (isDeletedDocument(data)) return null
 
-        val activeFlag = data["active"] ?: data["isActive"] ?: data["enabled"]
-        val isExplicitlyInactive = when (activeFlag) {
-            is Boolean -> !activeFlag
-            is Number -> activeFlag.toInt() == 0
-            is String -> {
-                val clean = activeFlag.trim().lowercase(Locale.US)
-                clean == "false" || clean == "0" || clean == "no"
-            }
-            else -> false
-        }
+        val isExplicitlyInactive = isExplicitlyInactive(data)
         if (isExplicitlyInactive && !allowInactiveOrExpired) return null
 
         // Round 13 Area C (P3-2): bounded at parse (see caps).
@@ -646,12 +819,17 @@ object AnnouncementParser {
 
         val endAtMillis = parseTimestampMillis(
             data["endAt"] ?: data["endAtMillis"] ?: data["end_at"],
-            defaultMillis = Long.MAX_VALUE
+            defaultMillis = Long.MAX_VALUE,
+            // Round 14 Area C (P3-1): ONLY the end keeps the
+            // open-ended Long.MAX_VALUE sentinel.
+            preserveOpenEnded = true
         )
         if (!allowInactiveOrExpired && endAtMillis < effectiveStartMillis) return null
 
-        val maxShowsPerDay = parsePositiveInt(
+        val maxShowsPerDay = parseBoundedInt(
             data["maxShowsPerDay"] ?: data["max_shows_per_day"],
+            minVal = 1,
+            maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
             // Fix 167 (Round 10 L4-P3-1): the doc's cap is authoritative.
             // The old fallback was the VIEWING phone's local setting
             // (configuredMaxShowsPerDay) — a phone set to 5 let a
@@ -659,23 +837,23 @@ object AnnouncementParser {
             // gets the product default (3), never the local setting.
             defaultVal = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_DAY
         )
-        val maxShowsPerWeek = parsePositiveInt(
+        val maxShowsPerWeek = parseBoundedInt(
             data["maxShowsPerWeek"] ?: data["max_shows_per_week"],
+            minVal = 1,
+            maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
             defaultVal = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK
         )
-        val priority = parseSignedInt(data["priority"], defaultVal = 0)
+        val priority = parseBoundedInt(
+            data["priority"],
+            minVal = AnnouncementItem.MIN_PRIORITY,
+            maxVal = AnnouncementItem.MAX_PRIORITY,
+            defaultVal = 0
+        )
 
         val targetMap = (data["targeting"] as? Map<*, *>) ?: (data["audience"] as? Map<*, *>)
-        val rawAudience = (targetMap?.get("type") as? String)
-            ?: (targetMap?.get("targetAudience") as? String)
-            ?: (data["targetAudience"] as? String)
-            ?: (data["target_audience"] as? String)
-            ?: (data["audience"] as? String)
-            ?: (data["targetType"] as? String)
-            ?: (data["target_type"] as? String)
-        val targetAudience = AnnouncementAudience.fromString(rawAudience)
+        val targetAudience = parseTargetAudience(data)
 
-        val inactiveDaysThreshold = parsePositiveInt(
+        val inactiveDaysThreshold = parseBoundedInt(
             targetMap?.get("inactiveDays")
                 ?: targetMap?.get("inactiveDaysThreshold")
                 ?: targetMap?.get("days")
@@ -683,6 +861,8 @@ object AnnouncementParser {
                 ?: data["inactive_days"]
                 ?: data["inactiveDaysThreshold"]
                 ?: data["inactive_days_threshold"],
+            minVal = 1,
+            maxVal = AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD,
             defaultVal = AnnouncementItem.DEFAULT_INACTIVE_DAYS_THRESHOLD
         )
 
@@ -781,25 +961,50 @@ object AnnouncementParser {
     // (a hostile/broken doc wrapped into a negative or
     // far-past window) and unbounded nanoseconds added years.
     // 0/negative stays as-is (unset sentinels: scheduledAt /
-    // updatedAt), and Long.MAX_VALUE stays the open-ended
-    // endAt sentinel the stored-copy round-trip relies on.
+    // updatedAt).
+    // Round 14 Area C (P3-1): Long.MAX_VALUE is the open-ended
+    // sentinel for endAt ONLY. It used to survive clamping
+    // for every field, so startAt/scheduledAt = MAX armed an
+    // announcement for the heat death of the universe and
+    // updatedAt = MAX made every real version look stale
+    // against the tombstone/guard compares. Those fields now
+    // clamp to 2100 like any other extreme value.
     const val MIN_TIMESTAMP_MILLIS = 1_577_836_800_000L // 2020-01-01 UTC
     const val MAX_TIMESTAMP_MILLIS = 4_102_444_800_000L // 2100-01-01 UTC
 
-    internal fun clampTimestampMillis(value: Long): Long = when {
-        value <= 0L || value == Long.MAX_VALUE -> value
+    internal fun clampTimestampMillis(
+        value: Long,
+        preserveOpenEnded: Boolean = false
+    ): Long = when {
+        value <= 0L -> value
+        value == Long.MAX_VALUE && preserveOpenEnded -> value
         else -> value.coerceIn(MIN_TIMESTAMP_MILLIS, MAX_TIMESTAMP_MILLIS)
     }
 
-    internal fun parseTimestampMillis(raw: Any?, defaultMillis: Long): Long {
+    internal fun parseTimestampMillis(
+        raw: Any?,
+        defaultMillis: Long,
+        preserveOpenEnded: Boolean = false
+    ): Long {
         if (raw == null) return defaultMillis
+        var usedDefault = false
         val parsed = when (raw) {
             is com.google.firebase.Timestamp -> raw.toDate().time
             is java.util.Date -> raw.time
             is Number -> {
-                val value = raw.toLong()
-                // Support both epoch seconds (10 digits) and epoch milliseconds (13 digits)
-                if (value in 1_000_000_000L..9_999_999_999L) value * 1000L else value
+                if (!raw.toDouble().isFinite()) {
+                    usedDefault = true
+                    defaultMillis
+                } else {
+                    val value = raw.toLong()
+                    // Support both epoch seconds (10 digits) and
+                    // epoch milliseconds (13 digits)
+                    if (value in 1_000_000_000L..9_999_999_999L) {
+                        value * 1000L
+                    } else {
+                        value
+                    }
+                }
             }
             is Map<*, *> -> {
                 val secondsRaw = (raw["seconds"] as? Number)?.toLong()
@@ -816,6 +1021,7 @@ object AnnouncementParser {
                     seconds * 1000L +
                         (nanosRaw.coerceIn(0L, 999_999_999L) / 1_000_000L)
                 } else {
+                    usedDefault = true
                     defaultMillis
                 }
             }
@@ -828,10 +1034,13 @@ object AnnouncementParser {
                             numeric * 1000L
                         } else {
                             numeric
-                        }
+                        },
+                        preserveOpenEnded
                     )
                 }
-                runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrNull()
+                val dateParsed = runCatching {
+                    Instant.parse(trimmed).toEpochMilli()
+                }.getOrNull()
                     ?: runCatching { OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }.getOrNull()
                     ?: runCatching {
                         LocalDateTime.parse(trimmed)
@@ -845,36 +1054,69 @@ object AnnouncementParser {
                             .toInstant()
                             .toEpochMilli()
                     }.getOrNull()
-                    ?: defaultMillis
+                if (dateParsed == null) usedDefault = true
+                dateParsed ?: defaultMillis
             }
-            else -> defaultMillis
+            else -> {
+                usedDefault = true
+                defaultMillis
+            }
         }
-        // The default itself (0 / Long.MAX_VALUE sentinel) is
-        // never clamped into a real window.
-        return if (parsed == defaultMillis) parsed else clampTimestampMillis(parsed)
+        // The default itself (0 / the endAt Long.MAX_VALUE
+        // sentinel) is never clamped into a real window — but
+        // an EXPLICIT Long.MAX_VALUE in a non-end field is a
+        // value, not the default, and clamps (P3-1).
+        return if (usedDefault || parsed == defaultMillis &&
+            !(parsed == Long.MAX_VALUE && !preserveOpenEnded)
+        ) {
+            parsed
+        } else {
+            clampTimestampMillis(parsed, preserveOpenEnded)
+        }
     }
 
-    private fun parsePositiveInt(raw: Any?, defaultVal: Int): Int {
-        val parsed = when (raw) {
-            is Number -> raw.toInt()
-            is String -> raw.trim().toIntOrNull()
+    // Round 14 Area C (P3-3): bounded numeric parse. A mega
+    // Number (1e20, Int.MAX) or numeric string clamps into
+    // [minVal, maxVal] instead of saturating/wrapping into
+    // the field; a malformed type or non-finite number takes
+    // the default. Below-minimum values clamp UP to minVal
+    // for caps (a 0/negative cap still shows once, as the
+    // old parsePositiveInt defaulting effectively allowed)
+    // — except priority, whose range includes negatives.
+    internal fun parseBoundedInt(
+        raw: Any?,
+        minVal: Int,
+        maxVal: Int,
+        defaultVal: Int
+    ): Int {
+        val parsed: Long? = when (raw) {
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite()) d.toLong() else null
+            }
+            is String -> {
+                val clean = raw.trim()
+                clean.toLongOrNull() ?: when {
+                    clean.matches(Regex("-?\\d+")) ->
+                        if (clean.startsWith("-")) Long.MIN_VALUE
+                        else Long.MAX_VALUE
+                    else -> null
+                }
+            }
             else -> null
         }
-        return if (parsed != null && parsed >= 1) parsed else defaultVal
+        if (parsed == null) return defaultVal.coerceIn(minVal, maxVal)
+        return parsed.coerceIn(minVal.toLong(), maxVal.toLong()).toInt()
     }
 
-    private fun parseSignedInt(raw: Any?, defaultVal: Int): Int {
-        return when (raw) {
-            is Number -> raw.toInt()
-            is String -> raw.trim().toIntOrNull() ?: defaultVal
-            else -> defaultVal
-        }
-    }
-
+    // Round 14 Area C (P3-3): strict boolean — urgent bypasses
+    // the caps, so isUrgent=2 / "maybe" must not read as true.
+    // Only recognised true forms are true; malformed takes
+    // the (false) default.
     private fun parseBooleanFlag(raw: Any?, defaultVal: Boolean): Boolean {
         return when (raw) {
             is Boolean -> raw
-            is Number -> raw.toInt() != 0
+            is Number -> raw.toDouble() == 1.0
             is String -> when (raw.trim().lowercase(Locale.US)) {
                 "true", "1", "yes", "on" -> true
                 "false", "0", "no", "off" -> false
@@ -1375,7 +1617,14 @@ object AnnouncementScheduleStore {
         val guardId = canonicalGuardId(announcementId)
         val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
         val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toMutableSet()
-        kept.add(if (versionMillis > 0L) "$guardId:$versionMillis" else guardId)
+        // Round 14 Area C (P3-4): structured (escaped) entry —
+        // a bare guard id ending in ":digits" stays bare.
+        kept.add(
+            encodeVersionedIdEntry(
+                guardId,
+                if (versionMillis > 0L) versionMillis else null
+            )
+        )
         val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
         if (syncCommit) editor.commit() else editor.apply()
         }
@@ -1999,7 +2248,9 @@ object AnnouncementFrequencyStore {
                 if (audienceContext.todayCount > 0L) {
                     return false
                 }
-                val requiredDays = announcement.inactiveDaysThreshold.coerceAtLeast(1)
+                val requiredDays = announcement.inactiveDaysThreshold.coerceIn(
+                    1, AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD
+                )
                 val requiredMillis = requiredDays.toLong() * AnnouncementItem.ONE_DAY_MILLIS
                 // Fix R5-A-P3-5 (Round 5): the rule is elapsed time since
                 // the last counted day. The calendar-day branch that used
@@ -2190,6 +2441,11 @@ object AnnouncementFrequencyStore {
             MIN_CONFIGURABLE_DAILY_CAP,
             MAX_CONFIGURABLE_DAILY_CAP
         )
+        // Round 14 Area C (P3-3): the global weekly ceiling is
+        // bounded the same way (21/week product cap).
+        val effectiveGlobalWeeklyCap = globalWeeklyCap.coerceIn(
+            1, AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT
+        )
 
         // 1. Cross-announcement (global) cooldown & daily/weekly ceilings —
         // ONE shared budget across both channels (Fix 73, Round 2): the
@@ -2256,7 +2512,7 @@ object AnnouncementFrequencyStore {
         if (!isNewVersion) {
             val globalImpressionsInLastWeek = globalRecord.impressionTimestamps.count { it >= weekStartMillis }
             val pushImpressionsInLastWeek = pushRecord.impressionTimestamps.count { it >= weekStartMillis }
-            if (globalImpressionsInLastWeek + pushImpressionsInLastWeek >= globalWeeklyCap) {
+            if (globalImpressionsInLastWeek + pushImpressionsInLastWeek >= effectiveGlobalWeeklyCap) {
                 return false
             }
             val globalImpressionsToday = globalRecord.impressionTimestamps.count { ts ->
@@ -2273,8 +2529,14 @@ object AnnouncementFrequencyStore {
         // Per-announcement daily/weekly ceilings (the cooldown moved
         // above, next to the global gap — see Fix 322 Step 3).
         if (!isNewVersion) {
-            val docDailyCap = announcement.maxShowsPerDay.coerceAtLeast(1)
-            val docWeeklyCap = announcement.maxShowsPerWeek.coerceAtLeast(1)
+            // Round 14 Area C (P3-3): bounded at eligibility
+            // too, whatever constructed the item.
+            val docDailyCap = announcement.maxShowsPerDay.coerceIn(
+                1, AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT
+            )
+            val docWeeklyCap = announcement.maxShowsPerWeek.coerceIn(
+                1, AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT
+            )
 
             val docImpressionsInLastWeek = record.impressionTimestamps.count { it >= weekStartMillis }
             if (docImpressionsInLastWeek >= docWeeklyCap) {

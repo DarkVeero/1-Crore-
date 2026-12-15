@@ -24,12 +24,25 @@ import org.json.JSONArray
 // equality, not substring). The JSON columns keep the exact list for
 // the scorer; the text columns exist only for the fetch.
 
+// Round 14 Area C (P2-2): ONE keyword normalization for every
+// import and read path (books, notes, Q&A, durood). Keywords
+// arrived as " Hidayah " / "HIDAYAH" / duplicates: the fetch
+// text carried the padding (whole-word LIKE missed) and the
+// scorer compared case-sensitively against lowercase tokens,
+// so a mixed-case keyword never scored, while duplicates
+// inflated the matched count. Trim + lowercase + distinct,
+// blanks and the JSON-null literal dropped.
+internal fun normalizeKeywords(keywords: List<String>): List<String> =
+    keywords.mapNotNull { raw ->
+        raw.trim().lowercase().takeIf { it.isNotEmpty() && it != "null" }
+    }.distinct()
+
 internal fun keywordsToText(keywords: List<String>): String =
-    keywords.joinToString(" ") { it.lowercase() }
+    normalizeKeywords(keywords).joinToString(" ")
         .let { if (it.isBlank()) "" else " $it " }
 
 internal fun keywordsToJson(keywords: List<String>): String =
-    JSONArray(keywords).toString()
+    JSONArray(normalizeKeywords(keywords)).toString()
 
 internal fun keywordsFromJson(json: String): List<String> {
     if (json.isBlank()) return emptyList()
@@ -37,9 +50,14 @@ internal fun keywordsFromJson(json: String): List<String> {
         val array = JSONArray(json)
         // Round 1 Area C: a JSON null element optStrings to the text
         // "null" — never a keyword.
-        (0 until array.length())
-            .filter { !array.isNull(it) }
-            .mapNotNull { array.optString(it).takeIf { s -> s.isNotEmpty() && s != "null" } }
+        // Round 14 Area C (P2-2): normalize on READ too — rows
+        // already on the phone keep their mixed-case/padded
+        // keywords until the next data file lands.
+        normalizeKeywords(
+            (0 until array.length())
+                .filter { !array.isNull(it) }
+                .map { array.optString(it) }
+        )
     } catch (_: Exception) {
         emptyList()
     }
@@ -55,6 +73,67 @@ internal fun cleanNullText(value: String?): String =
 
 internal fun cleanNullTextOrNull(value: String?): String? =
     value?.takeIf { it.isNotBlank() && it != "null" }
+
+// Round 14 Area C (P3-5): local-data numerics are bounded at
+// import AND on read (display/sort), so a hostile/broken data
+// file cannot pin a book first forever (createdAtMillis =
+// Long.MAX_VALUE), render "Infinity MB", or sort/display a
+// volume of -5 / 999999999999. Out-of-window created stamps
+// read as "no date" (0, the existing unset meaning); sizes
+// clamp to a generous real-book ceiling; a numeric volume
+// outside 1..1000 is dropped, never clamped into a fake jild.
+internal const val MAX_BOOK_SIZE_BYTES = 2L * 1024L * 1024L * 1024L
+internal const val MAX_BOOK_SIZE_MB = 2048.0
+internal const val MAX_BOOK_VOLUME = 1000
+internal const val MIN_BOOK_CREATED_AT_MILLIS = 946_684_800_000L // 2000-01-01 UTC
+internal const val MAX_BOOK_CREATED_AT_MILLIS = 4_102_444_800_000L // 2100-01-01 UTC
+
+internal fun clampBookSizeBytes(value: Long): Long =
+    value.coerceIn(0L, MAX_BOOK_SIZE_BYTES)
+
+internal fun clampBookSizeMB(value: Double): Double =
+    if (value.isFinite()) value.coerceIn(0.0, MAX_BOOK_SIZE_MB) else 0.0
+
+internal fun clampBookCreatedAtMillis(value: Long): Long =
+    if (value in MIN_BOOK_CREATED_AT_MILLIS..MAX_BOOK_CREATED_AT_MILLIS) value else 0L
+
+private val BOOK_VOLUME_PREFIX = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+)")
+
+/** The bounded volume number in [raw] (bare or jild/vol-prefixed,
+ * Latin or Urdu digits), or null when absent/out of range. */
+internal fun boundedBookVolumeNumber(raw: String?): Int? {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    val normalized = clean.map { ch ->
+        when (ch) {
+            in '۰'..'۹' -> ('0' + (ch - '۰'))
+            in '٠'..'٩' -> ('0' + (ch - '٠'))
+            else -> ch
+        }
+    }.joinToString("")
+    // A JSON numeric volume (2.0) arrives as the text "2.0".
+    val decimal = normalized.toDoubleOrNull()
+        ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
+        ?.toLong()
+    val number = normalized.toLongOrNull() ?: decimal
+        ?: BOOK_VOLUME_PREFIX.find(normalized)?.groupValues?.getOrNull(2)?.toLongOrNull()
+        ?: return null
+    return number.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
+}
+
+/** Canonical stored volume: a valid number as its plain digits,
+ * a short non-numeric label trimmed, an out-of-range numeric
+ * volume dropped (null). */
+internal fun normalizeBookVolume(raw: String?): String? {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    boundedBookVolumeNumber(clean)?.let { return it.toString() }
+    // Numeric-looking but out of range (bare or prefixed): drop
+    // it rather than display/sort the raw mega/negative value.
+    val looksNumeric = clean.toLongOrNull() != null ||
+        clean.matches(Regex("-?\\d+(\\.\\d+)?")) ||
+        BOOK_VOLUME_PREFIX.containsMatchIn(clean)
+    if (looksNumeric) return null
+    return clean.takeIf { it.length <= 32 }
+}
 
 // Fix 304 (code 125, launch crash 5 Dec 2026): the darja index MUST
 // be declared here — MIGRATION_7_8 creates it in the database, and
@@ -134,13 +213,13 @@ data class LocalBookEntity(
             // Round 13 Area C (P3-1): darja trimmed — a stored
             // " Sadisa " never equalled the parsed label.
             darja = cleanNullText(darja).trim(),
-            volume = cleanNullTextOrNull(volume),
+            volume = normalizeBookVolume(volume),
             year = cleanNullTextOrNull(year),
             yearUr = cleanNullTextOrNull(yearUr),
             audience = cleanNullTextOrNull(audience),
             language = cleanNullText(language).trim().lowercase().ifBlank { "ur" },
-            sizeBytes = sizeBytes,
-            sizeMB = sizeMB,
+            sizeBytes = clampBookSizeBytes(sizeBytes),
+            sizeMB = clampBookSizeMB(sizeMB),
             keywords = keywordsFromJson(keywordsJson),
             active = active
         )
@@ -148,7 +227,7 @@ data class LocalBookEntity(
 
     companion object {
         fun fromBookEntry(entry: BookEntry, createdAtMillis: Long = 0L): LocalBookEntity {
-            val keywords = entry.keywords.map { it.lowercase() }
+            val keywords = normalizeKeywords(entry.keywords)
             return LocalBookEntity(
                 id = entry.id,
                 title = entry.title,
@@ -165,17 +244,17 @@ data class LocalBookEntity(
                 bookName = entry.bookName,
                 topic = entry.topic,
                 darja = entry.darja.trim(),
-                volume = entry.volume,
+                volume = normalizeBookVolume(entry.volume),
                 year = entry.year,
                 yearUr = entry.yearUr,
                 audience = entry.audience,
                 language = entry.language.trim().lowercase().ifBlank { "ur" },
-                sizeBytes = entry.sizeBytes,
-                sizeMB = entry.sizeMB,
+                sizeBytes = clampBookSizeBytes(entry.sizeBytes),
+                sizeMB = clampBookSizeMB(entry.sizeMB),
                 keywordsJson = keywordsToJson(keywords),
                 keywordsText = keywordsToText(keywords),
                 active = entry.active,
-                createdAtMillis = createdAtMillis
+                createdAtMillis = clampBookCreatedAtMillis(createdAtMillis)
             )
         }
     }
@@ -247,8 +326,8 @@ data class LocalQaEntity(
 
     companion object {
         fun fromQaEntry(entry: QaEntry): LocalQaEntity {
-            val keywordsNorm = entry.keywordsNorm.map { it.lowercase() }
-            val keywords = entry.keywords.map { it.lowercase() }
+            val keywordsNorm = normalizeKeywords(entry.keywordsNorm)
+            val keywords = normalizeKeywords(entry.keywords)
             return LocalQaEntity(
                 id = entry.id,
                 question = entry.question,

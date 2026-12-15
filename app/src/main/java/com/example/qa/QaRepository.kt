@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.buildTokenQuery
+import com.example.data.local.normalizeKeywords
 import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
@@ -213,7 +214,16 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // Fix 312: a lone digit IS a token ("5" in "5 Nehry") —
             // the old length>=2 rule dropped every numeral, so the
             // rivers question never got credit for its "paanch".
-            .filter { (it.length >= 2 || it.all { c -> c.isDigit() }) && it !in STOPWORDS }
+            // Round 14 Area C (P2-1): isNotEmpty first — the empty
+            // split piece (leading/trailing punctuation) passes
+            // all{isDigit} vacuously, so "" became a query token,
+            // burned one of the 10 token slots and matched the
+            // empty keyword in the fetch. A single digit stays.
+            .filter {
+                it.isNotEmpty() &&
+                    (it.length >= 2 || it.all { c -> c.isDigit() }) &&
+                    it !in STOPWORDS
+            }
             .distinct()
             .take(MAX_QUERY_TOKENS)
             .map { normalizeToken(it) }
@@ -246,7 +256,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // Fix 303: the keyword fetch + score, split out so Stage 2a can
     // run a SECOND pass with AI-understood terms through the exact
     // same scorer — the pass is decisive by the same gate (Fix 296).
-    private fun scoreQaEntries(
+    internal fun scoreQaEntries(
         entries: List<QaEntry>,
         tokens: List<String>
     ): List<Pair<QaEntry, Int>> {
@@ -259,8 +269,14 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // stored "chanda" as "chnd". Entries seeded before
             // keywordsNorm existed fall back to normalizing their
             // keywords here, so nothing silently scores zero.
-            val normKeywords = entry.keywordsNorm.ifEmpty {
-                entry.keywords.map { normalizeToken(it) }.distinct()
+            // Round 14 Area C (P2-2): trim/lowercase/distinct on
+            // read — a stored " Hidayah " / duplicate keyword
+            // never matched the lowercase token (or counted
+            // twice) for rows imported before import
+            // normalization landed.
+            val normKeywords = normalizeKeywords(entry.keywordsNorm).ifEmpty {
+                normalizeKeywords(entry.keywords)
+                    .map { normalizeToken(it) }.distinct()
             }
             val matched = normKeywords.count { it in tokens }
             if (matched <= 0) return@mapNotNull null
@@ -734,7 +750,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 firestore.collection("qa_unanswered")
                     .document(unansweredLogId(nowMillis)).set(
                         mapOf(
-                            "questionText" to question.take(500),
+                            "questionText" to question.truncateSurrogateSafe(500),
                             "askedAtMillis" to nowMillis,
                             // Bounded to the two values the rules
                             // allow — anything else logs as a question.

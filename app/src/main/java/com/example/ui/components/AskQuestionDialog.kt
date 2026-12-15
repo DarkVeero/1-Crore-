@@ -72,6 +72,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.example.data.local.boundedBookVolumeNumber
+import com.example.data.local.clampBookSizeBytes
+import com.example.data.local.clampBookSizeMB
+import com.example.data.local.normalizeBookVolume
 import com.example.qa.BookEntry
 import com.example.qa.BookRepository
 import com.example.qa.QaConfig
@@ -210,7 +214,7 @@ internal object AskHistoryStore {
                 else -> return@mapNotNull null
             }
             val query = (if (v2 != null) decodeQuery(parts[1]) else parts[1])
-                .trim().take(MAX_QUERY_CHARS)
+                .trim().truncateSurrogateSafe(MAX_QUERY_CHARS)
             if (query.isEmpty()) null else AskHistoryItem(mode, query)
         }.take(MAX_HISTORY)
     }
@@ -218,14 +222,14 @@ internal object AskHistoryStore {
     private fun persist(context: Context, items: List<AskHistoryItem>) {
         val raw = items.take(MAX_HISTORY).joinToString("\n") { item ->
             "${if (item.mode == AskMode.QUESTION) "Q" else "B"}\u0001" +
-                encodeQuery(item.query.take(MAX_QUERY_CHARS))
+                encodeQuery(item.query.truncateSurrogateSafe(MAX_QUERY_CHARS))
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(KEY_HISTORY, raw).remove(KEY_HISTORY_V1).apply()
     }
 
     fun save(context: Context, mode: AskMode, query: String): List<AskHistoryItem> {
-        val clean = query.trim().take(MAX_QUERY_CHARS)
+        val clean = query.trim().truncateSurrogateSafe(MAX_QUERY_CHARS)
         if (clean.isEmpty() || mode == AskMode.NONE) return load(context)
         val items = (listOf(AskHistoryItem(mode, clean)) + load(context))
             .distinctBy { it.mode to it.query }
@@ -2563,6 +2567,27 @@ private fun DuroodTextDialog(
     }
 }
 
+// Round 14 Area C (P3-5): bounded display — a stored
+// Infinity/mega size or a -5 / 999999999999 volume (rows
+// imported before the import clamp) never renders raw.
+internal fun bookSizeText(entry: BookEntry): String {
+    val sizeMB = clampBookSizeMB(entry.sizeMB)
+    val sizeBytes = clampBookSizeBytes(entry.sizeBytes)
+    return when {
+        sizeMB >= 1.0 -> "%.1f MB".format(sizeMB)
+        sizeBytes > 0 -> "${sizeBytes / 1024} KB"
+        else -> ""
+    }
+}
+
+internal fun bookVolumeLabel(entry: BookEntry): String? {
+    val num = boundedBookVolumeNumber(entry.volume)
+    if (num != null) return "Jild $num"
+    // Non-numeric short label shows as-is; an out-of-range
+    // numeric volume is dropped by normalizeBookVolume.
+    return normalizeBookVolume(entry.volume)
+}
+
 // Fix 249 (Book PDF Finder, 2 Dec 2026): one book result card.
 // Display order is the owner's: the book's name first, then the year
 // right after it ("Book Name — First year"), then the size, so every
@@ -2592,21 +2617,13 @@ private fun BookCard(
         "audio" -> "Audio"
         else -> "Book"
     }
-    val sizeText = when {
-        entry.sizeMB >= 1.0 -> "%.1f MB".format(entry.sizeMB)
-        entry.sizeBytes > 0 -> "${entry.sizeBytes / 1024} KB"
-        else -> ""
-    }
+    val sizeText = bookSizeText(entry)
     // Title first, then the English year right after it.
     // Fix 277 (B-NEW-17): the volume is shown too ("Jild 2") — two
     // volumes of one book were indistinguishable in the list. A
     // bare-digits volume ("2") and a prefixed one ("جلد 2") both render
     // as "Jild 2"; an unparseable volume string is shown as-is.
-    val volumeLabel = entry.volume?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
-        val num = raw.toIntOrNull() ?: Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)")
-            .find(raw)?.groupValues?.getOrNull(2)?.toIntOrNull()
-        if (num != null) "Jild $num" else raw
-    }
+    val volumeLabel = bookVolumeLabel(entry)
     val subtitle = listOfNotNull(
         entry.year?.takeIf { it.isNotBlank() && it != "null" },
         volumeLabel?.takeIf { it.isNotBlank() && it != "null" },

@@ -17,6 +17,11 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.LocalBookEntity
 import com.example.data.local.LocalDataMetaEntity
 import com.example.data.local.LocalQaEntity
+import com.example.data.local.clampBookCreatedAtMillis
+import com.example.data.local.clampBookSizeBytes
+import com.example.data.local.clampBookSizeMB
+import com.example.data.local.normalizeBookVolume
+import com.example.data.local.normalizeKeywords
 import java.io.ByteArrayInputStream
 import java.io.File
 // (ByteArrayOutputStream went out with the old single-shot download;
@@ -124,6 +129,12 @@ object LocalDataSync {
     private const val MAX_MANIFEST_BYTES = 256 * 1024
     private const val MAX_DECOMPRESSED_BYTES = 96 * 1024 * 1024
     private const val DOWNLOAD_DEADLINE_MILLIS = 3 * 60 * 1000L
+    // Round 14 Area C (P2-3): TOTAL manifest deadline. The
+    // per-read timeout alone never bounds a trickle (one byte
+    // just inside every read window holds the sync forever);
+    // the read loop checks this monotonic deadline and the
+    // finally disconnects, falling back to "no manifest".
+    internal const val MANIFEST_TOTAL_DEADLINE_MILLIS = 15_000L
 
     // Round 1 Area C (JSON null): JSONObject.optString turns a JSON
     // null into the TEXT "null" (yearUr/audience/volume are null on
@@ -895,7 +906,7 @@ object LocalDataSync {
         return true
     }
 
-    private fun parseDuroodArray(array: JSONArray?): List<LocalQaEntity> {
+    internal fun parseDuroodArray(array: JSONArray?): List<LocalQaEntity> {
         if (array == null) return emptyList()
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
@@ -1062,6 +1073,10 @@ object LocalDataSync {
     }
 
     private fun httpGetText(url: String): String? {
+        // Round 14 Area C (P2-3): monotonic total deadline —
+        // elapsedRealtime never jumps with the wall clock.
+        val deadlineElapsedMillis =
+            android.os.SystemClock.elapsedRealtime() + MANIFEST_TOTAL_DEADLINE_MILLIS
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5_000
@@ -1070,13 +1085,24 @@ object LocalDataSync {
         }
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            if (android.os.SystemClock.elapsedRealtime() >= deadlineElapsedMillis) {
+                return null
+            }
             // Round 1 Area C: the manifest is a few hundred bytes; cap
             // the read so a wrong/hostile URL cannot stream forever.
+            // Round 14 Area C (P2-3): and cap its DURATION — a
+            // trickling server (a byte inside every read window)
+            // held this loop indefinitely; past the deadline the
+            // read aborts, the finally disconnects, and the
+            // caller falls back to the on-phone data + retry.
             val bytes = connection.inputStream.use { input ->
                 val out = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 var read: Int
                 while (input.read(buffer).also { read = it } != -1) {
+                    if (android.os.SystemClock.elapsedRealtime() >=
+                        deadlineElapsedMillis
+                    ) return null
                     if (out.size() + read > MAX_MANIFEST_BYTES) return null
                     out.write(buffer, 0, read)
                 }
@@ -1342,7 +1368,7 @@ object LocalDataSync {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun parseQaArray(array: JSONArray?): List<LocalQaEntity> {
+    internal fun parseQaArray(array: JSONArray?): List<LocalQaEntity> {
         if (array == null) return emptyList()
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
@@ -1385,14 +1411,14 @@ object LocalDataSync {
                     keywordsText = com.example.data.local.keywordsToText(
                         stringList(obj.optJSONArray("keywords"))
                     ),
-                    active = obj.optBoolean("active", true)
+                    active = parseActiveFlag(obj)
                 )
             )
         }
         return out
     }
 
-    private fun parseBookArray(array: JSONArray?): List<LocalBookEntity> {
+    internal fun parseBookArray(array: JSONArray?): List<LocalBookEntity> {
         if (array == null) return emptyList()
         val out = ArrayList<LocalBookEntity>(array.length())
         for (i in 0 until array.length()) {
@@ -1425,7 +1451,7 @@ object LocalDataSync {
                     // import like type/source/language — a
                     // padded darja missed the equality fetch.
                     darja = obj.strOr("darja", "").trim(),
-                    volume = obj.strOrNull("volume"),
+                    volume = normalizeBookVolume(obj.strOrNull("volume")),
                     // Fix 322 Step 12: a bare 4-digit calendar year
                     // ("2022", 157 books in v12) is not a course year —
                     // it used to land in the course-year slot of the
@@ -1437,11 +1463,14 @@ object LocalDataSync {
                     audience = obj.strOrNull("audience"),
                     language = obj.strOr("language", "ur").trim().lowercase()
                         .ifBlank { "ur" },
-                    sizeBytes = obj.optLong("sizeBytes", 0L),
-                    sizeMB = obj.optDouble("sizeMB", 0.0),
+                    // Round 14 Area C (P3-5): bounded at import —
+                    // negative/Infinity/mega sizes rendered raw
+                    // ("Infinity MB") on the book card.
+                    sizeBytes = clampBookSizeBytes(obj.optLong("sizeBytes", 0L)),
+                    sizeMB = clampBookSizeMB(obj.optDouble("sizeMB", 0.0)),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(keywords),
-                    active = obj.optBoolean("active", true),
+                    active = parseActiveFlag(obj),
                     createdAtMillis = parseCreatedAtMillis(obj)
                 )
             )
@@ -1453,22 +1482,66 @@ object LocalDataSync {
     // (Admin SDK Timestamp JSON), or a plain millis number; the dumps
     // carry none at all (0). The darja branch orders by this, newest
     // first — 0 just means "no date" (insertion order).
-    private fun parseCreatedAtMillis(obj: JSONObject): Long {
-        if (obj.has("createdAtMillis")) return obj.optLong("createdAtMillis", 0L)
+    // Round 14 Area C (P3-5): every created stamp is clamped
+    // to the sane window (out-of-window = 0, "no date") and
+    // seconds are bounded BEFORE the *1000 (a mega seconds
+    // value overflowed Long and wrapped into a sort-pinning
+    // or negative stamp). A numeric createdAt in epoch
+    // SECONDS (10 digits, the Firestore shape) converts;
+    // createdAtMillis is millis by name and never converts.
+    internal fun parseCreatedAtMillis(obj: JSONObject): Long {
+        if (obj.has("createdAtMillis") && !obj.isNull("createdAtMillis")) {
+            return clampBookCreatedAtMillis(obj.optLong("createdAtMillis", 0L))
+        }
         val created = obj.opt("createdAt") ?: return 0L
-        if (created is Number) return created.toLong()
+        if (created is Number) {
+            val value = created.toLong()
+            val millis = if (value in 1_000_000_000L..9_999_999_999L) {
+                value * 1000L
+            } else {
+                value
+            }
+            return clampBookCreatedAtMillis(millis)
+        }
         if (created is JSONObject) {
             val seconds = created.optLong("seconds", 0L)
-            if (seconds > 0) return seconds * 1000L
+            if (seconds > 0) {
+                val boundedSeconds = seconds.coerceAtMost(
+                    com.example.data.local.MAX_BOOK_CREATED_AT_MILLIS / 1000L
+                )
+                return clampBookCreatedAtMillis(boundedSeconds * 1000L)
+            }
         }
         return 0L
     }
 
+    // Round 14 Area C (P3-3 twin): a malformed active flag
+    // fails CLOSED. optBoolean read "false" / 0 / "paused" as
+    // the default (true), so an inactive row imported active.
+    // Missing/null keeps the legacy active meaning; only a
+    // recognised true form is active.
+    internal fun parseActiveFlag(obj: JSONObject): Boolean {
+        if (!obj.has("active") || obj.isNull("active")) return true
+        return when (val raw = obj.opt("active")) {
+            is Boolean -> raw
+            is Number -> raw.toDouble() == 1.0
+            is String -> raw.trim().lowercase() in
+                setOf("true", "1", "yes", "on", "active", "enabled")
+            else -> false
+        }
+    }
+
+    // Round 14 Area C (P2-2): keywords/keywordsNorm for books,
+    // notes, Q&A and durood all import through here — trim +
+    // lowercase + distinct (see normalizeKeywords), so the
+    // stored JSON, the fetch text and the scorer all agree.
     private fun stringList(array: JSONArray?): List<String> {
         if (array == null) return emptyList()
-        return (0 until array.length())
-            .filter { !array.isNull(it) }
-            .mapNotNull { array.optString(it).takeIf { s -> s.isNotEmpty() } }
+        return normalizeKeywords(
+            (0 until array.length())
+                .filter { !array.isNull(it) }
+                .map { array.optString(it) }
+        )
     }
 
     private fun stringListJson(array: JSONArray?): String {
