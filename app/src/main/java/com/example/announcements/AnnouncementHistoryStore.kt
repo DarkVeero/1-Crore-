@@ -79,7 +79,9 @@ object AnnouncementHistoryStore {
         return "history_tombstones_$safeUser"
     }
 
-    /** Raw tombstone entries: "id" (permanent) or "id:version" (expiry). */
+    /** Raw tombstone entries: "id" (permanent delete) or
+     * "id:version" (expiry; version may be 0 for an unstamped
+     * expired copy — Round 6 Area C P3). */
     fun getTombstonedIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId)))
@@ -87,9 +89,17 @@ object AnnouncementHistoryStore {
 
     private fun tombstoneEntryId(entry: String): String = entry.substringBefore(':')
 
-    /** 0 = permanent (bare id); >0 = expiry tombstone at that version. */
+    /**
+     * -1 = permanent (bare id, a genuine delete); >= 0 = expiry
+     * tombstone at that version. Round 6 Area C (P3): "id:0" is a
+     * real expiry tombstone (the expired copy was unstamped), NOT
+     * permanent — the old encoding wrote a bare id for it, so an
+     * owner extension (any stamped newer version) was blocked
+     * forever exactly like a delete.
+     */
     private fun tombstoneEntryVersion(entry: String): Long =
-        entry.substringAfter(':', "").toLongOrNull() ?: 0L
+        if (':' !in entry) -1L
+        else entry.substringAfter(':').toLongOrNull() ?: -1L
 
     /**
      * Round 5 Area C (P2): does a tombstone block [announcementId] at
@@ -97,6 +107,9 @@ object AnnouncementHistoryStore {
      * versioned (expiry) entry blocks its own-or-older version and
      * any unstamped copy (version 0 cannot prove it is the revival);
      * a strictly newer version is the owner's extension and flows.
+     * Round 6 Area C (P3): that includes an unstamped expiry
+     * ("id:0") — it blocks only unstamped copies, any stamped
+     * version is newer and flows.
      */
     fun isTombstoneBlocking(
         entries: Set<String>,
@@ -107,8 +120,7 @@ object AnnouncementHistoryStore {
             false
         } else {
             val tombstoneVersion = tombstoneEntryVersion(entry)
-            tombstoneVersion <= 0L || versionMillis <= 0L ||
-                tombstoneVersion >= versionMillis
+            tombstoneVersion < 0L || versionMillis <= tombstoneVersion
         }
     }
 
@@ -138,7 +150,7 @@ object AnnouncementHistoryStore {
     ): Boolean {
         val matching = entries.filter { tombstoneEntryId(it) == announcementId }
         if (matching.isEmpty()) return false
-        if (matching.any { tombstoneEntryVersion(it) <= 0L }) return true
+        if (matching.any { tombstoneEntryVersion(it) < 0L }) return true
         val storedVersion = storedVersionMillis ?: return true
         return storedVersion <= matching.maxOf { tombstoneEntryVersion(it) }
     }
@@ -147,15 +159,19 @@ object AnnouncementHistoryStore {
         context: Context,
         userId: String,
         announcementId: String,
-        expiryVersionMillis: Long = 0L
+        expiryVersionMillis: Long = 0L,
+        isExpiryPurge: Boolean = false
     ) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — past the cap the
         // OLDEST tombstone drops. The unordered StringSet evicted
         // an arbitrary one, possibly the delete that just landed.
-        val entry = if (expiryVersionMillis > 0L) {
-            "$announcementId:$expiryVersionMillis"
+        // Round 6 Area C (P3): an expiry purge ALWAYS writes the
+        // versioned form — even at version 0 (unstamped expired
+        // copy). The bare form is reserved for genuine deletes.
+        val entry = if (isExpiryPurge || expiryVersionMillis > 0L) {
+            "$announcementId:${expiryVersionMillis.coerceAtLeast(0L)}"
         } else {
             announcementId
         }
@@ -225,16 +241,21 @@ object AnnouncementHistoryStore {
     }
 
     /**
-     * Remove + tombstone. [expiryVersionMillis] > 0 marks an EXPIRY
-     * purge (Round 5 Area C P2): the tombstone is versioned, so a
-     * later owner extension (newer version, same id) can still be
-     * delivered. The default 0 is a genuine delete — permanent.
+     * Remove + tombstone. [isExpiryPurge] (or a positive
+     * [expiryVersionMillis]) marks an EXPIRY purge (Round 5 Area C
+     * P2): the tombstone is versioned, so a later owner extension
+     * (newer version, same id) can still be delivered. Round 6
+     * Area C (P3): an expiry purge of an UNSTAMPED copy passes
+     * isExpiryPurge=true with version 0 and still gets the
+     * versioned form — never the permanent bare id. The default
+     * (neither) is a genuine delete — permanent.
      */
     fun removeAnnouncementById(
         context: Context,
         userId: String,
         announcementId: String,
-        expiryVersionMillis: Long = 0L
+        expiryVersionMillis: Long = 0L,
+        isExpiryPurge: Boolean = false
     ) {
         AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
@@ -253,7 +274,7 @@ object AnnouncementHistoryStore {
         // entry may arrive from the cloud afterwards. Round 5 Area C
         // (P2): an expiry purge passes its version, so only that
         // version is dead; a delete (default) stays permanent.
-        addTombstone(context, userId, announcementId, expiryVersionMillis)
+        addTombstone(context, userId, announcementId, expiryVersionMillis, isExpiryPurge)
         val current = getHistoryNewestFirst(context, userId)
         val kept = current.filterNot { it.announcement.id == announcementId }
         if (kept.size == current.size) return

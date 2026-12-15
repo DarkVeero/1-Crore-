@@ -427,6 +427,9 @@ fun AskQuestionDialog(
     var topicRows by remember { mutableStateOf<List<QaTopicRow>>(emptyList()) }
     var topicLoading by remember { mutableStateOf(false) }
     var topicEntry by remember { mutableStateOf<QaEntry?>(null) }
+    // Round 6 Area C (P3): a topic-row tap loads the full entry —
+    // it has its own loading flag now (see openTopicEntry).
+    var topicEntryLoading by remember { mutableStateOf(false) }
     // Fix 294 (owner 4 Dec 2026): "More on this topic" for BOOKS —
     // the topic button under a book card swaps the results area for
     // every book on that book's topic (all Seerat books for a Seerat
@@ -773,6 +776,7 @@ fun AskQuestionDialog(
         isSearching = false
         bookTopicLoading = false
         duroodLoading = false
+        topicEntryLoading = false
         scope.launch {
             try {
                 // Fix 312: the topic list is filtered to the searched
@@ -793,16 +797,36 @@ fun AskQuestionDialog(
     // page link all work there). A missing entry is a toast, never a
     // crash — the row stays in the list.
     fun openTopicEntry(row: QaTopicRow) {
-        // Round 5 Area C (P2): token-captured like openDurood — a
-        // superseding search/topic tap drops this late write.
+        // Round 6 Area C (P3): bump the shared token and own a
+        // loading flag. The old code only CAPTURED the token, so
+        // two rapid row taps both landed — the slower first tap
+        // overwrote the second tap's entry — and nothing showed
+        // the load was running, so the list looked dead. Latest
+        // tap wins now; superseding taps reset the flag (the
+        // token-guarded finally here will not).
+        searchToken += 1
         val token = searchToken
+        topicEntryLoading = true
+        isSearching = false
+        bookTopicLoading = false
+        duroodLoading = false
         scope.launch {
-            val full = runCatching { qaRepository.getEntryById(row.id) }.getOrNull()
-            if (token != searchToken) return@launch
-            if (full != null) {
-                topicEntry = full
-            } else {
-                Toast.makeText(context, "Could not open this question", Toast.LENGTH_SHORT).show()
+            try {
+                val full = qaRepository.getEntryById(row.id)
+                if (token != searchToken) return@launch
+                if (full != null) {
+                    topicEntry = full
+                } else {
+                    Toast.makeText(context, "Could not open this question", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                // Cancellation is never a "could not open" toast.
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (token == searchToken) {
+                    Toast.makeText(context, "Could not open this question", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                if (token == searchToken) topicEntryLoading = false
             }
         }
     }
@@ -834,6 +858,7 @@ fun AskQuestionDialog(
         isSearching = false
         topicLoading = false
         duroodLoading = false
+        topicEntryLoading = false
         scope.launch {
             try {
                 // Fix 303 (offline rule, owner 15:10): Topic is a Room
@@ -911,6 +936,7 @@ fun AskQuestionDialog(
         topicLoading = false
         bookTopicLoading = false
         duroodLoading = false
+        topicEntryLoading = false
         isSearching = true
         if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
         // Fix 288: the token for this search — the background rerank
@@ -1308,6 +1334,21 @@ fun AskQuestionDialog(
                         )
                         TextButton(
                             onClick = {
+                                // Round 6 Area C (P2): Change
+                                // supersedes ALL in-flight work —
+                                // bump the token and reset every
+                                // loading flag, or a search/topic/
+                                // durood load landing after the mode
+                                // switch wrote its results (and
+                                // searched=true) into the chooser /
+                                // the next mode.
+                                searchToken += 1
+                                isSearching = false
+                                topicLoading = false
+                                bookTopicLoading = false
+                                duroodLoading = false
+                                topicEntryLoading = false
+                                downloadingNotice = null
                                 askMode = AskMode.NONE
                                 searched = false
                                 results = emptyList()
@@ -1529,6 +1570,11 @@ fun AskQuestionDialog(
                                 )
                                 TextButton(
                                     onClick = {
+                                        // Round 6 Area C (P3): Back
+                                        // supersedes an in-flight
+                                        // topic-entry load.
+                                        searchToken += 1
+                                        topicEntryLoading = false
                                         topicBookName = null
                                         topicHeading = ""
                                         topicRows = emptyList()
@@ -1591,6 +1637,16 @@ fun AskQuestionDialog(
                                     modifier = Modifier.testTag("ask_topic_entry_back_button")
                                 ) {
                                     Text(text = "← Back to questions", color = palette.onCardSubtext)
+                                }
+                            } else if (topicEntryLoading) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = palette.onCard,
+                                        modifier = Modifier.testTag("ask_topic_entry_loading")
+                                    )
                                 }
                             } else if (topicLoading) {
                                 Row(

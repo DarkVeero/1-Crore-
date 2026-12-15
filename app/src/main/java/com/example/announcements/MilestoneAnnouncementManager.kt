@@ -136,15 +136,26 @@ object MilestoneAnnouncementManager {
         return "completed_milestones_$safeUser"
     }
 
-    fun getCompletedMilestoneIds(context: Context, userId: String): Set<String> {
+    fun getCompletedMilestoneIds(context: Context, userId: String): Set<String> =
+        AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val stored = prefs.getStringSet(completedKey(userId), emptySet()) ?: emptySet()
         // Round 5 Area C (P3): normalise legacy non-canonical entries
         // ("milestone_0100000" stored by an older build) to the
         // canonical id, or that completion would be orphaned by the
         // canonical-only parse and the milestone would re-show.
-        return stored.mapNotNull { canonicalMilestoneId(it) }.toSet()
-    }
+        val normalized = stored.mapNotNull { canonicalMilestoneId(it) }.toSet()
+        // Round 6 Area C (P3): write the normalised set BACK. The
+        // read-only normalisation left the legacy identity in
+        // storage forever (markMilestoneCompletedForUser only
+        // writes when a NEW id is added, and the canonical id is
+        // already present via the legacy entry) — every other
+        // reader of the raw set kept seeing the second identity.
+        if (normalized != stored) {
+            prefs.edit().putStringSet(completedKey(userId), normalized).apply()
+        }
+        normalized
+        }
 
     fun isMilestoneCompletedForUser(
         context: Context,

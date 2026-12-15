@@ -780,7 +780,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val stage1Limit = maxOf(limit, MAX_SET_RESULTS)
         val stage1 = fetchBooksStage(tokens, stage1Limit, filters, matchAll = true)
         if (tokens.size <= 1 || stage1.size >= limit) return stage1
-        val stage2 = runCatching {
+        val stage2 = runCatchingCancellable {
             fetchBooksStage(
                 tokens, limit - stage1.size, filters, matchAll = false,
                 excludeIds = stage1.map { it.id }
@@ -931,7 +931,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // an empty token list, so fall back to the raw tokens; the
         // code filters below still apply, so nothing unfiltered leaks
         // through.
-        val entries: List<BookEntry>? = runCatching {
+        val entries: List<BookEntry>? = runCatchingCancellable {
             if (filters.darjaLabel != null) {
                 // Fix 299: a darja query fetches by EQUALITY, not
                 // keyword — the Room DAO mirrors it (darja [+ type],
@@ -978,7 +978,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     val unionTokens = fetchTokensFor(filters, tokens)
                         .filter { it !in darjaFetchTokens(filters.darjaLabel) }
                         .ifEmpty { fallbackTokens(tokens) }
-                    val keywordEntries = runCatching {
+                    val keywordEntries = runCatchingCancellable {
                         fetchBooks(
                             unionTokens,
                             if (setRequest || filters.hasAny) MAX_SET_RESULTS else maxResults,
@@ -1138,7 +1138,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         }
         // Fix 253: the suggest-titles instruction comes from qa_config
         // when present (owner-editable, no app update needed).
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
+        val config = runCatchingCancellable { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         // Fix 301 Stage 2a (miss): AI understands the query (Urdu
         // script, Roman Urdu or English) and returns search terms → a
         // SECOND keyword pass through the same scorer + filters (Fix
@@ -1149,7 +1149,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // background rerank (aiFindable). suggestTitles stays the last
         // resort after this (2b).
         if (config.aiEnabled && applyFilters) {
-            val found = runCatching {
+            val found = runCatchingCancellable {
                 GeminiBookSuggest.understandQuery(query, emptyList(), config.aiAskFindInstruction)
             }.getOrNull()
             if (found != null && found.terms.isNotEmpty()) {
@@ -1194,7 +1194,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     // failed title lookup is skipped (other titles still try);
                     // only when every title fails does execution reach the
                     // final empty result below.
-                    val titleEntries = runCatching {
+                    val titleEntries = runCatchingCancellable {
                         // Fix 322 Step 10: the title lookup is the same
                         // fetch as the keyword passes — route it through
                         // fetchBooks so an AI-suggested exact title gets
@@ -1397,7 +1397,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // rerank that lands after a newer search is dropped), so this
     // function itself stays a pure reorder of the given entries.
     suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
+        val config = runCatchingCancellable { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         // Fix 301 Stage 2a (weak result): the background step the dialog
         // runs when Stage 1 was not decisive (aiFindable). AI understands
         // the query (any of the three scripts) → search terms → a SECOND
@@ -1406,7 +1406,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // otherwise its entries join the pool for the normal rerank
         // below. Any failure keeps today's behaviour.
         if (GeminiBookSuggest.isAvailable() && config.aiEnabled) {
-            val found = runCatching {
+            val found = runCatchingCancellable {
                 GeminiBookSuggest.understandQuery(
                     query,
                     entries.map { it.id to it.title },
@@ -1415,7 +1415,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }.getOrNull()
             if (found != null && found.terms.isNotEmpty()) {
                 val requested = requestedType(query)
-                val second = runCatching {
+                val second = runCatchingCancellable {
                     keywordPass(
                         query,
                         tokenize(found.terms.joinToString(" ")),
@@ -1479,7 +1479,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // when present, so the owner tunes it with no app update — the
     // built-in default in QaConfig applies otherwise.
     suspend fun rerankTopicBooks(topic: String, entries: List<BookEntry>): List<BookEntry> {
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
+        val config = runCatchingCancellable { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         return rerankWithInstruction(topic, entries, config, config.aiBookTopicInstruction)
     }
 

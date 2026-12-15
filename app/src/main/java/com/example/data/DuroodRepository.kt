@@ -3376,6 +3376,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val preservedItem = com.example.announcements.AnnouncementScheduleStore
             .saveAnnouncementIfStoreUnchanged(appContext, storeBaseline, finalItem)
         val storeChangedConcurrently = preservedItem != finalItem
+        // Round 6 Area C (P1): a successful publish is newer intent
+        // than any queued pending delete for the same id (delete
+        // failed, then the owner edited/re-published it) — drop the
+        // queued delete, or the retry replay tombstones the freshly
+        // published announcement. Only on an uncontested outcome: a
+        // concurrent local change (edit/pause/delete during the
+        // write) keeps its own intent — a concurrent delete's queued
+        // replay must survive, and a concurrent pending edit makes
+        // the replay drop the delete itself. An edit of a deleted
+        // doc published nothing, so its delete stands too.
+        if (success && !editOfDeletedDoc && !storeChangedConcurrently) {
+            com.example.announcements.AnnouncementScheduleStore
+                .removePendingDelete(appContext, authoredItem.id)
+        }
         if (storeChangedConcurrently) {
             Log.i(
                 ANNOUNCEMENT_LOG_TAG,
@@ -3568,6 +3582,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     .saveAnnouncementIfStoreUnchanged(appContext, item, updatedItem)
                 if (preserved != updatedItem) {
                     Log.i(ANNOUNCEMENT_LOG_TAG, "retry outcome preserved concurrent local change: ${item.id}")
+                } else if (published && !stillNeedsRepush) {
+                    // Round 6 Area C (P1): the retry publish landed —
+                    // same rule as the direct publish path, a queued
+                    // pending delete for this id is superseded and
+                    // must not tombstone it on a later replay.
+                    com.example.announcements.AnnouncementScheduleStore
+                        .removePendingDelete(appContext, item.id)
                 }
             }
         }
@@ -3605,16 +3626,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val deleted = writeAnnouncementTombstone(deleteId).isSuccess
             if (deleted) {
                 com.example.announcements.AnnouncementScheduleStore.removePendingDelete(appContext, deleteId)
+                // Round 6 Area C (P1): the cloud tombstone landed, so
+                // purge the LOCAL copy too — alarm, schedule store,
+                // history and tray. The delete-failure path queued
+                // this replay without removing anything locally, and
+                // the replay used to only drop the queue entry: the
+                // announcement stayed scheduled/shown on this phone
+                // (and its alarm still fired) after its cloud doc was
+                // deleted. A pending local edit that appeared during
+                // the tombstone write is newer unsent intent — it is
+                // preserved and judged by its own publish path (which
+                // will meet the tombstone), never purged here.
+                val copyAfterDelete = com.example.announcements.AnnouncementScheduleStore
+                    .getAnnouncementById(appContext, deleteId)
+                if (copyAfterDelete == null ||
+                    (copyAfterDelete.cloudPublished && !copyAfterDelete.needsRepush)
+                ) {
+                    com.example.announcements.AnnouncementScheduledDispatcher
+                        .purgeDeletedAnnouncementLocally(
+                            appContext,
+                            auth.currentUser?.uid.orEmpty(),
+                            deleteId
+                        )
+                }
                 Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement delete replayed on retry: $deleteId")
             }
         }
-        // Fix 166 (Round 10 L4-P2-2): return only what is STILL
-        // unpublished after this attempt — the window-passed items that
-        // published late above are done (recorded for Settings), and
-        // nothing is dropped from the store any more.
-        return com.example.announcements.AnnouncementScheduleStore
-            .getAllAnnouncements(appContext)
-            .filter { !it.cloudPublished && nowMillis > it.endAtMillis }
     }
 
     // Round 1 P2-4: how many announcements are saved on this phone but not

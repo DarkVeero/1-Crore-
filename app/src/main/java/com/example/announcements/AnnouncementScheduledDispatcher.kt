@@ -184,6 +184,35 @@ object AnnouncementScheduledDispatcher {
         cancelAlarmOnly(appContext, announcementId)
     }
 
+    /**
+     * Round 6 Area C (P1): full local purge for an announcement
+     * whose cloud delete has LANDED (the pending-delete replay) —
+     * schedule store + alarm (cancelScheduledAnnouncement), the
+     * history entry (+ permanent tombstone), and the tray copy
+     * (same id formula as the post path: hashCode + 4000). The
+     * replay used to drop only its queue entry, leaving the local
+     * copy scheduled and tappable after the cloud doc was deleted.
+     */
+    fun purgeDeletedAnnouncementLocally(
+        context: Context,
+        userId: String,
+        announcementId: String
+    ) {
+        if (announcementId.isBlank()) return
+        val appContext = context.applicationContext
+        cancelScheduledAnnouncement(appContext, announcementId)
+        AnnouncementHistoryStore.removeAnnouncementById(
+            context = appContext,
+            userId = userId,
+            announcementId = announcementId
+        )
+        runCatching {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE)
+                as? android.app.NotificationManager
+            nm?.cancel(announcementId.hashCode() + 4000)
+        }
+    }
+
     // Round 3 Area C (P1): the pause twin of
     // cancelScheduledAnnouncement — alarm cancelled, tray copy
     // is the caller's job, and a pending offline edit survives
@@ -197,6 +226,19 @@ object AnnouncementScheduledDispatcher {
     ) {
         if (announcementId.isBlank()) return
         val appContext = context.applicationContext
+        // Round 6 Area C (P2): a pending unpause newer than this
+        // pause wins (see removeAnnouncementPreservingPending) —
+        // cancelling its alarm here would strand it until the next
+        // app open even though the copy itself was preserved.
+        // Re-arm/dispatch it instead of pausing.
+        val stored = AnnouncementScheduleStore.getAnnouncementById(appContext, announcementId)
+        if (stored != null && stored.active &&
+            (!stored.cloudPublished || stored.needsRepush) &&
+            versionMillis > 0L && stored.updatedAtMillis > versionMillis
+        ) {
+            scheduleOrDispatchAnnouncement(appContext, stored)
+            return
+        }
         AnnouncementScheduleStore.removeAnnouncementPreservingPending(
             appContext, announcementId, versionMillis, syncCommit
         )

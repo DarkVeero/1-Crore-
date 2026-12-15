@@ -130,7 +130,22 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         if (message.data["type"] == "announcement_paused") {
             val pausedId = (message.data["announcementId"] ?: message.data["id"])
                 ?.trim().orEmpty()
-            if (pausedId.isNotBlank()) {
+            // Round 6 Area C (P2): carry the pause's version when
+            // the push has one, so a pending unpause stamped newer
+            // is preserved instead of retracted (version compare in
+            // removeAnnouncementPreservingPending / the dispatcher).
+            val pauseVersionMillis = listOf(
+                "updatedAtMillis", "updatedAt", "versionMillis", "pushSentVersion"
+            ).firstNotNullOfOrNull { key ->
+                message.data[key]?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+            } ?: 0L
+            val storedForPause = if (pausedId.isBlank()) null else
+                AnnouncementScheduleStore.getAnnouncementById(applicationContext, pausedId)
+            val pendingUnpauseIsNewer = storedForPause != null && storedForPause.active &&
+                (!storedForPause.cloudPublished || storedForPause.needsRepush) &&
+                pauseVersionMillis > 0L &&
+                storedForPause.updatedAtMillis > pauseVersionMillis
+            if (pausedId.isNotBlank() && !pendingUnpauseIsNewer) {
                 // Fix (Round 11 C-NEW-6): same synchronous retract as the
                 // delete branch above — the pause must survive process
                 // death too, or the stored copy + alarm fire the paused
@@ -143,7 +158,8 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     // offline edit — a pause retract must not
                     // delete an unpublished edit with the copy.
                     AnnouncementScheduleStore.removeAnnouncementPreservingPending(
-                        applicationContext, pausedId, syncCommit = true
+                        applicationContext, pausedId, pauseVersionMillis,
+                        syncCommit = true
                     )
                 }
                 serviceScope.launch {
@@ -158,7 +174,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                         // Round 3 Area C (P1): pause twin — alarm
                         // cancelled, pending edit preserved.
                         AnnouncementScheduledDispatcher.pauseScheduledAnnouncement(
-                            applicationContext, pausedId
+                            applicationContext, pausedId, pauseVersionMillis
                         )
                     }
                     // Fix 135 (Round 9 A1): do NOT call

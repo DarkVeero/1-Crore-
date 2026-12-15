@@ -93,6 +93,26 @@ object ReminderScheduler {
     // handling in the quota helpers and fire as slot 2.
     internal fun isValidSlot(slot: Int?): Boolean = slot == 1 || slot == 2
 
+    /**
+     * Round 6 Area C (P3): setup-completed resolution. The Room
+     * profile is the truth when it exists — a profile that says
+     * setup is NOT completed must never be overridden by the saved
+     * schedule config. The old `profile?.setupCompleted == true ||
+     * savedCfg belongs to uid` fallback was self-fulfilling:
+     * evaluateAndSendReminder itself saved a config carrying the
+     * uid (scheduleReminders always persists one), so the NEXT
+     * evaluation read its own config back as proof of setup and
+     * reminders fired for a user who never completed it. The
+     * saved-config fallback now applies only when there is no
+     * profile row at all (the case it was written for).
+     */
+    internal fun resolveSetupCompleted(
+        profileSetupCompleted: Boolean?,
+        savedConfigUserId: String?,
+        uid: String
+    ): Boolean = profileSetupCompleted
+        ?: (savedConfigUserId != null && savedConfigUserId == uid)
+
     fun isTargetIncomplete(todayCount: Long, dailyTarget: Long): Boolean {
         return todayCount < dailyTarget.coerceAtLeast(1L)
     }
@@ -565,14 +585,16 @@ object ReminderScheduler {
         val savedCfg = getSavedScheduleConfig(appContext)
 
         val enabled = profile?.remindersEnabled ?: savedCfg?.enabled ?: false
-        // Fix 178 (Round 10 L5-P3-8): the old fallback treated ANY saved
-        // schedule config as "setup completed" — a config saved by a
-        // previous account on this phone made reminders fire for a user who
-        // never completed setup. The fallback now counts only when the saved
-        // config belongs to the current user (its stored userId matches the
-        // resolved uid); a previous account's config no longer qualifies.
-        val setupCompleted = (profile?.setupCompleted == true) ||
-            (savedCfg?.userId != null && savedCfg.userId == uid)
+        // Fix 178 (Round 10 L5-P3-8): the saved-config fallback
+        // counts only when the config belongs to the current user.
+        // Round 6 Area C (P3): and only when no profile row exists
+        // (see resolveSetupCompleted — the fallback was
+        // self-fulfilling via this function's own config save).
+        val setupCompleted = resolveSetupCompleted(
+            profileSetupCompleted = profile?.setupCompleted,
+            savedConfigUserId = savedCfg?.userId,
+            uid = uid
+        )
         val r1H = profile?.reminder1Hour ?: savedCfg?.r1Hour ?: 18
         val r1M = profile?.reminder1Minute ?: savedCfg?.r1Minute ?: 0
         val r2H = profile?.reminder2Hour ?: savedCfg?.r2Hour ?: 21
@@ -619,7 +641,11 @@ object ReminderScheduler {
             r1Minute = r1M,
             r2Hour = r2H,
             r2Minute = r2M,
-            userId = uid,
+            // Round 6 Area C (P3): never stamp the uid into the
+            // saved config before setup completes — that stamp is
+            // exactly what the no-profile fallback reads as proof
+            // of setup on a later evaluation.
+            userId = if (setupCompleted) uid else null,
             minAdvanceSecondsSlot1 = if (activeSlot == 1) 120L else 0L,
             minAdvanceSecondsSlot2 = if (activeSlot == 2) 120L else 0L,
             now = now

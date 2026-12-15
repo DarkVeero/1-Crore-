@@ -128,6 +128,23 @@ data class QaConfig(
     val websiteUrl: String = DEFAULT_WEBSITE_URL
 )
 
+/**
+ * Round 6 Area C (P3): runCatching that never swallows
+ * cancellation. Plain runCatching catches CancellationException
+ * too, so a cancelled search/config fetch "failed soft" and the
+ * caller kept running (more fetches, state writes) in a dead
+ * scope. Every soft-failure wrap in BookRepository/QaConfig goes
+ * through here; real failures still come back as Result.failure.
+ */
+internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
 object QaConfigStore {
     private const val CONFIG_DOC_ID = "main"
     private const val CACHE_TTL_MILLIS = 60L * 60L * 1000L // 1 hour
@@ -181,6 +198,11 @@ object QaConfigStore {
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_URL
                 )
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Round 6 Area C (P3): cancellation is not a failed
+            // fetch — rethrow, never return the AI-off fallback
+            // into a cancelled scope.
+            throw e
         } catch (e: Exception) {
             // Fix 277 (B-NEW-19): a FAILED fetch is NOT cached and does
             // NOT fall back to aiEnabled=true. Before, the catch returned

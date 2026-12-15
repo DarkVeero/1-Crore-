@@ -1443,17 +1443,21 @@ class MainViewModel(
             AuthFlowStore.clearNewEmailSignup(appContext, currentUserId)
             initialLoadOfflineErrorFlow.value = false
             val profile = repository.getProfileOnce(currentUserId)
-            if (profile != null) {
-                ReminderScheduler.scheduleReminders(
-                    context = appContext,
-                    enabled = profile.remindersEnabled,
-                    r1Hour = profile.reminder1Hour,
-                    r1Minute = profile.reminder1Minute,
-                    r2Hour = profile.reminder2Hour,
-                    r2Minute = profile.reminder2Minute,
-                    userId = currentUserId
-                )
-            }
+            // Round 6 Area C (P3): setup just completed, so reminders
+            // arm NOW — a null profile read here (race / Room blip)
+            // used to skip scheduling entirely and the new user got
+            // no reminders until a later app open re-armed them.
+            // Fall back to the entity defaults (18:00 / 21:00, on);
+            // the next profile-driven schedule overwrites them.
+            ReminderScheduler.scheduleReminders(
+                context = appContext,
+                enabled = profile?.remindersEnabled ?: true,
+                r1Hour = profile?.reminder1Hour ?: 18,
+                r1Minute = profile?.reminder1Minute ?: 0,
+                r2Hour = profile?.reminder2Hour ?: 21,
+                r2Minute = profile?.reminder2Minute ?: 0,
+                userId = currentUserId
+            )
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
@@ -2455,7 +2459,16 @@ class MainViewModel(
                 // alone removes the store copy and re-marks the flag.
                 // Fix 128 (Round 8 A-P3-3): the paused branch cancelled the
                 // alarm and removed the store copy but never the tray copy.
-                cancelTrayNotification(cloudItem.id)
+                // Round 6 Area C (P2): except when a pending unpause
+                // stamped newer than this cloud pause wins — its tray
+                // copy is the live one.
+                val pendingUnpauseIsNewer = stored.active &&
+                    (!stored.cloudPublished || stored.needsRepush) &&
+                    cloudItem.updatedAtMillis > 0L &&
+                    stored.updatedAtMillis > cloudItem.updatedAtMillis
+                if (!pendingUnpauseIsNewer) {
+                    cancelTrayNotification(cloudItem.id)
+                }
                 scheduleStoreChanged = true
             } else if (stored.title != cloudItem.title || stored.body != cloudItem.body ||
                 stored.updatedAtMillis != cloudItem.updatedAtMillis || stored.endAtMillis != cloudItem.endAtMillis ||
@@ -2633,19 +2646,19 @@ class MainViewModel(
                     audienceContext = resolvedAudience
                 )
         }
-        val stillActiveCurrent = if (hasNewerUrgentCandidate) {
-            null
-        } else {
-            activeAnnouncementFlow.value?.let { shown ->
-                val matched = mergedCandidates.firstOrNull { it.id == shown.id }
-                    ?: shown.takeIf { MilestoneAnnouncementManager.isMilestoneAnnouncementId(it.id) }
-                matched?.takeIf { candidate ->
-                    nowMillis in candidate.effectiveStartAtMillis..candidate.endAtMillis &&
-                        AnnouncementFrequencyStore.isAudienceEligible(candidate, resolvedAudience, nowMillis) &&
-                        !AnnouncementFrequencyStore.hasActedOnVersion(appContext, currentUserId, candidate)
-                }
+        // Round 6 Area C (P2): shared still-active rule (also used
+        // by the bootstrap retry below) — a paused matched copy no
+        // longer stays on screen either.
+        val stillActiveCurrent = AnnouncementFrequencyStore.stillActiveShownCandidate(
+            shown = activeAnnouncementFlow.value,
+            candidates = mergedCandidates,
+            nowMillis = nowMillis,
+            audienceContext = resolvedAudience,
+            hasNewerUrgentCandidate = hasNewerUrgentCandidate,
+            hasActedOnVersion = { candidate ->
+                AnnouncementFrequencyStore.hasActedOnVersion(appContext, currentUserId, candidate)
             }
-        }
+        )
         if (stillActiveCurrent != null) {
             announcementRetryJob?.cancel()
             announcementRetryJob = null
@@ -2752,6 +2765,40 @@ class MainViewModel(
                 }
                 val resolvedAudience = resolveCurrentAudienceContext(now)
                 if (expectedToken != announcementRefreshToken.get()) break
+                // Round 6 Area C (P2): bootstrap still-active — the
+                // retry used to go straight to selectNextEligible,
+                // which returns null for the already-shown version
+                // (frequency) or a different item, clearing/replacing
+                // a popup still on screen. Same rule as the Home
+                // refresh: keep the shown item while it is still
+                // active; only a newer urgent candidate preempts.
+                val hasNewerUrgentCandidate = mergedCandidates.any { candidate ->
+                    candidate.isUrgent &&
+                        activeAnnouncementFlow.value?.id != candidate.id &&
+                        AnnouncementFrequencyStore.isEligibleToShow(
+                            context = appContext,
+                            userId = currentUserId,
+                            announcement = candidate,
+                            nowMillis = now,
+                            audienceContext = resolvedAudience
+                        )
+                }
+                val stillActiveCurrent = AnnouncementFrequencyStore.stillActiveShownCandidate(
+                    shown = activeAnnouncementFlow.value,
+                    candidates = mergedCandidates,
+                    nowMillis = now,
+                    audienceContext = resolvedAudience,
+                    hasNewerUrgentCandidate = hasNewerUrgentCandidate,
+                    hasActedOnVersion = { candidate ->
+                        AnnouncementFrequencyStore.hasActedOnVersion(
+                            appContext, currentUserId, candidate
+                        )
+                    }
+                )
+                if (stillActiveCurrent != null) {
+                    activeAnnouncementFlow.value = stillActiveCurrent
+                    break
+                }
                 val eligible = AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
                     context = appContext,
                     userId = currentUserId,
@@ -2845,11 +2892,15 @@ class MainViewModel(
                     // Round 5 Area C (P2): expiry purge — versioned
                     // tombstone, so an owner extension of this same
                     // doc (newer version) can still be delivered.
+                    // Round 6 Area C (P3): isExpiryPurge even when
+                    // the expired copy is unstamped (version 0) —
+                    // that used to write the permanent bare id.
                     AnnouncementHistoryStore.removeAnnouncementById(
                         context = appContext,
                         userId = currentUserId,
                         announcementId = request.announcementId,
-                        expiryVersionMillis = item.updatedAtMillis
+                        expiryVersionMillis = item.updatedAtMillis,
+                        isExpiryPurge = true
                     )
                 } else {
                     // Keep the freshest copy so an unpause / the start

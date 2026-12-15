@@ -402,8 +402,15 @@ data class AnnouncementItem(
             // blank/absent, never as the word null.
             fun str(key: String, fallback: String = ""): String =
                 if (obj.isNull(key)) fallback else obj.optString(key, fallback)
-            val id = str("id").trim()
-            if (id.isEmpty()) return null
+            val rawId = str("id").trim()
+            if (rawId.isEmpty()) return null
+            // Round 6 Area C (P3): a stored legacy milestone copy
+            // ("milestone_0100000") reloads under its canonical id —
+            // the variant is not a milestone id any more, so the
+            // stored copy was treated as a regular announcement
+            // (expiry-pruned, deletable, never completed). The next
+            // store write persists the canonical form.
+            val id = MilestoneAnnouncementManager.canonicalMilestoneId(rawId) ?: rawId
             val cloudPublished = obj.optBoolean("cloudPublished", true)
             val dataMap = mutableMapOf<String, Any?>(
                 "title" to str("title"),
@@ -796,7 +803,9 @@ object AnnouncementScheduleStore {
         val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
         // Fix 119 (Round 7 A-P2-1): entries are versioned "id:version" —
         // compare the id part, not the whole entry.
-        val kept = current.filter { dispatchedEntryId(it) in liveIds }.toSet()
+        val kept = current.filter {
+            canonicalGuardId(dispatchedEntryId(it)) in liveIds
+        }.toSet()
         if (kept.size != current.size) {
             prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept).apply()
         }
@@ -1017,13 +1026,22 @@ object AnnouncementScheduleStore {
         return set.any { entry -> dispatchedEntryMatches(entry, announcementId, versionMillis) }
     }
 
+    // Round 6 Area C (P3): dispatched-guard entries written under a
+    // legacy milestone id ("milestone_0100000[:version]") belong to
+    // the canonical id — compare canonically so the guard still
+    // blocks, and mark/clear fold the variant away instead of
+    // leaving a second identity beside the canonical entry.
+    private fun canonicalGuardId(announcementId: String): String =
+        MilestoneAnnouncementManager.canonicalMilestoneId(announcementId) ?: announcementId
+
     fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
         AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val guardId = canonicalGuardId(announcementId)
         val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
-        val kept = current.filterNot { dispatchedEntryId(it) == announcementId }.toMutableSet()
-        kept.add(if (versionMillis > 0L) "$announcementId:$versionMillis" else announcementId)
+        val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toMutableSet()
+        kept.add(if (versionMillis > 0L) "$guardId:$versionMillis" else guardId)
         val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
         if (syncCommit) editor.commit() else editor.apply()
         }
@@ -1033,8 +1051,9 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val guardId = canonicalGuardId(announcementId)
         val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
-        val kept = current.filterNot { dispatchedEntryId(it) == announcementId }.toSet()
+        val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toSet()
         if (kept.size != current.size) {
             val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
             if (syncCommit) editor.commit() else editor.apply()
@@ -1047,7 +1066,7 @@ object AnnouncementScheduleStore {
         entry.substringAfter(':', "").toLongOrNull() ?: 0L
 
     private fun dispatchedEntryMatches(entry: String, announcementId: String, versionMillis: Long): Boolean {
-        if (dispatchedEntryId(entry) != announcementId) return false
+        if (canonicalGuardId(dispatchedEntryId(entry)) != canonicalGuardId(announcementId)) return false
         // A legacy bare id (version 0) blocks only version-less checks;
         // a versioned re-push flows once and is then stamped.
         return versionMillis <= 0L || dispatchedEntryVersion(entry) >= versionMillis
@@ -1112,6 +1131,26 @@ object AnnouncementScheduleStore {
     ): Boolean = AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return@withLock false
         val stored = getAnnouncementById(context, announcementId)
+        // Round 6 Area C (P2): version compare — a pending ACTIVE
+        // copy newer than the pause being applied is a pending
+        // UNPAUSE (the owner unpaused offline / its re-push is
+        // still owed, stamped with the newer version). Marking it
+        // paused here destroyed that intent: its eventual publish
+        // landed the paused version and the announcement stayed
+        // paused. A stale pause (cloud sync / retract carrying an
+        // older version) must not clobber it — preserve it exactly,
+        // alarm included (the dispatcher's pause twin cancels the
+        // alarm after this returns; see pauseScheduledAnnouncement,
+        // which re-checks the same condition before cancelling).
+        // An unknown pause version (0) keeps the old behaviour:
+        // without a version there is no proof the pending copy is
+        // newer, and a pause must still retract.
+        if (stored != null && stored.active &&
+            (!stored.cloudPublished || stored.needsRepush) &&
+            versionMillis > 0L && stored.updatedAtMillis > versionMillis
+        ) {
+            return@withLock true
+        }
         if (stored != null && (!stored.cloudPublished || stored.needsRepush)) {
             if (stored.active) {
                 val prefs = context.applicationContext
@@ -1145,8 +1184,9 @@ object AnnouncementScheduleStore {
         if (announcementId.isBlank()) return 0L
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
-        return set.firstOrNull { dispatchedEntryId(it) == announcementId }
-            ?.let { dispatchedEntryVersion(it) } ?: 0L
+        return set.firstOrNull {
+            canonicalGuardId(dispatchedEntryId(it)) == canonicalGuardId(announcementId)
+        }?.let { dispatchedEntryVersion(it) } ?: 0L
     }
 
     fun resetForTest(context: Context) {
@@ -1880,6 +1920,41 @@ object AnnouncementFrequencyStore {
             return
         }
         recordPushSent(context, userId, nowMillis)
+        }
+    }
+
+    /**
+     * Round 6 Area C (P2): the still-active shown popup, shared by
+     * the Home refresh and the bootstrap retry. A passive dialog
+     * already on screen stays (content refreshed from the matched
+     * candidate) while it is still active, in-window, in-audience
+     * and not acted on — frequency caps must not clear a popup the
+     * user is looking at, and a non-urgent candidate must not
+     * replace it. Only a newer URGENT candidate preempts
+     * ([hasNewerUrgentCandidate], judged by the caller with
+     * isEligibleToShow). The bootstrap retry lacked this entirely:
+     * its selectNextEligibleAnnouncement returned null for the
+     * already-shown version (or a different item) and the retry
+     * cleared/replaced the on-screen popup. A paused matched copy
+     * never stays — pause retracts.
+     */
+    fun stillActiveShownCandidate(
+        shown: AnnouncementItem?,
+        candidates: List<AnnouncementItem>,
+        nowMillis: Long,
+        audienceContext: AnnouncementAudienceContext?,
+        hasNewerUrgentCandidate: Boolean,
+        hasActedOnVersion: (AnnouncementItem) -> Boolean
+    ): AnnouncementItem? {
+        if (shown == null || hasNewerUrgentCandidate) return null
+        val matched = candidates.firstOrNull { it.id == shown.id }
+            ?: shown.takeIf { MilestoneAnnouncementManager.isMilestoneAnnouncementId(it.id) }
+            ?: return null
+        return matched.takeIf { candidate ->
+            candidate.active &&
+                nowMillis in candidate.effectiveStartAtMillis..candidate.endAtMillis &&
+                isAudienceEligible(candidate, audienceContext, nowMillis) &&
+                !hasActedOnVersion(candidate)
         }
     }
 
