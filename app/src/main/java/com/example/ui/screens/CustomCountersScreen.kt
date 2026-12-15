@@ -55,9 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -319,7 +317,7 @@ private fun CustomCounterListItem(
             .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
             .clip(RoundedCornerShape(16.dp))
             // Round 27 Area A F3: button role + named action
-            // (rename/delete IconButtons inside stay their
+            // (edit/delete IconButtons inside stay their
             // own separate actions).
             .clickable(
                 role = Role.Button,
@@ -361,7 +359,11 @@ private fun CustomCounterListItem(
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Edit,
-                            contentDescription = "Rename ${counter.name}",
+                            // Round 28 Area A F7(c): the
+                            // pencil opens the full edit
+                            // dialog (name/target/count),
+                            // not rename-only.
+                            contentDescription = "Edit ${counter.name}",
                             tint = palette.onCard
                         )
                     }
@@ -402,14 +404,16 @@ fun CustomCounterDetailScreen(
     counterId: String,
     uiState: MainUiState,
     onBack: () -> Unit,
-    onTapPlusOne: () -> Unit,
-    onAddCustomAmount: (Long) -> Unit,
+    // Round 28 Area A F9: accepted-signal callbacks —
+    // vibration fires from them, after the VM fence/cap
+    // accepts, never before (see CounterScreen).
+    onTapPlusOne: (onAccepted: () -> Unit) -> Unit,
+    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Unit,
     onUpdateCounter: (name: String, targetCount: Long, currentCount: Long, countAtDialogOpen: Long) -> Unit
 ) {
     val palette = AppThemeColors.palette
     val counter = uiState.customCounters.firstOrNull { it.id == counterId }
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
     val reduceMotion = rememberReduceMotion()
 
     var showCustomAmountDialog by remember { mutableStateOf(false) }
@@ -557,10 +561,19 @@ fun CustomCounterDetailScreen(
                             indication = null,
                             role = Role.Button
                         ) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            // Round 28 Area A F9: was a
+                            // double buzz (framework
+                            // TextHandleMove + custom
+                            // vibration — main counter
+                            // dropped that in Fix 122) fired
+                            // BEFORE the VM fence decided, so
+                            // a refused tap buzzed like a
+                            // counted one. One custom
+                            // vibration, on acceptance only.
                             val willComplete = (counter.currentCount + 1L) == counter.targetCount
-                            triggerCustomTapVibration(context, strong = willComplete)
-                            onTapPlusOne()
+                            onTapPlusOne {
+                                triggerCustomTapVibration(context, strong = willComplete)
+                            }
                         }
                         .semantics { contentDescription = "Tap to add 1 to ${counter.name}" }
                         .testTag("custom_counter_tap_button")
@@ -598,8 +611,11 @@ fun CustomCounterDetailScreen(
             counterName = counter.name,
             onDismiss = { showCustomAmountDialog = false },
             onConfirm = { amount ->
-                triggerCustomTapVibration(context, strong = true)
-                onAddCustomAmount(amount)
+                // Round 28 Area A F9: buzz on acceptance
+                // only (see tap above).
+                onAddCustomAmount(amount) {
+                    triggerCustomTapVibration(context, strong = true)
+                }
                 showCustomAmountDialog = false
             }
         )

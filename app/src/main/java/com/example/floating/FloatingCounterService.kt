@@ -22,6 +22,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -37,6 +38,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -355,6 +357,24 @@ internal object FloatingOverlayController {
         val initialState = FloatingCounterManager.state.value
         val bubble = OneCroreFloatingBubbleView(overlayContext).apply {
             updateFromState(initialState)
+            // Round 28 Area A F1: accessibility activation
+            // (TalkBack double-tap -> ACTION_CLICK ->
+            // performClick) fires this listener; the touch
+            // listener below consumes every touch event, so
+            // a finger tap never also reaches performClick —
+            // exactly one increment per activation either
+            // way. FLAG_NOT_FOCUSABLE stays: it only keeps
+            // input focus with the app underneath, it does
+            // not block accessibility focus or ACTION_CLICK
+            // on the overlay window.
+            setOnClickListener { handleBubbleTap(appContext, this) }
+            // Drag-to-close has no TalkBack equivalent, so
+            // the bubble carries a custom "Close floating
+            // button" accessibility action (see the view).
+            onCloseRequested = {
+                FloatingCounterManager.stopFloatingButton(appContext)
+                removeOverlayViews()
+            }
         }
         val (initialBubbleW, initialBubbleH) = bubble.desiredWindowSizePx(initialState)
         val bubbleParams = WindowManager.LayoutParams(
@@ -758,6 +778,50 @@ internal class OneCroreFloatingBubbleView(context: Context) : View(context) {
     private var fadeAnimator: ValueAnimator? = null
     private var pulseAnimator: ValueAnimator? = null
 
+    // Round 28 Area A F1: set by the overlay controller;
+    // fired by the custom accessibility close action.
+    var onCloseRequested: (() -> Unit)? = null
+
+    init {
+        // Round 28 Area A F1: the real overlay bubble had
+        // zero accessibility — a raw touch listener on a
+        // plain View. It is a button: clickable (so
+        // ACTION_CLICK reaches performClick/the click
+        // listener), focusable for accessibility/DPAD
+        // traversal, and always important for
+        // accessibility. The touch listener consumes
+        // touches, so touch and accessibility activation
+        // can never both fire for one tap.
+        isClickable = true
+        isFocusable = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(
+        info: AccessibilityNodeInfo
+    ) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = android.widget.Button::class.java.name
+        info.addAction(
+            AccessibilityNodeInfo.AccessibilityAction(
+                R.id.accessibility_close_floating_button,
+                "Close floating button"
+            )
+        )
+    }
+
+    override fun performAccessibilityAction(
+        action: Int,
+        arguments: Bundle?
+    ): Boolean {
+        if (action == R.id.accessibility_close_floating_button) {
+            val close = onCloseRequested ?: return false
+            close()
+            return true
+        }
+        return super.performAccessibilityAction(action, arguments)
+    }
+
     fun updateFromState(state: FloatingBubbleUiState) {
         val modeChanged = currentMode != state.mode
         currentMode = state.mode
@@ -773,6 +837,17 @@ internal class OneCroreFloatingBubbleView(context: Context) : View(context) {
             displayedNumber = null
             logoAlphaFraction = 1f
             numberAlphaFraction = 0f
+        }
+        // Round 28 Area A F1: spoken name follows the
+        // state — main names the tap-to-add action, group
+        // names the group and its live total.
+        contentDescription = if (currentMode == FloatingTargetMode.GROUP) {
+            val name = activeGroupName.trim().ifBlank { "Group" }
+            "$name floating button, total " +
+                "${formatNumber(activeGroupTotal)}. " +
+                "Tap to add 1 to $name"
+        } else {
+            "1 Crore floating button. Tap to add 1 Durood Pak"
         }
         invalidate()
     }
@@ -1334,7 +1409,11 @@ fun SmallOneCroreLogoGlyph(
 ) {
     Image(
         painter = painterResource(id = resolveFloatingLogoDrawableResId()),
-        contentDescription = "1 Crore v11 logo",
+        // Round 28 Area A F7(d): decorative — every row /
+        // bubble using this glyph already names itself
+        // ("Floating button", the bubble's own label), so
+        // TalkBack must not stop on the logo separately.
+        contentDescription = null,
         contentScale = ContentScale.Fit,
         modifier = modifier.clip(RoundedCornerShape(22))
     )

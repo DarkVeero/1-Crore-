@@ -62,6 +62,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -560,18 +562,27 @@ fun RollingNumberText(
         lastChangeHolder.millis = now
         skip
     }
+    // Round 28 Area A F3: one spoken node with the full
+    // formatted number. The per-digit Text nodes below
+    // made TalkBack read the count digit by digit
+    // ("1", "2", ",", "3"...); clearAndSetSemantics
+    // drops those and pins the whole number. Visuals
+    // (digit slide/fade) are unchanged.
+    val numberSemantics = Modifier.clearAndSetSemantics {
+        contentDescription = formatted
+    }
     if (reduceMotion) {
         Text(
             text = formatted,
             style = style,
             color = color,
-            modifier = modifier
+            modifier = modifier.then(numberSemantics)
         )
         return
     }
 
     Row(
-        modifier = modifier,
+        modifier = modifier.then(numberSemantics),
         verticalAlignment = Alignment.CenterVertically
     ) {
         formatted.forEachIndexed { index, ch ->

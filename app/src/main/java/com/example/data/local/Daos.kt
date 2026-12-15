@@ -183,14 +183,25 @@ interface DailyCountDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDays(entities: List<DailyCountEntity>)
 
+    /**
+     * Returns how much was ACTUALLY added (0 at the 100M
+     * cap, less than [delta] when the cap eats part of
+     * it). Round 28 Area A F10: a zero-move increment
+     * writes NOTHING — it used to upsert anyway, setting
+     * pendingSync and bumping updatedAtMillis for a tap
+     * that counted nothing, which then recorded an
+     * unsynced tap and triggered a sync.
+     */
     @Transaction
-    suspend fun incrementDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0) {
-        if (delta <= 0L) return
+    suspend fun incrementDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0): Long {
+        if (delta <= 0L) return 0L
         val existing = getDay(userId, dateKey)
         // Round 2 Area A P3-9: a tap never lowers the count — a row
         // already above the 100M cap (poisoned cloud value) used to be
         // clamped DOWN to the cap by the next tap.
         val newCount = maxOf(existing?.count ?: 0L, ((existing?.count ?: 0L) + delta).coerceIn(0L, 100_000_000L))
+        val added = newCount - (existing?.count ?: 0L)
+        if (added <= 0L) return 0L
         // R4-C9: stamp the day with the target in force when it is first created;
         // later increments keep the recorded target (never overwrite it with
         // today's target, or History would re-judge old days).
@@ -214,6 +225,7 @@ interface DailyCountDao {
                     resolvedTarget != (existing?.dailyTarget ?: 0)
             )
         )
+        return added
     }
 
     @Transaction
@@ -434,18 +446,34 @@ interface CustomCounterDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCounter(entity: CustomCounterEntity)
 
+    /**
+     * Returns how much was ACTUALLY added — see
+     * [DailyCountDao.incrementDay] (Round 28 Area A
+     * F10): zero-move at the cap writes nothing, so no
+     * phantom pendingSync / updatedAtMillis bump.
+     * -1 = no such counter (missing/deleted/not the
+     * owner's), distinct from the cap's 0 so callers do
+     * not report "maximum reached" for a gone counter.
+     */
     @Transaction
-    suspend fun incrementCounter(userId: String, counterId: String, delta: Long, nowMillis: Long) {
-        if (delta <= 0L) return
-        val existing = getCounter(counterId) ?: return
-        if (existing.userId != userId || existing.isDeleted) return
+    suspend fun incrementCounter(userId: String, counterId: String, delta: Long, nowMillis: Long): Long {
+        if (delta <= 0L) return 0L
+        val existing = getCounter(counterId) ?: return -1L
+        if (existing.userId != userId || existing.isDeleted) return -1L
+        val newCount = maxOf(
+            existing.currentCount,
+            (existing.currentCount + delta).coerceIn(0L, 100_000_000L)
+        )
+        val added = newCount - existing.currentCount
+        if (added <= 0L) return 0L
         upsertCounter(
             existing.copy(
-                currentCount = maxOf(existing.currentCount, (existing.currentCount + delta).coerceIn(0L, 100_000_000L)),
+                currentCount = newCount,
                 pendingSync = true,
                 updatedAtMillis = nowMillis
             )
         )
+        return added
     }
 
     // Fix R2-U-P3-2 (Round 2): atomic signed adjust — the repository used

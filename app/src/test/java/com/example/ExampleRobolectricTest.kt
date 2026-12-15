@@ -1777,7 +1777,7 @@ class ExampleRobolectricTest {
                     CounterScreen(
                         uiState = homeState,
                         onTapPlusOne = {},
-                        onAddCustomAmount = { customAddedAmount += it },
+                        onAddCustomAmount = { amount, _ -> customAddedAmount += amount },
                         onOpenCustomCounters = {},
                         initialShowCustomDialog = true
                     )
@@ -7973,7 +7973,7 @@ class ExampleRobolectricTest {
                         HomeScreen(
                             uiState = state,
                             onOpenCounter = { openedCounter = true },
-                            onAddCustomAmount = { addedAmount += it },
+                            onAddCustomAmount = { amount, _ -> addedAmount += amount },
                             initialShowCustomDialog = initialCustomOnHome,
                             onConsumedInitialCustomDialog = { initialCustomOnHome = false },
                             onOpenCustomCounter = {},
@@ -7987,7 +7987,7 @@ class ExampleRobolectricTest {
                         com.example.ui.screens.CounterScreen(
                             uiState = state,
                             onTapPlusOne = {},
-                            onAddCustomAmount = { addedAmount += it },
+                            onAddCustomAmount = { amount, _ -> addedAmount += amount },
                             onOpenCustomCounters = {}
                         )
                     }

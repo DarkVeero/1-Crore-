@@ -61,9 +61,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -574,6 +577,17 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(start = 14.dp, top = 12.dp, bottom = 12.dp)
+                                // Round 28 Area A F6: the
+                                // banner auto-clears in 4s
+                                // and never announced itself.
+                                // Polite live region (the
+                                // banner has a single neutral
+                                // tone — no error variant to
+                                // assert with), so TalkBack
+                                // speaks it when it appears.
+                                .semantics {
+                                    liveRegion = LiveRegionMode.Polite
+                                }
                         )
                         IconButton(
                             onClick = {
@@ -839,6 +853,15 @@ fun SettingsScreen(
                     ) {
                         WhiteBorderPillButton(
                             text = "Export Backup",
+                            // Round 28 Area A F8: disabled
+                            // (not an enabled silent no-op)
+                            // while signing out / deleting.
+                            // The export-vs-restore fence
+                            // stays enabled so its notice
+                            // can still show.
+                            enabled = !uiState.isSigningOut &&
+                                !deleteConfirmInFlight &&
+                                !uiState.isDeletingAccount,
                             onClick = {
                                 if (uiState.isSigningOut ||
                                     deleteConfirmInFlight ||
@@ -899,6 +922,10 @@ fun SettingsScreen(
                         )
                         WhiteBorderPillButton(
                             text = "Restore File",
+                            // Round 28 Area A F8: see Export.
+                            enabled = !uiState.isSigningOut &&
+                                !deleteConfirmInFlight &&
+                                !uiState.isDeletingAccount,
                             onClick = {
                                 if (uiState.isSigningOut ||
                                     deleteConfirmInFlight ||
@@ -978,9 +1005,22 @@ fun SettingsScreen(
                     onClick = {
                         if (!logoutBlocked) showLogoutDialog = true
                     },
-                    testTag = "settings_logout_row"
+                    testTag = "settings_logout_row",
+                    // Round 28 Area A F8: disabled while
+                    // blocked, not an enabled no-op.
+                    enabled = !logoutBlocked
                 )
                 HorizontalDivider(color = palette.hairline)
+                // Round 28 Area A F8: one blocked flag for
+                // the subtitle, the tap guard and the
+                // disabled semantics — they cannot drift.
+                val deleteAccountBlocked = uiState.isSigningOut ||
+                    deleteConfirmInFlight ||
+                    uiState.isDeletingAccount ||
+                    exportInFlightLocal ||
+                    restoreReadInFlight ||
+                    uiState.isExportingBackup ||
+                    uiState.isRestoringBackup
                 SettingsActionRow(
                     title = "Delete Account",
                     actionLabel = "Delete",
@@ -1002,16 +1042,12 @@ fun SettingsScreen(
                             "Permanently remove all cloud & phone data"
                     },
                     onClick = {
-                        if (!uiState.isSigningOut &&
-                            !deleteConfirmInFlight &&
-                            !uiState.isDeletingAccount &&
-                            !exportInFlightLocal &&
-                            !restoreReadInFlight &&
-                            !uiState.isExportingBackup &&
-                            !uiState.isRestoringBackup
-                        ) showDeleteDialog = true
+                        if (!deleteAccountBlocked) {
+                            showDeleteDialog = true
+                        }
                     },
-                    testTag = "settings_delete_account_row"
+                    testTag = "settings_delete_account_row",
+                    enabled = !deleteAccountBlocked
                 )
             }
 
@@ -1315,6 +1351,11 @@ fun SettingsScreen(
                     }
                     BlackPillButton(
                         text = "Restore",
+                        // Round 28 Area A F8: disabled
+                        // during delete, matching the guard
+                        // below (was an enabled no-op).
+                        enabled = !deleteConfirmInFlight &&
+                            !uiState.isDeletingAccount,
                         onClick = {
                             // Round 11 Area A P2-3: no restore
                             // in the delete-confirm window; keep
@@ -1711,7 +1752,7 @@ private fun SupportHalfButton(
             // Round 27 Area A F3: button role + named action.
             .clickable(
                 role = Role.Button,
-                onClickLabel = "$actionLabel $title",
+                onClickLabel = settingsRowClickLabel(title, actionLabel),
                 onClick = onClick
             )
             .minimumInteractiveComponentSize()
@@ -1750,33 +1791,54 @@ private fun SupportHalfButton(
     }
 }
 
+/**
+ * Round 27 Area A F3 + Round 28 Area A F7(a): the spoken
+ * action for a Settings row. The doubled-verb guard also
+ * covers synonyms — title "Logout" with action "Sign
+ * out" announced "Sign out Logout"; the action alone is
+ * the name. "Delete Account"/"Delete" keeps the title.
+ */
+internal fun settingsRowClickLabel(
+    title: String,
+    actionLabel: String
+): String {
+    val signOutSynonyms = setOf("logout", "sign out", "log out")
+    return when {
+        title.lowercase() in signOutSynonyms &&
+            actionLabel.lowercase() in signOutSynonyms ->
+            actionLabel
+        title.startsWith(actionLabel, ignoreCase = true) -> title
+        else -> "$actionLabel $title"
+    }
+}
+
 @Composable
 private fun SettingsActionRow(
     title: String,
     subtitle: String,
     onClick: () -> Unit,
     testTag: String? = null,
-    actionLabel: String = "Edit"
+    actionLabel: String = "Edit",
+    // Round 28 Area A F8: blocked rows (logout/delete
+    // during delete/export/restore/sign-out) presented
+    // as enabled silent no-ops. Disabled clickable =
+    // Disabled semantics + no activation; the subtitle
+    // already explains why, and the row dims like the
+    // disabled pill buttons.
+    enabled: Boolean = true
 ) {
     val palette = AppThemeColors.palette
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
-            // Round 27 Area A F3: button role + named action
-            // ("Edit Display Name"); the guard avoids a
-            // doubled verb ("Delete Delete Account").
             .clickable(
+                enabled = enabled,
                 role = Role.Button,
-                onClickLabel = if (
-                    title.startsWith(actionLabel, ignoreCase = true)
-                ) {
-                    title
-                } else {
-                    "$actionLabel $title"
-                },
+                onClickLabel = settingsRowClickLabel(title, actionLabel),
                 onClick = onClick
             )
+            .alpha(if (enabled) 1f else 0.5f)
             .minimumInteractiveComponentSize()
             .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.SpaceBetween,

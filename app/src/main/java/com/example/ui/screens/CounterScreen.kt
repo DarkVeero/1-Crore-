@@ -67,8 +67,11 @@ import com.example.ui.theme.appOutlinedTextFieldColors
 @Composable
 fun CounterScreen(
     uiState: MainUiState,
-    onTapPlusOne: () -> Unit,
-    onAddCustomAmount: (Long) -> Unit,
+    // Round 28 Area A F9: the callback is the accepted
+    // signal — vibration fires from it, after the VM
+    // fence/cap accepts the tap, never before.
+    onTapPlusOne: (onAccepted: () -> Unit) -> Unit,
+    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Unit,
     onOpenCustomCounters: () -> Unit,
     initialShowCustomDialog: Boolean = false,
     onConsumedInitialCustomDialog: () -> Unit = {}
@@ -165,9 +168,15 @@ fun CounterScreen(
                             // TextHandleMove buzz AND the custom vibration.
                             // One buzz per tap is enough; the custom one
                             // (strong on target completion) stays.
+                            // Round 28 Area A F9: that one buzz
+                            // now fires only on acceptance — a
+                            // refused tap (delete/sign-out
+                            // fence, 100M cap) buzzed exactly
+                            // like a counted one.
                             val willCompleteTarget = (uiState.todayCount + 1L) == uiState.dailyTarget.toLong()
-                            triggerTapVibration(context, strong = willCompleteTarget)
-                            onTapPlusOne()
+                            onTapPlusOne {
+                                triggerTapVibration(context, strong = willCompleteTarget)
+                            }
                         }
                         .semantics { contentDescription = "Tap to add 1 Durood Pak" }
                         .testTag("counter_tap_button")
@@ -234,8 +243,11 @@ fun CounterScreen(
         CustomAmountDialog(
             onDismiss = { showCustomDialog = false },
             onConfirm = { amount ->
-                triggerTapVibration(context, strong = true)
-                onAddCustomAmount(amount)
+                // Round 28 Area A F9: buzz on acceptance
+                // only (see tap above).
+                onAddCustomAmount(amount) {
+                    triggerTapVibration(context, strong = true)
+                }
                 showCustomDialog = false
             }
         )

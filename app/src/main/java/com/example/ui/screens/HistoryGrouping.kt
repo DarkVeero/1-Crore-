@@ -245,7 +245,10 @@ fun HistoryDayRow(
                 if (onEdit != null) {
                     Modifier.clickable(
                         role = Role.Button,
-                        onClickLabel = "Edit count for ${day.dateKey}",
+                        // Round 28 Area A F7(b): speak the
+                        // displayed date label, not the raw
+                        // ISO key ("2026-12-15").
+                        onClickLabel = "Edit count for $dateLabel",
                         onClick = onEdit
                     )
                 } else {

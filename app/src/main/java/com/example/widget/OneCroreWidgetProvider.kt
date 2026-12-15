@@ -100,6 +100,13 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         // same numbers for a different user are a different push
         // (and a stale push for the previous user is dropped below).
         private var lastPushedUserId: String? = null
+
+        // Round 28 Area A F2 test seam: what the launcher
+        // was last told (today, total, owner).
+        internal fun lastPushedWidgetStateForTest():
+            Triple<Long?, Long?, String?> = synchronized(pushLock) {
+                Triple(lastPushedToday, lastPushedTotal, lastPushedUserId)
+            }
         const val EXTRA_WIDGET_TOKEN = "extra_one_crore_widget_token"
         private const val TOKEN_PREFS_NAME = "one_crore_widget_token_prefs"
         private const val KEY_WIDGET_TOKEN = "widget_action_token"

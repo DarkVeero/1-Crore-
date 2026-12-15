@@ -1198,6 +1198,13 @@ object WidgetAndFloatingBridge {
             )
         }
         val dailyDao = db.dailyCountDao()
+        // Round 28 Area A F10: hoisted out of the delta
+        // block — tapEpoch was declared inside it but read
+        // below it (unresolved), and the actually-added
+        // amount is needed after the write to tell a cap
+        // zero-move from a counted tap.
+        var tapEpoch = -1L
+        var addedAmount = 0L
         if (delta > 0L) {
             // Round 7 Area A P2: check+write under the deletion
             // write mutex — beginAccountDeletion waits for this
@@ -1207,7 +1214,6 @@ object WidgetAndFloatingBridge {
             // account, or sees the guard and refuses).
             // Round 17 Area A P3-2: epoch captured inside the
             // write mutex, bound to the post-write record.
-            var tapEpoch = -1L
             val accepted = deletionWriteMutex.withLock {
                 // Round 16 Area A P2-2: re-verify identity
                 // INSIDE the mutex (see
@@ -1233,7 +1239,7 @@ object WidgetAndFloatingBridge {
                     val target = runCatching { db.userProfileDao().getProfile(userId)?.dailyTarget }
                         .getOrNull()?.takeIf { it > 0 }
                         ?: com.example.data.DuroodRepository.DEFAULT_DAILY_TARGET
-                    dailyDao.incrementDay(
+                    addedAmount = dailyDao.incrementDay(
                         userId = userId,
                         dateKey = todayKey,
                         delta = delta,
@@ -1255,6 +1261,21 @@ object WidgetAndFloatingBridge {
         val totalCount = dailyDao.getTotalCountOnce(userId)
         cacheLatestCounts(appContext, todayCount, totalCount, todayKey, userId = userId)
         OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount, userId = userId)
+
+        // Round 28 Area A F10: at the 100M cap the tap
+        // counted nothing (zero-move, DAO wrote nothing).
+        // Report it refused — no session bump, flash or
+        // vibration — and do not enqueue a sync or record
+        // an unsynced tap for it. The widget above still
+        // shows the true counts.
+        if (delta > 0L && addedAmount <= 0L) {
+            return WidgetCountsSnapshot(
+                userId = userId,
+                todayCount = todayCount,
+                totalCount = totalCount,
+                accepted = false
+            )
+        }
 
         // Queue background WorkManager outbox sync (NO cloud write per single tap)
         SyncWorker.enqueueWhenOnline(appContext)

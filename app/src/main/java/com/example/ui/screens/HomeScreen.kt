@@ -82,6 +82,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -178,7 +179,10 @@ fun HomeScreen(
     uiState: MainUiState,
     canPresentPopups: Boolean = true,
     onOpenCounter: () -> Unit,
-    onAddCustomAmount: (Long) -> Unit = {},
+    // Round 28 Area A F9: accepted-signal callback for
+    // the confirmation vibration (see CounterScreen).
+    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Unit =
+        { _, _ -> },
     initialShowCustomDialog: Boolean = false,
     onConsumedInitialCustomDialog: () -> Unit = {},
     onOpenCustomCounter: (String) -> Unit,
@@ -768,8 +772,11 @@ fun HomeScreen(
         CustomAmountDialog(
             onDismiss = { showCustomDialog = false },
             onConfirm = { amount ->
-                triggerTapVibration(context, strong = true)
-                onAddCustomAmount(amount)
+                // Round 28 Area A F9: buzz on acceptance
+                // only — a fenced/capped add stays silent.
+                onAddCustomAmount(amount) {
+                    triggerTapVibration(context, strong = true)
+                }
                 showCustomDialog = false
             }
         )
@@ -1006,7 +1013,14 @@ private fun AskButton(
         shape = RoundedCornerShape(999.dp),
         color = palette.accent,
         contentColor = palette.onAccent,
-        modifier = modifier.testTag("home_ask_button")
+        // Round 28 Area A F4: pin the spoken name to the
+        // full label — the typewriter substring below
+        // cycled the accessible name through "", "A",
+        // "As", "Ask". The partial Text's own semantics
+        // are cleared; the animation is unchanged.
+        modifier = modifier
+            .semantics { contentDescription = label }
+            .testTag("home_ask_button")
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -1025,7 +1039,9 @@ private fun AskButton(
                 fontWeight = FontWeight.SemiBold,
                 color = palette.onAccent,
                 maxLines = 1,
-                modifier = Modifier.graphicsLayer { alpha = labelAlpha.value }
+                modifier = Modifier
+                    .graphicsLayer { alpha = labelAlpha.value }
+                    .clearAndSetSemantics {}
             )
         }
     }
@@ -1099,7 +1115,14 @@ private fun AnimatedArabicGreeting(
                             greetingFontSizeSp = (greetingFontSizeSp - 1f).coerceAtLeast(11f)
                         }
                     },
-                    modifier = Modifier.alpha(0f)
+                    // Round 28 Area A F4: this invisible
+                    // full-text sizer was a second spoken
+                    // node — the greeting read twice (full
+                    // sizer + partial visible). Sizer is
+                    // layout-only now.
+                    modifier = Modifier
+                        .alpha(0f)
+                        .clearAndSetSemantics {}
                 )
                 Text(
                     text = displayedGreeting,
@@ -1114,6 +1137,15 @@ private fun AnimatedArabicGreeting(
                         .matchParentSize()
                         .graphicsLayer {
                             alpha = greetingAlpha.value
+                        }
+                        // Round 28 Area A F4: the one spoken
+                        // greeting node, always the full
+                        // text — never the typewriter
+                        // substring. (Plain semantics, not
+                        // clearAndSet: the Text node's
+                        // layout-result action must stay.)
+                        .semantics {
+                            contentDescription = ARABIC_GREETING
                         }
                         .testTag("home_arabic_greeting")
                 )
@@ -1578,7 +1610,13 @@ internal fun AkQurbatWebsitePill(
                 color = palette.onCanvas,
                 // Round 11 Lane D (D-NEW-2): overflow guard.
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                // Round 28 Area A F4: the "Coming Soon"
+                // dots animate 0-3; the spoken text stays
+                // the plain label without cycling dots.
+                modifier = Modifier.semantics {
+                    contentDescription = text.trimEnd('.')
+                }
             )
         }
     }
@@ -1774,7 +1812,14 @@ private fun AkQurbatBrandCard(
                         text = flyLabel.substring(0, flyVisibleChars),
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.onCanvas.copy(alpha = 0.75f),
-                        modifier = Modifier.graphicsLayer { alpha = flyAlpha.value }
+                        // Round 28 Area A F4: spoken slogan
+                        // is the full line, not the
+                        // typewriter substring.
+                        modifier = Modifier
+                            .graphicsLayer { alpha = flyAlpha.value }
+                            .semantics {
+                                contentDescription = flyLabel
+                            }
                     )
                 }
             }

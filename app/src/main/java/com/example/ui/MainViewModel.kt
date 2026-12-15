@@ -180,6 +180,25 @@ internal fun directTapFailureMessage(
         null
     }
 
+/**
+ * Round 28 Area A F10: honest feedback when the 100M
+ * cap eats part (or all) of an add. Null when the full
+ * amount landed. Proper English, existing banner
+ * mechanism (statusMessage).
+ */
+internal fun capFeedbackMessage(
+    requested: Long,
+    added: Long
+): String? = when {
+    added >= requested -> null
+    added <= 0L ->
+        "Maximum count reached (100,000,000). Nothing was added."
+    else ->
+        "Added ${"%,d".format(java.util.Locale.US, added)} of " +
+            "${"%,d".format(java.util.Locale.US, requested)} — " +
+            "maximum count reached (100,000,000)."
+}
+
 
 /** Round 20 Area A P3-7: restore success wording —
  *  singular/plural record + entry, and a profile-only
@@ -1333,7 +1352,13 @@ class MainViewModel(
             total
         }
         val shownToday = if (optimisticDelta > 0 && optimisticBaseToday != null) {
+            // Round 28 Area A F10: the optimistic flash
+            // must not show past the 100M cap (a tap at
+            // 99,999,999 + a queued second tap showed
+            // 100,000,001 for a frame). Total is not
+            // clamped — it sums many days.
             maxOf(todayPair.second, optimisticBaseToday + optimisticDelta)
+                .coerceAtMost(DuroodRepository.MAX_COUNT)
         } else {
             todayPair.second
         }
@@ -2105,8 +2130,22 @@ class MainViewModel(
 
     fun getUnsyncedTapCountForTest(): Int = getPersistedUnsyncedTapCount()
 
-    fun onTapPlusOne() {
+    /**
+     * Round 28 Area A F9/F10: [onAccepted] (the tap
+     * vibration) fires ONLY when the tap actually
+     * counted — a tap refused by the delete/sign-out
+     * fence, or eaten whole by the 100M cap, must not
+     * buzz like a counted one (floating-overlay pattern,
+     * Round 2). At the cap there is also no optimistic
+     * +1 flash, no unsynced-tap record and no sync.
+     */
+    fun onTapPlusOne(onAccepted: () -> Unit = {}) {
         if (blockedByDelete()) return
+        if (latestPersistedToday >= DuroodRepository.MAX_COUNT) {
+            statusMessageFlow.value =
+                capFeedbackMessage(requested = 1L, added = 0L)
+            return
+        }
         // C-P3-1: snapshot the persisted base only when no tap is pending;
         // later taps in the same burst share the same base.
         if (optimisticTapDeltaFlow.value == 0L) {
@@ -2135,16 +2174,23 @@ class MainViewModel(
             // successful increment.
             val tapEpoch = WidgetAndFloatingBridge
                 .unsyncedTapSnapshot(appContext).epoch
-            var incremented = false
+            var added = 0L
             try {
-                repository.incrementCount(
+                added = repository.incrementCount(
                     tapUserId, activeDateKey, 1L
                 )
-                incremented = true
             } finally {
                 rollbackOptimisticTap()
             }
-            if (!incremented) return@launchSafe
+            // F10: zero-move at the cap (persisted base
+            // was stale) — honest message, and none of
+            // the counted-tap side effects below.
+            if (added <= 0L) {
+                statusMessageFlow.value =
+                    capFeedbackMessage(requested = 1L, added = 0L)
+                return@launchSafe
+            }
+            onAccepted()
             SyncWorker.enqueueWhenOnline(appContext)
             if (recordPersistedUnsyncedTap(tapUserId, tapEpoch)) {
                 triggerBatchSyncIfStillActive(tapUserId)
@@ -2162,11 +2208,25 @@ class MainViewModel(
         }
     }
 
-    fun onAddCustomAmount(amount: Long) {
+    fun onAddCustomAmount(
+        amount: Long,
+        onAccepted: () -> Unit = {}
+    ) {
         if (amount <= 0L) return
         launchSafe {
             val activeDateKey = refreshCurrentDate().toString()
-            repository.incrementCount(currentUserId, activeDateKey, amount)
+            val added = repository.incrementCount(
+                currentUserId, activeDateKey, amount
+            )
+            // Round 28 Area A F9/F10: vibration + sync
+            // only for what actually landed; a partial
+            // add near the cap says so instead of the
+            // dialog closing as full success.
+            capFeedbackMessage(amount, added)?.let {
+                statusMessageFlow.value = it
+            }
+            if (added <= 0L) return@launchSafe
+            onAccepted()
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
@@ -2209,7 +2269,10 @@ class MainViewModel(
         }
     }
 
-    fun onTapCustomCounterPlusOne(counterId: String) {
+    fun onTapCustomCounterPlusOne(
+        counterId: String,
+        onAccepted: () -> Unit = {}
+    ) {
         launchSafe {
             val tapUserId = currentUserId
             // Round 18 Area A P3-2: uid/epoch-bound batch
@@ -2217,9 +2280,20 @@ class MainViewModel(
             // (see onTapPlusOne).
             val tapEpoch = WidgetAndFloatingBridge
                 .unsyncedTapSnapshot(appContext).epoch
-            repository.incrementCustomCounter(
+            val added = repository.incrementCustomCounter(
                 tapUserId, counterId, 1L
             )
+            // Round 28 Area A F9/F10: at-cap / refused
+            // taps do not vibrate, record or sync.
+            // added < 0 = counter gone, stay silent.
+            if (added <= 0L) {
+                if (added == 0L) {
+                    statusMessageFlow.value =
+                        capFeedbackMessage(requested = 1L, added = 0L)
+                }
+                return@launchSafe
+            }
+            onAccepted()
             SyncWorker.enqueueWhenOnline(appContext)
             if (recordPersistedUnsyncedTap(tapUserId, tapEpoch)) {
                 triggerBatchSyncIfStillActive(tapUserId)
@@ -2227,10 +2301,27 @@ class MainViewModel(
         }
     }
 
-    fun onAddCustomCounterAmount(counterId: String, amount: Long) {
+    fun onAddCustomCounterAmount(
+        counterId: String,
+        amount: Long,
+        onAccepted: () -> Unit = {}
+    ) {
         if (amount <= 0L) return
         launchSafe {
-            repository.incrementCustomCounter(currentUserId, counterId, amount)
+            val added = repository.incrementCustomCounter(
+                currentUserId, counterId, amount
+            )
+            // Round 28 Area A F9/F10: partial add near
+            // the cap is reported, not silent success;
+            // vibration/sync only for what landed.
+            // added < 0 = counter gone, stay silent.
+            if (added >= 0L) {
+                capFeedbackMessage(amount, added)?.let {
+                    statusMessageFlow.value = it
+                }
+            }
+            if (added <= 0L) return@launchSafe
+            onAccepted()
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)

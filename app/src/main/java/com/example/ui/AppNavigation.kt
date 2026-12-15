@@ -1442,9 +1442,15 @@ internal fun MainTabScaffold(
                             counterId = counterId,
                             uiState = uiState,
                             onBack = { navController.popBackStack() },
-                            onTapPlusOne = { viewModel.onTapCustomCounterPlusOne(counterId) },
-                            onAddCustomAmount = { amount ->
-                                viewModel.onAddCustomCounterAmount(counterId, amount)
+                            onTapPlusOne = { onAccepted ->
+                                viewModel.onTapCustomCounterPlusOne(
+                                    counterId, onAccepted
+                                )
+                            },
+                            onAddCustomAmount = { amount, onAccepted ->
+                                viewModel.onAddCustomCounterAmount(
+                                    counterId, amount, onAccepted
+                                )
                             },
                             onUpdateCounter = { name, target, count, countAtOpen ->
                                 viewModel.onUpdateCustomCounter(counterId, name, target, count, countAtOpen)

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Round 28 Area A F1: custom accessibility action on the
+         floating overlay bubble (drag-to-close alternative). -->
+    <item name="accessibility_close_floating_button" type="id" />
+</resources>

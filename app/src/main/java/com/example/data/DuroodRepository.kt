@@ -918,14 +918,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         )
     }
 
-    suspend fun incrementCount(userId: String, dateKey: String = LocalDate.now().toString(), delta: Long) {
+    /**
+     * Returns how much was actually added (Round 28
+     * Area A F10): 0 at the 100M cap, partial near it —
+     * callers must not sync/vibrate/report success for
+     * the part the cap ate.
+     */
+    suspend fun incrementCount(userId: String, dateKey: String = LocalDate.now().toString(), delta: Long): Long {
         checkNotDeleting(userId)
-        if (delta <= 0L) return
+        if (delta <= 0L) return 0L
         // R4-C9: stamp the day with the target in force now, so History judges
         // this day by its own target even if the user changes it later.
         val target = profileDao.getProfile(userId)?.dailyTarget?.takeIf { it > 0 }
             ?: DEFAULT_DAILY_TARGET
-        dailyDao.incrementDay(userId, dateKey, delta, System.currentTimeMillis(), target = target)
+        return dailyDao.incrementDay(userId, dateKey, delta, System.currentTimeMillis(), target = target)
     }
 
     suspend fun setDayCount(userId: String, dateKey: String, newCount: Long) {
@@ -992,10 +998,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         return id
     }
 
-    suspend fun incrementCustomCounter(userId: String, counterId: String, delta: Long) {
+    /** Actually-added amount — see [incrementCount]. */
+    suspend fun incrementCustomCounter(userId: String, counterId: String, delta: Long): Long {
         checkNotDeleting(userId)
-        if (delta <= 0L) return
-        customDao.incrementCounter(userId, counterId, delta, System.currentTimeMillis())
+        if (delta <= 0L) return 0L
+        return customDao.incrementCounter(userId, counterId, delta, System.currentTimeMillis())
     }
 
     suspend fun updateCustomCounterDetails(

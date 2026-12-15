@@ -30,6 +30,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.MainUiState
@@ -39,6 +42,7 @@ import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.FaintGridGrey
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 
@@ -189,6 +193,18 @@ fun StatsScreen(uiState: MainUiState) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(160.dp)
+                            // Round 28 Area A F5: the chart
+                            // was invisible to TalkBack (bare
+                            // Canvas). One node speaks all 14
+                            // values with their dates.
+                            .semantics {
+                                contentDescription =
+                                    last14DaysChartDescription(
+                                        last14Days,
+                                        uiState.dailyTarget.toLong()
+                                    )
+                            }
+                            .testTag("stats_last14_chart")
                     ) {
                         // Faint horizontal gridlines
                         listOf(0.25f, 0.5f, 0.75f, 1f).forEach { ratio ->
@@ -290,4 +306,23 @@ private fun StatCell(
             color = palette.onCardSubtext
         )
     }
+}
+
+private val CHART_DATE_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("EEE d MMM", Locale.US)
+
+/**
+ * Round 28 Area A F5: spoken summary of the LAST 14 DAYS
+ * bar chart — every date and count, oldest first, plus
+ * the daily target the dashed line marks.
+ */
+internal fun last14DaysChartDescription(
+    days: List<Pair<LocalDate, Long>>,
+    dailyTarget: Long
+): String {
+    val entries = days.joinToString(", ") { (date, count) ->
+        "${date.format(CHART_DATE_FORMATTER)}: ${formatNumber(count)}"
+    }
+    return "Last 14 days chart. Daily target " +
+        "${formatNumber(dailyTarget)}. $entries"
 }

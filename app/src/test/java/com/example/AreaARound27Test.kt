@@ -317,7 +317,7 @@ class AreaARound27Test {
                 .config[SemanticsProperties.Role]
         )
         assertEquals(
-            "Edit count for 2026-12-14",
+            "Edit count for Yesterday · 14 Dec 2026",
             dayRow.fetchSemanticsNode()
                 .config[SemanticsActions.OnClick].label
         )
@@ -328,7 +328,7 @@ class AreaARound27Test {
         assertEquals(
             0,
             composeTestRule.onAllNodesWithContentDescription(
-                "Edit count for 2026-12-14"
+                "Edit count for Yesterday · 14 Dec 2026"
             ).fetchSemanticsNodes().size
         )
         dayRow.performClick()
@@ -336,7 +336,7 @@ class AreaARound27Test {
     }
 
     // F3 (Custom counters): the counter card announces as
-    // a button that opens the counter; rename/delete stay
+    // a button that opens the counter; edit/delete stay
     // their own separate actions.
     @Test
     fun customCounterCardIsLabeledButton() {

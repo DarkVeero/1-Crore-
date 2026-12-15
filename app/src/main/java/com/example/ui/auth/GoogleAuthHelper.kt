@@ -17,6 +17,7 @@ import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.example.floating.FloatingCounterManager
 import com.example.notifications.ReminderScheduler
+import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -609,6 +610,20 @@ private val pendingSignOutCallbacks = mutableListOf<() -> Unit>()
 internal const val CLEAR_CREDENTIAL_STATE_TIMEOUT_MS = 5_000L
 
 /**
+ * Round 28 Area A F2: clear the widget/floating identity
+ * (which empties the cached counts) and immediately push
+ * the cleared state to the launcher, so the home-screen
+ * widget ends sign-out / account deletion at 0/0 instead
+ * of the previous user's counts. Internal so the
+ * sequence is testable without a real sign-out.
+ */
+internal fun clearActiveUserAndPushClearedWidget(context: Context) {
+    val appContext = context.applicationContext
+    WidgetAndFloatingBridge.setActiveUserId(appContext, null)
+    OneCroreWidgetProvider.updateAllWidgetsState(appContext)
+}
+
+/**
  * Sign out, tearing down every per-account surface. Returns true
  * when this call started the sign-out, false when one was already
  * in flight (the completion callback is still queued and fires
@@ -642,7 +657,18 @@ fun signOutUser(
                 // Sign-out always proceeds from here, so early
                 // teardown cannot strand a signed-in session.
                 runCatching { FloatingCounterManager.stopFloatingButton(appContext) }
-                runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
+                // Round 28 Area A F2: stopFloatingButton
+                // above pushes widget state while the old
+                // counts are still cached; clearing the
+                // active user then empties the cache, but
+                // nothing pushed the cleared 0/0 to the
+                // launcher — the widget showed the previous
+                // user's counts until its 30-minute refresh
+                // (no VM collector runs signed out). Push
+                // again AFTER the clear. Delete-account
+                // reaches here too (its success hands over
+                // to signOutUser), so it is covered.
+                runCatching { clearActiveUserAndPushClearedWidget(appContext) }
                 runCatching { ReminderScheduler.cancelAll(appContext) }
                 try {
                     // Bounded like the delete path (5s): an
