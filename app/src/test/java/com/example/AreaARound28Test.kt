@@ -526,8 +526,8 @@ class AreaARound28Test {
                     ),
                     onBack = {},
                     onOpenCounter = {},
-                    onCreateCounter = { _, _ -> },
-                    onUpdateCounter = { _, _, _, _, _ -> },
+                    onCreateCounter = { _, _ -> true },
+                    onUpdateCounter = { _, _, _, _, _ -> true },
                     onDeleteCounter = {}
                 )
             }

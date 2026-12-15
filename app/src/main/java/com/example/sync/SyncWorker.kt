@@ -157,6 +157,19 @@ class SyncWorker(
             ).getOrThrow()
         }
 
+        // Round 32 Area A F3: a pull that completes
+        // today's target (counted on another device)
+        // retracts a posted reminder — the VM hook
+        // does not run while the app is dead. Judged
+        // from Room after the sync half, success or
+        // partial failure alike.
+        runCatchingCancellable {
+            com.example.notifications.ReminderScheduler
+                .cancelPostedRemindersIfTargetComplete(
+                    applicationContext, currentUser.uid
+                )
+        }
+
         // P3-8: re-check sign-out between the halves — the
         // personal sync can take seconds, and flushing groups
         // under an account that just signed out (or switched,

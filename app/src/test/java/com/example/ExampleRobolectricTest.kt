@@ -1777,7 +1777,7 @@ class ExampleRobolectricTest {
                     CounterScreen(
                         uiState = homeState,
                         onTapPlusOne = {},
-                        onAddCustomAmount = { amount, _ -> customAddedAmount += amount },
+                        onAddCustomAmount = { amount, _ -> customAddedAmount += amount; true },
                         onOpenCustomCounters = {},
                         initialShowCustomDialog = true
                     )
@@ -7974,7 +7974,7 @@ class ExampleRobolectricTest {
                         HomeScreen(
                             uiState = state,
                             onOpenCounter = { openedCounter = true },
-                            onAddCustomAmount = { amount, _ -> addedAmount += amount },
+                            onAddCustomAmount = { amount, _ -> addedAmount += amount; true },
                             initialShowCustomDialog = initialCustomOnHome,
                             onConsumedInitialCustomDialog = { initialCustomOnHome = false },
                             onOpenCustomCounter = {},
@@ -7988,7 +7988,7 @@ class ExampleRobolectricTest {
                         com.example.ui.screens.CounterScreen(
                             uiState = state,
                             onTapPlusOne = {},
-                            onAddCustomAmount = { amount, _ -> addedAmount += amount },
+                            onAddCustomAmount = { amount, _ -> addedAmount += amount; true },
                             onOpenCustomCounters = {}
                         )
                     }
@@ -8358,8 +8358,8 @@ class ExampleRobolectricTest {
                         uiState = latestState ?: MainUiState(isLoading = false),
                         onBack = {},
                         onOpenCounter = {},
-                        onCreateCounter = { _, _ -> },
-                        onUpdateCounter = { _, _, _, _, _ -> },
+                        onCreateCounter = { _, _ -> true },
+                        onUpdateCounter = { _, _, _, _, _ -> true },
                         onDeleteCounter = vm::onDeleteCustomCounter
                     )
                 }
@@ -8445,8 +8445,8 @@ class ExampleRobolectricTest {
                         uiState = latestState ?: MainUiState(isLoading = false),
                         onBack = {},
                         onOpenCounter = {},
-                        onCreateCounter = { _, _ -> },
-                        onUpdateCounter = { _, _, _, _, _ -> },
+                        onCreateCounter = { _, _ -> true },
+                        onUpdateCounter = { _, _, _, _, _ -> true },
                         onDeleteCounter = vm::onDeleteCustomCounter
                     )
                 }

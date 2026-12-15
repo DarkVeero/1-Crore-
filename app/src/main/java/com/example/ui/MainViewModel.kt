@@ -201,6 +201,32 @@ internal fun capFeedbackMessage(
 }
 
 
+/**
+ * Round 32 Area A F4: what a stale update-tray tap
+ * may do. The announcement watchdog settles
+ * isCheckSettled after 2s even offline, so settled
+ * alone never proved "latest" — the tap was consumed,
+ * the tray cancelled and the latest-version claim
+ * made though an update might exist. Only a check
+ * that actually completed online with no update may
+ * claim latest; an available update opens its
+ * dialog; anything else keeps the tray and re-checks.
+ * Pure for tests.
+ */
+internal enum class StaleUpdateTapAction {
+    OPEN_DIALOG, CLAIM_LATEST, KEEP_TRAY_AND_RECHECK
+}
+
+internal fun staleUpdateTapAction(
+    hasAvailableUpdate: Boolean,
+    checkCompletedNoUpdate: Boolean
+): StaleUpdateTapAction = when {
+    hasAvailableUpdate -> StaleUpdateTapAction.OPEN_DIALOG
+    checkCompletedNoUpdate ->
+        StaleUpdateTapAction.CLAIM_LATEST
+    else -> StaleUpdateTapAction.KEEP_TRAY_AND_RECHECK
+}
+
 /** Round 20 Area A P3-7: restore success wording —
  *  singular/plural record + entry, and a profile-only
  *  restore (0 records) says so instead of "Restored 0
@@ -1251,6 +1277,12 @@ class MainViewModel(
     private val scheduledMutationGeneration = AtomicLong(0L)
     private var activeDownloadJob: Job? = null
     private var activeDownloadId: Long? = null
+    // Round 32 Area A F1: generation of the current
+    // download observation, captured synchronously at
+    // start so a cancel before the first Downloading
+    // emission (activeDownloadId still null) can mark
+    // exactly that download cancelled.
+    private var activeDownloadGeneration: Long = 0L
     private var downloadedApkFile: File? = null
     // U-P3-2: consecutive failed download attempts for the CURRENT forced
     // update. At 2, the forced dialog gets an escape hatch (see the Failed
@@ -2285,9 +2317,27 @@ class MainViewModel(
     fun onAddCustomAmount(
         amount: Long,
         onAccepted: () -> Unit = {}
-    ) {
-        if (amount <= 0L) return
-        launchSafe {
+    ): Boolean {
+        if (amount <= 0L) return false
+        // Round 32 Area A F10: a full cap refuses
+        // synchronously (judged on today's persisted
+        // count, like the tap path) so the dialog stays
+        // open with the typed amount instead of closing
+        // as if it counted. A partial add still accepts
+        // and reports through capFeedbackMessage.
+        val tapDate = refreshCurrentDate()
+        val persistedToday =
+            if (latestPersistedTodayDate == tapDate) {
+                latestPersistedToday
+            } else {
+                0L
+            }
+        if (persistedToday >= DuroodRepository.MAX_COUNT) {
+            statusMessageFlow.value =
+                capFeedbackMessage(requested = amount, added = 0L)
+            return false
+        }
+        return launchSafe {
             val activeDateKey = refreshCurrentDate().toString()
             val added = repository.incrementCount(
                 currentUserId, activeDateKey, amount
@@ -2330,10 +2380,10 @@ class MainViewModel(
         name: String,
         targetCount: Long,
         onCreated: (String) -> Unit = {}
-    ) {
+    ): Boolean {
         val cleanName = name.trim()
-        if (cleanName.isEmpty() || targetCount <= 0L) return
-        launchSafe {
+        if (cleanName.isEmpty() || targetCount <= 0L) return false
+        return launchSafe {
             val id = repository.createCustomCounter(currentUserId, cleanName, targetCount)
             onCreated(id)
             SyncWorker.enqueueWhenOnline(appContext)
@@ -2379,9 +2429,9 @@ class MainViewModel(
         counterId: String,
         amount: Long,
         onAccepted: () -> Unit = {}
-    ) {
-        if (amount <= 0L) return
-        launchSafe {
+    ): Boolean {
+        if (amount <= 0L) return false
+        return launchSafe {
             val added = repository.incrementCustomCounter(
                 currentUserId, counterId, amount
             )
@@ -2409,8 +2459,8 @@ class MainViewModel(
         targetCount: Long,
         currentCount: Long,
         countAtDialogOpen: Long = currentCount
-    ) {
-        launchSafe {
+    ): Boolean {
+        return launchSafe {
             // R3-P2-35: the edit dialog snapshots its count at open; a tap
             // made while it was open must not be overwritten by that stale
             // value. Apply only the user's intended change (typed - open)
@@ -2567,10 +2617,15 @@ class MainViewModel(
         return false
     }
 
+    // Round 32 Area A F10: returns whether the mutation
+    // was accepted at entry (false = delete/sign-out
+    // fence refused it synchronously) so dialogs can
+    // stay open with the typed input on refusal, like
+    // the Settings restore-confirm pattern.
     private fun launchSafe(
         onRejected: () -> Unit = {},
         block: suspend () -> Unit
-    ) {
+    ): Boolean {
         // Round 7 Area A P1/P3 (untracked jobs / launchSafe
         // leak): refuse at ENTRY during delete (a nested
         // launchSafe from a mutation the delete is cancelling
@@ -2588,7 +2643,7 @@ class MainViewModel(
         }
         if (blockedByDelete()) {
             rejectOnce()
-            return
+            return false
         }
         val executed = java.util.concurrent.atomic.AtomicBoolean(false)
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -2617,6 +2672,7 @@ class MainViewModel(
             }
         }
         job.start()
+        return true
     }
 
     /**
@@ -5497,9 +5553,10 @@ class MainViewModel(
     private var lastUpdateCheckAtMillis = 0L
     private val updateCheckThrottleMillis = 15 * 60 * 1000L
 
-    fun checkForAppUpdate() {
+    fun checkForAppUpdate(force: Boolean = false) {
         val nowMillis = System.currentTimeMillis()
-        if (nowMillis - lastUpdateCheckAtMillis < updateCheckThrottleMillis &&
+        if (!force &&
+            nowMillis - lastUpdateCheckAtMillis < updateCheckThrottleMillis &&
             updateStateFlow.value.isCheckSettled
         ) {
             return
@@ -5519,7 +5576,8 @@ class MainViewModel(
                     updateStateFlow.value = updateStateFlow.value.copy(
                         availableUpdate = cached,
                         showDialog = updateStateFlow.value.showDialog || autoShow,
-                        isCheckSettled = true
+                        isCheckSettled = true,
+                        checkCompletedNoUpdate = false
                     )
                     restoreDownloadedUpdateIfAvailable(cached)
                     resumeInProgressDownloadIfAny(cached)
@@ -5528,7 +5586,20 @@ class MainViewModel(
 
                 val online = NetworkMonitor.isCurrentlyOnline(appContext) ||
                     NetworkMonitor.hasNetworkConnection(appContext)
-                if (!online) return@launch
+                if (!online) {
+                    // Round 32 Area A F4: offline settles
+                    // the announcement watchdog (finally
+                    // below) but proves nothing about a
+                    // newer version — a tray tap must not
+                    // claim "latest" from this.
+                    if (updateStateFlow.value.availableUpdate == null) {
+                        updateStateFlow.value =
+                            updateStateFlow.value.copy(
+                                checkCompletedNoUpdate = false
+                            )
+                    }
+                    return@launch
+                }
 
                 // Fix 122 (Round 7 U-P3-9): the 15-min throttle used to be
                 // stamped BEFORE the offline early-return, so an offline
@@ -5546,14 +5617,22 @@ class MainViewModel(
                     // retract the stale tray item.
                     UpdateDownloadCompleteReceiver
                         .cancelInstallNotification(appContext)
-                    updateStateFlow.value = UpdateUiState(isCheckSettled = true)
+                    updateStateFlow.value = UpdateUiState(
+                        isCheckSettled = true,
+                        // Round 32 Area A F4: the online
+                        // check completed, no update —
+                        // only now may a stale tray tap
+                        // claim the latest version.
+                        checkCompletedNoUpdate = true
+                    )
                 } else {
                     val autoShow = AppUpdateManager.shouldAutoShowDialog(appContext, latest)
                     restoreDownloadedApkIfReady(latest, autoShow)
                     updateStateFlow.value = updateStateFlow.value.copy(
                         availableUpdate = latest,
                         showDialog = updateStateFlow.value.showDialog || autoShow,
-                        isCheckSettled = true
+                        isCheckSettled = true,
+                        checkCompletedNoUpdate = false
                     )
                     restoreDownloadedUpdateIfAvailable(latest)
                     resumeInProgressDownloadIfAny(latest)
@@ -5566,7 +5645,12 @@ class MainViewModel(
                 // crash the app ("1 Crore keeps stopping") on every Home entry.
                 // An update check must never crash the app — settle and stay silent.
                 Log.w("MainViewModel", "App update check failed", e)
-                updateStateFlow.value = updateStateFlow.value.copy(isCheckSettled = true)
+                // Round 32 Area A F4: a failed check
+                // proves nothing — no "latest" claim.
+                updateStateFlow.value = updateStateFlow.value.copy(
+                    isCheckSettled = true,
+                    checkCompletedNoUpdate = false
+                )
             } finally {
                 settleWatchdog.cancel()
                 if (!updateStateFlow.value.isCheckSettled) {
@@ -5588,13 +5672,40 @@ class MainViewModel(
      * open its dialog instead of claiming latest.
      */
     fun onStaleUpdateInstallTap() {
-        UpdateDownloadCompleteReceiver
-            .cancelInstallNotification(appContext)
-        if (updateStateFlow.value.availableUpdate != null) {
-            openUpdateDialog()
-        } else {
-            statusMessageFlow.value =
-                "You are already on the latest version."
+        val state = updateStateFlow.value
+        when (
+            staleUpdateTapAction(
+                hasAvailableUpdate =
+                    state.availableUpdate != null,
+                checkCompletedNoUpdate =
+                    state.checkCompletedNoUpdate
+            )
+        ) {
+            StaleUpdateTapAction.OPEN_DIALOG -> {
+                UpdateDownloadCompleteReceiver
+                    .cancelInstallNotification(appContext)
+                openUpdateDialog()
+            }
+            StaleUpdateTapAction.CLAIM_LATEST -> {
+                UpdateDownloadCompleteReceiver
+                    .cancelInstallNotification(appContext)
+                statusMessageFlow.value =
+                    "You are already on the latest version."
+            }
+            StaleUpdateTapAction.KEEP_TRAY_AND_RECHECK -> {
+                // Round 32 Area A F4: the check never
+                // actually completed (offline / watchdog
+                // settle / failure), so an update may
+                // still exist. Keep the tray item, say
+                // so honestly, and re-check for real —
+                // the next tap then opens the dialog or
+                // truthfully claims latest.
+                statusMessageFlow.value =
+                    "Could not check for updates right " +
+                        "now. Please check your " +
+                        "connection and try again."
+                checkForAppUpdate(force = true)
+            }
         }
     }
 
@@ -5652,6 +5763,16 @@ class MainViewModel(
         // U-P3-2: a forced download can only be cancelled once its escape
         // hatch is open after repeated failures.
         if (current?.isForced == true && !state.forcedEscapeAvailable) return
+        // Round 32 Area A F1: mark this download's
+        // generation cancelled SYNCHRONOUSLY, before
+        // cancelling the job — an enqueue landing after
+        // this tap (cancel before the first Downloading
+        // emission) is then removed by downloadApk
+        // itself instead of running to a 7001 post.
+        val cancelledGeneration = activeDownloadGeneration
+        AppUpdateManager.cancelDownloadGeneration(
+            cancelledGeneration
+        )
         activeDownloadJob?.cancel()
         activeDownloadJob = null
         // Round 30 Area A F4: no download, no tray item.
@@ -5665,8 +5786,14 @@ class MainViewModel(
         // Expected-id fenced, so a download started
         // right after the cancel is never touched.
         viewModelScope.launch {
+            // Round 32 Area A F1: generation-fenced — a
+            // fresh download started after this cancel
+            // is never removed by this late clear, even
+            // when cancelledDownloadId was null.
             AppUpdateManager.clearPendingDownload(
-                appContext, cancelledDownloadId
+                appContext,
+                cancelledDownloadId,
+                cancelledGeneration
             )
         }
         activeDownloadId = null
@@ -5695,6 +5822,14 @@ class MainViewModel(
             .cancelInstallNotification(appContext)
         downloadedApkFile = null
         val damagedDownloadId = activeDownloadId
+        val damagedGeneration = activeDownloadGeneration
+        // Round 32 Area A F1: same generation fence as
+        // cancel — a still-collecting flow must not
+        // resurrect the damaged download, and the late
+        // clear must not kill a fresh one.
+        AppUpdateManager.cancelDownloadGeneration(
+            damagedGeneration
+        )
         activeDownloadId = null
         AppUpdateManager.cleanupPartialApkFiles(appContext, versionCode)
         viewModelScope.launch {
@@ -5702,7 +5837,9 @@ class MainViewModel(
             // DownloadManager row that pointed at the
             // damaged file (expected-id fenced).
             AppUpdateManager.clearPendingDownload(
-                appContext, damagedDownloadId
+                appContext,
+                damagedDownloadId,
+                damagedGeneration
             )
         }
         updateStateFlow.value = updateStateFlow.value.copy(
@@ -5837,6 +5974,13 @@ class MainViewModel(
     // [isResume] skips the pre-install sync (it already ran when the user
     // first tapped "Update now") and shows "Resuming download...".
     private fun startDownloadObservation(current: AppUpdateInfo, isResume: Boolean) {
+        // Round 32 Area A F1: begin the generation
+        // synchronously, before the async pre-download
+        // sync — a cancel in that window marks this
+        // exact download.
+        val generation =
+            AppUpdateManager.beginDownloadGeneration()
+        activeDownloadGeneration = generation
         activeDownloadJob = viewModelScope.launch {
             if (!isResume) {
                 updateStateFlow.value = updateStateFlow.value.copy(
@@ -5868,7 +6012,9 @@ class MainViewModel(
                 downloadStatusText = if (isResume) "Resuming download..." else "Starting download..."
             )
 
-            AppUpdateManager.downloadApk(appContext, current).collect { downloadState ->
+            AppUpdateManager.downloadApk(
+                appContext, current, generation
+            ).collect { downloadState ->
                 when (downloadState) {
                     is ApkDownloadState.Downloading -> {
                         activeDownloadId = downloadState.downloadId
@@ -8714,7 +8860,14 @@ class MainViewModel(
         val needsInstallPermission: Boolean = false,
         val pendingInstallReady: Boolean = false,
         val errorMessage: String? = null,
-        val forcedEscapeAvailable: Boolean = false
+        val forcedEscapeAvailable: Boolean = false,
+        // Round 32 Area A F4: tray-tap truth, separate
+        // from the isCheckSettled announcement watchdog
+        // (which settles after 2s regardless of network).
+        // True only when an online check actually
+        // completed and found no update — the only state
+        // in which a stale tray tap may claim "latest".
+        val checkCompletedNoUpdate: Boolean = false
     )
 
     private data class CountMetrics(

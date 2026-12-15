@@ -111,6 +111,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.tasks.await
 import java.time.LocalDate
@@ -888,9 +889,15 @@ fun SettingsScreen(
                             // The export-vs-restore fence
                             // stays enabled so its notice
                             // can still show.
+                            // Round 32 Area A F6: disabled
+                            // while an export itself is in
+                            // flight — it stayed enabled and
+                            // the claim refusal was silent.
                             enabled = !uiState.isSigningOut &&
                                 !deleteConfirmInFlight &&
-                                !uiState.isDeletingAccount,
+                                !uiState.isDeletingAccount &&
+                                !exportInFlightLocal &&
+                                !uiState.isExportingBackup,
                             onClick = {
                                 if (uiState.isSigningOut ||
                                     deleteConfirmInFlight ||
@@ -914,8 +921,18 @@ fun SettingsScreen(
                                 // before recomposition launched a
                                 // second generation whose clear
                                 // wiped the first export.
+                                // Round 32 Area A F6: a lost
+                                // claim says so instead of
+                                // silently doing nothing.
                                 val exportClaim = transfer.claimExport()
-                                    ?: return@WhiteBorderPillButton
+                                if (exportClaim == null) {
+                                    setLocalNotice(
+                                        "A backup transfer is " +
+                                            "already in progress " +
+                                            "— please wait."
+                                    )
+                                    return@WhiteBorderPillButton
+                                }
                                 // P3-3: app scope — leaving Settings
                                 // must not cancel generation; the
                                 // picker launches via the
@@ -1401,16 +1418,49 @@ fun SettingsScreen(
     }
 
     if (pendingRestoreJson != null) {
+        // Round 32 Area A F6: a transfer already in
+        // flight disables Restore (it stayed enabled;
+        // the refusal banner sat behind this modal)
+        // and the reason shows INSIDE the dialog. A
+        // VM refusal likewise surfaces here, not only
+        // on the banner behind the modal.
+        val restoreBusy = uiState.isRestoringBackup ||
+            uiState.isExportingBackup ||
+            exportInFlightLocal || restoreReadInFlight
+        var restoreRefusal by remember(pendingRestoreJson) {
+            mutableStateOf<String?>(null)
+        }
         AlertDialog(
             onDismissRequest = { transfer.pendingRestoreJson.value = null },
             containerColor = palette.cardSurface,
             shape = RoundedCornerShape(16.dp),
             title = { Text("Restore Backup?", color = palette.onCard) },
             text = {
-                Text(
-                    "Backup counts will merge with your phone safely. Higher local counts are never overwritten.",
-                    color = palette.onCardSubtext
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Backup counts will merge with your phone safely. Higher local counts are never overwritten.",
+                        color = palette.onCardSubtext
+                    )
+                    val notice = restoreRefusal ?: if (restoreBusy) {
+                        "A backup transfer is in progress — please wait."
+                    } else {
+                        null
+                    }
+                    if (notice != null) {
+                        Text(
+                            text = notice,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.error,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .testTag("restore_backup_busy_notice")
+                                .semantics {
+                                    liveRegion =
+                                        LiveRegionMode.Assertive
+                                }
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1426,16 +1476,20 @@ fun SettingsScreen(
                         // it was missing, so the tap cleared
                         // the picked file and the VM then
                         // refused, losing the backup pick.
+                        // Round 32 Area A F6: and while a
+                        // backup transfer is in flight.
                         enabled = !deleteConfirmInFlight &&
                             !uiState.isDeletingAccount &&
-                            !uiState.isSigningOut,
+                            !uiState.isSigningOut &&
+                            !restoreBusy,
                         onClick = {
                             // Round 11 Area A P2-3: no restore
                             // in the delete-confirm window; keep
                             // the picked file for after.
                             if (deleteConfirmInFlight ||
                                 uiState.isDeletingAccount ||
-                                uiState.isSigningOut
+                                uiState.isSigningOut ||
+                                restoreBusy
                             ) return@BlackPillButton
                             val json = pendingRestoreJson
                                 ?: return@BlackPillButton
@@ -1443,9 +1497,16 @@ fun SettingsScreen(
                             // pick only once the VM accepts
                             // the restore — a refusal keeps
                             // the dialog (and file) honest.
+                            // Round 32 Area A F6: and says
+                            // so inside the dialog.
                             if (onRestoreBackupJson(json)) {
                                 transfer.pendingRestoreJson
                                     .value = null
+                            } else {
+                                restoreRefusal =
+                                    "Restore could not start " +
+                                        "right now — please " +
+                                        "wait and try again."
                             }
                         }
                     )
@@ -1628,6 +1689,34 @@ fun SettingsScreen(
 internal enum class ChangePasswordSubmitOutcome {
     SUCCESS, BLOCKED
 }
+
+/**
+ * Round 32 Area A F2: change-password failure
+ * wording. The 15s withTimeout cancels the coroutine,
+ * not the Firebase Task — an updatePassword that
+ * times out may still land afterwards, so a plain
+ * "Request timed out... try again" told the user the
+ * change failed while the new password was already
+ * live (and the old one dead at next sign-in). A
+ * timeout once the update write has STARTED admits
+ * it may have changed; a re-auth timeout (no write
+ * yet) and every other error keep the existing
+ * mapping. Pure for tests. (Wording only — the auth
+ * calls themselves are untouched.)
+ */
+internal fun changePasswordErrorMessage(
+    error: Exception,
+    updateStarted: Boolean
+): String =
+    if (error is TimeoutCancellationException &&
+        updateStarted
+    ) {
+        "This is taking longer than usual. Your " +
+            "password may already have changed — try " +
+            "signing in with the new password."
+    } else {
+        mapFirebaseAuthError(error)
+    }
 
 /**
  * Round 31 Area A F5: the change-password sequence.
@@ -1840,6 +1929,11 @@ private fun ChangePasswordDialog(
                         // dismissing used to cancel the re-auth +
                         // update mid-way with no outcome shown.
                         settingsAppScope.launch {
+                            // Round 32 Area A F2: which
+                            // phase a timeout hit decides
+                            // the wording (see
+                            // changePasswordErrorMessage).
+                            var updateStarted = false
                             try {
                                 // Round 1 A-P2-3: bounded — every password
                                 // call here used to hang with no timeout.
@@ -1877,6 +1971,7 @@ private fun ChangePasswordDialog(
                                             }.getOrThrow()
                                         },
                                         updatePassword = {
+                                            updateStarted = true
                                             runAuthWithTimeout {
                                                 user.updatePassword(
                                                     newPassword
@@ -1897,7 +1992,10 @@ private fun ChangePasswordDialog(
                                 }
                             } catch (e: Exception) {
                                 isSaving = false
-                                dialogError = mapFirebaseAuthError(e)
+                                dialogError =
+                                    changePasswordErrorMessage(
+                                        e, updateStarted
+                                    )
                             }
                         }
                     },
@@ -2179,6 +2277,22 @@ internal fun editPlanYearsInputInvalid(
 }
 
 /**
+ * Round 32 Area A F8: Edit Plan years input filter.
+ * Digits (Urdu/Arabic/fullwidth normalized) plus ONE
+ * decimal separator — a comma or the Arabic decimal
+ * separator (U+066B) folds to a dot instead of being
+ * dropped, so "1,5" / "1\u066B5" means 1.5 years,
+ * not 15. Pure for tests.
+ */
+internal fun normalizeYearsInput(raw: String): String =
+    GroupLogic.normalizeDigitInput(raw)
+        .map { ch ->
+            if (ch == ',' || ch == '\u066B') '.' else ch
+        }
+        .filter { it.isDigit() || it == '.' }
+        .joinToString("")
+
+/**
  * Round 22 Area A P3-1: Save gate for EditPlan. It must
  * NOT re-check the raw years text for out-of-range: the
  * years field often holds a COMPUTED, 2-decimal formatted
@@ -2257,7 +2371,7 @@ private fun EditPlanDialog(
                     enabled = !targetComplete,
                     onValueChange = { raw ->
                         if (targetComplete) return@OutlinedTextField
-                        val filtered = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() || it == '.' }
+                        val filtered = normalizeYearsInput(raw)
                         if (filtered.count { it == '.' } <= 1) {
                             yearsInput = filtered
                             if (!editPlanYearsInputInvalid(

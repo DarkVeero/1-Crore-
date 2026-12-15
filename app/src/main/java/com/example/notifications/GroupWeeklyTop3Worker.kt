@@ -871,11 +871,13 @@ class GroupWeeklyTop3Worker(
         /**
          * Round 14 P3-9: STABLE persisted id mapping per
          * user+group+week — allocated once from a counter
-         * (never reused for a different notification while
-         * its mapping lives; pruned with the fired keys),
-         * so no hash collision can replace another Top 3
-         * in the tray. Falls back to the widened hash when
-         * the mapping commit fails.
+         * (never reused for a different notification;
+         * Round 31 Area A F3: mappings are NOT pruned
+         * with the fired keys — an allocated id is not
+         * hash-derivable, so pruning orphaned old tray
+         * items), so no hash collision can replace
+         * another Top 3 in the tray. Falls back to the
+         * widened hash when the mapping commit fails.
          */
         internal fun top3NotificationIdFor(
             context: Context,
@@ -996,10 +998,17 @@ class GroupWeeklyTop3Worker(
                         nm.cancel(value)
                     }
                 }
+                // Round 32 Area A F9: derive hash ids
+                // for a full year of weeks, not just the
+                // last four — a hash-fallback post older
+                // than four weeks survived leave / remove
+                // / delete. 52 SHA-256 derivations are
+                // cheap; cancelling an id that was never
+                // posted is a no-op.
                 val today = LocalDate.now()
-                for (daysAgo in listOf(0L, 7L, 14L, 21L)) {
+                for (weeksAgo in 0L..51L) {
                     val weekKey = GroupLogic.currentIsoWeekKey(
-                        today.minusDays(daysAgo)
+                        today.minusDays(weeksAgo * 7L)
                     )
                     nm.cancel(
                         top3NotificationId(groupId, weekKey, userId)

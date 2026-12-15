@@ -183,8 +183,8 @@ fun HomeScreen(
     onOpenCounter: () -> Unit,
     // Round 28 Area A F9: accepted-signal callback for
     // the confirmation vibration (see CounterScreen).
-    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Unit =
-        { _, _ -> },
+    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Boolean =
+        { _, _ -> true },
     initialShowCustomDialog: Boolean = false,
     onConsumedInitialCustomDialog: () -> Unit = {},
     onOpenCustomCounter: (String) -> Unit,
@@ -776,10 +776,11 @@ fun HomeScreen(
             onConfirm = { amount ->
                 // Round 28 Area A F9: buzz on acceptance
                 // only — a fenced/capped add stays silent.
+                // Round 32 Area A F10: refusal keeps the
+                // dialog (and typed amount) open.
                 onAddCustomAmount(amount) {
                     triggerTapVibration(context, strong = true)
                 }
-                showCustomDialog = false
             }
         )
     }
@@ -1416,7 +1417,11 @@ internal fun AppUpdateDialog(
                     // progress, and the install popup comes back to the front by
                     // itself when the download finishes. Full-width row so the
                     // label never overflows on narrow phones.
-                    if (isDownloading) {
+                    // Round 32 Area A F5: hidden when the
+                    // forced dialog has no escape yet —
+                    // hideUpdateDialogTemporarily refuses
+                    // there, so the button was a dead tap.
+                    if (isDownloading && canDismiss) {
                         TextButton(
                             onClick = onMinimiseDownload,
                             modifier = Modifier
@@ -1868,7 +1873,11 @@ private fun AkQurbatBrandCard(
                                 },
                             websiteUrlValid = websiteUrlValid,
                             onClick = {
-                                runCatching {
+                                // Round 32 Area A F10: no
+                                // browser used to fail
+                                // silently (the Order button
+                                // already Toasts) — say so.
+                                val opened = runCatching {
                                     context.startActivity(
                                         Intent(
                                             Intent.ACTION_VIEW,
@@ -1881,6 +1890,14 @@ private fun AkQurbatBrandCard(
                                             )
                                         }
                                     )
+                                    true
+                                }.getOrDefault(false)
+                                if (!opened) {
+                                    Toast.makeText(
+                                        context,
+                                        "Could not open the website. Please install a browser and try again.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
                             }
                         )

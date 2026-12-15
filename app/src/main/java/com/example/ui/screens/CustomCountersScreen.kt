@@ -84,8 +84,8 @@ fun CustomCountersScreen(
     uiState: MainUiState,
     onBack: () -> Unit,
     onOpenCounter: (String) -> Unit,
-    onCreateCounter: (name: String, targetCount: Long) -> Unit,
-    onUpdateCounter: (counterId: String, name: String, targetCount: Long, currentCount: Long, countAtDialogOpen: Long) -> Unit,
+    onCreateCounter: (name: String, targetCount: Long) -> Boolean,
+    onUpdateCounter: (counterId: String, name: String, targetCount: Long, currentCount: Long, countAtDialogOpen: Long) -> Boolean,
     onDeleteCounter: (counterId: String) -> Unit
 ) {
     val palette = AppThemeColors.palette
@@ -206,8 +206,11 @@ fun CustomCountersScreen(
             initialCount = null,
             onDismiss = { showCreateDialog = false },
             onSave = { name, target, _ ->
-                onCreateCounter(name, target)
-                showCreateDialog = false
+                // Round 32 Area A F10: refusal keeps
+                // the dialog (and typed input) open.
+                val accepted = onCreateCounter(name, target)
+                if (accepted) showCreateDialog = false
+                accepted
             }
         )
     }
@@ -225,8 +228,11 @@ fun CustomCountersScreen(
                 // R3-P2-35: toEdit is the snapshot captured when the dialog
                 // opened — its count is the open-time count the delta is
                 // measured against.
-                onUpdateCounter(toEdit.id, name, target, count ?: toEdit.currentCount, toEdit.currentCount)
-                editingCounter = null
+                // Round 32 Area A F10: refusal keeps
+                // the dialog (and typed input) open.
+                val accepted = onUpdateCounter(toEdit.id, name, target, count ?: toEdit.currentCount, toEdit.currentCount)
+                if (accepted) editingCounter = null
+                accepted
             }
         )
     }
@@ -408,8 +414,8 @@ fun CustomCounterDetailScreen(
     // vibration fires from them, after the VM fence/cap
     // accepts, never before (see CounterScreen).
     onTapPlusOne: (onAccepted: () -> Unit) -> Unit,
-    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Unit,
-    onUpdateCounter: (name: String, targetCount: Long, currentCount: Long, countAtDialogOpen: Long) -> Unit
+    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Boolean,
+    onUpdateCounter: (name: String, targetCount: Long, currentCount: Long, countAtDialogOpen: Long) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     val counter = uiState.customCounters.firstOrNull { it.id == counterId }
@@ -613,10 +619,20 @@ fun CustomCounterDetailScreen(
             onConfirm = { amount ->
                 // Round 28 Area A F9: buzz on acceptance
                 // only (see tap above).
-                onAddCustomAmount(amount) {
-                    triggerCustomTapVibration(context, strong = true)
+                // Round 32 Area A F10: refusal (fence,
+                // or the counter already at the cap)
+                // keeps the dialog and typed amount.
+                if (counter.currentCount >= 100_000_000L) {
+                    false
+                } else {
+                    val accepted = onAddCustomAmount(amount) {
+                        triggerCustomTapVibration(context, strong = true)
+                    }
+                    if (accepted) {
+                        showCustomAmountDialog = false
+                    }
+                    accepted
                 }
-                showCustomAmountDialog = false
             }
         )
     }
@@ -640,8 +656,11 @@ fun CustomCounterDetailScreen(
             initialCount = openCount,
             onDismiss = { showEditDialog = false },
             onSave = { name, target, count ->
-                onUpdateCounter(name, target, count ?: openCount, openCount)
-                showEditDialog = false
+                // Round 32 Area A F10: refusal keeps
+                // the dialog (and typed input) open.
+                val accepted = onUpdateCounter(name, target, count ?: openCount, openCount)
+                if (accepted) showEditDialog = false
+                accepted
             }
         )
     }
@@ -655,7 +674,9 @@ private fun CreateOrEditCustomCounterDialog(
     initialTarget: String,
     initialCount: Long?,
     onDismiss: () -> Unit,
-    onSave: (name: String, targetCount: Long, currentCount: Long?) -> Unit
+    // Round 32 Area A F10: Boolean accepted — refusal
+    // keeps the dialog open with the typed input.
+    onSave: (name: String, targetCount: Long, currentCount: Long?) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     var nameInput by remember(initialName) { mutableStateOf(initialName) }
@@ -685,6 +706,7 @@ private fun CreateOrEditCustomCounterDialog(
     var targetTouched by remember(initialTarget) { mutableStateOf(false) }
     var countTouched by remember(initialCount) { mutableStateOf(false) }
     var submitAttempted by remember { mutableStateOf(false) }
+    var saveRefused by remember { mutableStateOf(false) }
     val showNameError = showFieldError(
         cleanName.isEmpty(), nameTouched, submitAttempted
     )
@@ -792,6 +814,17 @@ private fun CreateOrEditCustomCounterDialog(
                             .testTag("custom_counter_current_input")
                     )
                 }
+                if (saveRefused) {
+                    Text(
+                        text = "Could not save right now — please wait and try again.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag(
+                            "custom_counter_save_refused_notice"
+                        )
+                    )
+                }
             }
         },
         confirmButton = {
@@ -824,7 +857,11 @@ private fun CreateOrEditCustomCounterDialog(
                                 parsedTarget != null &&
                                 parsedCount != null
                             ) {
-                                onSave(cleanName, parsedTarget, parsedCount)
+                                saveRefused = !onSave(
+                                    cleanName,
+                                    parsedTarget,
+                                    parsedCount
+                                )
                             } else if (!saveEnabled) {
                                 submitAttempted = true
                             }
@@ -847,10 +884,12 @@ private fun CreateOrEditCustomCounterDialog(
 private fun CustomCounterAmountDialog(
     counterName: String,
     onDismiss: () -> Unit,
-    onConfirm: (Long) -> Unit
+    // Round 32 Area A F10: Boolean accepted.
+    onConfirm: (Long) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     var input by remember { mutableStateOf("") }
+    var refused by remember { mutableStateOf(false) }
     val parsed = input.toLongOrNull()?.takeIf { it in 1L..1_000_000L }
 
     AlertDialog(
@@ -873,7 +912,10 @@ private fun CustomCounterAmountDialog(
                 )
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { raw -> input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9) },
+                    onValueChange = { raw ->
+                        refused = false
+                        input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                    },
                     label = { Text("Enter Amount") },
                     // Round 29 Area A F7: the range hint
                     // is the field's supporting text (with
@@ -903,6 +945,17 @@ private fun CustomCounterAmountDialog(
                         .fillMaxWidth()
                         .testTag("custom_counter_amount_input")
                 )
+                if (refused) {
+                    Text(
+                        text = "Could not add right now — please wait and try again.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag(
+                            "custom_counter_amount_refused_notice"
+                        )
+                    )
+                }
             }
         },
         confirmButton = {
@@ -913,7 +966,14 @@ private fun CustomCounterAmountDialog(
                 BlackPillButton(
                     text = "Add",
                     enabled = parsed != null,
-                    onClick = { parsed?.let(onConfirm) },
+                    onClick = {
+                        val amount = parsed
+                        if (amount != null) {
+                            // Caller closes on acceptance;
+                            // refusal stays open here.
+                            refused = !onConfirm(amount)
+                        }
+                    },
                     modifier = Modifier.testTag("confirm_custom_counter_amount_button")
                 )
             }

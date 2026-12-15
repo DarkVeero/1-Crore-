@@ -187,6 +187,55 @@ object ReminderScheduler {
     }
 
     /**
+     * Round 32 Area A F3: retract posted reminders if
+     * today has reached the target, judged from Room.
+     * The VM's count hook only runs while the VM lives
+     * — completion through the floating pill / widget
+     * (WidgetAndFloatingBridge) or a SyncWorker pull
+     * left "target not complete yet" in the tray. Those
+     * paths call this after their write/sync. Returns
+     * true when it cancelled. Never throws.
+     */
+    suspend fun cancelPostedRemindersIfTargetComplete(
+        context: Context,
+        userId: String,
+        dbOverride: AppDatabase? = null,
+        todayKey: String = LocalDate.now().toString()
+    ): Boolean {
+        if (userId.isBlank()) return false
+        // Only today's completion retracts today's
+        // reminder; a backdated write must not.
+        if (todayKey != LocalDate.now().toString()) {
+            return false
+        }
+        return try {
+            val db = dbOverride
+                ?: AppDatabase.getInstance(
+                    context.applicationContext
+                )
+            val profile = db.userProfileDao()
+                .getProfile(userId) ?: return false
+            if (!profile.setupCompleted) return false
+            val todayCount = db.dailyCountDao()
+                .getDay(userId, todayKey)?.count ?: 0L
+            if (isTargetIncomplete(
+                    todayCount,
+                    profile.dailyTarget.toLong()
+                )
+            ) {
+                false
+            } else {
+                cancelPostedReminders(context)
+                true
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Round 31 Area A F4: how long a reminder posted
      * at [now] may stay in the tray — until local
      * midnight, when its "Today's target" counts
@@ -397,6 +446,12 @@ object ReminderScheduler {
             // markers clear so no catch-up fires while disabled.
             if (alarmManager != null) cancelAlarmsOnly(appContext, alarmManager)
             cancelReminderWork(appContext)
+            // Round 32 Area A F3: disabling reminders
+            // also retracts the already-posted tray
+            // items — cancelling alarms alone left
+            // "target not complete yet" sitting in the
+            // shade after the user turned reminders off.
+            cancelPostedReminders(appContext)
             appContext.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .remove(KEY_DUE_SLOT_1_MILLIS)
@@ -997,6 +1052,11 @@ object ReminderScheduler {
 
         // Correct condition: NO reminder if today's daily target is already complete
         if (!isTargetIncomplete(todayCount, dailyTarget)) {
+            // Round 32 Area A F3: an earlier slot's
+            // posted item is stale the moment this
+            // evaluation sees the target complete —
+            // retract it instead of only standing down.
+            cancelPostedReminders(appContext)
             restoreDueMarkerIfBlocked()
             return false
         }

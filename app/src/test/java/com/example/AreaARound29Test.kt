@@ -683,7 +683,7 @@ class AreaARound29Test {
             MaterialTheme {
                 CustomAmountDialog(
                     onDismiss = {},
-                    onConfirm = {}
+                    onConfirm = { true }
                 )
             }
         }
@@ -723,8 +723,8 @@ class AreaARound29Test {
                     ),
                     onBack = {},
                     onTapPlusOne = {},
-                    onAddCustomAmount = { _, _ -> },
-                    onUpdateCounter = { _, _, _, _ -> }
+                    onAddCustomAmount = { _, _ -> true },
+                    onUpdateCounter = { _, _, _, _ -> true }
                 )
             }
         }

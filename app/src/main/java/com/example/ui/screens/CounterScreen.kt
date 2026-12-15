@@ -71,7 +71,7 @@ fun CounterScreen(
     // signal — vibration fires from it, after the VM
     // fence/cap accepts the tap, never before.
     onTapPlusOne: (onAccepted: () -> Unit) -> Unit,
-    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Unit,
+    onAddCustomAmount: (Long, onAccepted: () -> Unit) -> Boolean,
     onOpenCustomCounters: () -> Unit,
     initialShowCustomDialog: Boolean = false,
     onConsumedInitialCustomDialog: () -> Unit = {}
@@ -245,10 +245,11 @@ fun CounterScreen(
             onConfirm = { amount ->
                 // Round 28 Area A F9: buzz on acceptance
                 // only (see tap above).
+                // Round 32 Area A F10: refusal keeps the
+                // dialog (and typed amount) open.
                 onAddCustomAmount(amount) {
                     triggerTapVibration(context, strong = true)
                 }
-                showCustomDialog = false
             }
         )
     }
@@ -257,10 +258,14 @@ fun CounterScreen(
 @Composable
 internal fun CustomAmountDialog(
     onDismiss: () -> Unit,
-    onConfirm: (Long) -> Unit
+    // Round 32 Area A F10: Boolean accepted — the
+    // dialog closes only on acceptance; a fence/cap
+    // refusal keeps it open with the typed amount.
+    onConfirm: (Long) -> Boolean
 ) {
     val palette = AppThemeColors.palette
     var input by remember { mutableStateOf("") }
+    var refused by remember { mutableStateOf(false) }
     val parsed = input.toLongOrNull()?.takeIf { it in 1L..1_000_000L }
 
     AlertDialog(
@@ -283,7 +288,10 @@ internal fun CustomAmountDialog(
                 )
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { raw -> input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9) },
+                    onValueChange = { raw ->
+                        refused = false
+                        input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                    },
                     label = { Text("Enter Amount") },
                     // Round 29 Area A F7: the range hint
                     // is the field's supporting text (with
@@ -313,6 +321,17 @@ internal fun CustomAmountDialog(
                         .fillMaxWidth()
                         .testTag("custom_amount_input")
                 )
+                if (refused) {
+                    Text(
+                        text = "Could not add right now — please wait and try again.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag(
+                            "custom_amount_refused_notice"
+                        )
+                    )
+                }
             }
         },
         confirmButton = {
@@ -323,7 +342,16 @@ internal fun CustomAmountDialog(
                 BlackPillButton(
                     text = "Add",
                     enabled = parsed != null,
-                    onClick = { parsed?.let(onConfirm) },
+                    onClick = {
+                        val amount = parsed
+                        if (amount != null) {
+                            if (onConfirm(amount)) {
+                                onDismiss()
+                            } else {
+                                refused = true
+                            }
+                        }
+                    },
                     modifier = Modifier.testTag("confirm_custom_amount_button")
                 )
             }

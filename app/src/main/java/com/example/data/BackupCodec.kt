@@ -178,47 +178,131 @@ object BackupCodec {
     }
 
     /**
+     * Round 32 Area A F7: backup text encoding from
+     * the BOM, sniffed UTF-32 BEFORE UTF-16 — the
+     * UTF-32LE BOM (FF FE 00 00) starts with the
+     * UTF-16LE BOM, so the old two-byte sniff decoded
+     * it as UTF-16LE and the NULs got the backup
+     * refused. Pure for tests.
+     */
+    internal enum class BackupTextEncoding(
+        val charsetName: String,
+        val rawBytesPerChar: Int
+    ) {
+        UTF_8("UTF-8", 1),
+        UTF_16LE("UTF-16LE", 2),
+        UTF_16BE("UTF-16BE", 2),
+        UTF_32LE("UTF-32LE", 4),
+        UTF_32BE("UTF-32BE", 4)
+    }
+
+    internal fun sniffBackupEncoding(
+        head: ByteArray
+    ): BackupTextEncoding {
+        fun b(i: Int): Int =
+            if (i < head.size) head[i].toInt() and 0xFF
+            else -1
+        return when {
+            // UTF-32 first: FF FE 00 00 / 00 00 FE FF.
+            b(0) == 0xFF && b(1) == 0xFE &&
+                b(2) == 0x00 && b(3) == 0x00 ->
+                BackupTextEncoding.UTF_32LE
+            b(0) == 0x00 && b(1) == 0x00 &&
+                b(2) == 0xFE && b(3) == 0xFF ->
+                BackupTextEncoding.UTF_32BE
+            b(0) == 0xFF && b(1) == 0xFE ->
+                BackupTextEncoding.UTF_16LE
+            b(0) == 0xFE && b(1) == 0xFF ->
+                BackupTextEncoding.UTF_16BE
+            else -> BackupTextEncoding.UTF_8
+        }
+    }
+
+    /** UTF-8 byte length of [text], no allocation. */
+    internal fun utf8Length(text: String): Long {
+        var total = 0L
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            total += when {
+                ch.code < 0x80 -> 1L
+                ch.code < 0x800 -> 2L
+                ch.isHighSurrogate() &&
+                    i + 1 < text.length &&
+                    text[i + 1].isLowSurrogate() -> {
+                    i++
+                    4L
+                }
+                else -> 3L
+            }
+            i++
+        }
+        return total
+    }
+
+    /**
      * Round 2 Area A P2-8: read a backup stream fully but bounded.
      * Throws IllegalStateException with a user-readable message when
      * the file is over [MAX_BACKUP_BYTES] instead of reading it all
      * into memory.
      */
     fun readBackupTextBounded(input: InputStream): String {
+        // Round 32 Area A F7: peek the BOM first so the
+        // raw cap follows the encoding. The cap counts
+        // the DECODED (UTF-8-equivalent) size — a ~10 MB
+        // backup re-saved as UTF-16 is ~20 MB raw and
+        // the old 16 MB raw cap refused it. Raw reads
+        // stay hard-bounded at MAX_BACKUP_BYTES x
+        // bytes-per-char (16/32/64 MB), so a crafted
+        // file still cannot balloon memory.
+        val head = ByteArray(4)
+        var headSize = 0
+        while (headSize < head.size) {
+            val read = input.read(
+                head, headSize, head.size - headSize
+            )
+            if (read < 0) break
+            headSize += read
+        }
+        val encoding = sniffBackupEncoding(
+            head.copyOf(headSize)
+        )
+        val rawCap = MAX_BACKUP_BYTES.toLong() *
+            encoding.rawBytesPerChar
         val buffer = ByteArray(64 * 1024)
         val out = java.io.ByteArrayOutputStream()
-        var total = 0L
+        out.write(head, 0, headSize)
+        var total = headSize.toLong()
         while (true) {
             val read = input.read(buffer)
             if (read < 0) break
             total += read
-            if (total > MAX_BACKUP_BYTES) {
+            if (total > rawCap) {
                 throw IllegalStateException(
                     "Backup file is too large (over ${MAX_BACKUP_BYTES / (1024 * 1024)} MB)."
                 )
             }
             out.write(buffer, 0, read)
         }
-        // Round 31 Area A F8: sniff the BOM bytes. An
-        // editor re-save as UTF-16LE/BE (FF FE / FE FF)
-        // decoded as UTF-8 produced replacement chars
-        // and a valid backup was refused. The UTF-8 BOM
-        // (EF BB BF) decodes to U+FEFF and stripLeadingBom
-        // removes it, as does the UTF-16 BOM decoded
-        // with the explicit LE/BE charset. No BOM =
-        // UTF-8, exactly as before.
-        val bytes = out.toByteArray()
-        val charset = when {
-            bytes.size >= 2 &&
-                bytes[0] == 0xFF.toByte() &&
-                bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
-            bytes.size >= 2 &&
-                bytes[0] == 0xFE.toByte() &&
-                bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
-            else -> Charsets.UTF_8
-        }
-        return stripLeadingBom(
-            String(bytes, charset)
+        // Round 31 Area A F8: editor re-saves as
+        // UTF-16LE/BE (and now UTF-32LE/BE) decode with
+        // their charset; the decoded BOM is U+FEFF and
+        // stripLeadingBom removes it, as for UTF-8.
+        // No BOM = UTF-8, exactly as before.
+        val text = stripLeadingBom(
+            String(
+                out.toByteArray(),
+                java.nio.charset.Charset.forName(
+                    encoding.charsetName
+                )
+            )
         )
+        if (utf8Length(text) > MAX_BACKUP_BYTES) {
+            throw IllegalStateException(
+                "Backup file is too large (over ${MAX_BACKUP_BYTES / (1024 * 1024)} MB)."
+            )
+        }
+        return text
     }
 
     private fun isValidDateKey(dateKey: String): Boolean {

@@ -1261,6 +1261,14 @@ object WidgetAndFloatingBridge {
         val totalCount = dailyDao.getTotalCountOnce(userId)
         cacheLatestCounts(appContext, todayCount, totalCount, todayKey, userId = userId)
         OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount, userId = userId)
+        // Round 32 Area A F3: a floating-pill / widget
+        // tap that completes today's target retracts a
+        // posted reminder even when the VM (and its
+        // count hook) is dead.
+        com.example.notifications.ReminderScheduler
+            .cancelPostedRemindersIfTargetComplete(
+                appContext, userId, db, todayKey
+            )
 
         // Round 28 Area A F10: at the 100M cap the tap
         // counted nothing (zero-move, DAO wrote nothing).

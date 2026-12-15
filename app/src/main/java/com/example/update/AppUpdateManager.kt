@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -276,6 +278,90 @@ object AppUpdateManager {
     private val KEY_LATEST_APK_URL = stringPreferencesKey("latest_apk_url")
     private val KEY_LATEST_APK_VERSION_NAME = stringPreferencesKey("latest_apk_version_name")
     private val KEY_PENDING_DOWNLOAD_ID = longPreferencesKey("pending_download_id")
+
+    // Round 32 Area A F1: download generation fence.
+    // A cancel used to race the download it meant to
+    // stop: with no active id yet (cancel before the
+    // first Downloading emission) the async
+    // clearPendingDownload(null) read could land AFTER
+    // a fresh download persisted its id and remove the
+    // fresh row; and an enqueue that landed after the
+    // cancel kept downloading and posted the 7001
+    // install item for a cancelled download. Every
+    // download observation now begins a generation;
+    // cancel marks THAT generation synchronously, and
+    // downloadApk re-checks the mark after enqueue +
+    // persist (removing its own row), while
+    // clearPendingDownload only acts when no newer
+    // generation has begun since the cancel intent.
+    // The mutex serializes enqueue+persist against
+    // clear's read+remove so the two cannot interleave
+    // halfway (a clear removing the row a fresh
+    // download just re-attached to).
+    private val downloadGeneration =
+        java.util.concurrent.atomic.AtomicLong(0L)
+    private val cancelledDownloadGeneration =
+        java.util.concurrent.atomic.AtomicLong(-1L)
+    private val downloadStateMutex = Mutex()
+
+    /** Begin a download observation; returns its generation. */
+    fun beginDownloadGeneration(): Long =
+        downloadGeneration.incrementAndGet()
+
+    fun currentDownloadGeneration(): Long =
+        downloadGeneration.get()
+
+    /** Mark [generation] (and anything older) cancelled. */
+    fun cancelDownloadGeneration(generation: Long) {
+        cancelledDownloadGeneration.accumulateAndGet(
+            generation
+        ) { current, mark -> maxOf(current, mark) }
+    }
+
+    internal fun isDownloadGenerationCancelled(
+        generation: Long
+    ): Boolean =
+        generation <= cancelledDownloadGeneration.get()
+
+    // Round 32 Area A F1: test seam — runs right after
+    // dm.enqueue, before the cancelled re-check, so a
+    // test can land a cancel in exactly that window.
+    internal var afterEnqueueHookForTest: ((Long) -> Unit)? =
+        null
+
+    internal enum class ClearPendingDecision {
+        SKIP_STALE_GENERATION,
+        SKIP_NEWER_PERSISTED,
+        REMOVE_AND_CLEAR
+    }
+
+    /**
+     * Round 32 Area A F1: what clearPendingDownload may
+     * do, pure for tests. A generation newer than the
+     * cancel intent means a fresh download began after
+     * it — never touch anything. A persisted id that
+     * differs from the expected one is that fresh
+     * download's row — never touch it. Otherwise
+     * (matching id, nothing persisted, or the snapshot
+     * read FAILED with a known expected id — the old
+     * code early-returned there and its unconditional
+     * clear was unreachable) remove the row and clear
+     * the pref.
+     */
+    internal fun clearPendingDecision(
+        generationStale: Boolean,
+        readFailed: Boolean,
+        persistedId: Long?,
+        expectedDownloadId: Long?
+    ): ClearPendingDecision = when {
+        generationStale ->
+            ClearPendingDecision.SKIP_STALE_GENERATION
+        !readFailed && persistedId != null &&
+            expectedDownloadId != null &&
+            persistedId != expectedDownloadId ->
+            ClearPendingDecision.SKIP_NEWER_PERSISTED
+        else -> ClearPendingDecision.REMOVE_AND_CLEAR
+    }
 
     // Round 31 Area A F2: progress in the tray while
     // downloading, but NO DownloadManager "completed"
@@ -1134,7 +1220,18 @@ object AppUpdateManager {
         }
     }
 
-    fun downloadApk(context: Context, update: AppUpdateInfo): Flow<ApkDownloadState> = flow {
+    fun downloadApk(
+        context: Context,
+        update: AppUpdateInfo,
+        generation: Long = beginDownloadGeneration()
+    ): Flow<ApkDownloadState> = flow {
+        // Round 32 Area A F1: cancelled before it even
+        // started (cancel tapped during the pre-download
+        // sync) — never enqueue, never emit Ready.
+        if (isDownloadGenerationCancelled(generation)) {
+            emit(ApkDownloadState.Failed("Download was cancelled."))
+            return@flow
+        }
         if (!update.downloadUrl.startsWith("https://")) {
             emit(ApkDownloadState.Failed("Invalid APK download link."))
             return@flow
@@ -1154,6 +1251,13 @@ object AppUpdateManager {
         val destFile = File(downloadsDir, fileName)
         val completedDownload = findCompletedDownload(appContext, update.versionCode, expected = update)
         if (completedDownload != null) {
+            // Round 32 Area A F1: a cancel landing during
+            // the completed-file check must not resurrect
+            // the install offer.
+            if (isDownloadGenerationCancelled(generation)) {
+                emit(ApkDownloadState.Failed("Download was cancelled."))
+                return@flow
+            }
             val (_, existingFile) = completedDownload
             if (canInstallPackages(appContext)) {
                 emit(ApkDownloadState.ReadyToInstall(existingFile))
@@ -1163,35 +1267,59 @@ object AppUpdateManager {
             return@flow
         }
 
-        val resumedId = findResumableDownloadId(appContext)
-        if (resumedId < 0L && destFile.exists()) {
-            destFile.delete()
-        }
-
         val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
         if (dm == null) {
             emit(ApkDownloadState.Failed("DownloadManager is unavailable on this device."))
             return@flow
         }
 
-        val downloadId = if (resumedId > 0L) resumedId else try {
-            val request = DownloadManager.Request(Uri.parse(update.downloadUrl)).apply {
-                setTitle("1 Crore ${update.versionName}")
-                setDescription("Downloading app update")
-                setMimeType("application/vnd.android.package-archive")
-                setNotificationVisibility(UPDATE_DOWNLOAD_VISIBILITY)
-                setDestinationInExternalFilesDir(appContext, Environment.DIRECTORY_DOWNLOADS, fileName)
-                setAllowedOverMetered(true)
-                setAllowedOverRoaming(false)
+        // Round 32 Area A F1: resume-check + enqueue +
+        // persist under the same mutex clearPendingDownload
+        // holds for read+remove, with the generation mark
+        // re-checked inside. A cancel that landed while
+        // this flow was still preparing (no Downloading
+        // emission yet, so the VM had no active id) now
+        // removes the just-enqueued / re-attached row
+        // itself instead of letting it run to a 7001 post.
+        val downloadId = downloadStateMutex.withLock {
+            val resumedId = findResumableDownloadId(appContext)
+            if (resumedId < 0L && destFile.exists()) {
+                destFile.delete()
             }
-            dm.enqueue(request)
-        } catch (e: Exception) {
-            emit(ApkDownloadState.Failed(e.localizedMessage ?: "Could not start APK download."))
-            return@flow
-        }
-
-        if (resumedId < 0L) {
-            appContext.updatePrefs.edit { it[KEY_PENDING_DOWNLOAD_ID] = downloadId }
+            val id = if (resumedId > 0L) resumedId else try {
+                val request = DownloadManager.Request(Uri.parse(update.downloadUrl)).apply {
+                    setTitle("1 Crore ${update.versionName}")
+                    setDescription("Downloading app update")
+                    setMimeType("application/vnd.android.package-archive")
+                    setNotificationVisibility(UPDATE_DOWNLOAD_VISIBILITY)
+                    setDestinationInExternalFilesDir(appContext, Environment.DIRECTORY_DOWNLOADS, fileName)
+                    setAllowedOverMetered(true)
+                    setAllowedOverRoaming(false)
+                }
+                val enqueuedId = dm.enqueue(request)
+                afterEnqueueHookForTest?.invoke(enqueuedId)
+                enqueuedId
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emit(ApkDownloadState.Failed(e.localizedMessage ?: "Could not start APK download."))
+                return@flow
+            }
+            if (resumedId < 0L) {
+                appContext.updatePrefs.edit { it[KEY_PENDING_DOWNLOAD_ID] = id }
+            }
+            if (isDownloadGenerationCancelled(generation)) {
+                runCatching { dm.remove(id) }
+                runCatching { if (destFile.exists()) destFile.delete() }
+                appContext.updatePrefs.edit {
+                    if (it[KEY_PENDING_DOWNLOAD_ID] == id) {
+                        it.remove(KEY_PENDING_DOWNLOAD_ID)
+                    }
+                }
+                emit(ApkDownloadState.Failed("Download was cancelled."))
+                return@flow
+            }
+            id
         }
 emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes = -1L))
 
@@ -1371,36 +1499,61 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
      */
     suspend fun clearPendingDownload(
         context: Context,
-        expectedDownloadId: Long? = null
+        expectedDownloadId: Long? = null,
+        expectedGeneration: Long? = null
     ) {
         val appContext = context.applicationContext
-        var readFailed = false
-        val persistedId = try {
-            appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
-        } catch (_: Exception) {
-            readFailed = true
-            null
-        }
-        if (expectedDownloadId != null &&
-            persistedId != expectedDownloadId
-        ) {
-            return
-        }
-        if (persistedId != null && persistedId > 0L) {
-            removeDownloadManagerRow(appContext, persistedId)
-        }
-        try {
-            appContext.updatePrefs.edit {
-                // A failed snapshot read keeps the old
-                // unconditional clear (the DM row id is
-                // simply unknown then).
-                if (readFailed ||
-                    it[KEY_PENDING_DOWNLOAD_ID] == persistedId
-                ) {
-                    it.remove(KEY_PENDING_DOWNLOAD_ID)
-                }
+        // Round 32 Area A F1: serialized against
+        // downloadApk's enqueue+persist, and fenced by
+        // the generation captured at cancel intent — a
+        // fresh download begun after the intent (newer
+        // generation) is never removed, however late
+        // this clear runs.
+        downloadStateMutex.withLock {
+            var readFailed = false
+            val persistedId = try {
+                appContext.updatePrefs.data.first()[KEY_PENDING_DOWNLOAD_ID]
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                readFailed = true
+                null
             }
-        } catch (_: Exception) {
+            val decision = clearPendingDecision(
+                generationStale = expectedGeneration != null &&
+                    currentDownloadGeneration() > expectedGeneration,
+                readFailed = readFailed,
+                persistedId = persistedId,
+                expectedDownloadId = expectedDownloadId
+            )
+            if (decision != ClearPendingDecision.REMOVE_AND_CLEAR) {
+                return@withLock
+            }
+            // The row to remove: the persisted one, or —
+            // when nothing is persisted / the read failed
+            // — the known expected id (Round 32: the old
+            // read-failed + expected-id path returned
+            // early and removed nothing).
+            val rowId = persistedId ?: expectedDownloadId
+            if (rowId != null && rowId > 0L) {
+                removeDownloadManagerRow(appContext, rowId)
+            }
+            try {
+                appContext.updatePrefs.edit {
+                    // Clear only our snapshot; a failed
+                    // snapshot read clears unconditionally
+                    // — safe under the generation fence (no
+                    // fresh download began after intent).
+                    if (readFailed ||
+                        it[KEY_PENDING_DOWNLOAD_ID] == persistedId
+                    ) {
+                        it.remove(KEY_PENDING_DOWNLOAD_ID)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
         }
     }
 
