@@ -354,7 +354,7 @@ object GroupLogic {
 
     // P3 (allocation): precompiled once — normalize/extract run on
     // every join-box keystroke and every registry scan.
-    private val NON_CODE_CHARS = Regex("[^A-Z0-9]")
+    private val NON_ASCII_CODE_CHARS = Regex("[^A-Za-z0-9]")
     // Round 6 Area B P3 (URI parse strict): only OUR invite
     // host resolves a pasted link — the old any-host pattern
     // extracted a "code" from any site's /join/ path.
@@ -397,10 +397,40 @@ object GroupLogic {
         Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%])""")
 
     fun normalizeInviteCode(raw: String): String {
+        // Round 17 Area B P3-11: strip to ASCII BEFORE
+        // uppercasing. Uppercase first manufactures code
+        // characters from non-ASCII letters (ß -> SS,
+        // ﬀ -> FF, ſ -> S), so a typed/pasted string
+        // containing them normalized into a DIFFERENT
+        // valid-looking code instead of losing those
+        // characters. Only [A-Za-z0-9] ever survives.
         return raw.trim()
+            .replace(NON_ASCII_CODE_CHARS, "")
             .uppercase(Locale.US)
-            .replace(NON_CODE_CHARS, "")
     }
+
+    /**
+     * Round 17 Area B P3-9: Arabic-Indic (٠١٢٣), Extended
+     * Arabic-Indic / Urdu (۰۱۲۳) and fullwidth digits from
+     * a localized keyboard normalize to ASCII before any
+     * length check, chip comparison or parse — the raw
+     * forms displayed inconsistently, never matched the
+     * preset chips, and mixed forms parsed differently
+     * per call site.
+     */
+    fun normalizeDigitInput(raw: String): String =
+        raw.map { ch ->
+            when (ch) {
+                in '٠'..'٩' -> '0' + (ch - '٠')
+                in '۰'..'۹' -> '0' + (ch - '۰')
+                in '０'..'９' -> '0' + (ch - '０')
+                else -> ch
+            }
+        }.joinToString("")
+
+    /** [normalizeDigitInput] then parse; null when not a number. */
+    fun parseDigitInput(raw: String): Long? =
+        normalizeDigitInput(raw).trim().toLongOrNull()
 
     fun extractInviteCodeInput(raw: String): String {
         val trimmed = raw.trim()
@@ -538,6 +568,18 @@ object GroupLogic {
      * occupy its own single line.
      */
     fun sanitizeShareGroupName(name: String): String =
+        sanitizeNameForMessage(name, "1 Crore Group")
+
+    /**
+     * Round 17 Area B P3-5: the share-name sanitizer,
+     * generalized for every user-controlled name riding
+     * in a structured message (Top 3 member names in the
+     * ranked list, the group name in the notification
+     * title). Newlines / control / bidi-format chars
+     * could inject fake ranked lines ("2. Evil (9999)")
+     * or reorder the message; collapse to one line.
+     */
+    fun sanitizeNameForMessage(name: String, fallback: String): String =
         name.map { ch ->
             when {
                 ch.isWhitespace() -> ' '
@@ -556,7 +598,7 @@ object GroupLogic {
         }.joinToString("")
             .replace(Regex(" +"), " ")
             .trim()
-            .ifBlank { "1 Crore Group" }
+            .ifBlank { fallback }
 
     /**
      * Builds the WhatsApp group invite (owner order 15 Dec 2026):

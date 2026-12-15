@@ -556,6 +556,84 @@ test("Group invites: creator-transfer heal update; delete rights follow current 
   await assertSucceeds(aliceInvite.delete());
 });
 
+test("Group invites: owner arm publish/heal; demoted creator cannot regenerate alone (Round 17 P3-6)", async () => {
+  // Creator Alice demoted from ownership; Bob is owner.
+  // Bob (owner, not creator) publishes the invite,
+  // recording Alice as creator — never himself.
+  await seedGroup(
+    twoMemberGroup({ creatorUserId: ALICE_UID, ownerUserIds: [BOB_UID] })
+  );
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const invite = (db) => db.collection("group_invites").doc(INVITE_CODE);
+
+  // A non-member / plain member cannot publish.
+  await assertFails(
+    invite(carolDb).set({ groupId: GROUP_ID, creatorUserId: ALICE_UID })
+  );
+  // The owner cannot record himself as creator.
+  await assertFails(
+    invite(bobDb).set({ groupId: GROUP_ID, creatorUserId: BOB_UID })
+  );
+  // Owner publishes for the demoted creator.
+  await assertSucceeds(
+    invite(bobDb).set({ groupId: GROUP_ID, creatorUserId: ALICE_UID })
+  );
+
+  // Corrupt recorded creator heals by the owner too.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: 42,
+    });
+  });
+  await assertFails(invite(carolDb).update({ creatorUserId: ALICE_UID }));
+  await assertSucceeds(invite(bobDb).update({ creatorUserId: ALICE_UID }));
+
+  // Collision regeneration: the code change is owner-arm
+  // only — demoted creator Alice cannot change it, owner
+  // Bob can, and Bob then publishes the fresh code.
+  await assertFails(
+    aliceDb.collection("groups").doc(GROUP_ID)
+      .update({ inviteCode: "XYZ789", updatedAtMillis: 3000 })
+  );
+  await assertSucceeds(
+    bobDb.collection("groups").doc(GROUP_ID)
+      .update({ inviteCode: "XYZ789", updatedAtMillis: 4000 })
+  );
+  await assertSucceeds(
+    bobDb.collection("group_invites").doc("XYZ789")
+      .set({ groupId: GROUP_ID, creatorUserId: ALICE_UID })
+  );
+});
+
+test("Group invites: corrupt group creator heals to earliest member on publish (Round 17 P3-6)", async () => {
+  // Stored creator departed/corrupt: effective creator is
+  // memberIds[0] (Alice); owner Bob publishes recording her.
+  await seedGroup(
+    twoMemberGroup({ creatorUserId: "departed_uid", ownerUserIds: [BOB_UID] })
+  );
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertSucceeds(
+    bobDb.collection("group_invites").doc(INVITE_CODE)
+      .set({ groupId: GROUP_ID, creatorUserId: ALICE_UID })
+  );
+  // Missing creatorUserId entirely: the heal write (stats
+  // arm) installs memberIds[0] instead of erroring.
+  const corrupt = twoMemberGroup({ ownerUserIds: [BOB_UID] });
+  delete corrupt.creatorUserId;
+  await seedGroup(corrupt);
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertSucceeds(
+    aliceDb.collection("groups").doc(GROUP_ID).update({
+      creatorUserId: ALICE_UID,
+      ownerUserIds: [BOB_UID],
+      updatedAtMillis: 5000,
+    })
+  );
+});
+
 test("Group invites: malformed invite delete cleanup; live invite stays creator-only", async () => {
   await seedGroup();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();

@@ -111,6 +111,7 @@ import com.example.groups.MemberHistoryDoc
 import com.example.groups.memberPeriodCountForDisplay
 import com.example.groups.periodTotals
 import com.example.groups.targetPeriodRange
+import com.example.qa.truncateSurrogateSafe
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.WhiteBorderPillButton
@@ -1665,7 +1666,7 @@ fun GroupDetailScreen(
     }
 
     if (showMainCustomDialog && group != null) {
-        val parsedAmount = mainCustomAmountText.toLongOrNull() ?: 0L
+        val parsedAmount = GroupLogic.parseDigitInput(mainCustomAmountText) ?: 0L
         val canSubmitMainCustom = parsedAmount > 0L
         AlertDialog(
             onDismissRequest = { showMainCustomDialog = false },
@@ -1729,8 +1730,14 @@ fun GroupDetailScreen(
                     OutlinedTextField(
                         value = mainCustomAmountText,
                         onValueChange = { input ->
-                            if (input.all { it.isDigit() } && input.length <= 7) {
-                                mainCustomAmountText = input
+                            // Round 17 P3-9: Arabic/Urdu digits
+                            // normalize to ASCII on entry.
+                            val normalized =
+                                GroupLogic.normalizeDigitInput(input)
+                            if (normalized.all { it.isDigit() } &&
+                                normalized.length <= 7
+                            ) {
+                                mainCustomAmountText = normalized
                             }
                         },
                         label = { Text("Amount") },
@@ -1811,7 +1818,7 @@ fun GroupDetailScreen(
             text = {
                 OutlinedTextField(
                     value = renameInput,
-                    onValueChange = { renameInput = it.take(60) },
+                    onValueChange = { renameInput = it.truncateSurrogateSafe(60) },
                     label = { Text("Group Name") },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
@@ -1853,7 +1860,9 @@ fun GroupDetailScreen(
     // chips + amount + custom range. The target line on the section
     // above opens it; only owners ever see that line as tappable.
     if (showTargetDialog && group != null) {
-        val parsedTarget = targetInput.filter { it.isDigit() }.toLongOrNull() ?: 0L
+        val parsedTarget = GroupLogic.parseDigitInput(
+            targetInput.filter { it.isDigit() }
+        ) ?: 0L
         val canSave = parsedTarget in 1L..100_000_000L &&
             (targetPeriodKind != GroupPeriodKind.CUSTOM || !targetCustomStart.isAfter(targetCustomEnd))
         AlertDialog(
@@ -2313,8 +2322,11 @@ private fun TargetPeriodForm(
         OutlinedTextField(
             value = amountInput,
             onValueChange = { input ->
-                if (input.all { it.isDigit() } && input.length <= 9) {
-                    onAmountChange(input)
+                val normalized = GroupLogic.normalizeDigitInput(input)
+                if (normalized.all { it.isDigit() } &&
+                    normalized.length <= 9
+                ) {
+                    onAmountChange(normalized)
                 }
             },
             label = { Text(amountLabel) },
@@ -2370,8 +2382,8 @@ fun CreateGroupDialog(
     var showStartPicker by remember { mutableStateOf(false) }
     var showEndPicker by remember { mutableStateOf(false) }
 
-    val parsedTarget = targetInput.toLongOrNull() ?: 0L
-    val parsedWeeklyTarget = weeklyTargetInput.toLongOrNull() ?: 0L
+    val parsedTarget = GroupLogic.parseDigitInput(targetInput) ?: 0L
+    val parsedWeeklyTarget = GroupLogic.parseDigitInput(weeklyTargetInput) ?: 0L
     // Round 10 Area B P3-7: targets above 100,000,000 BLOCK
     // here exactly as in the change-target dialog — the old
     // create path silently coerced them down to 100,000,000.
@@ -2406,7 +2418,7 @@ fun CreateGroupDialog(
             ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it.take(60) },
+                    onValueChange = { name = it.truncateSurrogateSafe(60) },
                     label = { Text("Group name") },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
@@ -2494,8 +2506,12 @@ fun CreateGroupDialog(
                 OutlinedTextField(
                     value = targetInput,
                     onValueChange = { input ->
-                        if (input.all { it.isDigit() } && input.length <= 9) {
-                            targetInput = input
+                        val normalized =
+                            GroupLogic.normalizeDigitInput(input)
+                        if (normalized.all { it.isDigit() } &&
+                            normalized.length <= 9
+                        ) {
+                            targetInput = normalized
                         }
                     },
                     label = { Text("Group target") },
@@ -2549,7 +2565,7 @@ fun CreateGroupDialog(
                 if (selectedType == GroupType.CUSTOM_ZIKR) {
                     OutlinedTextField(
                         value = zikrName,
-                        onValueChange = { zikrName = it.take(60) },
+                        onValueChange = { zikrName = it.truncateSurrogateSafe(60) },
                         label = { Text("Zikr name (e.g. سُبْحَانَ اللَّهِ)") },
                         singleLine = true,
                         colors = appOutlinedTextFieldColors(),

@@ -432,13 +432,26 @@ service cloud.firestore {
     // when NO stored owner remains a member it installs ONLY the
     // earliest remaining member as sole owner — never an
     // accomplice chosen by the writer/leaver/joiner.
+    // Round 17 Area B P3-6 (DEPLOY PENDING): corrupt-safe
+    // existing reads — a missing / non-list ownerUserIds or
+    // missing creatorUserId errored these formulas, so the
+    // heal write that would repair the doc was denied
+    // forever (and invite publish, which heals the creator
+    // first, stranded with it). Corrupt reads as empty /
+    // blank, which the heal formulas already handle:
+    // owners install memberIds[0], creator likewise.
+    function existingOwnerIds() {
+      return existing().get('ownerUserIds', []) is list
+        ? existing().get('ownerUserIds', []) : [];
+    }
+
     function groupOwnersHealOnly() {
       return incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             ((existing().ownerUserIds.toSet().intersection(incoming().memberIds.toSet()).size() > 0 &&
+             ((existingOwnerIds().toSet().intersection(incoming().memberIds.toSet()).size() > 0 &&
                incoming().ownerUserIds.toSet() ==
-                 existing().ownerUserIds.toSet().intersection(incoming().memberIds.toSet())) ||
-              (existing().ownerUserIds.toSet().intersection(incoming().memberIds.toSet()).size() == 0 &&
+                 existingOwnerIds().toSet().intersection(incoming().memberIds.toSet())) ||
+              (existingOwnerIds().toSet().intersection(incoming().memberIds.toSet()).size() == 0 &&
                incoming().memberIds.size() >= 1 &&
                incoming().ownerUserIds == [incoming().memberIds[0]]));
     }
@@ -450,8 +463,8 @@ service cloud.firestore {
     function groupCreatorHealOnly() {
       return incoming().memberIds.size() >= 1 &&
              incoming().creatorUserId in incoming().memberIds &&
-             (existing().creatorUserId in incoming().memberIds ?
-                incoming().creatorUserId == existing().creatorUserId :
+             (existing().get('creatorUserId', '') in incoming().memberIds ?
+                incoming().creatorUserId == existing().get('creatorUserId', '') :
                 incoming().creatorUserId == incoming().memberIds[0]);
     }
 
@@ -462,8 +475,8 @@ service cloud.firestore {
     // remove / delete until a stats write landed the heal).
     function isEffectiveGroupOwner() {
       return request.auth.uid in existing().memberIds &&
-             (request.auth.uid in existing().ownerUserIds ||
-              (existing().ownerUserIds.toSet().intersection(existing().memberIds.toSet()).size() == 0 &&
+             (request.auth.uid in existingOwnerIds() ||
+              (existingOwnerIds().toSet().intersection(existing().memberIds.toSet()).size() == 0 &&
                existing().memberIds.size() >= 1 &&
                request.auth.uid == existing().memberIds[0]));
     }
@@ -755,7 +768,48 @@ service cloud.firestore {
     // Invite-code lookup: code -> group id. The code IS the capability —
     // anyone holding it may resolve it (like the Durood invite codes).
     // No listing: codes are resolved one at a time, never enumerated.
-    // An invite may only be created for a group the requester created.
+    // An invite may only be created/healed by the group's
+    // effective creator or an effective owner (P3-6 below).
+    // Round 17 Area B P3-6 (DEPLOY PENDING): invite
+    // publish/heal owner arm. Create + creator-heal update
+    // were creator-only, while collision regeneration's
+    // code change is owner-only — a demoted creator could
+    // not change the code and an owner could not publish
+    // the fresh invite, so a colliding / unpublished /
+    // corrupt-creator invite stranded forever. Now the
+    // effective creator OR any effective owner of the
+    // group may create/heal, and the recorded creator is
+    // always the group's EFFECTIVE creator (stored creator
+    // while a member, else memberIds[0] — corrupt/blank/
+    // departed creators heal to the earliest member),
+    // never the publishing owner. Delete stays
+    // current-creator-only while the group lives.
+    function inviteGroupData(groupId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)).data;
+    }
+
+    function effectiveCreatorOf(group) {
+      return group.get('creatorUserId', '') in group.get('memberIds', [])
+        ? group.get('creatorUserId', '')
+        : group.get('memberIds', [''])[0];
+    }
+
+    function isInvitePublisher(group) {
+      return group.get('memberIds', []) is list &&
+             group.get('memberIds', []).size() >= 1 &&
+             request.auth.uid in group.get('memberIds', []) &&
+             (request.auth.uid == effectiveCreatorOf(group) ||
+              request.auth.uid in
+                (group.get('ownerUserIds', []) is list
+                  ? group.get('ownerUserIds', []) : []) ||
+              ((group.get('ownerUserIds', []) is list
+                  ? group.get('ownerUserIds', []) : [])
+                  .toSet()
+                  .intersection(group.get('memberIds', []).toSet())
+                  .size() == 0 &&
+               request.auth.uid == group.get('memberIds', [''])[0]));
+    }
+
     match /group_invites/{code} {
       // Round 9 Area B (DEPLOY PENDING): the code shape is
       // checked on read too — the code is the capability and
@@ -778,16 +832,19 @@ service cloud.firestore {
       allow update: if isSignedIn() &&
                        incoming().keys().hasOnly(['groupId', 'creatorUserId']) &&
                        incoming().groupId == resource.data.groupId &&
-                       incoming().creatorUserId == request.auth.uid &&
-                       get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid &&
-                       get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.inviteCode == code;
+                       isValidId(resource.data.get('groupId', '')) &&
+                       incoming().creatorUserId ==
+                         effectiveCreatorOf(inviteGroupData(resource.data.groupId)) &&
+                       isInvitePublisher(inviteGroupData(resource.data.groupId)) &&
+                       inviteGroupData(resource.data.groupId).inviteCode == code;
       allow create: if isSignedIn() &&
                        code.size() == 6 && code.matches('^[A-Z0-9]{6}$') &&
                        incoming().keys().hasOnly(['groupId', 'creatorUserId']) &&
-                       incoming().creatorUserId == request.auth.uid &&
-                       incoming().groupId is string && incoming().groupId.size() >= 1 &&
-                       get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.creatorUserId == request.auth.uid &&
-                       get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.inviteCode == code;
+                       isValidId(incoming().groupId) &&
+                       incoming().creatorUserId ==
+                         effectiveCreatorOf(inviteGroupData(incoming().groupId)) &&
+                       isInvitePublisher(inviteGroupData(incoming().groupId)) &&
+                       inviteGroupData(incoming().groupId).inviteCode == code;
       // Round 3 Area B P1-2: while the group LIVES, only its
       // CURRENT creator may delete the invite — a stale creator
       // (creator slot transferred away) is revoked; the old rule

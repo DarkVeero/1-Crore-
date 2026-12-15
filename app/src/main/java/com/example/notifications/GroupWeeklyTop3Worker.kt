@@ -97,7 +97,16 @@ fun rankClosedWeekTopThreeByMember(
 ): List<Triple<String, String, Long>> =
     totals
         .map { (uid, name, count) ->
-            Triple(uid, name.trim().ifBlank { "Member" }, count)
+            // Round 17 Area B P3-5: member names are
+            // user-controlled text in a structured ranked
+            // list — a newline/bidi name could inject a
+            // fake "2. Evil (9999)" line or reorder the
+            // message. One line, always.
+            Triple(
+                uid,
+                GroupLogic.sanitizeNameForMessage(name, "Member"),
+                count
+            )
         }
         .filter { it.third > 0 }
         .sortedWith(
@@ -190,8 +199,11 @@ fun top3SelfSnapshotMoved(
  * joined by spaces; counts are raw (no comma formatting).
  */
 fun formatTopThreeMessage(topThree: List<Pair<String, Long>>): String {
-    val ranked = topThree.mapIndexed { index, (name, count) -> "${index + 1}. $name ($count)" }
-        .joinToString(" ")
+    // P3-5 defense in depth: sanitize at format time too,
+    // whatever path built the list.
+    val ranked = topThree.mapIndexed { index, (name, count) ->
+        "${index + 1}. ${GroupLogic.sanitizeNameForMessage(name, "Member")} ($count)"
+    }.joinToString(" ")
     return "Top 3 readers of the week: $ranked — مَاشَاءَ اللّٰهُ, they read the most Durood Pak!"
 }
 
@@ -601,7 +613,13 @@ class GroupWeeklyTop3Worker(
         )
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_one_crore)
-            .setContentTitle(group.name)
+            // P3-5: the group name is owner-controlled —
+            // same one-line sanitize for the title.
+            .setContentTitle(
+                GroupLogic.sanitizeNameForMessage(
+                    group.name, "1 Crore Group"
+                )
+            )
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

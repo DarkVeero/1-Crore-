@@ -379,6 +379,12 @@ object PendingInviteStore {
     // after that the user taps the link again.
     const val PENDING_INVITE_TTL_MILLIS = 7L * 24L * 60L * 60L * 1000L
 
+    // Round 17 Area B P3-1: every write below COMMITs,
+    // never apply() — the pending invite / kept notice /
+    // clipboard dismissal exist exactly to survive
+    // process death (install, sign-in, setup); an
+    // apply() lost in the async flush window lost the
+    // owed join the store was created to keep.
     fun save(
         context: Context,
         code: String,
@@ -389,10 +395,13 @@ object PendingInviteStore {
         // persisted (a malformed pending code retried forever
         // and could never clear), and another account's bound
         // code is never clobbered (shouldSavePendingInvite).
-        val normalized = code.trim().uppercase(java.util.Locale.US)
-        if (!InviteLink.isValidInviteCode(normalized)) {
+        // Round 17 P3-11: validate the RAW shape first —
+        // uppercasing first manufactured a valid code
+        // from ß (-> SS: "ABC2ß" became "ABC2SS").
+        if (!InviteLink.isValidInviteCode(code.trim())) {
             return PendingInviteSaveResult.INVALID
         }
+        val normalized = code.trim().uppercase(java.util.Locale.US)
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!shouldSavePendingInvite(
@@ -413,7 +422,7 @@ object PendingInviteStore {
             val notices = readKeptNotices(prefs)
             notices.removeAll { it.owner == userId.trim() }
             notices += KeptNotice(normalized, userId.trim(), nowMillis)
-            writeKeptNotices(prefs.edit(), notices).apply()
+            writeKeptNotices(prefs.edit(), notices).commit()
             return PendingInviteSaveResult.KEPT_OTHER_ACCOUNT
         }
         // Round 14 P3-4: a successful save clears only the
@@ -430,7 +439,7 @@ object PendingInviteStore {
                 .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
                 .putString(KEY_BOUND_USER_ID, userId.trim()),
             notices
-        ).apply()
+        ).commit()
         return PendingInviteSaveResult.SAVED
     }
 
@@ -466,7 +475,7 @@ object PendingInviteStore {
         if (live.size != notices.size || mine != null ||
             prefs.contains(KEY_KEPT_NOTICE_CODE)
         ) {
-            writeKeptNotices(prefs.edit(), live).apply()
+            writeKeptNotices(prefs.edit(), live).commit()
         }
         return mine?.code
     }
@@ -485,8 +494,8 @@ object PendingInviteStore {
         code: String,
         userId: String = ""
     ) {
+        if (!InviteLink.isValidInviteCode(code.trim())) return
         val normalized = code.trim().uppercase(java.util.Locale.US)
-        if (!InviteLink.isValidInviteCode(normalized)) return
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val notices = readKeptNotices(prefs)
@@ -497,7 +506,7 @@ object PendingInviteStore {
         if (kept.size != notices.size ||
             prefs.contains(KEY_KEPT_NOTICE_CODE)
         ) {
-            writeKeptNotices(prefs.edit(), kept).apply()
+            writeKeptNotices(prefs.edit(), kept).commit()
         }
     }
 
@@ -530,7 +539,7 @@ object PendingInviteStore {
                 .remove(KEY_CODE)
                 .remove(KEY_SAVED_AT_MILLIS)
                 .remove(KEY_BOUND_USER_ID)
-                .apply()
+                .commit()
             return null
         }
         val savedAt = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L)
@@ -543,12 +552,12 @@ object PendingInviteStore {
                     .remove(KEY_CODE)
                     .remove(KEY_SAVED_AT_MILLIS)
                     .remove(KEY_BOUND_USER_ID)
-                    .apply()
+                    .commit()
                 null
             }
             PendingInvitePeekDecision.KEEP_HIDDEN -> null
             PendingInvitePeekDecision.CLAIM_AND_RETURN -> {
-                prefs.edit().putString(KEY_BOUND_USER_ID, userId.trim()).apply()
+                prefs.edit().putString(KEY_BOUND_USER_ID, userId.trim()).commit()
                 code
             }
             PendingInvitePeekDecision.RETURN -> code
@@ -577,7 +586,7 @@ object PendingInviteStore {
                 .remove(KEY_CODE)
                 .remove(KEY_SAVED_AT_MILLIS)
                 .remove(KEY_BOUND_USER_ID)
-                .apply()
+                .commit()
         }
     }
 
@@ -604,7 +613,7 @@ object PendingInviteStore {
         prefs.edit()
             .putStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, kept)
             .remove(KEY_DISMISSED_CLIPBOARD_CODE)
-            .apply()
+            .commit()
     }
 
     fun isClipboardDismissed(

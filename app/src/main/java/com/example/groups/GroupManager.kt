@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import com.example.R
 import com.example.data.DuroodRepository
+import com.example.qa.truncateSurrogateSafe
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -1399,14 +1400,25 @@ object GroupRepository {
         ) {
             return
         }
+        stampPendingOpBackoff(
+            context, opKey, pendingOpBackoffMillis(denied = true)
+        )
+    }
+
+    /** Backoff stamp, committed (Round 17 P2-1/P3-1). */
+    private fun stampPendingOpBackoff(
+        context: Context,
+        opKey: String,
+        delayMillis: Long
+    ) {
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(
                 KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX + opKey,
-                System.currentTimeMillis() + pendingOpBackoffMillis(denied = true)
+                System.currentTimeMillis() + delayMillis
             )
-            .apply()
+            .commit()
     }
 
     private fun clearPendingOpBackoff(context: Context, opKey: String) {
@@ -1515,12 +1527,36 @@ object GroupRepository {
                 ) {
                     true
                 } else {
+                    // Round 17 Area B P3-6: ANY effective
+                    // owner can publish/heal/regenerate
+                    // (owner arm), not only the earliest —
+                    // keying the wake to the earliest owner
+                    // stranded the publish when only another
+                    // owner used this phone.
                     val group = localGroup(parts[0])
                     group != null && (
                         userId == healedCreatorUserId(group) ||
-                            userId == group.effectiveOwnerUserIds()
-                                .firstOrNull()
+                            userId in group.effectiveOwnerUserIds()
                         )
+                }
+            }
+            // Round 17 Area B P3-7: a legacy BARE pending
+            // join counts as this user's wake only when it
+            // can be theirs to land — the local group is
+            // gone (refresh clears the dead entry) or this
+            // user holds a member row in it. A bare entry
+            // for a live group this user is not a member
+            // of belongs to another account; counting it
+            // woke SyncWorker for every account on the
+            // phone forever, and refresh (rightly) never
+            // cleared another account's join.
+            KEY_PENDING_JOIN_SYNC_IDS -> {
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    parts[1] == userId
+                } else {
+                    val group = localGroup(parts[0])
+                    group == null ||
+                        group.members.any { it.userId == userId }
                 }
             }
             // "groupId|userId"; bare legacy counts for whoever is
@@ -2118,6 +2154,11 @@ object GroupRepository {
     // owner/sole-member guard has already run); a known user's
     // write/clear never touches the legacy key, which may be
     // another account's still-owed aux.
+    // Round 17 Area B P3-1: aux writes COMMIT (like the
+    // pending entry sets, Round 16 P3-10) — an apply()
+    // aux lost to process death left the delete retry
+    // without its kind/invite/members, so a "leave" could
+    // retry as a full delete (or the invite never died).
     internal fun markPendingDeleteInvite(
         context: Context, groupId: String, inviteCode: String,
         userId: String = "", clearLegacy: Boolean = false
@@ -2131,7 +2172,7 @@ object GroupRepository {
         } else {
             editor.putString(pendingValueKey(KEY_PENDING_DELETE_INVITE_PREFIX, groupId, userId), inviteCode)
         }
-        editor.apply()
+        editor.commit()
     }
 
     internal fun readPendingDeleteInvite(
@@ -2161,7 +2202,7 @@ object GroupRepository {
         } else {
             editor.putStringSet(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId), memberUserIds.toSet())
         }
-        editor.apply()
+        editor.commit()
     }
 
     internal fun readPendingDeleteMembers(
@@ -2192,7 +2233,7 @@ object GroupRepository {
         } else {
             editor.putString(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId), kind)
         }
-        editor.apply()
+        editor.commit()
     }
 
     internal fun readPendingDeleteKind(
@@ -3009,7 +3050,16 @@ object GroupRepository {
                 KEY_GROUPS_JSON_PRESERVED_RAW, preservedArr.toString()
             )
         }
-        editor.apply()
+        // Round 17 Area B P3-1: the registry COMMITs —
+        // apply() left the only local copy of every group
+        // (incl. an offline-created sole-creator group)
+        // in the async flush window; process death there
+        // lost the group the pending-create flag pointed
+        // at. A failed commit is logged; the in-memory
+        // prefs value still stands for this process.
+        if (!editor.commit()) {
+            Log.w(LOG_TAG, "Group registry commit failed")
+        }
         _groupUpdates.tryEmit(Unit)
     }
 
@@ -3621,12 +3671,15 @@ object GroupRepository {
                 )
             )
         if (createSwitched()) return createSwitchedFailure()
-        val cleanName = name.trim().take(60)
+        // Round 17 P3-3: surrogate-safe name truncation
+        // at every group/zikr/member name site (plain
+        // take() split emoji pairs into lone surrogates).
+        val cleanName = name.trim().truncateSurrogateSafe(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
         }
         val cleanZikr = if (type == GroupType.CUSTOM_ZIKR) {
-            zikrName?.trim()?.take(60).orEmpty()
+            zikrName?.trim()?.let { it.truncateSurrogateSafe(60) }.orEmpty()
         } else {
             null
         }
@@ -3742,7 +3795,7 @@ object GroupRepository {
             )
         }
 
-        val cleanMemberName = creatorDisplayName.trim().ifBlank { "Friend" }.take(80)
+        val cleanMemberName = creatorDisplayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
         val initialMember = GroupMemberProgress(
             userId = creatorUserId,
             displayName = cleanMemberName,
@@ -4198,7 +4251,7 @@ object GroupRepository {
         // Round 14 P3-2: recheck after the max-5 cloud fetch,
         // before the join transaction writes this account's row.
         if (joinAccountSwitched()) return joinSwitchedFailure()
-        val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
+        val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
         val existingMember = targetGroup.members.firstOrNull { it.userId == userId }
         val memberPayload = joinMemberPayload(
             existingMember = existingMember,
@@ -4411,7 +4464,7 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
         }
-        val cleanName = newName.trim().take(60)
+        val cleanName = newName.trim().truncateSurrogateSafe(60)
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
         }
@@ -6220,7 +6273,7 @@ object GroupRepository {
         if (authUidMismatch(userId)) return false
         val db = firestoreOrNull(context) ?: return false
         return try {
-            val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
+            val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
             // Round 7 Area B P2 (history push bounds): only
             // valid, non-future date keys with bounded counts,
             // capped at the rules' 4000-day limit (newest
@@ -6315,7 +6368,8 @@ object GroupRepository {
                         mapOf(
                             "userId" to userId,
                             "displayName" to displayName.trim()
-                                .ifBlank { "Friend" }.take(80),
+                                .ifBlank { "Friend" }
+                                .truncateSurrogateSafe(80),
                             "dailyTarget" to
                                 dailyTarget.coerceIn(1, 10_000_000),
                             "days" to daysMap,
@@ -6403,7 +6457,9 @@ object GroupRepository {
                 MemberHistoryDoc(
                     userId = memberId,
                     displayName = (data["displayName"] as? String)
-                        ?.trim()?.take(80).orEmpty(),
+                        ?.trim()
+                        ?.let { it.truncateSurrogateSafe(80) }
+                        .orEmpty(),
                     dailyTarget = ((data["dailyTarget"] as? Number)?.toLong() ?: 0L)
                         .coerceIn(0L, 10_000_000L).toInt(),
                     days = days,
@@ -6889,7 +6945,7 @@ object GroupRepository {
         if (group.type != GroupType.MAIN_DUROOD) {
             return Result.failure(IllegalStateException("Use the zikr counter for Other Zikr groups."))
         }
-        val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
+        val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
         val hasMember = group.members.any { it.userId == userId }
         // Round 11 Area B P2-2: seed today's ledger from the
         // member row BEFORE the delta, inside the lock. The
@@ -7102,7 +7158,7 @@ object GroupRepository {
         if (group.type != GroupType.CUSTOM_ZIKR) {
             return Result.failure(IllegalStateException("Use in-group + Custom for Main Durood groups."))
         }
-        val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
+        val cleanName = displayName.trim().ifBlank { "Friend" }.truncateSurrogateSafe(80)
         // R3-P2-21: a non-member must not be silently auto-added as a member
         // — that bypasses the 5-group cap and the code-only join, unlike
         // adjustMainGroupCount which fails for non-members. Fail the same way.
@@ -7637,7 +7693,15 @@ object GroupRepository {
                 // be another account's join — never clear it. A
                 // keyed entry whose member row is gone was superseded
                 // by a leave/removal.
-                if (entryOwner == userId) {
+                // Round 17 Area B P3-7: a group with NO
+                // members at all can never land anyone's
+                // join (no row payload exists) — that bare
+                // entry is provably dead and clears safely,
+                // whoever wrote it. A live group with other
+                // members keeps its bare entry for its owner.
+                if (entryOwner == userId ||
+                    pendingGroup.members.isEmpty()
+                ) {
                     markPendingJoinSync(context, pendingId, pending = false, userId = userId)
                 }
                 continue
@@ -8268,8 +8332,8 @@ object GroupRepository {
             } || localGroup?.creatorUserId == userId ||
                 (localGroup != null && (
                     userId == healedCreatorUserId(localGroup) ||
-                        userId == localGroup.effectiveOwnerUserIds()
-                            .firstOrNull()
+                        // P3-6: any owner can land it.
+                        userId in localGroup.effectiveOwnerUserIds()
                     ))
             if (!mineToRetry) continue
             if (!isPendingOpDue(context, "invite|$pendingId|$userId")) continue
@@ -8318,10 +8382,9 @@ object GroupRepository {
             if (entryOwners.isNotEmpty() &&
                 entryOwners.all { it == null } &&
                 effectiveCreator != userId &&
-                // The earliest owner attempts instead: their
-                // heal write lands the creator slot, then the
-                // publish re-keys to the healed creator.
-                userId != group.effectiveOwnerUserIds().firstOrNull()
+                // Any owner attempts instead (P3-6): their
+                // heal/publish lands under the owner arm.
+                userId !in group.effectiveOwnerUserIds()
             ) {
                 markPendingInvitePublishForCreator(
                     context, pendingId, effectiveCreator
@@ -9178,11 +9241,19 @@ object GroupRepository {
         // be the actor).
         val creatorHealSnapshot =
             java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
+        // Round 17 Area B P3-6: proven cloud owners,
+        // captured for the collision-regenerate decision
+        // (owner arm below).
+        val cloudOwnerIds =
+            java.util.concurrent.atomic.AtomicReference<List<String>>(
+                emptyList()
+            )
         val result = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     cloudCreatorId.set(null)
                     creatorHealSnapshot.set(null)
+                    cloudOwnerIds.set(emptyList())
                     if (!actorStillSignedIn(actorUserId)) {
                         return@runTransaction InvitePublishResult.Unproven
                     }
@@ -9230,6 +9301,7 @@ object GroupRepository {
                     val effectiveCreatorId =
                         healedCreatorUserId(cloudGroup)
                     cloudCreatorId.set(effectiveCreatorId)
+                    cloudOwnerIds.set(cloudGroup.effectiveOwnerUserIds())
                     if (cloudGroup.members.none {
                             it.userId == actorUserId
                         }
@@ -9272,13 +9344,22 @@ object GroupRepository {
                         existing.exists() -> {
                             if ((existing.data?.get("creatorUserId")
                                     as? String) != effectiveCreatorId &&
-                                actorUserId == effectiveCreatorId
+                                (actorUserId == effectiveCreatorId ||
+                                    actorUserId in
+                                    cloudGroup.effectiveOwnerUserIds())
                             ) {
-                                // P3-18: creator transfer left a
-                                // stale creatorUserId (delete
-                                // rights point at the old
-                                // creator) — heal inside the
-                                // same transaction.
+                                // P3-18 + Round 17 P3-6: creator
+                                // transfer / demotion / a corrupt
+                                // (blank, non-string, malformed)
+                                // recorded creator left stale
+                                // delete rights — heal inside the
+                                // same transaction. The creator OR
+                                // any effective owner may heal
+                                // (rules owner arm); the old
+                                // creator-only arm stranded the
+                                // heal when only an owner used
+                                // this phone, or the creator had
+                                // been demoted from ownership.
                                 tx.set(
                                     docRef,
                                     mapOf(
@@ -9292,15 +9373,21 @@ object GroupRepository {
                             }
                             InvitePublishResult.Published
                         }
-                        actorUserId != effectiveCreatorId ->
-                            // Rules let only the creator create
-                            // the lookup doc; the pending flag
-                            // is keyed to the creator so their
-                            // next refresh publishes it. The
-                            // actor IS a member (checked above),
-                            // so the share itself may proceed.
+                        actorUserId != effectiveCreatorId &&
+                            actorUserId !in
+                            cloudGroup.effectiveOwnerUserIds() ->
+                            // Neither creator nor owner: the
+                            // pending flag is keyed to the
+                            // creator so their next refresh
+                            // publishes it. The actor IS a
+                            // member (checked above), so the
+                            // share itself may proceed.
                             InvitePublishResult.NotCreatorMember
                         else -> {
+                            // Creator or owner (P3-6 owner
+                            // arm); the recorded creator is
+                            // always the EFFECTIVE creator,
+                            // never the publishing owner.
                             tx.set(
                                 docRef,
                                 mapOf(
@@ -9335,21 +9422,35 @@ object GroupRepository {
                         // the creator's next refresh.
                         val authUid = runCatching { Firebase.auth.currentUser?.uid }
                             .getOrNull().orEmpty()
+                        val provenCreator = cloudCreatorId.get()
+                            ?: healedCreatorUserId(group)
+                        val provenOwners = cloudOwnerIds.get()
+                            .ifEmpty { group.effectiveOwnerUserIds() }
+                        // Round 17 Area B P3-6: regeneration
+                        // needs BOTH arms — the code change is
+                        // owner-only (group doc) and the fresh
+                        // invite create was creator-only. A
+                        // demoted creator could not change the
+                        // code; an owner could not publish the
+                        // fresh invite; each left the publish
+                        // pending for the other forever. Now an
+                        // owner regenerates + publishes (rules
+                        // owner arm), and a creator who is
+                        // still an owner does both as before.
+                        // A demoted (non-owner) creator alone
+                        // cannot regenerate: the obligation
+                        // keys to the earliest owner, who can.
                         if (collisionAttempts < 3 &&
-                            authUid == (cloudCreatorId.get()
-                                ?: healedCreatorUserId(group))) {
+                            authUid in provenOwners) {
                             regenerateInviteCodeAfterCollision(
                                 context, group, collisionAttempts,
-                                creatorUserId = cloudCreatorId.get()
-                                    ?: healedCreatorUserId(group)
+                                creatorUserId = provenCreator
                             )
                         } else {
-                            // Round 15 P2-3: owed by the proven
-                            // creator; superseded entries go.
                             markPendingInvitePublishForCreator(
                                 context, group.id,
-                                cloudCreatorId.get()
-                                    ?: healedCreatorUserId(group)
+                                provenOwners.firstOrNull()
+                                    ?: provenCreator
                             )
                             // Known collision, no fresh code:
                             // the local code is another
@@ -11667,13 +11768,6 @@ object GroupRepository {
     internal fun groupFirestoreMapForTest(group: GroupItem, includeTargetPeriodKind: Boolean? = null): Map<String, Any?> =
         toFirestoreMap(group, includeTargetPeriodKind)
 
-    // Fix 151 (Round 10 L1-P2-3b): test seam for the
-    // toFirestoreMap(parseFirestoreGroupDoc(doc)) round-trip — the stats
-    // transaction is allowed only if exactly one member entry changes,
-    // so any drift in another member's map is a PERMISSION_DENIED.
-    internal fun parseFirestoreGroupDocForTest(docId: String, data: Map<String, Any?>?): GroupItem? =
-        parseFirestoreGroupDoc(docId, data)
-
     // Fix 324 Item 5 + Round 1 Area B P2-11: target-period fields.
     // [includeTargetPeriodKind] true = always write them (period
     // change / pending-period retry); false = never (pre-rules-deploy
@@ -11869,6 +11963,12 @@ object GroupRepository {
         return raw.coerceIn(0L, ceiling)
     }
 
+    // Fix 151 (Round 10 L1-P2-3b): test seam for the
+    // toFirestoreMap(parseFirestoreGroupDoc(doc)) round-trip — the stats
+    // transaction is allowed only if exactly one member entry changes,
+    // so any drift in another member's map is a PERMISSION_DENIED.
+    // (Round 17 P1: a duplicate of this seam above
+    // toFirestoreMap broke compilation; this one stays.)
     internal fun parseFirestoreGroupDocForTest(
         docId: String,
         data: Map<String, Any?>?
@@ -11890,14 +11990,14 @@ object GroupRepository {
         // rules would deny on the next write, unbounded
         // strings). Non-map rows are skipped; every numeric
         // field is clamped to the shape the rules accept.
-        val name = (data["name"] as? String)?.trim().orEmpty().take(80)
+        val name = (data["name"] as? String)?.trim().orEmpty().truncateSurrogateSafe(80)
         val inviteCode = GroupLogic.normalizeInviteCode((data["inviteCode"] as? String).orEmpty())
         // Rules only ever write a 6-char code; anything else is
         // a tampered/legacy doc that can never be joined or
         // re-written — refuse it instead of carrying it.
         if (name.isEmpty() || inviteCode.length != 6) return null
         val type = GroupType.fromWire(data["type"] as? String)
-        val zikrName = (data["zikrName"] as? String)?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+        val zikrName = (data["zikrName"] as? String)?.trim()?.let { it.truncateSurrogateSafe(80) }?.takeIf { it.isNotEmpty() }
         val targetCount = ((data["targetCount"] as? Number)?.toLong()
             ?: DuroodRepository.ONE_CRORE).coerceIn(1L, 100_000_000L)
         // Fix 314: 0 / missing = no weekly target.
@@ -11942,7 +12042,9 @@ object GroupRepository {
             GroupMemberProgress(
                 userId = uid,
                 displayName = (m["displayName"] as? String)?.trim()
-                    ?.ifBlank { "Friend" }?.take(80) ?: "Friend",
+                    ?.ifBlank { "Friend" }
+                    ?.let { it.truncateSurrogateSafe(80) }
+                    ?: "Friend",
                 todayCount = ((m["todayCount"] as? Number)?.toLong() ?: 0L)
                     .coerceIn(0L, 100_000_000L),
                 todayDateKey = boundedDateKey(m["todayDateKey"] as? String),
@@ -12079,7 +12181,7 @@ object GroupRepository {
 
     private fun decodeGroupJson(obj: JSONObject): GroupItem? {
         val id = obj.optString("id", "").trim()
-        val name = obj.optString("name", "").trim().take(80)
+        val name = obj.optString("name", "").trim().truncateSurrogateSafe(80)
         val inviteCode = GroupLogic.normalizeInviteCode(obj.optString("inviteCode", ""))
         // Round 15 Area B P3-2: ID SHAPE, not just length.
         // A backup/local id carrying '|' / '/' / whitespace
@@ -12104,8 +12206,9 @@ object GroupRepository {
                 add(
                     GroupMemberProgress(
                         userId = uid,
-                        displayName = m.optString("displayName", "Friend").trim()
-                            .ifBlank { "Friend" }.take(80),
+                        displayName = m.optString("displayName", "Friend")
+                            .trim().ifBlank { "Friend" }
+                            .truncateSurrogateSafe(80),
                         // Round 5 Area B P1 + Round 6 P2: clamp
                         // local/backup rows the same way as
                         // cloud rows (bounds, date keys, future
@@ -12136,7 +12239,7 @@ object GroupRepository {
                 )
             }
         }
-        val zikrRaw = obj.optString("zikrName", "").trim().take(80)
+        val zikrRaw = obj.optString("zikrName", "").trim().truncateSurrogateSafe(80)
             .takeIf { it.isNotEmpty() }
         val serverTotal = if (obj.has("serverTotalCount")) obj.optLong("serverTotalCount", 0L) else null
         val ownersArr = obj.optJSONArray("ownerUserIds") ?: JSONArray()
@@ -12346,6 +12449,86 @@ object GroupRepository {
         )
     }
 
+    /**
+     * Round 17 Area B P2-1: what a backup restore owes
+     * the cloud for a group [userId] created. A group
+     * created OFFLINE (pending-create never landed) and
+     * restored from backup on another phone carried no
+     * pending flags — backup files hold groups, not the
+     * pending ledger. Dirty+mirror alone pushed stats
+     * at a cloud doc that does not exist, and the
+     * stale-drop then deleted the sole-creator copy as
+     * "deleted elsewhere": the group was lost.
+     *
+     * Sole creator/member: owe pending-create + invite
+     * publish. The create retry carries the cloud-absent
+     * proof semantics — its transaction reports
+     * AlreadyInCloud (merge, never overwrite) when the
+     * doc exists after all, and only creates when the
+     * server proves absence inside the transaction.
+     *
+     * Multi-member creator: NO pending-create — a
+     * creator-only upload would strand the other members
+     * as owed-join zombies and could resurrect a group
+     * deleted in the cloud with its join link revived.
+     * Owe only the invite publish, backed off so a
+     * refresh first proves the cloud state (query merge
+     * / stale migration) before the publish retry runs;
+     * a missing cloud group then clears the publish as
+     * GroupGone instead of recreating anything.
+     */
+    internal enum class RestorePendingObligation {
+        SoleCreatorCreateAndInvite,
+        MultiMemberCreatorInviteBackoff,
+        None
+    }
+
+    internal fun restorePendingObligation(
+        group: GroupItem,
+        userId: String
+    ): RestorePendingObligation = when {
+        userId.isBlank() ||
+            healedCreatorUserId(group) != userId ||
+            group.members.none { it.userId == userId } ->
+            RestorePendingObligation.None
+        group.members.size == 1 ->
+            RestorePendingObligation.SoleCreatorCreateAndInvite
+        else ->
+            RestorePendingObligation.MultiMemberCreatorInviteBackoff
+    }
+
+    private fun markRestorePendingObligation(
+        context: Context,
+        group: GroupItem,
+        userId: String
+    ) {
+        when (restorePendingObligation(group, userId)) {
+            RestorePendingObligation.SoleCreatorCreateAndInvite -> {
+                markPendingCreateSync(
+                    context, group.id, pending = true, userId = userId
+                )
+                markPendingInvitePublishSync(
+                    context, group.id, pending = true, userId = userId
+                )
+                // Explicit restore: due now, whatever stale
+                // denial stamp a previous life left behind.
+                clearPendingOpBackoff(context, "create|${group.id}|$userId")
+                clearPendingOpBackoff(context, "invite|${group.id}|$userId")
+            }
+            RestorePendingObligation
+                .MultiMemberCreatorInviteBackoff -> {
+                markPendingInvitePublishSync(
+                    context, group.id, pending = true, userId = userId
+                )
+                stampPendingOpBackoff(
+                    context, "invite|${group.id}|$userId",
+                    PENDING_OP_DENIED_BACKOFF_MILLIS
+                )
+            }
+            RestorePendingObligation.None -> Unit
+        }
+    }
+
     fun restoreGroupsFromBackup(context: Context, userId: String, backupGroups: List<GroupItem>): Int {
         if (userId.isBlank() || backupGroups.isEmpty()) return 0
         if (deletionBlocked(context, userId)) return 0
@@ -12439,7 +12622,21 @@ object GroupRepository {
                 markPendingMirrorSync(
                     context, backup.id, userId, pending = true
                 )
+                // P2-1: creator obligations (see
+                // restorePendingObligation).
+                markRestorePendingObligation(context, merged, userId)
                 restored++
+            } else if (local != null &&
+                healedCreatorUserId(backup) == userId &&
+                restorePendingObligation(local, userId) ==
+                RestorePendingObligation.SoleCreatorCreateAndInvite
+            ) {
+                // P2-1: backup not newer, but the explicit
+                // restore of a sole-creator group still owes
+                // the create/invite proof — the local copy
+                // may itself be an earlier flag-less restore
+                // one stale-drop away from deletion.
+                markRestorePendingObligation(context, local, userId)
             }
         }
         if (restored > 0) writeAllGroups(context, all)

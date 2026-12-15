@@ -29,7 +29,7 @@
   <a class="btn secondary" id="download" href="#">Download the app</a>
   <button class="btn secondary" id="copyCode" type="button">Copy invite code</button>
   <p class="hint" id="status">Opening the app&hellip;</p>
-  <p class="hint">After installing, open the app — it will ask to join this group.
+  <p class="hint" id="installHint">After installing, open the app — it will ask to join this group.
      If it does not, paste the code in Groups &rarr; Join with code.</p>
 </main>
 <script>
@@ -182,6 +182,25 @@
     openEl.setAttribute("aria-disabled", "true");
     copyEl.disabled = true;
     statusEl.textContent = "This invite link is not valid.";
+  }
+  // Round 17 Area B P3-10: non-Android visitors got a
+  // dead intent:// "Open in app" button and an APK
+  // download their phone cannot install. Hide both;
+  // the code + copy button are what they can use
+  // (open this link on an Android phone, or enter the
+  // code in the app there).
+  var isAndroid = /Android/i.test(navigator.userAgent);
+  if (!isAndroid) {
+    openEl.style.display = "none";
+    downloadEl.style.display = "none";
+    document.getElementById("installHint").textContent =
+      "1 Crore is an Android app. Open this link on an " +
+      "Android phone to join, or copy the code above " +
+      "and enter it in Groups \u2192 Join with code.";
+    if (code) {
+      statusEl.textContent =
+        "This invite is for the Android app.";
+    }
   }
   // Round 10 P3-13: resolves true only when the copy
   // actually landed — the button used to say "Copied"
@@ -360,11 +379,23 @@
     return "Could not copy the invite link. After installing, " +
       "paste this code in Groups → Join with code: " + code;
   }
+  // Round 17 Area B P3-10: serialize the download tap.
+  // A double-tap queued a second copy while the first
+  // was in flight: when the first copy failed and armed
+  // the "Download anyway" acknowledgement, the queued
+  // second tap's copy then read as that acknowledgement
+  // and downloaded before the user ever saw the failure
+  // (or double-navigated on success). One tap in flight;
+  // the ack tap must be a fresh, deliberate tap after
+  // the failure message shows.
+  var downloadInFlight = false;
   downloadEl.addEventListener("click", function (event) {
     cancelAuto();
     autoPhase = "";
     if (!code) return; // plain manual download, nothing to copy
     event.preventDefault();
+    if (downloadInFlight) return;
+    downloadInFlight = true;
     // Round 13 P3: manual-download race — the app may open
     // while the clipboard copy is in flight (intent
     // fallback resolving late, Open tapped in another
@@ -374,6 +405,7 @@
     // download tap after returning from the app stands.
     var appOpenedAtClick = appOpened;
     copyText(inviteLink).then(function (copied) {
+      downloadInFlight = false;
       if (document.hidden ||
           (appOpened && !appOpenedAtClick)) {
         statusEl.textContent = "";
@@ -441,14 +473,14 @@
     autoPhase = "download";
     autoTimers.push(setTimeout(autoDownload, 800));
   }
-  if (/Android/i.test(navigator.userAgent) && code && storageBroken) {
+  if (isAndroid && code && storageBroken) {
     // Round 14 P3-1: bounds cannot survive a reload
     // without storage — manual-only, never an auto loop.
     appOpened = true;
     statusEl.textContent =
       "Tap \u201cOpen in app & join\u201d if the app is installed, " +
       "or download it below.";
-  } else if (/Android/i.test(navigator.userAgent) && code) {
+  } else if (isAndroid && code) {
     var triedKey = "inviteTried:" + code;
     var alreadyTried = false;
     var triedAt = 0;
@@ -504,7 +536,7 @@
       // bounded by MAX_AUTO_INTENT_ATTEMPTS (Round 12 P3-3).
       scheduleIntentFlow();
     }
-  } else if (code) {
+  } else if (code && isAndroid) {
     statusEl.textContent = "";
   }
 </script>

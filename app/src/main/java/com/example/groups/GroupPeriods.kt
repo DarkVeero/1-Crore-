@@ -90,15 +90,38 @@ fun targetPeriodRange(group: GroupItem, today: LocalDate = LocalDate.now()): Tri
  */
 fun isoWeekRangeForKey(weekKey: String): Pair<LocalDate, LocalDate>? {
     return try {
-        val parts = weekKey.split("-W")
-        if (parts.size != 2) return null
-        val year = parts[0].toInt()
-        val week = parts[1].toInt()
-        if (week < 1 || week > 53) return null
+        // Round 17 Area B P3-8: canonical "yyyy-Www" only,
+        // and the resolved Monday must round-trip to the
+        // SAME key. Setting week 53 on a 52-week ISO year
+        // silently rolled into next year's W01, so a
+        // nonexistent "2025-W53" resolved to a real range
+        // belonging to a different week (Top 3 / period
+        // sums judged the wrong days instead of refusing
+        // the key). Signed/padded year and unpadded week
+        // forms refuse the same way.
+        if (weekKey.length != 8 || weekKey[4] != '-' ||
+            weekKey[5] != 'W'
+        ) {
+            return null
+        }
+        val yearPart = weekKey.substring(0, 4)
+        val weekPart = weekKey.substring(6, 8)
+        if (!yearPart.all { it in '0'..'9' } ||
+            !weekPart.all { it in '0'..'9' }
+        ) {
+            return null
+        }
+        val year = yearPart.toInt()
+        val week = weekPart.toInt()
+        if (year !in 1970..9999 || week < 1 || week > 53) {
+            return null
+        }
         val monday = LocalDate.of(year, 1, 4)
-            .with(WeekFields.ISO.weekBasedYear(), year.toLong())
-            .with(WeekFields.ISO.weekOfWeekBasedYear(), week.toLong())
             .with(WeekFields.ISO.dayOfWeek(), 1L)
+            .plusWeeks((week - 1).toLong())
+        if (GroupLogic.currentIsoWeekKey(monday) != weekKey) {
+            return null
+        }
         monday to monday.plusDays(6)
     } catch (_: Exception) {
         null

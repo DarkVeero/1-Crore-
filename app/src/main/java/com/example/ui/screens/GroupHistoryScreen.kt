@@ -355,7 +355,14 @@ fun applyGroupHistoryWeekFloorShares(
                 )
             )
         }
-        return result
+        // Round 17 Area B P3-4: NO early return here —
+        // the old return skipped creating missing week
+        // chunks for the OTHER partitions (the ISO week
+        // spans two months; the neighbouring month was
+        // present + expanded but its week header absent,
+        // so its share lifted the month total with no
+        // week row under it). Fall through: today's
+        // just-created headers make the loop skip today.
     }
     // Create missing week chunks inside present, expanded
     // months (newest week first within the month block).

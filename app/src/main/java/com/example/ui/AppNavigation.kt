@@ -918,7 +918,14 @@ internal fun MainTabScaffold(
                 pendingInviteJoinInFlight = false
                 settledInviteCode = code
                 PendingInviteStore.clear(context, code, userId = joinUid)
-                navController.navigate("group_detail/${joined.id}")
+                // Round 17 Area B P3-2: launchSingleTop —
+                // a duplicate join callback (link tap +
+                // clipboard prompt / recomposition) stacked
+                // two detail screens for the same group;
+                // Back then landed on the same group again.
+                navController.navigate("group_detail/${joined.id}") {
+                    launchSingleTop = true
+                }
             },
             onJoinFailed = { err ->
                 pendingInviteJoinInFlight = false
@@ -980,7 +987,9 @@ internal fun MainTabScaffold(
                             // actually lands (or proves invalid below),
                             // so a transient failure can ask again.
                             PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
-                            navController.navigate("group_detail/${joined.id}")
+                            navController.navigate("group_detail/${joined.id}") {
+                                launchSingleTop = true
+                            }
                         },
                         onJoinFailed = { err ->
                             if (shouldClearPendingInvite(err)) {
@@ -1351,7 +1360,9 @@ internal fun MainTabScaffold(
                             },
                             onJoinByCode = { code ->
                                 viewModel.onJoinGroupByCode(code) { joined ->
-                                    navController.navigate("group_detail/${joined.id}")
+                                    navController.navigate("group_detail/${joined.id}") {
+                                        launchSingleTop = true
+                                    }
                                 }
                             }
                         )
