@@ -3,6 +3,9 @@ package com.example.qa
 import android.content.Context
 import com.example.data.local.AppDatabase
 import com.example.data.local.BOOK_VOLUME_ORDINAL_PATTERN
+import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
+import com.example.data.local.combinedBookVolumeNumbers
+import com.example.data.local.titleCombinedBookVolumeNumbers
 import com.example.data.local.MAX_BOOK_VOLUME
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
@@ -244,7 +247,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // (jldn fetched nothing) and no set formed.
             "hissa", "hissay", "hissain", "part", "parts",
             "hisse", "jildon", "jildoun", "hisson", "hissoun",
-            "تمام", "ساری", "پہلی", "جلد", "جلدیں", "حصہ", "حصے", "حصوں"
+            // Round 35 Area C (F2): جلدوں, the Urdu oblique
+            // plural — Roman jildon joined in Round 34 but
+            // جلدوں still survived as a name token and
+            // poisoned the fetch (حصوں was already here).
+            "تمام", "ساری", "پہلی", "جلد", "جلدیں", "جلدوں",
+            "حصہ", "حصے", "حصوں"
         // Round 24 Area C (P2): folded form, like the tokens
         // judged against this set (كتاب -> کتاب is dropped).
         ).map { stripArabicDiacritics(it) }.toSet()
@@ -764,6 +772,19 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         ) return storedDarja == label
         if (storedDarja == label) return true
         if (!entry.yearUr.isNullOrBlank() && entry.yearUr.trim() == label) return true
+        // Round 35 Area C (F5): the stored darja/yearUr
+        // TEXT itself parses as a fallback source — a
+        // non-canonical "Sadisa" / "Aama Awwal" /
+        // "عامه اول" with a blank year and no darja words
+        // in title/keywords matched no darja filter at
+        // all. True-only, like the title fallback: a
+        // stored text naming a DIFFERENT stage still
+        // falls through (Round 31), and a canonical
+        // stored darja above still decides outright.
+        if (parseDarja(storedDarja) == label) return true
+        if (!entry.yearUr.isNullOrBlank() &&
+            parseDarja(entry.yearUr) == label
+        ) return true
         darjaLabelForYear(entry.year)?.let { return it == label }
         val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
         val urduWords = label.split(" ")
@@ -1484,6 +1505,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // DI live search OFF.)
     internal fun bookDedupKey(entry: BookEntry): String {
         val parsedVolume = volumeNumber(entry)
+        // Round 35 Area C (F4): a combined volume keys on
+        // ALL its numbers — "جلد 3/4" stripped to "جلد 3"
+        // left "/4" in the base and keyed as no volume.
+        val combinedVolumes =
+            combinedBookVolumeNumbers(entry.volume)
+                .ifEmpty {
+                    titleCombinedBookVolumeNumbers(entry.title)
+                }
         // Fix 282 (R12-B-P3-3): Urdu/Arabic digits are normalised
         // FIRST, so "جلد ۳" strips like "jild 3" (the old \d was
         // ASCII-only and the jild regex never matched it).
@@ -1498,16 +1527,32 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // ordinal and digit spellings below, or their
         // keys could never meet).
         var base = stripArabicDiacritics(digitsNormalised)
-            // Round 29 Area C (P3): strip a decimal volume
-            // whole — "Jild 2.5" left ".5" behind and the 5
-            // rode into the base key ("bahar5|").
-            // Round 32 Area C (P3-1): حصہ/hissa/part strip
-            // too (Latin word-boundaried), so "حصہ-18" and
-            // "حصہ 18" share one dedup key.
-            .replace(
-                Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
+        // Round 35 Area C (F4): strip the combined phrase
+        // whole, before the single-number strip below
+        // can take its first number and strand the rest.
+        if (combinedVolumes.isNotEmpty()) {
+            base = base.replace(
+                Regex(
+                    "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)" +
+                        "[\\s\\-:_]*\\d+" +
+                        "(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+"
+                ),
                 ""
             )
+        }
+        // Round 29 Area C (P3): strip a decimal volume
+        // whole — "Jild 2.5" left ".5" behind and the 5
+        // rode into the base key ("bahar5|").
+        // Round 32 Area C (P3-1): حصہ/hissa/part strip
+        // too (Latin word-boundaried), so "حصہ-18" and
+        // "حصہ 18" share one dedup key.
+        base = base.replace(
+            // Round 35 Area C (F3): المجلد/الجزء strip
+            // like جلد (shared pattern, folded forms
+            // included for this folded base).
+            Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
+            ""
+        )
         // Round 33 Area C (P4-1): an ordinal-word volume
         // strips like its digits — "رسائل رضویہ جلد اول"
         // and "رسائل رضویہ جلد 1" share one dedup key
@@ -1523,14 +1568,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         if (ordinalBookVolumeNumber(entry.title) != null) {
             base = base.replace(
                 Regex(
-                    "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)" +
+                    "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                         "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)"
                 ),
                 ""
             ).replace(
                 Regex(
                     "(?i)(?:$BOOK_VOLUME_ORDINAL_PATTERN)\\s+" +
-                        "(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)"
+                        "($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
             )
@@ -1552,7 +1597,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
         }
         val normalised = base.filter { it.isLetterOrDigit() }
-        return "$normalised|${parsedVolume ?: ""}"
+        // Round 35 Area C (F4): combined keys on every
+        // number it carries, distinct from each single.
+        val volumeKey = parsedVolume?.toString()
+            ?: combinedVolumes.sorted()
+                .joinToString("/").ifEmpty { "" }
+        return "$normalised|$volumeKey"
     }
 
     // Fix 277 (B-NEW-4): "Bahar-e-Shariat jild 2" — extract the single
@@ -1584,10 +1634,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // the forms too — "2nd-jild" / "2-jild" /
         // "part_2" parsed no volume ("jild-2" already
         // did), so every volume came back.
-        val match = Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)[\\s\\-:_]*(\\d+(?:\\.\\d+)?)").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)[\\s\\-_]+(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
+        // Round 35 Area C (F3): المجلد/الجزء/جزء ask for
+        // a volume like جلد — only beside a number (the
+        // generic-جزء guard), reversed forms included.
+        val match = Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*(\\d+(?:\\.\\d+)?)").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)[\\s\\-_]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -1633,8 +1686,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "naavi" to 9, "nauvi" to 9, "ninth" to 9, "نویں" to 9, "نواں" to 9,
             "dasvi" to 10, "daswin" to 10, "tenth" to 10, "دسویں" to 10, "دسواں" to 10
         )
+        // Round 35 Area C (F3): Arabic volume words in
+        // folded form (الجزء -> الجز), like the words
+        // judged below.
         val volumeWords = listOf(
-            "jild", "جلد", "volume", "vol", "hissa", "حصہ", "part"
+            "jild", "جلد", "volume", "vol", "hissa", "حصہ", "part",
+            "المجلد", "مجلد", "الجز", "جز"
         )
         val words = stripArabicDiacritics(normalizedQuery.lowercase())
             .split(Regex("[^\\p{L}\\p{N}]+"))
@@ -1694,7 +1751,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // volume the index does not hold must not blank the results).
     internal fun filterToVolume(entries: List<BookEntry>, volume: Int?): List<BookEntry> {
         if (volume == null) return entries
-        val kept = entries.filter { volumeNumber(it) == volume }
+        // Round 35 Area C (F4): a combined row matches
+        // ANY of its numbers — jild 4 keeps the 3/4 row
+        // instead of excluding the volume it contains.
+        val kept = entries.filter { volume in volumeNumbers(it) }
         return if (kept.isNotEmpty()) kept else entries
     }
 
@@ -1729,7 +1789,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             containsWordTrigger(query, "part", allowPlural = true) ||
             containsWordTrigger(query, "حصہ") ||
             containsWordTrigger(query, "حصے") ||
-            containsWordTrigger(query, "حصوں")
+            containsWordTrigger(query, "حصوں") ||
+            // Round 35 Area C (F2): جلدوں names the set
+            // like حصوں (explicit, not via جلد substring).
+            containsWordTrigger(query, "جلدوں")
         if (!hasVolumeWord) return false
         return containsWordTrigger(query, "tamam") || containsWordTrigger(query, "تمام") ||
             containsWordTrigger(query, "saari") || containsWordTrigger(query, "sari") ||
@@ -1759,7 +1822,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 34 Area C (F2): oblique plurals in
             // the reversed count too ("3 hisse" /
             // "3 jildon"), like hissay/jilden.
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jildon|jildoun|jild|jilden|جلد|جلدیں|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts)").find(normalized)
+            // Round 35 Area C (F2): جلدوں in the reversed
+            // count, before جلد — "تمام 3 جلدوں" is the
+            // first 3, like "3 jildon" / ۳ حصوں.
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts)").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -1768,7 +1834,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // correctly read null. Urdu plural suffixes
             // (ے / یں / وں) block the singular too.
             val singularFirst = Regex(
-                "(?i)(pehli|first|پہلی)\\s+(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])"
+                "(?i)(pehli|first|پہلی)\\s+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])"
             ).containsMatchIn(normalized)
             if (singularFirst) return 1
         }
@@ -1790,7 +1856,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val volumes = entries.filter { it.type == "book" }
         val base = if (volumes.isNotEmpty()) volumes else entries
         val sorted = base.sortedWith(
-            compareBy<BookEntry> { volumeNumber(it) ?: Int.MAX_VALUE }
+            // Round 35 Area C (F4): a combined row sorts
+            // at its first volume, not unnumbered-last.
+            compareBy<BookEntry> {
+                volumeNumbers(it).minOrNull() ?: Int.MAX_VALUE
+            }
                 .thenBy { it.title }
         )
         // Fix 295 (owner 4 Dec 2026 — "multiple notes for one book stay
@@ -1812,6 +1882,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // never matched and every unnumbered volume sorted as unnumbered
     // (Int.MAX_VALUE), putting jild-10 before jild-2.
     internal fun volumeNumber(entry: BookEntry): Int? {
+        // Round 35 Area C (F4): a combined field/title is
+        // no single volume — never its first number, and
+        // never a title number standing in for it.
+        if (combinedBookVolumeNumbers(entry.volume)
+                .isNotEmpty()
+        ) return null
         // Round 14 Area C (P3-5): bounded on sort too — a stored
         // "-5" sorted before jild 1 and "999999999999" displayed
         // raw; both now read as unnumbered (last).
@@ -1835,8 +1911,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     // guard like jild — "حصہ ۹۹۹۹" is an
                     // invalid numeric volume, never a label
                     // that falls through to a title number.
+                    // Round 35 Area C (F3): المجلد/الجزء
+                    // guard like جلد.
                     Regex(
-                        "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*-?\\d"
+                        "(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*-?\\d"
                     ).containsMatchIn(normalizedVolume)
             if (invalidNumeric) return null
         }
@@ -1850,6 +1928,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // number falls back to the title. Shared digit
         // fold too — the local map was fullwidth-blind
         // ("Jild ２" in a title read unnumbered).
+        // Round 35 Area C (F4): a combined title phrase
+        // ("… جلد 3/4") is no single volume either.
+        if (titleCombinedBookVolumeNumbers(entry.title)
+                .isNotEmpty()
+        ) return null
         val normalized = normalizeUrduDigits(entry.title)
         // Round 28 Area C (P3): a title "… Jild 2.5" must not
         // sort as Jild 2 either — capture the decimal whole
@@ -1857,8 +1940,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // boundedBookVolumeNumber judges the volume field.
         // Round 32 Area C (P3-1): a title "… حصہ 18" /
         // "… Part 2" carries its volume like "… Jild 2".
+        // Round 35 Area C (F3): a title المجلد 2 / الجزء 2
+        // carries its volume like جلد 2.
         val match = Regex(
-            "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)"
+            "(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)"
         ).find(normalized)
         val prefixed = match?.groupValues?.getOrNull(2)
         val number = prefixed?.toLongOrNull() ?: prefixed?.toDoubleOrNull()
@@ -1871,6 +1956,34 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         return number
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
             ?: ordinalBookVolumeNumber(entry.title)
+    }
+
+    // Round 35 Area C (F4): every volume this entry
+    // carries — the single volume, or a combined
+    // field/title's numbers. The filter and the set
+    // sort judge this, so a 3/4 row is kept by jild 3
+    // AND jild 4 and sorts at 3, while volumeNumber
+    // above still refuses to call it one volume. An
+    // invalid-numeric field blocks the title combined
+    // phrase exactly as it blocks a title number.
+    internal fun volumeNumbers(entry: BookEntry): Set<Int> {
+        val fieldCombined =
+            combinedBookVolumeNumbers(entry.volume)
+        if (fieldCombined.isNotEmpty()) return fieldCombined
+        volumeNumber(entry)?.let { return setOf(it) }
+        val field = entry.volume?.trim().orEmpty()
+        if (field.isNotEmpty()) {
+            val normalizedField = normalizeUrduDigits(field)
+            val blocksTitle =
+                normalizedField.matches(
+                    Regex("-?\\d+(\\.\\d+)?")
+                ) || Regex(
+                    "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+                        "\\s*-?\\s*-?\\d"
+                ).containsMatchIn(normalizedField)
+            if (blocksTitle) return emptySet()
+        }
+        return titleCombinedBookVolumeNumbers(entry.title)
     }
 
     // Fix 253: AI rerank — when the AI is on and available, Gemini
@@ -2038,6 +2151,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "hissa", "hissay", "hissain", "part", "parts",
                     "hisse", "jildon", "jildoun",
                     "hisson", "hissoun",
+                    // Round 35 Area C (F2): جلدیں/جلدوں are
+                    // volume words, not name words.
+                    "جلدیں", "جلدوں",
                     "حصہ", "حصے", "حصوں"
                 ) &&
                 it.none { ch -> ch.isDigit() }

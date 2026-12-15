@@ -606,8 +606,25 @@ internal fun clampBookCreatedAtMillis(value: Long): Long =
 // volume filter dropped them, ordering put them last and
 // "حصہ-18" never deduped against "حصہ 18". Latin forms
 // carry a word boundary so "counterpart 2" is no volume.
+// Round 35 Area C (F3): the Arabic volume words join
+// every volume regex — المجلد الأول… (سنن النسائي) and
+// الجزء الثاني… (صحيح مسلم) titles carried no volume
+// field, and the ordinal was mapped but the volume
+// word was not, so they read unnumbered. With/without
+// ال, raw and hamza-folded (الجزء -> الجز, جزء -> جز
+// under stripArabicDiacritics, which the dedup base
+// already passed through). Longest first, so المجلد
+// wins over the جلد inside it. جزء is also a generic
+// word, so it only ever parses beside a number or an
+// ordinal — the same guard every volume word here
+// already carries (prefix needs digits, the ordinal
+// parse needs the ordinal word adjacent).
+internal const val BOOK_VOLUME_WORD_PATTERN =
+    "\\bjild|المجلد|مجلد|جلد|\\bvol\\.?|\\bvolume|" +
+        "\\bhissa|حصہ|\\bpart|الجزء|جزء|الجز|جز"
+
 private val BOOK_VOLUME_PREFIX =
-    Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
+    Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
 
 // Round 33 Area C (P4-1): an ordinal WORD names the
 // volume too — رسائل رضویہ جلد اول / جلد دوم carry the
@@ -624,7 +641,10 @@ private val BOOK_VOLUME_PREFIX =
 private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
     "اول" to 1, "الأول" to 1, "awwal" to 1, "awal" to 1,
     "دوم" to 2, "دوئم" to 2, "الثاني" to 2, "ثاني" to 2,
-    "doum" to 2, "dowm" to 2,
+    // Round 35 Area C (F6): "dom" — the accepted doum
+    // spelling at every darja site — was missing here,
+    // so "jild dom" / a bare "dom" field read no volume.
+    "doum" to 2, "dowm" to 2, "dom" to 2,
     "سوم" to 3, "سوئم" to 3, "الثالث" to 3, "ثالث" to 3,
     "soum" to 3, "soom" to 3,
     "چہارم" to 4, "الرابع" to 4, "رابع" to 4,
@@ -639,9 +659,13 @@ private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
     "دہم" to 10, "العاشر" to 10, "عاشر" to 10, "dahum" to 10
 ).mapKeys { stripArabicDiacritics(it.key.lowercase()) }
 
+// Round 35 Area C (F3): Arabic volume words too,
+// folded like the ordinal keys (الجزء -> الجز,
+// جزء -> جز) — the words judged here are folded.
 private val BOOK_VOLUME_WORDS = setOf(
-    "jild", "جلد", "vol", "volume", "hissa", "حصہ", "part"
-)
+    "jild", "جلد", "vol", "volume", "hissa", "حصہ", "part",
+    "المجلد", "مجلد", "الجزء", "جزء"
+).map { stripArabicDiacritics(it.lowercase()) }.toSet()
 
 // Round 34 Area C (F1): the darja stage words whose
 // following ordinal completes the STAGE phrase
@@ -739,10 +763,85 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
     }
 }
 
+// Round 35 Area C (F4): a COMBINED volume field
+// ("3/4", "جلد 5/6/7", "1-8", "01 تا 08" — 9 real
+// rows) is a label naming SEVERAL volumes, never one
+// fake single volume. The prefix capture read only
+// the first number, so the card showed "Jild 3" for
+// a combined 3+4, a jild-4 filter excluded it, and
+// import canonicalized the range away for good.
+// Like a decimal volume (Round 28) it is judged
+// whole: no single volumeNumber, the original text
+// is preserved, and the volume filter matches any
+// of its numbers when they parse safely (slash list
+// = exactly those; one hyphen/تا range = every
+// volume between). Anything else (mixed separators,
+// decimals, out-of-range) is an unnumbered label.
+private fun combinedVolumeBody(clean: String): String =
+    clean.replace(
+        Regex("(?i)^(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*"),
+        ""
+    ).trim()
+
+internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return emptySet()
+    val body = combinedVolumeBody(normalizeUrduDigits(clean))
+    if (!body.matches(
+            Regex("^\\d+(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+$")
+        )
+    ) return emptySet()
+    val values = Regex("\\d+").findAll(body)
+        .mapNotNull { it.value.toIntOrNull() }.toList()
+    if (values.size < 2 ||
+        values.any { it !in 1..MAX_BOOK_VOLUME }
+    ) return emptySet()
+    val separators = Regex("/|-|–|—|تا").findAll(body)
+        .map { it.value }.toList()
+    return when {
+        separators.all { it == "/" } ->
+            values.toSet().takeIf { it.size >= 2 } ?: emptySet()
+        separators.size == 1 && values.size == 2 -> {
+            val lo = minOf(values[0], values[1])
+            val hi = maxOf(values[0], values[1])
+            if (hi > lo) (lo..hi).toSet() else emptySet()
+        }
+        else -> emptySet()
+    }
+}
+
+// Round 35 Area C (F4): the combined phrase inside a
+// TITLE ("… جلد 3/4" with no volume field) — same
+// numbers, same guard (a volume word must name it).
+internal fun titleCombinedBookVolumeNumbers(
+    title: String?
+): Set<Int> {
+    val clean = cleanNullTextOrNull(title)?.trim()
+        ?: return emptySet()
+    val match = Regex(
+        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
+            "(\\d+(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+)"
+    ).find(normalizeUrduDigits(clean)) ?: return emptySet()
+    return combinedBookVolumeNumbers(
+        match.groupValues.getOrNull(1)
+    )
+}
+
+// Round 35 Area C (F4): "Jild 3/4" — the original
+// combined text behind one label, never "Jild 3".
+internal fun combinedBookVolumeLabel(raw: String?): String? {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    if (combinedBookVolumeNumbers(clean).isEmpty()) return null
+    val body = combinedVolumeBody(clean)
+    return body.takeIf { it.isNotEmpty() }?.let { "Jild $it" }
+}
+
 /** The bounded volume number in [raw] (bare or jild/vol-prefixed,
  * Latin or Urdu digits), or null when absent/out of range. */
 internal fun boundedBookVolumeNumber(raw: String?): Int? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    // Round 35 Area C (F4): combined/range — no single
+    // volume (see combinedBookVolumeNumbers).
+    if (combinedBookVolumeNumbers(clean).isNotEmpty()) return null
     val normalized = normalizeUrduDigits(clean)
     // A JSON numeric volume (2.0) arrives as the text "2.0".
     val decimal = normalized.toDoubleOrNull()
@@ -781,6 +880,12 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
  * volume dropped (null). */
 internal fun normalizeBookVolume(raw: String?): String? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    // Round 35 Area C (F4): a combined volume keeps its
+    // original text at import/read — canonicalizing it
+    // to the first number destroyed the range for good.
+    if (combinedBookVolumeNumbers(clean).isNotEmpty()) {
+        return clean.takeIf { it.length <= 32 }
+    }
     boundedBookVolumeNumber(clean)?.let { return it.toString() }
     // Numeric-looking but out of range (bare or prefixed): drop
     // it rather than display/sort the raw mega/negative value.
@@ -977,7 +1082,10 @@ data class LocalQaEntity(
             titleAr = titleAr,
             bookName = cleanNullText(bookName).trim(),
             reference = cleanNullText(reference),
-            category = cleanNullText(category),
+            // Round 35 Area C (F1): trimmed on read, like
+            // bookName — a preserved " Durood " row must
+            // meet every compare as "Durood".
+            category = cleanNullText(category).trim(),
             duroodTextAr = cleanNullText(duroodTextAr),
             linkedDuroodId = cleanNullText(linkedDuroodId).trim(),
             linkedDuroodLabel = cleanNullText(linkedDuroodLabel),
@@ -1008,7 +1116,10 @@ data class LocalQaEntity(
                 listOf(
                     title, question, titleEn, questionEn,
                     questionUr, titleAr, questionAr
-                ) + if (category.equals("Durood", ignoreCase = true)) {
+                // Round 35 Area C (F1): trimmed compare —
+                // a padded row's answer words never
+                // derived into keywordsNorm.
+                ) + if (category.trim().equals("Durood", ignoreCase = true)) {
                     listOf(answer)
                 } else {
                     emptyList()
@@ -1033,7 +1144,7 @@ data class LocalQaEntity(
                     entry.titleEn, entry.questionEn,
                     entry.questionUr, entry.titleAr,
                     entry.questionAr
-                ) + if (entry.category.equals(
+                ) + if (entry.category.trim().equals(
                         "Durood", ignoreCase = true
                     )
                 ) {
@@ -1058,7 +1169,9 @@ data class LocalQaEntity(
                 titleAr = entry.titleAr,
                 bookName = entry.bookName,
                 reference = entry.reference,
-                category = entry.category,
+                // Round 35 Area C (F1): canonical on write
+                // too — preserve never re-stores padding.
+                category = entry.category.trim(),
                 duroodTextAr = entry.duroodTextAr,
                 linkedDuroodId = entry.linkedDuroodId,
                 linkedDuroodLabel = entry.linkedDuroodLabel,

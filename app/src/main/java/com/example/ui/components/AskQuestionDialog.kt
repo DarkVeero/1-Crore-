@@ -74,6 +74,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.announcements.hasValidHttpsHostLabels
 import com.example.data.local.boundedBookVolumeNumber
+import com.example.data.local.combinedBookVolumeLabel
 import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
 import com.example.data.local.normalizeBookVolume
@@ -2678,6 +2679,9 @@ internal fun bookSizeText(entry: BookEntry): String {
 internal fun bookVolumeLabel(entry: BookEntry): String? {
     val num = boundedBookVolumeNumber(entry.volume)
     if (num != null) return "Jild $num"
+    // Round 35 Area C (F4): combined shows whole —
+    // "Jild 3/4", never the truncated "Jild 3".
+    combinedBookVolumeLabel(entry.volume)?.let { return it }
     // Non-numeric short label shows as-is; an out-of-range
     // numeric volume is dropped by normalizeBookVolume.
     return normalizeBookVolume(entry.volume)

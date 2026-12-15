@@ -476,7 +476,11 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             )
             val allRawWords = qRawWords +
                 storedRawWords(entry.keywords.joinToString(" ")) +
-                if (entry.category.equals(
+                // Round 35 Area C (F1): trim like the DAO's
+                // LOWER(TRIM()) — a preserved " Durood " row
+                // was invisible here, so its answer words
+                // never vouched / derived.
+                if (entry.category.trim().equals(
                         LocalDataSync.DUROOD_CATEGORY, ignoreCase = true
                     )
                 ) {
@@ -606,7 +610,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 keywordSignal = keywordSignal,
                 qSignalHits = qSignalHits,
                 exactTitlePhrase = exactTitlePhrase,
-                isDurood = entry.category.equals(
+                // Round 35 Area C (F1): trimmed compare —
+                // see the allRawWords site above; a padded
+                // row dropped by the single-fazilat floor.
+                isDurood = entry.category.trim().equals(
                     LocalDataSync.DUROOD_CATEGORY, ignoreCase = true
                 )
             )

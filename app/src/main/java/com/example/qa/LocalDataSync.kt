@@ -831,7 +831,9 @@ object LocalDataSync {
         // preserved/replaced as a durood row; a notes-array row
         // typed as a book (or a books-array row typed notes)
         // breaks the merge + readiness counts the same way.
-        if (qa.any { it.category.equals(DUROOD_CATEGORY, ignoreCase = true) } ||
+        // Round 35 Area C (F1): trimmed, like the DAO —
+        // a padded " Durood " starter row slipped past.
+        if (qa.any { it.category.trim().equals(DUROOD_CATEGORY, ignoreCase = true) } ||
             notes.any { it.type != "notes" } ||
             books.any { it.type == "notes" }
         ) {
