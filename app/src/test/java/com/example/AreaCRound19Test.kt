@@ -336,8 +336,10 @@ class AreaCRound19Test {
     fun arabicAiraabFoldsInSearch() {
         assertEquals("درود", stripArabicDiacritics("دُرُود"))
         assertEquals("درود", normalizeSearchToken("دُرُود"))
+        // Round 24 Area C (P2): ة folds to ہ with the other
+        // Arabic/Urdu variants in the shared normalization.
         assertEquals(
-            "صلوة", stripArabicDiacritics("صَلٰوة")
+            "صلوہ", stripArabicDiacritics("صَلٰوة")
         )
 
         val qa = QaRepository(context, db)

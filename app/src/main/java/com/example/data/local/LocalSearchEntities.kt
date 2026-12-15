@@ -58,17 +58,39 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
  * and دُرُود find درود. Covers the harakat/tanwin/shadda
  * block, superscript alef, tatweel, and the Quranic
  * annotation marks.
+ *
+ * Round 24 Area C (P2): the same shared fold also unifies
+ * the Arabic/Urdu letter variants, so an Arabic-script
+ * question meets the stored Urdu/Arabic words however each
+ * side was typed: ك/ک, ي/ی, ه/ہ, ة/ۃ (with ه/ہ), ى (with
+ * ی) and أ/إ/آ (with ا). Canonical forms are the URDU
+ * letters (ک ی ہ) — rows already on the phone carry those
+ * in their fetch text, so only the Arabic-typed side moves.
+ * Every search path (query tokenize, stored keywords, fetch
+ * text, scorer, book triggers) routes through here, so the
+ * two sides can never drift; stored/display strings keep
+ * their original letters untouched.
  */
 internal fun stripArabicDiacritics(text: String): String =
-    text.filterNot { ch ->
-        ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
-            ch.code == 0x0670 || // superscript alef
-            ch.code == 0x0640 || // tatweel (kashida)
-            ch.code in 0x06D6..0x06DC || // Quranic marks
-            ch.code in 0x06DF..0x06E4 ||
-            ch.code in 0x06E7..0x06E8 ||
-            ch.code in 0x06EA..0x06ED
-    }
+    text.mapNotNull { ch ->
+        when {
+            ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
+                ch.code == 0x0670 || // superscript alef
+                ch.code == 0x0640 || // tatweel (kashida)
+                ch.code in 0x06D6..0x06DC || // Quranic marks
+                ch.code in 0x06DF..0x06E4 ||
+                ch.code in 0x06E7..0x06E8 ||
+                ch.code in 0x06EA..0x06ED -> null
+            // Round 24 Area C (P2): variant folds (see above).
+            ch == '\u0643' -> '\u06A9' // ك -> ک
+            ch == '\u064A' || ch == '\u0649' -> '\u06CC' // ي / ى -> ی
+            ch == '\u0647' || ch == '\u0629' ||
+                ch == '\u06C3' -> '\u06C1' // ه / ة / ۃ -> ہ
+            ch == '\u0622' || ch == '\u0623' ||
+                ch == '\u0625' -> '\u0627' // آ / أ / إ -> ا
+            else -> ch
+        }
+    }.joinToString("")
 
 // Round 17 Area C (P3): the ONE search-token skeleton, shared
 // by the query side (QaRepository.normalizeToken) and the
@@ -76,6 +98,9 @@ internal fun stripArabicDiacritics(text: String): String =
 // drift. Number words canonicalize to their digit; a Latin
 // token strips vowels (and a trailing 'y') so Roman-Urdu
 // spelling variants meet; non-Latin tokens pass through.
+// Round 24 Area C (P2): keys fold through the shared
+// normalization too (آٹھ -> اٹھ), or a folded query token
+// would miss its number word.
 internal val SEARCH_NUMBER_WORDS = mapOf(
     "one" to "1", "ek" to "1", "aik" to "1", "ایک" to "1",
     "two" to "2", "دو" to "2",
@@ -87,7 +112,7 @@ internal val SEARCH_NUMBER_WORDS = mapOf(
     "eight" to "8", "aath" to "8", "آٹھ" to "8",
     "nine" to "9", "nau" to "9", "نو" to "9",
     "ten" to "10", "das" to "10", "دس" to "10"
-)
+).mapKeys { (word, _) -> stripArabicDiacritics(word) }
 
 internal fun normalizeSearchToken(token: String): String {
     // Round 19 Area C (P3-4): airaab folds on the shared
@@ -616,6 +641,14 @@ data class LocalQaEntity(
             // on read too, so rows already on the phone score
             // on singles and fazilat/title words. (The fetch
             // text refreshes on the next data-file import.)
+            // Round 24 Area C (P2): the Arabic title/question
+            // join the derivation — they were excluded, so an
+            // Arabic question (ما حكم الصلاة) never fetched or
+            // scored the stored Arabic answer offline. On read
+            // this also rescues rows already on the phone once
+            // fetched by any other token; their fetch TEXT
+            // gains the Arabic words on the next data-file
+            // import refresh.
             keywordsNorm = mergeKeywordsNorm(
                 keywordsFromJson(keywordsNormJson),
                 keywordsFromJson(keywordsJson),
@@ -625,7 +658,7 @@ data class LocalQaEntity(
                 // their words would flood the fetch.
                 listOf(
                     title, question, titleEn, questionEn,
-                    questionUr
+                    questionUr, titleAr, questionAr
                 ) + if (category.equals("Durood", ignoreCase = true)) {
                     listOf(answer)
                 } else {
@@ -649,7 +682,8 @@ data class LocalQaEntity(
                 listOf(
                     entry.title, entry.question,
                     entry.titleEn, entry.questionEn,
-                    entry.questionUr
+                    entry.questionUr, entry.titleAr,
+                    entry.questionAr
                 ) + if (entry.category.equals(
                         "Durood", ignoreCase = true
                     )

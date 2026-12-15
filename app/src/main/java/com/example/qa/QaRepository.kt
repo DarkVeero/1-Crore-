@@ -178,8 +178,15 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             "are", "do", "does", "can", "should", "please", "tell", "me", "about",
             "کیا", "ہے", "ہیں", "کا", "کی", "کے", "کو", "سے", "میں", "اور", "یا",
             "یہ", "وہ", "تو", "بھی", "نہیں", "مجھے", "میرا", "میری", "کچھ",
-            "کون", "کونسا", "کیسا", "کتنا"
-        )
+            "کون", "کونسا", "کیسا", "کتنا",
+            // Round 24 Area C (P2): Arabic question words —
+            // "ما حكم الصلاة" must search on حكم/الصلاة alone,
+            // not burn tokens (and AND-fetch slots) on ما.
+            "ما", "في", "من", "على", "هل", "كيف"
+        // Round 24 Area C (P2): judged in folded form, like
+        // every token reaching the check (في -> فی, على ->
+        // علی, كيف -> کیف under the shared variant fold).
+        ).map { stripArabicDiacritics(it) }.toSet()
 
         // Fix 312: number words are numbers — the map and the
         // token skeleton live in LocalSearchEntities
@@ -371,9 +378,16 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 // Round 17 Area C (P3): no keywordsNorm AND no
                 // keywords — fall back to the title/question
                 // words so the entry can still score.
+                // Round 24 Area C (P2): every language's
+                // title/question feeds the fallback — the
+                // Arabic pair (and questionUr) were missing,
+                // so a keyword-less Arabic entry scored zero
+                // for its own Arabic question.
                 storedScorerWords(
                     entry.title + " " + entry.question + " " +
-                        entry.titleEn + " " + entry.questionEn
+                        entry.titleEn + " " + entry.questionEn + " " +
+                        entry.questionUr + " " + entry.titleAr + " " +
+                        entry.questionAr
                 ).toList()
             }
             val matchedTokens = normKeywords.filter { it in tokens }

@@ -122,7 +122,7 @@ private const val RZA_OFFICIAL_CHANNEL_URL =
 // question still works (keywords match), but the answer shows in Urdu
 // by default. Arabic quotes inside an answer stay Arabic in every
 // language; only the rest is translated.
-private enum class QaAnswerLang(val label: String) {
+internal enum class QaAnswerLang(val label: String) {
     URDU("Urdu"),
     ENGLISH("English"),
     ARABIC("Arabic")
@@ -132,7 +132,7 @@ private enum class QaAnswerLang(val label: String) {
 // qa_config.languages — an owner editing the list changes what the
 // picker shows. Unknown codes are ignored; an empty/unreadable list
 // falls back to all three languages, never to an empty picker.
-private fun configuredAnswerLangs(config: QaConfig): List<QaAnswerLang> {
+internal fun configuredAnswerLangs(config: QaConfig): List<QaAnswerLang> {
     val mapped = config.languages.mapNotNull { code ->
         when (code.trim().lowercase()) {
             "ur" -> QaAnswerLang.URDU
@@ -142,6 +142,20 @@ private fun configuredAnswerLangs(config: QaConfig): List<QaAnswerLang> {
         }
     }.distinct()
     return mapped.ifEmpty { QaAnswerLang.values().toList() }
+}
+
+// Round 24 Area C (P3): auto-detect must not bypass the
+// configured languages — a detected language the owner
+// removed from qa_config.languages (picker hidden) still
+// became the answer language on every search. Clamp the
+// detection to the configured list, else its first entry
+// (the same fallback the config-arrival guard uses).
+internal fun clampConfiguredAnswerLang(
+    detected: QaAnswerLang,
+    config: QaConfig
+): QaAnswerLang {
+    val configured = configuredAnswerLangs(config)
+    return if (detected in configured) detected else configured.first()
 }
 
 // Fix 251: the popup opens with a mode chooser — Question (answers) or
@@ -487,8 +501,7 @@ fun AskQuestionDialog(
     // config arrives; if it excludes the current pick (e.g. Urdu
     // removed by the owner), fall back to the first configured language.
     LaunchedEffect(qaConfig) {
-        val configured = configuredAnswerLangs(qaConfig)
-        if (answerLang !in configured) answerLang = configured.first()
+        answerLang = clampConfiguredAnswerLang(answerLang, qaConfig)
     }
     // Fix 251: which half of the popup is open — nothing until the user
     // picks Question or Book on the chooser.
@@ -1031,7 +1044,11 @@ fun AskQuestionDialog(
         duroodLoading = false
         topicEntryLoading = false
         isSearching = true
-        if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
+        // Round 24 Area C (P3): clamped to qa_config.languages
+        // — detection alone bypassed the owner's list.
+        if (askMode == AskMode.QUESTION && !langPickedManually) {
+            answerLang = clampConfiguredAnswerLang(detectLang(question), qaConfig)
+        }
         // Fix 288: the token for this search — the background rerank
         // below applies only while it is still current.
         searchToken += 1

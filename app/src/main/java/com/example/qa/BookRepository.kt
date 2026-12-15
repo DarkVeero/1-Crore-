@@ -225,7 +225,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "tamam", "saari", "sari", "kul", "poori", "puri", "jild",
             "jilden", "jildain", "pehli", "first", "volumes", "volume",
             "تمام", "ساری", "پہلی", "جلد", "جلدیں"
-        )
+        // Round 24 Area C (P2): folded form, like the tokens
+        // judged against this set (كتاب -> کتاب is dropped).
+        ).map { stripArabicDiacritics(it) }.toSet()
 
         private const val MAX_QUERY_TOKENS = 10
         private const val MAX_RESULTS = 10
@@ -327,11 +329,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "notes", "note", "sharh", "sharah", "paper", "papers",
             "past", "guide", "نوٹس", "نوتس", "نوٹ", "شرح", "پیپر",
             "پیپرز", "گائیڈ"
-        )
+        ).map { stripArabicDiacritics(it) }.toSet()
         private val AUDIENCE_WORDS = setOf(
             "boys", "girls", "لڑکوں", "لڑکیوں", "طلبہ", "طالبات",
             "بوائز", "گرلز", "talaba", "talba", "talibat", "talibaat"
-        )
+        ).map { stripArabicDiacritics(it) }.toSet()
         // Single tokens that are darja words, never book words —
         // dropped from the fetch tokens and the named-book tokens.
         private val DARJA_TOKEN_WORDS = setOf(
@@ -344,7 +346,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "عالمیہ", "اول", "دوم", "سوم", "aama", "khasa", "aaliya",
             "aalmiya", "awwal", "awal", "doum", "dom", "takhassus",
             "takhasus", "specialization", "specialisation", "تخصص"
-        )
+        // Round 24 Area C (P2): folded form (اولیٰ -> اولی,
+        // matching the stripped/folded query token).
+        ).map { stripArabicDiacritics(it) }.toSet()
 
         // Fix 306 (book -> subject past papers, owner 5 Dec 2026):
         // past papers are exam papers named by SUBJECT (Fiqh, Nahw,
@@ -362,7 +366,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "HADITH" to listOf("hadees", "hadith", "hadis", "الحدیث", "حدیث"),
             "AQEEDAH" to listOf("aqeedah", "aqeeda", "aqida", "العقیدۃ", "عقیدہ", "عقائد"),
             "MANTIQ" to listOf("mantiq", "المنطق", "منطق")
-        )
+        // Round 24 Area C (P2): fetch tokens in folded form
+        // (العقیدۃ -> العقیدہ, like the stored fetch text).
+        ).mapValues { (_, tokens) ->
+            tokens.map { stripArabicDiacritics(it) }
+        }
         // A book entry's stored topic -> subject. The file carries
         // topics once regenerated (the v1 file has them blank, so
         // the map below does the work until then). Lowercased on
@@ -376,7 +384,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "nahw" to "NAHW", "نحو" to "NAHW",
             "sarf" to "SARF", "صرف" to "SARF",
             "mantiq" to "MANTIQ", "منطق" to "MANTIQ"
-        )
+        ).mapKeys { (topic, _) -> stripArabicDiacritics(topic) }
         // Famous nisaab book -> subject. Keys are the book's name
         // tokens (Roman + Urdu, both ہ/ۃ spellings where they vary);
         // the LONGEST matching key wins, so "hidayah nahw" resolves
@@ -436,7 +444,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             setOf("تہذیب") to "MANTIQ",
             setOf("sullam") to "MANTIQ",
             setOf("سلم") to "MANTIQ"
-        )
+        // Round 24 Area C (P2): name keys in folded form
+        // (ہدایۃ/مشکوٰۃ -> ہدایہ/مشکوہ, like query tokens).
+        ).map { (key, subject) ->
+            key.map { stripArabicDiacritics(it) }.toSet() to subject
+        }
 
         // Display order for a plain name: Book, Sharh, Notes, Past Paper,
         // Guide. When the query asks for one type, that type goes first.
@@ -1006,7 +1018,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             query, tokens, SmartFilters(), null, setRequest, firstN, maxResults
         )
         bookPass.entries.firstOrNull()?.topic?.trim()?.lowercase()?.let { topic ->
-            TOPIC_TO_SUBJECT[topic]?.let { return it }
+            // Round 24 Area C (P2): topic judged folded too
+            // (a stored عقيدة meets the عقیدہ key).
+            TOPIC_TO_SUBJECT[stripArabicDiacritics(topic)]?.let { return it }
         }
         val bookTokens = filters.bookTokens.toSet()
         return BOOK_TO_SUBJECT

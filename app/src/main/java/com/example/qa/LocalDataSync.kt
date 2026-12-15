@@ -1544,6 +1544,25 @@ object LocalDataSync {
             // opened; dropping it makes the manifest count check
             // reject the file instead of importing a dead row.
             if (obj.strOr("id", "").isBlank()) continue
+            // Round 24 Area C (P2): derived ONCE (the JSON and
+            // the fetch text can never drift) and the Arabic
+            // title/question are derivation sources — excluded
+            // before, so Arabic questions found nothing offline.
+            // Rows already on the phone gain these fetch words
+            // on the next data-file import refresh; the read
+            // side (LocalQaEntity.toQaEntry) scores them now.
+            val qaNorm = derivedNormFor(
+                obj,
+                listOf(
+                    obj.strOr("title", ""),
+                    obj.strOr("question", ""),
+                    obj.strOr("titleEn", ""),
+                    obj.strOr("questionEn", ""),
+                    obj.strOr("questionUr", ""),
+                    obj.strOr("titleAr", ""),
+                    obj.strOr("questionAr", "")
+                )
+            )
             out.add(
                 LocalQaEntity(
                     id = obj.strOr("id", ""),
@@ -1571,30 +1590,8 @@ object LocalDataSync {
                     bookDownloadUrl = obj.strOr("bookDownloadUrl", ""),
                     bookPageUrl = obj.strOr("bookPageUrl", ""),
                     // Round 17 Area C (P3): see parseDuroodArray.
-                    keywordsNormJson = org.json.JSONArray(
-                        derivedNormFor(
-                            obj,
-                            listOf(
-                                obj.strOr("title", ""),
-                                obj.strOr("question", ""),
-                                obj.strOr("titleEn", ""),
-                                obj.strOr("questionEn", ""),
-                                obj.strOr("questionUr", "")
-                            )
-                        )
-                    ).toString(),
-                    keywordsNormText = com.example.data.local.keywordsToText(
-                        derivedNormFor(
-                            obj,
-                            listOf(
-                                obj.strOr("title", ""),
-                                obj.strOr("question", ""),
-                                obj.strOr("titleEn", ""),
-                                obj.strOr("questionEn", ""),
-                                obj.strOr("questionUr", "")
-                            )
-                        )
-                    ),
+                    keywordsNormJson = org.json.JSONArray(qaNorm).toString(),
+                    keywordsNormText = com.example.data.local.keywordsToText(qaNorm),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(
                         stringList(obj.optJSONArray("keywords"))
