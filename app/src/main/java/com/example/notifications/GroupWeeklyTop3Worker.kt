@@ -19,6 +19,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.example.R
+import com.example.safeGetBooleanPreserving
+import com.example.safeGetIntPreserving
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
@@ -816,8 +818,13 @@ class GroupWeeklyTop3Worker(
         }
     }
 
+    // Round 34 Area B F1: a corrupt-typed fired flag
+    // reads recovered-or-not-fired (raw preserved
+    // aside), never crashes the worker; not-fired
+    // re-posts once, the existing doubt direction.
     private fun isFired(context: Context, key: String): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(key, false)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .safeGetBooleanPreserving(key, false)
 
     private fun markFired(context: Context, key: String): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -889,10 +896,25 @@ class GroupWeeklyTop3Worker(
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val key =
                 "group_top3_notification_id_${userId}_${groupId}_$closedWeekKey"
-            val existing = prefs.getInt(key, 0)
+            // Round 34 Area B F1: corrupt-typed mapping /
+            // counter read recovered-or-absent (raw
+            // preserved aside), never crash. A counter
+            // that read as 0 would re-allocate ids other
+            // mappings already hold and replace their
+            // tray items, so allocation floors at the
+            // highest offset any live mapping holds.
+            val existing = prefs.safeGetIntPreserving(key, 0)
             if (existing != 0) return@synchronized existing
             val counterKey = "group_top3_notification_counter"
-            val next = prefs.getInt(counterKey, 0) + 1
+            val counter = prefs.safeGetIntPreserving(counterKey, 0)
+            val highestAllocatedOffset = prefs.all.entries
+                .filter { (k, v) ->
+                    k.startsWith("group_top3_notification_id_") &&
+                        v is Int && v > 0x60000000
+                }
+                .maxOfOrNull { (_, v) -> (v as Int) - 0x60000000 }
+                ?: 0
+            val next = maxOf(counter, highestAllocatedOffset) + 1
             val allocated = 0x60000000 + next
             val committed = prefs.edit()
                 .putInt(key, allocated)

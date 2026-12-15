@@ -1,6 +1,11 @@
 package com.example.groups
 
 import android.content.Context
+import com.example.corruptRawKey
+import com.example.rawPrefValue
+import com.example.safeGetLongPreserving
+import com.example.safeGetStringPreserving
+import com.example.safeGetStringSetPreserving
 
 /**
  * Group invite LINK (owner order 15 Dec 2026): tap link -> app opens ->
@@ -334,8 +339,11 @@ object PendingInviteStore {
         prefs: android.content.SharedPreferences
     ): MutableList<KeptNotice> {
         val notices = mutableListOf<KeptNotice>()
-        prefs.getStringSet(KEY_KEPT_NOTICE_ENTRIES, emptySet())
-            .orEmpty()
+        // Round 34 Area B F1: corrupt-typed stores read
+        // recovered-or-absent (raw preserved aside),
+        // never crash; the next writeKeptNotices would
+        // otherwise silently drop the owed notices.
+        prefs.safeGetStringSetPreserving(KEY_KEPT_NOTICE_ENTRIES)
             .forEach { entry ->
                 val parts = entry.split("|")
                 if (parts.size != 3) return@forEach
@@ -346,17 +354,17 @@ object PendingInviteStore {
                 notices += KeptNotice(parts[0], parts[1].trim(), at)
             }
         // Legacy single slot migrates in.
-        val legacyCode = prefs.getString(KEY_KEPT_NOTICE_CODE, null)
+        val legacyCode = prefs.safeGetStringPreserving(KEY_KEPT_NOTICE_CODE, null)
         if (legacyCode != null &&
             InviteLink.isValidInviteCode(legacyCode)
         ) {
             val legacyOwner = prefs
-                .getString(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
+                .safeGetStringPreserving(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
             if (notices.none { it.owner == legacyOwner }) {
                 notices += KeptNotice(
                     legacyCode,
                     legacyOwner,
-                    prefs.getLong(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
+                    prefs.safeGetLongPreserving(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
                 )
             }
         }
@@ -419,10 +427,36 @@ object PendingInviteStore {
         val normalized = code.trim().uppercase(java.util.Locale.US)
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!shouldSavePendingInvite(
-                existingCode = prefs.getString(KEY_CODE, null),
-                existingSavedAtMillis = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L),
-                existingBoundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty(),
+        // Round 34 Area B F1: corrupt-typed existing
+        // invite reads recovered-or-absent (raw preserved
+        // aside), never crash. A present-but-unrecoverable
+        // code, or a live code whose stamp/binding is
+        // unrecoverable, cannot be proven expired or
+        // unbound — it is treated as another account's
+        // bound invite (kept-notice path below) instead
+        // of being clobbered on a default read.
+        val existingCode =
+            prefs.safeGetStringPreserving(KEY_CODE, null)
+        val existingSavedAtMillis =
+            prefs.safeGetLongPreserving(KEY_SAVED_AT_MILLIS, 0L)
+        val existingBoundUserId = prefs
+            .safeGetStringPreserving(KEY_BOUND_USER_ID, "")
+            .orEmpty()
+        val rawCode = prefs.rawPrefValue(KEY_CODE)
+        val existingUnrecoverable =
+            (rawCode != null && rawCode !is String &&
+                existingCode.isNullOrBlank()) ||
+                (!existingCode.isNullOrBlank() &&
+                    ((prefs.rawPrefValue(KEY_SAVED_AT_MILLIS)
+                        ?.let { it !is Long } == true &&
+                        existingSavedAtMillis <= 0L) ||
+                        (prefs.rawPrefValue(KEY_BOUND_USER_ID)
+                            ?.let { it !is String } == true &&
+                            existingBoundUserId.isBlank())))
+        if (existingUnrecoverable || !shouldSavePendingInvite(
+                existingCode = existingCode,
+                existingSavedAtMillis = existingSavedAtMillis,
+                existingBoundUserId = existingBoundUserId,
                 newUserId = userId,
                 nowMillis = nowMillis
             )
@@ -544,7 +578,11 @@ object PendingInviteStore {
     ): String? {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val code = prefs.getString(KEY_CODE, null)?.takeIf { it.isNotBlank() }
+        // Round 34 Area B F1: peek runs on cold start
+        // (MainActivity.onCreate) — a corrupt-typed
+        // pending invite must read recovered-or-absent
+        // (raw preserved aside), never crash the launch.
+        val code = prefs.safeGetStringPreserving(KEY_CODE, null)?.takeIf { it.isNotBlank() }
             ?: return null
         // Round 6 P2: a malformed stored code (legacy save,
         // tampered prefs) can never join — drop it instead of
@@ -554,19 +592,56 @@ object PendingInviteStore {
                 .remove(KEY_CODE)
                 .remove(KEY_SAVED_AT_MILLIS)
                 .remove(KEY_BOUND_USER_ID)
+                .remove(corruptRawKey(KEY_CODE))
+                .remove(corruptRawKey(KEY_SAVED_AT_MILLIS))
+                .remove(corruptRawKey(KEY_BOUND_USER_ID))
                 .commit()
             return null
         }
-        val savedAt = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L)
-        val boundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty()
+        var savedAt = prefs.safeGetLongPreserving(KEY_SAVED_AT_MILLIS, 0L)
+        // Round 34 Area B F1: a present-but-unrecoverable
+        // save stamp is not a legacy no-stamp entry — the
+        // code is live and owed, its age merely unreadable
+        // (raw preserved aside). Re-stamp now so the TTL
+        // runs from the first readable peek instead of
+        // dropping the owed join as expired.
+        val rawSavedAt = prefs.rawPrefValue(KEY_SAVED_AT_MILLIS)
+        if (rawSavedAt != null && rawSavedAt !is Long &&
+            savedAt <= 0L
+        ) {
+            savedAt = nowMillis
+            prefs.edit()
+                .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
+                .commit()
+        }
+        val boundUserId = prefs
+            .safeGetStringPreserving(KEY_BOUND_USER_ID, "")
+            .orEmpty()
+        // Round 34 Area B F1: a present-but-unrecoverable
+        // binding cannot be proven unbound — judge it as
+        // bound to someone else (hidden, kept until
+        // expiry) rather than letting the next account
+        // claim another account's invite. Expiry is
+        // still judged first inside the decision.
+        val rawBound = prefs.rawPrefValue(KEY_BOUND_USER_ID)
+        val boundForDecision = if (rawBound != null &&
+            rawBound !is String && boundUserId.isBlank()
+        ) {
+            " corrupt-bound"
+        } else {
+            boundUserId
+        }
         return when (
-            pendingInvitePeekDecision(savedAt, boundUserId, userId, nowMillis)
+            pendingInvitePeekDecision(savedAt, boundForDecision, userId, nowMillis)
         ) {
             PendingInvitePeekDecision.DROP_EXPIRED -> {
                 prefs.edit()
                     .remove(KEY_CODE)
                     .remove(KEY_SAVED_AT_MILLIS)
                     .remove(KEY_BOUND_USER_ID)
+                    .remove(corruptRawKey(KEY_CODE))
+                    .remove(corruptRawKey(KEY_SAVED_AT_MILLIS))
+                    .remove(corruptRawKey(KEY_BOUND_USER_ID))
                     .commit()
                 null
             }
@@ -592,15 +667,25 @@ object PendingInviteStore {
      */
     fun clear(context: Context, expectedCode: String, userId: String = "") {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val boundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty()
+        // Round 34 Area B F1: corrupt-typed reads
+        // recovered-or-absent; an unrecoverable code
+        // never matches the expected code, so nothing
+        // is cleared on a guess.
+        val boundUserId = prefs
+            .safeGetStringPreserving(KEY_BOUND_USER_ID, "")
+            .orEmpty()
         if (shouldClearPendingInviteForAccount(
-                prefs.getString(KEY_CODE, null), expectedCode, boundUserId, userId
+                prefs.safeGetStringPreserving(KEY_CODE, null),
+                expectedCode, boundUserId, userId
             )
         ) {
             prefs.edit()
                 .remove(KEY_CODE)
                 .remove(KEY_SAVED_AT_MILLIS)
                 .remove(KEY_BOUND_USER_ID)
+                .remove(corruptRawKey(KEY_CODE))
+                .remove(corruptRawKey(KEY_SAVED_AT_MILLIS))
+                .remove(corruptRawKey(KEY_BOUND_USER_ID))
                 .commit()
         }
     }
@@ -616,8 +701,9 @@ object PendingInviteStore {
         val normalized = GroupLogic.normalizeInviteCode(code)
         val uid = userId.trim()
         // Prune expired entries on write so the set stays small.
-        val kept = (prefs.getStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, emptySet())
-            ?: emptySet()).filter { entry ->
+        val kept = prefs
+            .safeGetStringSetPreserving(KEY_DISMISSED_CLIPBOARD_ENTRIES)
+            .filter { entry ->
             val parts = entry.split("|")
             val at = parts.getOrNull(2)?.toLongOrNull() ?: 0L
             parts.size == 3 && at > 0L && at <= nowMillis &&
@@ -639,8 +725,8 @@ object PendingInviteStore {
     ): Boolean {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val entries = prefs.getStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, emptySet())
-            ?: emptySet()
+        val entries = prefs
+            .safeGetStringSetPreserving(KEY_DISMISSED_CLIPBOARD_ENTRIES)
         return isClipboardDismissalActive(entries, code, userId, nowMillis)
     }
 }

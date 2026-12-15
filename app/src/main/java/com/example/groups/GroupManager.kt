@@ -4,6 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.example.R
+import com.example.corruptRawKey
+import com.example.preserveCorruptRaw
+import com.example.rawPrefValue
+import com.example.safeGetLongPreserving
+import com.example.safeGetStringPreserving
+import com.example.safeGetStringSetPreserving
 import com.example.data.DuroodRepository
 import com.example.qa.truncateSurrogateSafe
 import com.example.widget.WidgetAndFloatingBridge
@@ -52,7 +58,7 @@ object GroupCelebrationStore {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 7 Area B P2: entries are "id|seenAtMillis"
         // (legacy plain ids parse as themselves, stamp 0).
-        return (prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet())
+        return prefs.safeGetStringSetPreserving(seenKey(userId))
             .mapTo(mutableSetOf()) { seenIdOf(it) }
     }
 
@@ -87,7 +93,7 @@ object GroupCelebrationStore {
     fun markSeen(context: Context, userId: String, celebrationId: String) {
         if (celebrationId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val existing = prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet()
+        val existing = prefs.safeGetStringSetPreserving(seenKey(userId))
         // Round 20 Area B P3: already seen — no commit. The
         // old path re-stamped and commit()ed on every call.
         if (existing.any { seenIdOf(it) == celebrationId }) return
@@ -189,7 +195,7 @@ object GroupCelebrationStore {
     internal fun readWeekSnapshot(context: Context, userId: String, groupId: String): Triple<String, Long, Long>? {
         val raw = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(weekSnapshotKey(userId, groupId), null) ?: return null
+            .safeGetStringPreserving(weekSnapshotKey(userId, groupId), null) ?: return null
         val parts = raw.split("|")
         if (parts.size < 2) return null
         val total = parts[1].toLongOrNull() ?: return null
@@ -214,7 +220,7 @@ object GroupCelebrationStore {
         // snapshot actually changed — the old path paid a
         // synchronous prefs commit per evaluation even when
         // week/total/stamp were identical.
-        if (prefs.getString(key, null) == value) return
+        if (prefs.safeGetStringPreserving(key, null) == value) return
         prefs.edit()
             .putString(key, value)
             // Round 19 Area B P3-4: commit(), not apply() —
@@ -365,6 +371,9 @@ object GroupCelebrationStore {
     fun clearUser(context: Context, userId: String) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit().remove(seenKey(userId))
+            // Round 34 Area B F1: the preserved corrupt
+            // copy of the seen set goes with it.
+            .remove(corruptRawKey(seenKey(userId)))
         val snapshotPrefix = "$KEY_WEEK_SNAPSHOT_PREFIX${userId.trim().ifBlank { "default" }}_"
         prefs.all.keys.filter { it.startsWith(snapshotPrefix) }
             .forEach { editor.remove(it) }
@@ -730,7 +739,13 @@ object GroupRepository {
 
     private fun readStringSet(context: Context, key: String): MutableSet<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet()
+        // Round 34 Area B F1: these sets ARE the pending-op
+        // ledger. A corrupt-typed set read as empty let the
+        // next mark/clear rewrite silently drop every owed
+        // op in it. Recover the raw form when possible,
+        // preserve it aside when not (see
+        // safeGetStringSetPreserving).
+        return prefs.safeGetStringSetPreserving(key).toMutableSet()
     }
 
     private fun writeStringSet(context: Context, key: String, values: Set<String>): Boolean {
@@ -1391,7 +1406,7 @@ object GroupRepository {
             }
             otherEntries.forEach { (groupId, stampId) ->
                 val key = KEY_TOP3_OTHER_PENDING_SEEN_PREFIX + stampId
-                val firstSeen = prefs.getLong(key, 0L)
+                val firstSeen = prefs.safeGetLongPreserving(key, 0L)
                 if (firstSeen <= 0L) {
                     editor.putLong(key, nowMillis)
                     editorChanged = true
@@ -1765,7 +1780,7 @@ object GroupRepository {
     internal fun isPendingOpDue(context: Context, opKey: String): Boolean {
         val nextAttempt = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX + opKey, 0L)
+            .safeGetLongPreserving(KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX + opKey, 0L)
         return System.currentTimeMillis() >= nextAttempt
     }
 
@@ -2715,8 +2730,20 @@ object GroupRepository {
         userId: String = "", allowLegacy: Boolean = false
     ): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(pendingValueKey(KEY_PENDING_DELETE_INVITE_PREFIX, groupId, userId), null)
-            ?: if (allowLegacy) prefs.getString(KEY_PENDING_DELETE_INVITE_PREFIX + groupId, null).orEmpty() else ""
+        // Round 34 Area B F1: corrupt-typed aux reads as
+        // absent for THIS key only (raw preserved aside);
+        // a present-but-corrupt keyed value must not fall
+        // back to the legacy bare value, which may be
+        // another account's owed aux (P2-7).
+        val keyedKey = pendingValueKey(KEY_PENDING_DELETE_INVITE_PREFIX, groupId, userId)
+        if (prefs.rawPrefValue(keyedKey) != null) {
+            return prefs.safeGetStringPreserving(keyedKey, null).orEmpty()
+        }
+        return if (allowLegacy) {
+            prefs.safeGetStringPreserving(KEY_PENDING_DELETE_INVITE_PREFIX + groupId, null).orEmpty()
+        } else {
+            ""
+        }
     }
 
     // Fix 322 Step 11: the member list a pending group delete must clean
@@ -2746,10 +2773,16 @@ object GroupRepository {
     ): List<String> {
         if (groupId.isBlank()) return emptyList()
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val keyed = prefs.getStringSet(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId), null)
-        if (keyed != null) return keyed.toList()
+        // Round 34 Area B F1: as readPendingDeleteInvite —
+        // a present-but-corrupt keyed set (raw preserved
+        // aside, recovered when possible) never falls
+        // back to another account's legacy member list.
+        val keyedKey = pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId)
+        if (prefs.rawPrefValue(keyedKey) != null) {
+            return prefs.safeGetStringSetPreserving(keyedKey).toList()
+        }
         return if (allowLegacy) {
-            prefs.getStringSet(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId, emptySet())?.toList().orEmpty()
+            prefs.safeGetStringSetPreserving(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId).toList()
         } else {
             emptyList()
         }
@@ -2776,8 +2809,19 @@ object GroupRepository {
         userId: String = "", allowLegacy: Boolean = false
     ): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId), null)
-            ?: if (allowLegacy) prefs.getString(KEY_PENDING_DELETE_KIND_PREFIX + groupId, null).orEmpty() else ""
+        // Round 34 Area B F1: as readPendingDeleteInvite —
+        // present-but-corrupt keyed kind never falls back
+        // to a legacy kind (a wrong "leave"/delete kind
+        // executes the wrong removal).
+        val keyedKey = pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId)
+        if (prefs.rawPrefValue(keyedKey) != null) {
+            return prefs.safeGetStringPreserving(keyedKey, null).orEmpty()
+        }
+        return if (allowLegacy) {
+            prefs.safeGetStringPreserving(KEY_PENDING_DELETE_KIND_PREFIX + groupId, null).orEmpty()
+        } else {
+            ""
+        }
     }
 
     internal fun getPendingDeleteSyncIdsForTest(context: Context): Set<String> =
@@ -2808,12 +2852,19 @@ object GroupRepository {
         allowLegacy: Boolean = false
     ): String? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(pendingValueKey(prefix, groupId, userId), null)
-            ?: if (allowLegacy && userId.isNotBlank()) {
-                prefs.getString(prefix + groupId, null)
-            } else {
-                null
-            }
+        // Round 34 Area B F1: as the pending-delete aux
+        // readers — a present-but-corrupt keyed value
+        // (raw preserved aside) reads absent and never
+        // falls back to another account's legacy value.
+        val keyedKey = pendingValueKey(prefix, groupId, userId)
+        if (prefs.rawPrefValue(keyedKey) != null) {
+            return prefs.safeGetStringPreserving(keyedKey, null)
+        }
+        return if (allowLegacy && userId.isNotBlank()) {
+            prefs.safeGetStringPreserving(prefix + groupId, null)
+        } else {
+            null
+        }
     }
 
     /**
@@ -3111,7 +3162,7 @@ object GroupRepository {
         if (groupId.isBlank() || userId.isBlank()) return null
         val raw = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(lastSyncedMemberKey(groupId, userId), null) ?: return null
+            .safeGetStringPreserving(lastSyncedMemberKey(groupId, userId), null) ?: return null
         val parts = raw.split("|")
         if (parts.size != 6 && parts.size < 9) return null
         val lifetime = parts[0].toLongOrNull() ?: return null
@@ -3384,7 +3435,7 @@ object GroupRepository {
 
     fun recordFloatingTapForGroupBatchSync(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val next = prefs.getLong(KEY_GROUP_FLOATING_UNSYNCED_TAPS, 0L).coerceAtLeast(0L) + 1L
+        val next = prefs.safeGetLongPreserving(KEY_GROUP_FLOATING_UNSYNCED_TAPS, 0L).coerceAtLeast(0L) + 1L
         return if (next >= GROUP_FLOATING_BATCH_SYNC_THRESHOLD) {
             prefs.edit().putLong(KEY_GROUP_FLOATING_UNSYNCED_TAPS, 0L).apply()
             true
@@ -3515,8 +3566,26 @@ object GroupRepository {
 
     private fun readAllGroups(context: Context): MutableMap<String, GroupItem> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_GROUPS_JSON, null).orEmpty()
-        if (raw.isBlank()) return linkedMapOf()
+        // Round 34 Area B F1: a corrupt-TYPED registry
+        // (not a String) used to crash here; reading it
+        // as empty would let the next writeAllGroups
+        // silently overwrite every group. The raw value
+        // instead feeds the same preserved-entries
+        // mechanism corrupt JSON already uses below —
+        // set elements verbatim, anything else as its
+        // string form — so no write can drop it, and a
+        // later decodable entry reconciles live-wins.
+        val rawValue = prefs.rawPrefValue(KEY_GROUPS_JSON)
+        val corruptTypedEntries: List<String> = when (rawValue) {
+            null, is String -> emptyList()
+            is Set<*> -> rawValue.map { it.toString() }
+                .filter { it.isNotBlank() }
+            else -> listOf(rawValue.toString())
+        }
+        val raw = (rawValue as? String).orEmpty()
+        if (raw.isBlank() && corruptTypedEntries.isEmpty()) {
+            return linkedMapOf()
+        }
         // Round 6 P2: only a BARE (legacy/global) deleted
         // marker hides the registry copy from every reader;
         // a per-user marker hides it in getGroupsForUser for
@@ -3529,7 +3598,7 @@ object GroupRepository {
         // KEY_GROUPS_JSON_PRESERVED_RAW) instead of being silently dropped —
         // otherwise the next writeAllGroups rewrote the registry from this
         // partial map and permanently deleted those groups.
-        val unparseable = mutableListOf<String>()
+        val unparseable = corruptTypedEntries.toMutableList()
         runCatching {
             val array = JSONArray(raw)
             for (i in 0 until array.length()) {
@@ -3554,7 +3623,7 @@ object GroupRepository {
             }
         }.onFailure { err ->
             // The whole array is corrupt: preserve the entire raw string.
-            unparseable.add(raw)
+            if (raw.isNotBlank()) unparseable.add(raw)
             Log.w(LOG_TAG, "Groups registry JSON is corrupt; preserving it verbatim instead of dropping all groups.", err)
         }
         // Round 14 Area B P2-5: reconcile the preserved store
@@ -3647,7 +3716,23 @@ object GroupRepository {
 
     private fun readPreservedRawEntries(context: Context): List<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_GROUPS_JSON_PRESERVED_RAW, null) ?: return emptyList()
+        // Round 34 Area B F1: a corrupt-TYPED preserved
+        // store read as empty let writeAllGroups REMOVE
+        // the key, destroying the preserved groups it
+        // exists to keep. Its raw form returns as
+        // preserved entries instead, so every write
+        // re-emits it verbatim.
+        val rawValue = prefs.rawPrefValue(KEY_GROUPS_JSON_PRESERVED_RAW)
+            ?: return emptyList()
+        if (rawValue !is String) {
+            return when (rawValue) {
+                is Set<*> -> rawValue.map { it.toString() }
+                    .filter { it.isNotBlank() }
+                else -> listOf(rawValue.toString())
+                    .filter { it.isNotBlank() }
+            }
+        }
+        val raw = rawValue
         return runCatching {
             val arr = JSONArray(raw)
             buildList {
@@ -3822,8 +3907,17 @@ object GroupRepository {
      */
     fun getLedgerScopedSinceDate(context: Context): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val existing = prefs.getString(KEY_GROUP_LEDGER_SCOPED_SINCE, null)
-        if (!existing.isNullOrBlank()) return existing
+        // Round 34 Area B F1: corrupt-typed reads absent
+        // (raw preserved aside); a recovered non-date
+        // must not pose as the cutover date either.
+        val existing = prefs.safeGetStringPreserving(
+            KEY_GROUP_LEDGER_SCOPED_SINCE, null
+        )
+        if (!existing.isNullOrBlank() &&
+            isValidGroupDateKey(existing)
+        ) {
+            return existing
+        }
         val today = LocalDate.now().toString()
         prefs.edit().putString(KEY_GROUP_LEDGER_SCOPED_SINCE, today).apply()
         return today
@@ -3890,7 +3984,7 @@ object GroupRepository {
         // Fix 324 Item 1: record the cutover date on first read under
         // the scoped code (see getLedgerScopedSinceDate).
         getLedgerScopedSinceDate(context)
-        val raw = prefs.getString(KEY_GROUP_DAILY_LEDGER_JSON, null).orEmpty()
+        val raw = prefs.safeGetStringPreserving(KEY_GROUP_DAILY_LEDGER_JSON, null).orEmpty()
         if (raw.isBlank()) return linkedMapOf()
         val result = linkedMapOf<String, MutableMap<String, MutableMap<String, Long>>>()]
         runCatching {
@@ -3958,7 +4052,12 @@ object GroupRepository {
                 }
             }
         }.onFailure { err ->
-            Log.w(LOG_TAG, "Group daily ledger JSON is corrupt; ignoring it (groups registry untouched).", err)
+            // Round 34 Area B F1: preserve the corrupt
+            // ledger verbatim aside — the next whole-ledger
+            // write would otherwise silently overwrite the
+            // only copy of the owed history.
+            prefs.preserveCorruptRaw(KEY_GROUP_DAILY_LEDGER_JSON, raw)
+            Log.w(LOG_TAG, "Group daily ledger JSON is corrupt; preserving it aside (groups registry untouched).", err)
         }
         return result
     }
@@ -5217,13 +5316,22 @@ object GroupRepository {
                     if (base.removedUserIds.isEmpty()) {
                         return@runTransaction base
                     }
-                    val updated = base.copy(
+                    // Round 34 Area B F2: bounded stamp
+                    // (see healedGroupForRemovalWrite) —
+                    // a future base stamp no longer
+                    // stamps future + 1 into a rules
+                    // denial, and a bogus future
+                    // requested now bounds to real now.
+                    val updated = healedGroupForRemovalWrite(
+                        base,
+                        boundedGroupWriteNowMillis(
+                            nowMillis,
+                            System.currentTimeMillis()
+                        )
+                    ).copy(
                         creatorUserId = healedCreatorUserId(base),
                         ownerUserIds = base.effectiveOwnerUserIds(),
-                        removedUserIds = emptyList(),
-                        updatedAtMillis = maxOf(
-                            base.updatedAtMillis + 1L, nowMillis
-                        )
+                        removedUserIds = emptyList()
                     )
                     tx.set(docRef, toFirestoreMap(updated))
                     updated
@@ -5238,13 +5346,26 @@ object GroupRepository {
         // Reflect locally at once (merge keeps cloud fields;
         // the cleared list is the cloud truth now).
         getGroupById(context, groupId)?.let { local ->
+            // Round 34 Area B F2: reflect on the healed
+            // local copy — maxOf against a future local
+            // stamp kept the bogus stamp in the registry
+            // even after the cloud write landed bounded.
+            val healedLocal = healedFutureGroupStamps(
+                local, nowMillis
+            )
             putGroupInRegistry(
                 context,
-                local.copy(
+                healedLocal.copy(
                     removedUserIds = cleared.removedUserIds,
+                    // The already-empty early return hands
+                    // back the cloud base unwritten — its
+                    // stamp can still be future, so heal
+                    // it before the max too.
                     updatedAtMillis = maxOf(
-                        local.updatedAtMillis,
-                        cleared.updatedAtMillis
+                        healedLocal.updatedAtMillis,
+                        healedFutureGroupStamps(
+                            cleared, nowMillis
+                        ).updatedAtMillis
                     )
                 )
             )
@@ -6160,12 +6281,19 @@ object GroupRepository {
             currentCreatorUserId = effectiveGroup.creatorUserId,
             removedUserId = userId
         )
-        val updatedGroup = effectiveGroup.copy(
+        // Round 34 Area B F2: healed + bounded stamp —
+        // this stamp is also the removal transaction's
+        // nowMillis below (requireCloudLeave included),
+        // so a future local stamp no longer denies the
+        // first cloud removal or loop-blocks account
+        // deletion, which has no pending fallback.
+        val updatedGroup = healedGroupForRemovalWrite(
+            effectiveGroup, nowMillis
+        ).copy(
             members = remainingMembers,
             creatorUserId = nextCreator,
             ownerUserIds = nextOwners,
-            serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
-            updatedAtMillis = maxOf(nowMillis, effectiveGroup.updatedAtMillis + 1L)
+            serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
         )
         // Fix 322 Step 2: the delete-account path passes
         // requireCloudLeave — the cloud removal is attempted FIRST
@@ -6281,7 +6409,12 @@ object GroupRepository {
             currentCreatorUserId = group.creatorUserId,
             removedUserId = targetUserId
         )
-        val updatedGroup = group.copy(
+        // Round 34 Area B F2: healed + bounded stamp,
+        // as leave — this stamp is also the removal
+        // transaction's nowMillis below.
+        val updatedGroup = healedGroupForRemovalWrite(
+            group, nowMillis
+        ).copy(
             members = remainingMembers,
             creatorUserId = nextCreator,
             ownerUserIds = nextOwners,
@@ -6293,8 +6426,7 @@ object GroupRepository {
             rawExtraMemberRows = group.rawExtraMemberRows.filterNot {
                 (it as? Map<*, *>)?.get("userId") == targetUserId
             },
-            serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
-            updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
+            serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
         )
         putGroupInRegistry(context, updatedGroup)
         // A-NEW-1 (Round 11): do NOT clear the dirty flag here. Unlike
@@ -8006,6 +8138,56 @@ object GroupRepository {
                 nowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS
             )
         }
+
+    /**
+     * Round 34 Area B F2: a removal write's requested
+     * "now" bounded against the real clock. Leave /
+     * owner-remove passed their local updatedAtMillis
+     * as the transaction nowMillis, so a future local
+     * stamp (clock ahead, corrected since) made the
+     * transaction stamp future + 1 and the rules
+     * denied the first attempt; pending retries pass
+     * a fresh now and self-healed, but the
+     * account-delete requireCloudLeave path has no
+     * pending fallback and loop-blocked until a merge
+     * healed the stamp. A requested now beyond the
+     * rules window ahead of the real now is proven
+     * bogus and resolves to the real now; a past or
+     * within-window request stands (monotonic +1
+     * against the base is tapResolvedNowMillis' job).
+     */
+    internal fun boundedGroupWriteNowMillis(
+        requestedNowMillis: Long,
+        realNowMillis: Long
+    ): Long =
+        if (requestedNowMillis >
+            realNowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS
+        ) {
+            realNowMillis
+        } else {
+            requestedNowMillis
+        }
+
+    /**
+     * Round 34 Area B F2: the group a leave /
+     * owner-remove / clear-removed write stamps —
+     * beyond-window group/field stamps healed first
+     * (Round 33 treatment), then the bounded
+     * tapResolvedNowMillis stamp instead of the old
+     * unbounded max(now, stamp + 1) that perpetuated
+     * a future stamp into the cloud write and the
+     * local registry. Within-window stamps keep
+     * monotonic +1, capped at the rules window.
+     */
+    internal fun healedGroupForRemovalWrite(
+        group: GroupItem,
+        nowMillis: Long
+    ): GroupItem =
+        healedFutureGroupStamps(group, nowMillis).copy(
+            updatedAtMillis = tapResolvedNowMillis(
+                group.updatedAtMillis, nowMillis
+            )
+        )
 
     /**
      * Round 32 Area B F1: a join denial is PERMANENT
@@ -14569,6 +14751,15 @@ object GroupRepository {
         // (its code cannot be read from the missing doc).
         val localInviteCode = getGroupById(context, groupId)
             ?.inviteCode.orEmpty()
+        // Round 34 Area B F2: bound the requested now
+        // once for every transaction arm — a caller
+        // passing a future local stamp as nowMillis
+        // (the old leave/remove shape) can no longer
+        // stamp the cloud write beyond the rules
+        // window; retries already pass a fresh now.
+        val txNowMillis = boundedGroupWriteNowMillis(
+            nowMillis, System.currentTimeMillis()
+        )
         val notOwner = java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
         val deniedByServer = java.util.concurrent.atomic.AtomicBoolean(false)
         val actorSwitched = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -14637,7 +14828,13 @@ object GroupRepository {
                             tx.set(
                                 docRef,
                                 toFirestoreMap(
-                                    base.copy(
+                                    // Round 34 Area B F2:
+                                    // healed + bounded
+                                    // stamp, never
+                                    // future base + 1.
+                                    healedGroupForRemovalWrite(
+                                        base, txNowMillis
+                                    ).copy(
                                         creatorUserId =
                                             healedCreatorUserId(base),
                                         ownerUserIds =
@@ -14652,11 +14849,7 @@ object GroupRepository {
                                                     (it as? Map<*, *>)
                                                         ?.get("userId") ==
                                                         userId
-                                                },
-                                        updatedAtMillis = maxOf(
-                                            base.updatedAtMillis + 1L,
-                                            nowMillis
-                                        )
+                                                }
                                     )
                                 )
                             )
@@ -14708,7 +14901,11 @@ object GroupRepository {
                         currentCreatorUserId = base.creatorUserId,
                         removedUserId = userId
                     )
-                    val updated = base.copy(
+                    // Round 34 Area B F2: healed + bounded
+                    // stamp (see healedGroupForRemovalWrite).
+                    val updated = healedGroupForRemovalWrite(
+                        base, txNowMillis
+                    ).copy(
                         members = remaining,
                         ownerUserIds = txOwners,
                         creatorUserId = txCreator,
@@ -14730,8 +14927,7 @@ object GroupRepository {
                                 (it as? Map<*, *>)?.get("userId") ==
                                     userId
                             },
-                        serverTotalCount = remaining.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
-                        updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
+                        serverTotalCount = remaining.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) }
                     )
                     // Fix 315: the removed member's member_history doc
                     // for this group is deleted in the same transaction
