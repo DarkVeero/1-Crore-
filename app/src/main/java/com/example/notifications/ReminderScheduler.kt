@@ -88,6 +88,11 @@ object ReminderScheduler {
 
     private val evalMutex = Mutex()
 
+    // Round 3 Area A P3: only slots 1 and 2 exist. An invalid slot
+    // (crafted intent/work data) used to fall through to slot-2
+    // handling in the quota helpers and fire as slot 2.
+    internal fun isValidSlot(slot: Int?): Boolean = slot == 1 || slot == 2
+
     fun isTargetIncomplete(todayCount: Long, dailyTarget: Long): Boolean {
         return todayCount < dailyTarget.coerceAtLeast(1L)
     }
@@ -396,6 +401,7 @@ object ReminderScheduler {
         triggerMillis: Long,
         nowMillis: Long
     ) {
+        if (!isValidSlot(slot)) return
         try {
             val delayMillis = (triggerMillis - nowMillis).coerceAtLeast(1_000L)
             val workName = if (slot == 1) WORK_SLOT_1 else WORK_SLOT_2
@@ -536,6 +542,7 @@ object ReminderScheduler {
         now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault()),
         expectedTriggerMillis: Long? = null
     ): Boolean = evalMutex.withLock {
+        if (slotOverride != null && !isValidSlot(slotOverride)) return@withLock false
         val appContext = context.applicationContext
         val db = dbOverride ?: AppDatabase.getInstance(appContext)
         val uid = resolveReminderUserId(appContext, db) ?: return@withLock false
@@ -716,6 +723,7 @@ object ReminderScheduler {
         todayKey: String = LocalDate.now().toString(),
         slot: Int
     ): Boolean {
+        if (!isValidSlot(slot)) return false
         val prefs = context.reminderPrefs.data.first()
         val slotKey = if (slot == 1) KEY_LAST_SENT_SLOT_1_DATE else KEY_LAST_SENT_SLOT_2_DATE
         if (prefs[slotKey] == todayKey) {
@@ -731,6 +739,7 @@ object ReminderScheduler {
         todayKey: String = LocalDate.now().toString(),
         slot: Int
     ) {
+        if (!isValidSlot(slot)) return
         val prefs = context.reminderPrefs.data.first()
         val slotKey = if (slot == 1) KEY_LAST_SENT_SLOT_1_DATE else KEY_LAST_SENT_SLOT_2_DATE
         val storedDate = prefs[KEY_SENT_DATE] ?: ""

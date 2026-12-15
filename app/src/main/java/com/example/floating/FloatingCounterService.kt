@@ -199,6 +199,10 @@ internal object FloatingOverlayController {
     private var closeTargetView: OneCroreBottomCloseTargetView? = null
     private var bubbleLayoutParams: WindowManager.LayoutParams? = null
     private var flashClearRunnable: Runnable? = null
+    // Round 3 Area A P3: flash generation — only the latest tap may
+    // show/clear the flash. Rapid taps completed out of order and an
+    // older tap overwrote the newer flash / cleared it early.
+    private val flashGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun isOverlayShowing(): Boolean = bubbleView != null
 
@@ -255,12 +259,19 @@ internal object FloatingOverlayController {
         }
         bubble.updateFromState(currentState)
         val (desiredW, desiredH) = bubble.desiredWindowSizePx(currentState)
-        if (params.width != desiredW || params.height != desiredH) {
+        // Round 3 Area A P3: clamp position on EVERY sync, not only
+        // on size change — rotation / display change left the pill
+        // off-screen with no way to drag it back.
+        val (screenW, screenH) = currentScreenSizePx(wm, bubble.context)
+        val clampedX = params.x.coerceIn(0, (screenW - desiredW).coerceAtLeast(0))
+        val clampedY = params.y.coerceIn(0, (screenH - desiredH).coerceAtLeast(0))
+        if (params.width != desiredW || params.height != desiredH ||
+            params.x != clampedX || params.y != clampedY
+        ) {
             params.width = desiredW
             params.height = desiredH
-            val (screenW, screenH) = currentScreenSizePx(wm, bubble.context)
-            params.x = params.x.coerceIn(0, (screenW - desiredW).coerceAtLeast(0))
-            params.y = params.y.coerceIn(0, (screenH - desiredH).coerceAtLeast(0))
+            params.x = clampedX
+            params.y = clampedY
             runCatching { wm.updateViewLayout(bubble, params) }
         }
     }
@@ -273,8 +284,15 @@ internal object FloatingOverlayController {
             return true
         }
         if (bubbleView != null) {
+            // Round 3 Area A P3: an orphan bubble with no running
+            // pill is not a successful show — remove it and say so,
+            // instead of reporting attached while sync removes it.
+            if (!FloatingCounterManager.state.value.isRunning) {
+                removeOverlayViews()
+                return false
+            }
             syncOverlayPresentation(appContext)
-            return true
+            return bubbleView != null
         }
         if (!FloatingCounterManager.canDrawOverlays(appContext)) return false
 
@@ -329,8 +347,13 @@ internal object FloatingOverlayController {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            // Round 3 Area A P3: clamp the initial position to the
+            // actual screen (small/landscape displays).
+            val (screenW, screenH) = currentScreenSizePx(wm, overlayContext)
             x = (16f * density).toInt()
+                .coerceIn(0, (screenW - initialBubbleW).coerceAtLeast(0))
             y = (220f * density).toInt()
+                .coerceIn(0, (screenH - initialBubbleH).coerceAtLeast(0))
         }
 
         fun resolveCloseTargetCenter(): Pair<Float, Float> {
@@ -490,6 +513,8 @@ internal object FloatingOverlayController {
         val hadPendingFlash = flashClearRunnable != null || FloatingCounterManager.state.value.flashingNumber != null
         flashClearRunnable?.let { mainHandler.removeCallbacks(it) }
         flashClearRunnable = null
+        val tapFlashGeneration = flashGeneration.incrementAndGet()
+        val tapPillGeneration = FloatingCounterManager.generation
 
         overlayScope.launch {
             var flashScheduled = false
@@ -502,6 +527,16 @@ internal object FloatingOverlayController {
                 // nothing — the finally below fades any pending flash
                 // back to the logo.
                 if (!snapshot.accepted) {
+                    return@launch
+                }
+                // Round 3 Area A P2-6/P3: a newer tap, a stop, or a
+                // pill switch while this tap was in flight — it
+                // counted, but must not flash/pulse/vibrate on the
+                // new pill or overwrite the newer tap's flash.
+                if (flashGeneration.get() != tapFlashGeneration ||
+                    FloatingCounterManager.generation != tapPillGeneration ||
+                    bubbleView !== bubble
+                ) {
                     return@launch
                 }
                 vibrateTick(appContext, strong = false)
@@ -518,8 +553,12 @@ internal object FloatingOverlayController {
                     flashShown = true
                     bubble.showFlashingNumber(resultValue)
                     val clearRunnable = Runnable {
-                        FloatingCounterManager.onFlashFinished(resultValue)
-                        bubble.fadeBackToLogo()
+                        if (flashGeneration.get() == tapFlashGeneration &&
+                            bubbleView === bubble
+                        ) {
+                            FloatingCounterManager.onFlashFinished(resultValue)
+                            bubble.fadeBackToLogo()
+                        }
                     }
                     flashClearRunnable = clearRunnable
                     mainHandler.postDelayed(clearRunnable, FloatingCounterManager.FLASH_DURATION_MILLIS)
@@ -530,12 +569,15 @@ internal object FloatingOverlayController {
             } catch (_: Exception) {
                 // Keep overlay responsive; finally clears any active flash state.
             } finally {
-                if (!flashScheduled) {
+                // Only the latest tap clears flash state — an older
+                // tap finishing late must not clear the newer flash.
+                if (!flashScheduled && flashGeneration.get() == tapFlashGeneration) {
                     flashClearRunnable?.let { mainHandler.removeCallbacks(it) }
                     flashClearRunnable = null
                     FloatingCounterManager.onFlashFinished()
                     if ((hadPendingFlash || flashShown) &&
-                        FloatingCounterManager.state.value.mode != FloatingTargetMode.GROUP
+                        FloatingCounterManager.state.value.mode != FloatingTargetMode.GROUP &&
+                        bubbleView === bubble
                     ) {
                         bubble.fadeBackToLogo()
                     }
@@ -545,22 +587,26 @@ internal object FloatingOverlayController {
     }
 
     fun removeOverlayViews() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { removeOverlayViews() }
-            return
-        }
+        // Round 3 Area A P3: clear the refs immediately even off the
+        // main thread — posting first left isOverlayShowing() true
+        // after stop, so isRunning()/toggle acted on a dead pill.
+        flashGeneration.incrementAndGet()
         flashClearRunnable?.let { mainHandler.removeCallbacks(it) }
         flashClearRunnable = null
         val bubble = bubbleView
         val target = closeTargetView
+        val wm = windowManager
         bubbleView = null
         closeTargetView = null
         bubbleLayoutParams = null
-        if (bubble != null) {
-            runCatching { windowManager?.removeView(bubble) }
+        val remove = {
+            if (bubble != null) runCatching { wm?.removeView(bubble) }
+            if (target != null) runCatching { wm?.removeView(target) }
         }
-        if (target != null) {
-            runCatching { windowManager?.removeView(target) }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            remove()
+        } else {
+            mainHandler.post { remove() }
         }
     }
 

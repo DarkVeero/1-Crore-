@@ -386,6 +386,8 @@ class MainViewModel(
 
     private fun <T> Flow<T>.catchDatabaseError(fallback: T): Flow<T> =
         catch { e ->
+            // Round 3 Area A P3: cancellation is not a database error.
+            if (e is CancellationException) throw e
             Log.e("MainViewModel", "Local database read failed", e)
             databaseErrorFlow.value = true
             emit(fallback)
@@ -1194,7 +1196,7 @@ class MainViewModel(
         // the app on open. A failed reminder schedule is a log line,
         // never a crash.
         viewModelScope.launch {
-            runCatching {
+            try {
                 val profile = repository.getProfileOnce(currentUserId)
                 if (profile != null && profile.setupCompleted) {
                     ReminderScheduler.scheduleReminders(
@@ -1207,7 +1209,11 @@ class MainViewModel(
                         userId = currentUserId
                     )
                 }
-            }.onFailure { Log.w("MainViewModel", "ensureRemindersScheduled failed", it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "ensureRemindersScheduled failed", e)
+            }
         }
     }
 
@@ -1467,7 +1473,13 @@ class MainViewModel(
 
     private fun launchSafe(block: suspend () -> Unit) {
         viewModelScope.launch {
-            runCatching { block() }.onFailure { statusMessageFlow.value = it.message ?: "Something went wrong." }
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                statusMessageFlow.value = e.message ?: "Something went wrong."
+            }
         }
     }
 
@@ -1638,14 +1650,20 @@ class MainViewModel(
                 // cloud" while the edit sits un-uploaded on this phone.
                 // Exactly once per detection (takeNew... drains); the row
                 // stays blocked until the user edits that day again.
-                val newConflicts = repository.takeNewManualEditConflicts()
+                // Round 3 Area A P3: peek, show, THEN mark surfaced —
+                // draining first marked it told even if this coroutine
+                // was cancelled before the message was set.
+                val newConflicts = repository.peekNewManualEditConflicts()
                 if (newConflicts.isNotEmpty()) {
                     val days = newConflicts.take(2).joinToString(", ") { it.dateKey }
                     val more = if (newConflicts.size > 2) " and ${newConflicts.size - 2} more" else ""
                     statusMessageFlow.value =
                         "Change to $days$more not uploaded — the count changed on another device. Edit that day again to apply your change."
+                    repository.markManualEditConflictsSurfaced(newConflicts)
                 }
                 refreshGlobalStats()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Bug-hunt 6 Dec 2026: the sync job had try/finally but no catch —
                 // a Room/DataStore throw inside crashed the app on open. A failed
@@ -1684,7 +1702,8 @@ class MainViewModel(
         viewModelScope.launch {
             // Fix 316 (BUG-10): a Room throw during a user-initiated backup
             // restore must never crash the app — guard the whole restore.
-            runCatching {
+            // Round 3 Area A P3: but cancellation still rethrows (below).
+            try {
             // Fix 129 (Round 8 P3-5): the backup JSON parse ran on Main.
             val result = withContext(Dispatchers.IO) {
                 repository.restoreBackupJson(currentUserId, jsonText)
@@ -1754,6 +1773,11 @@ class MainViewModel(
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
             }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Backup restore failed", e)
+                statusMessageFlow.value = "Invalid backup file."
             }
         }
     }
@@ -3243,6 +3267,8 @@ class MainViewModel(
                     restoreDownloadedUpdateIfAvailable(latest)
                     resumeInProgressDownloadIfAny(latest)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Bug-hunt 6 Dec 2026: an update-check throw (DataStore read/write
                 // failure, DownloadManager failure) used to escape this launch and
@@ -4724,6 +4750,32 @@ class MainViewModel(
             // delete the pill stayed up and tappable, and a tap wrote an
             // orphaned +1 under the UID being deleted. Same guarded calls
             // signOutUser uses; repeated there on success, idempotent.
+            // Round 3 Area A P3: capture the pill's prior state so a
+            // failed delete restores exactly that — the old restore
+            // started the MAIN pill unconditionally, turning it on
+            // for users who had it off and replacing a group pill.
+            val priorPillState = com.example.floating.FloatingCounterManager.state.value
+            fun restorePriorPill() {
+                runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
+                if (!priorPillState.isRunning) return
+                runCatching {
+                    if (priorPillState.mode ==
+                        com.example.floating.FloatingTargetMode.GROUP &&
+                        !priorPillState.activeGroupId.isNullOrBlank()
+                    ) {
+                        val group = GroupRepository.getGroupById(
+                            appContext, priorPillState.activeGroupId
+                        )
+                        if (group != null) {
+                            com.example.floating.FloatingCounterManager
+                                .startGroupFloatingButton(appContext, group)
+                        }
+                    } else {
+                        com.example.floating.FloatingCounterManager
+                            .startFloatingButton(appContext)
+                    }
+                }
+            }
             runCatching { com.example.floating.FloatingCounterManager.stopFloatingButton(appContext) }
             runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
             // Fix 322 Step 2 (9 Dec 2026, full A–Z audit): the leave
@@ -4732,7 +4784,13 @@ class MainViewModel(
             // cleared, was never left in the cloud. Pull cloud
             // membership first so the loop covers it too. A refresh
             // failure does not block deleting the local groups.
-            runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
+            try {
+                GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A refresh failure does not block deleting local groups.
+            }
             // P3-22: snapshot the WHOLE group store (registry + ledger +
             // baselines + pending/dirty + deleted markers), not just
             // the registry — a failed delete must restore all of it.
@@ -4748,13 +4806,9 @@ class MainViewModel(
                 val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id, allowOwnerLeave = true, requireCloudLeave = true)
                 if (leaveResult.isFailure) {
                     GroupRepository.restoreGroupStoreSnapshot(appContext, groupsSnapshot)
-                    // Fix 322 Step 2: the floating pill + widget user
-                    // were torn down before the delete started — a
-                    // failed delete must put them back, or the user is
-                    // left signed in with no counter and no widget
-                    // until restart/re-login.
-                    runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
-                    runCatching { com.example.floating.FloatingCounterManager.startFloatingButton(appContext) }
+                    // Fix 322 Step 2 + Round 3 P3: restore the pill's
+                    // PRIOR state only (off stays off, group stays group).
+                    restorePriorPill()
                     statusMessageFlow.value = leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                     return@launch
                 }
@@ -4763,13 +4817,12 @@ class MainViewModel(
             val result = repository.deleteAllUserData(currentUserId)
         if (result.isFailure) {
                 GroupRepository.restoreGroupStoreSnapshot(appContext, groupsSnapshot)
-                runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, currentUserId) }
-                runCatching { com.example.floating.FloatingCounterManager.startFloatingButton(appContext) }
+                restorePriorPill()
                 // Round 2 Area A P3-13: reminders were cancelled
                 // above before the delete — a failed delete left the
                 // signed-in user with no reminders until restart.
                 // Reschedule from the surviving profile.
-                runCatching {
+                try {
                     val profile = repository.getProfileOnce(currentUserId)
                     if (profile != null && profile.setupCompleted) {
                         ReminderScheduler.scheduleReminders(
@@ -4782,6 +4835,10 @@ class MainViewModel(
                             userId = currentUserId
                         )
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Reminder restore is best-effort on failed delete.
                 }
                 statusMessageFlow.value = result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
                 return@launch

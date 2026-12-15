@@ -42,6 +42,47 @@ object WidgetAndFloatingBridge {
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // Round 3 Area A P2-7: widget/floating identity must match the
+    // signed-in Firebase user. Stored prefs / DB-latest / a caller
+    // override were trusted blindly — after a sign-out that missed
+    // the prefs clear (or an account switch), taps counted under the
+    // previous uid and could never sync (or resurrected its data).
+    // Firebase currentUser persists offline, so a null user with
+    // Auth available means signed out. Auth unavailable (not yet
+    // initialized) falls back to the stored id, as before.
+    internal data class FirebaseIdentity(val authAvailable: Boolean, val uid: String?)
+
+    internal fun firebaseIdentity(): FirebaseIdentity = try {
+        FirebaseIdentity(true, Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() })
+    } catch (_: Exception) {
+        FirebaseIdentity(false, null)
+    }
+
+    /**
+     * Pure identity resolution: returns the uid taps may count under,
+     * or [FALLBACK_USER_ID] to refuse. An override that disagrees
+     * with the signed-in user refuses (caller expected someone else);
+     * a stale stored id is replaced by the signed-in uid.
+     */
+    internal fun verifiedUserId(
+        override: String?,
+        stored: String?,
+        identity: FirebaseIdentity,
+        signedOut: Boolean
+    ): String {
+        val cleanOverride = override?.trim()?.takeIf { it.isNotBlank() }
+        if (identity.authAvailable) {
+            val firebaseUid = identity.uid ?: return FALLBACK_USER_ID
+            if (cleanOverride != null && cleanOverride != firebaseUid) {
+                return FALLBACK_USER_ID
+            }
+            return firebaseUid
+        }
+        if (signedOut) return FALLBACK_USER_ID
+        return cleanOverride ?: stored?.trim()?.takeIf { it.isNotBlank() }
+            ?: FALLBACK_USER_ID
+    }
+
     fun setActiveUserId(context: Context, userId: String?) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 1 Area A: the cached counts belong to one user. Sign-out
@@ -124,6 +165,10 @@ object WidgetAndFloatingBridge {
         // user) caches nothing either.
         if (explicitOwner != null && explicitOwner != activeUserId) return
         val ownerId = explicitOwner ?: activeUserId ?: return
+        // Round 3 Area A P2-7: never cache counts for a user who is
+        // not the signed-in Firebase user.
+        val identity = firebaseIdentity()
+        if (identity.authAvailable && identity.uid != ownerId) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -147,6 +192,12 @@ object WidgetAndFloatingBridge {
         if (activeUserId == null || cachedUserId != activeUserId) {
             return 0L to 0L
         }
+        // Round 3 Area A P2-7: cached counts render only for the
+        // signed-in Firebase user.
+        val identity = firebaseIdentity()
+        if (identity.authAvailable && identity.uid != activeUserId) {
+            return 0L to 0L
+        }
         val storedDate = prefs.getString(KEY_CACHED_DATE_KEY, null)
         val today = if (storedDate == todayKey) {
             prefs.getLong(KEY_CACHED_TODAY_COUNT, 0L).coerceAtLeast(0L)
@@ -162,20 +213,29 @@ object WidgetAndFloatingBridge {
         db: AppDatabase = AppDatabase.getInstance(context),
         userIdOverride: String? = null
     ): String {
-        if (!userIdOverride.isNullOrBlank()) return userIdOverride.trim()
-        getStoredActiveUserId(context)?.let { return it }
-        val firebaseUid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
-        if (!firebaseUid.isNullOrBlank()) {
-            setActiveUserId(context, firebaseUid)
-            return firebaseUid
-        }
-        // Round 1 Area A: after an explicit sign-out the database
-        // fallback must not resurrect that user — their profile row
-        // stays in Room, so "latest profile" IS the signed-out user.
         val signedOut = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_SIGNED_OUT, false)
-        if (signedOut) return FALLBACK_USER_ID
+        val identity = firebaseIdentity()
+        val verified = verifiedUserId(
+            override = userIdOverride,
+            stored = getStoredActiveUserId(context),
+            identity = identity,
+            signedOut = signedOut
+        )
+        if (verified != FALLBACK_USER_ID) {
+            if (getStoredActiveUserId(context) != verified) {
+                setActiveUserId(context, verified)
+            }
+            return verified
+        }
+        // Auth available but signed out / override mismatch: refuse.
+        // The DB-latest fallback must not resurrect a signed-out user
+        // (Round 1) or override Firebase identity (Round 3 P2-7).
+        if (identity.authAvailable || signedOut || !userIdOverride.isNullOrBlank()) {
+            return FALLBACK_USER_ID
+        }
+        // Auth not initialized yet (early boot): DB fallback as before.
         val latestFromDb = runCatching { db.userProfileDao().getLatestUserId() }.getOrNull()
         if (!latestFromDb.isNullOrBlank()) {
             setActiveUserId(context, latestFromDb)
@@ -184,11 +244,16 @@ object WidgetAndFloatingBridge {
         return FALLBACK_USER_ID
     }
 
-    /** Synchronous check for a real signed-in/stored user (no DB read). */
+    /** Synchronous check for a real signed-in user (no DB read). */
     fun hasRealUserId(context: Context): Boolean {
         val appContext = context.applicationContext
-        if (!getStoredActiveUserId(appContext).isNullOrBlank()) return true
-        return runCatching { Firebase.auth.currentUser?.uid }.getOrNull()?.isNotBlank() == true
+        val identity = firebaseIdentity()
+        if (identity.authAvailable) return identity.uid != null
+        val signedOut = appContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SIGNED_OUT, false)
+        if (signedOut) return false
+        return !getStoredActiveUserId(appContext).isNullOrBlank()
     }
 
     suspend fun readCountsFromDatabase(
@@ -258,8 +323,12 @@ object WidgetAndFloatingBridge {
             prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, 0L).apply()
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 bridgeScope.launch {
-                    runCatching {
+                    try {
                         com.example.data.DuroodRepository(appContext).syncWithCloud()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Background sync failure retries via SyncWorker.
                     }
                 }
             }

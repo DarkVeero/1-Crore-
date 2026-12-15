@@ -90,6 +90,15 @@ object FloatingCounterManager {
     private val _state = MutableStateFlow(FloatingBubbleUiState())
     val state: StateFlow<FloatingBubbleUiState> = _state.asStateFlow()
 
+    // Round 3 Area A P2-6: pill generation. Every start/stop bumps
+    // it; a tap captures it at entry and its completion may only
+    // mutate state if the generation is unchanged. Without this, a
+    // tap in flight across a stop/restart (or Main<->Group switch)
+    // resurrected the old pill / retargeted the new one on landing.
+    private val generationCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    val generation: Long get() = generationCounter.get()
+    private fun bumpGeneration(): Long = generationCounter.incrementAndGet()
+
     @Volatile
     private var overlayPermissionOverrideForTest: Boolean? = null
 
@@ -255,10 +264,24 @@ object FloatingCounterManager {
 
     private fun scheduleOverlayRecheck(context: Context) {
         val appContext = context.applicationContext
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.postDelayed({
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (prefs.getBoolean(KEY_IS_RUNNING, false) && !FloatingOverlayController.isOverlayShowing()) {
                 FloatingOverlayController.showOverlayViewsIfNeeded(appContext)
+                // Round 3 Area A P3: if the overlay still is not
+                // showing after the retry, this is an orphan — a
+                // foreground service + running prefs with no bubble.
+                // Tear it down instead of leaving it running forever.
+                handler.postDelayed({
+                    val prefs2 = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    if (prefs2.getBoolean(KEY_IS_RUNNING, false) &&
+                        _state.value.isRunning &&
+                        !FloatingOverlayController.isOverlayShowing()
+                    ) {
+                        stopFloatingButton(appContext)
+                    }
+                }, 500L)
             }
         }, 500L)
     }
@@ -276,6 +299,7 @@ object FloatingCounterManager {
     }
 
     fun startFloatingButton(context: Context): Boolean {
+        bumpGeneration()
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -328,6 +352,7 @@ object FloatingCounterManager {
     }
 
     fun startGroupFloatingButton(context: Context, group: GroupItem): Boolean {
+        bumpGeneration()
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -408,6 +433,7 @@ object FloatingCounterManager {
     }
 
     fun stopFloatingButton(context: Context) {
+        bumpGeneration()
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -474,10 +500,15 @@ object FloatingCounterManager {
         }
         val latestTotal = group.effectiveGroupTotal
         if (latestTotal != current.activeGroupTotal || group.name != current.activeGroupName) {
-            _state.value = current.copy(
-                activeGroupName = group.name,
-                activeGroupTotal = latestTotal
-            )
+            _state.update {
+                if (it.isRunning && it.mode == FloatingTargetMode.GROUP &&
+                    it.activeGroupId == groupId
+                ) {
+                    it.copy(activeGroupName = group.name, activeGroupTotal = latestTotal)
+                } else {
+                    it
+                }
+            }
             runCatching {
                 FloatingOverlayController.syncOverlayPresentation(appContext)
             }
@@ -522,6 +553,7 @@ object FloatingCounterManager {
     ): Pair<Long, WidgetCountsSnapshot> {
         val appContext = context.applicationContext
         val current = _state.value
+        val tapGeneration = generation
         // Round 2 Area A P3-15: a tap landing after stop (queued
         // overlay event, stale compose bubble) must not count — the
         // MAIN path incremented with no pill running.
@@ -536,14 +568,14 @@ object FloatingCounterManager {
             val userId = WidgetAndFloatingBridge.resolveUserId(appContext, db, userIdOverride)
             val existingGroup = GroupRepository.getGroupById(appContext, groupId)
             if (existingGroup == null) {
-                stopFloatingButton(appContext)
+                if (generation == tapGeneration) stopFloatingButton(appContext)
                 // Round 2 Area A P2-5: accepted=false so the service
                 // does not pulse/vibrate for a tap that never counted.
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(appContext, db, userIdOverride, todayKey)
                 return 0L to snap.copy(accepted = false)
             }
             if (existingGroup.members.none { it.userId == userId }) {
-                stopFloatingButton(appContext)
+                if (generation == tapGeneration) stopFloatingButton(appContext)
                 val snap = WidgetAndFloatingBridge.readCountsFromDatabase(appContext, db, userIdOverride, todayKey)
                 return 0L to snap.copy(accepted = false)
             }
@@ -625,21 +657,30 @@ object FloatingCounterManager {
             }
 
             val updatedTotal = updatedGroup.effectiveGroupTotal
-            // S-P3-3: atomic increment — the old read-modify-write could
-            // lose a tap when two taps landed at the same time.
-            _state.update {
-                it.copy(
-                    isRunning = true,
-                    mode = FloatingTargetMode.GROUP,
-                    activeGroupId = updatedGroup.id,
-                    activeGroupName = updatedGroup.name,
-                    activeGroupTotal = updatedTotal,
-                    sessionCount = it.sessionCount + 1L,
-                    flashingNumber = null,
-                    tapPulseTick = it.tapPulseTick + 1L,
-                    isDragging = false,
-                    isOverCloseTarget = false
-                )
+            // Round 3 Area A P2-6: the tap counted (group write above
+            // landed), but if the pill was stopped/switched while it
+            // was in flight, completion must not resurrect/retarget
+            // state. Only the same generation updates the UI state.
+            if (generation == tapGeneration) {
+                // S-P3-3: atomic increment — the old read-modify-write
+                // could lose a tap when two taps landed at once.
+                _state.update {
+                    if (!it.isRunning || it.mode != FloatingTargetMode.GROUP ||
+                        it.activeGroupId != updatedGroup.id
+                    ) {
+                        it
+                    } else {
+                        it.copy(
+                            activeGroupName = updatedGroup.name,
+                            activeGroupTotal = updatedTotal,
+                            sessionCount = it.sessionCount + 1L,
+                            flashingNumber = null,
+                            tapPulseTick = it.tapPulseTick + 1L,
+                            isDragging = false,
+                            isOverCloseTarget = false
+                        )
+                    }
+                }
             }
             runCatching {
                 FloatingOverlayController.syncOverlayPresentation(appContext)
@@ -667,27 +708,42 @@ object FloatingCounterManager {
         if (!snapshot.accepted) {
             return _state.value.sessionCount to snapshot
         }
+        // Round 3 Area A P2-6: same generation guard as the group
+        // path — a tap landing after stop/switch counted in Room but
+        // must not resurrect the pill or flash on the new one.
+        if (generation != tapGeneration || !_state.value.isRunning ||
+            _state.value.mode != FloatingTargetMode.MAIN
+        ) {
+            return _state.value.sessionCount to snapshot
+        }
         // S-P3-3: atomic increment via updateAndGet — the returned count
         // is the one actually committed, so rapid taps can no longer
         // compute the same nextSessionCount twice.
         val updatedState = _state.updateAndGet {
-            it.copy(
-                isRunning = true,
-                mode = FloatingTargetMode.MAIN,
-                sessionCount = it.sessionCount + 1L,
-                flashingNumber = it.sessionCount + 1L,
-                isDragging = false,
-                isOverCloseTarget = false
-            )
+            if (!it.isRunning || it.mode != FloatingTargetMode.MAIN) {
+                it
+            } else {
+                it.copy(
+                    sessionCount = it.sessionCount + 1L,
+                    flashingNumber = it.sessionCount + 1L,
+                    isDragging = false,
+                    isOverCloseTarget = false
+                )
+            }
         }
         val nextSessionCount = updatedState.sessionCount
         return nextSessionCount to snapshot
     }
 
     fun onFlashFinished(expectedNumber: Long? = null) {
-        val current = _state.value
-        if (expectedNumber == null || current.flashingNumber == expectedNumber) {
-            _state.value = current.copy(flashingNumber = null)
+        // Round 3 Area A P3: atomic — the read-copy-write could clear
+        // a newer tap's flash (or resurrect a stopped pill's fields).
+        _state.update {
+            if (expectedNumber == null || it.flashingNumber == expectedNumber) {
+                it.copy(flashingNumber = null)
+            } else {
+                it
+            }
         }
     }
 
@@ -736,6 +792,7 @@ object FloatingCounterManager {
     }
 
     fun resetForTest(context: Context) {
+        bumpGeneration()
         overlayPermissionOverrideForTest = null
         runCatching { FloatingOverlayController.removeOverlayViews() }
         context.applicationContext

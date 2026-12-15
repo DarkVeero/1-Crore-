@@ -740,7 +740,7 @@ private fun CustomCounterAmountDialog(
                 )
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(7) },
+                    onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(9) },
                     label = { Text("Enter Amount") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -748,6 +748,18 @@ private fun CustomCounterAmountDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("custom_counter_amount_input")
+                )
+                // Round 3 Area A P3: say the limit instead of
+                // silently truncating a longer amount into a
+                // different (valid-looking) number.
+                Text(
+                    text = if (input.isNotEmpty() && parsed == null) {
+                        "Enter an amount from 1 to 1,000,000."
+                    } else {
+                        "Maximum 1,000,000."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.onCardSubtext
                 )
             }
         },

@@ -13,7 +13,13 @@ data class BackupCustomCounter(
     val id: String,
     val name: String,
     val targetCount: Long,
-    val currentCount: Long
+    val currentCount: Long,
+    // Round 3 Area A P1-2: the counter's sync baseline + edit time at
+    // export, so restore can tell already-synced count from unsynced
+    // taps instead of re-pushing the whole restored count as a delta.
+    // -1 / 0 = old backup without them.
+    val lastSyncedCount: Long = -1L,
+    val updatedAtMillis: Long = 0L
 )
 
 data class BackupPayload(
@@ -43,7 +49,14 @@ data class BackupPayload(
     // their history was empty. Absent in old backups — decode tolerates
     // that.
     val groupDailyLedger: Map<String, Map<String, Long>> = emptyMap(),
-    val droppedLedgerDays: Int = 0
+    val droppedLedgerDays: Int = 0,
+    // Round 3 Area A P1-2: when the backup was exported (0 = old
+    // backup). Restore uses it with each row's updatedAt/baseline to
+    // avoid double-pushing a count already in the cloud.
+    val exportedAtMillis: Long = 0L,
+    // Round 3 Area A P1-2: per-day sync baseline at export (-1/absent
+    // = old backup).
+    val dayLastSyncedCounts: Map<String, Long> = emptyMap()
 )
 
 object BackupCodec {
@@ -68,6 +81,15 @@ object BackupCodec {
     // Round 2 Area A P2-8: restore reads are capped — a multi-GB
     // "backup" picked by mistake OOM-crashed the restore.
     const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+    // Round 3 Area A P3: entry-count caps. The byte cap alone let a
+    // crafted file carry ~a million tiny entries — decode/restore
+    // then churned Room for minutes. Caps sit far above real use
+    // (100 years of days, 1k counters/groups).
+    const val MAX_BACKUP_DAYS = 36_600
+    const val MAX_BACKUP_COUNTERS = 1_000
+    const val MAX_BACKUP_GROUPS = 1_000
+    const val MAX_BACKUP_LEDGER_GROUPS = 1_000
+    const val MAX_BACKUP_LEDGER_DAYS_PER_GROUP = 36_600
 
     private fun isValidId(id: String): Boolean =
         id.length in 1..MAX_ID_LENGTH && idRegex.matches(id)
@@ -128,24 +150,89 @@ object BackupCodec {
         // gate failed with a cryptic mismatch (or, without the gate,
         // the restore silently lost it). Fail loudly, naming the row,
         // BEFORE any file is opened/truncated by the caller.
+        // Round 3 Area A P3: encode validates everything decode would
+        // drop/truncate — profile fields, names, duplicates, entry
+        // counts — failing loudly BEFORE a file is written instead of
+        // producing a backup that restores less than it held.
+        require(days.size <= MAX_BACKUP_DAYS) { "Cannot export backup: too many daily counts." }
+        require(customCounters.count { !it.isDeleted } <= MAX_BACKUP_COUNTERS) {
+            "Cannot export backup: too many custom counters."
+        }
+        require(groups.size <= MAX_BACKUP_GROUPS) { "Cannot export backup: too many groups." }
+        require(groupDailyLedger.size <= MAX_BACKUP_LEDGER_GROUPS) {
+            "Cannot export backup: too many group histories."
+        }
+        if (profile != null) {
+            require(profile.displayName.isNotBlank() && profile.displayName.length <= MAX_DISPLAY_NAME_LENGTH) {
+                "Cannot export backup: display name is invalid."
+            }
+            require(profile.dailyTarget in 1..10_000_000) {
+                "Cannot export backup: daily target is invalid."
+            }
+            require(profile.reminder1Hour in 0..23 && profile.reminder2Hour in 0..23 &&
+                profile.reminder1Minute in 0..59 && profile.reminder2Minute in 0..59) {
+                "Cannot export backup: reminder time is invalid."
+            }
+            require(profile.startedAtMillis == 0L ||
+                profile.startedAtMillis in MIN_MILLIS..System.currentTimeMillis()) {
+                "Cannot export backup: start date is invalid."
+            }
+        }
+        val seenDayKeys = mutableSetOf<String>()
         for (day in days) {
             require(isValidDateKey(day.dateKey)) {
                 "Cannot export backup: day ${day.dateKey} has an invalid date."
             }
+            require(seenDayKeys.add(day.dateKey)) {
+                "Cannot export backup: duplicate day ${day.dateKey}."
+            }
             require(day.count in 0L..MAX_COUNT) {
                 "Cannot export backup: count for ${day.dateKey} is over the supported maximum."
             }
+            require(day.dailyTarget == 0 || day.dailyTarget in 1..10_000_000) {
+                "Cannot export backup: target for ${day.dateKey} is invalid."
+            }
+            require(day.updatedAtMillis == 0L ||
+                day.updatedAtMillis in MIN_MILLIS..System.currentTimeMillis()) {
+                "Cannot export backup: edit time for ${day.dateKey} is invalid."
+            }
+            require(day.lastSyncedCount == -1L || day.lastSyncedCount in 0L..MAX_COUNT) {
+                "Cannot export backup: sync state for ${day.dateKey} is invalid."
+            }
         }
+        val seenCounterIds = mutableSetOf<String>()
         for (counter in customCounters.filter { !it.isDeleted }) {
             require(isValidId(counter.id)) {
                 "Cannot export backup: a counter has an invalid id."
             }
+            require(seenCounterIds.add(counter.id)) {
+                "Cannot export backup: duplicate counter ${counter.name}."
+            }
+            require(counter.name.isNotBlank() && counter.name.trim().length <= MAX_DISPLAY_NAME_LENGTH) {
+                "Cannot export backup: a counter name is invalid."
+            }
             require(counter.targetCount in 1L..MAX_COUNT && counter.currentCount in 0L..MAX_COUNT) {
                 "Cannot export backup: counter ${counter.name} is over the supported maximum."
             }
+            require(counter.lastSyncedCount == -1L || counter.lastSyncedCount in 0L..MAX_COUNT) {
+                "Cannot export backup: sync state for counter ${counter.name} is invalid."
+            }
+            require(counter.updatedAtMillis == 0L ||
+                counter.updatedAtMillis in MIN_MILLIS..System.currentTimeMillis()) {
+                "Cannot export backup: edit time for counter ${counter.name} is invalid."
+            }
+        }
+        val seenGroupIdsEncode = mutableSetOf<String>()
+        for (group in groups) {
+            val gid = group.optString("id", "").trim()
+            require(isValidId(gid)) { "Cannot export backup: a group has an invalid id." }
+            require(seenGroupIdsEncode.add(gid)) { "Cannot export backup: duplicate group." }
         }
         for ((gid, daysMap) in groupDailyLedger) {
             require(isValidId(gid)) { "Cannot export backup: a group history has an invalid id." }
+            require(daysMap.size <= MAX_BACKUP_LEDGER_DAYS_PER_GROUP) {
+                "Cannot export backup: a group history is too large."
+            }
             for ((dateKey, count) in daysMap) {
                 if (count <= 0L) continue
                 require(isValidDateKey(dateKey) && count <= MAX_COUNT) {
@@ -182,6 +269,10 @@ object BackupCodec {
                     if (day.dailyTarget > 0) {
                         put("dailyTarget", day.dailyTarget)
                     }
+                    // Round 3 Area A P1-2: carry the sync baseline.
+                    if (day.lastSyncedCount >= 0L) {
+                        put("lastSyncedCount", day.lastSyncedCount)
+                    }
                 })
             }
             put("dailyCounts", arr)
@@ -190,9 +281,12 @@ object BackupCodec {
             customCounters.filter { !it.isDeleted }.forEach { c ->
                 countersArr.put(JSONObject().apply {
                     put("id", c.id)
-                    put("name", c.name)
+                    put("name", c.name.trim())
                     put("targetCount", c.targetCount)
                     put("currentCount", c.currentCount)
+                    // Round 3 Area A P1-2: baseline + edit time.
+                    if (c.lastSyncedCount >= 0L) put("lastSyncedCount", c.lastSyncedCount)
+                    if (c.updatedAtMillis > 0L) put("updatedAtMillis", c.updatedAtMillis)
                 })
             }
             put("customCounters", countersArr)
@@ -227,10 +321,13 @@ object BackupCodec {
 
     fun decode(jsonText: String): BackupPayload {
         val root = JSONObject(jsonText)
+        val exportedAtMillis = root.optLong("exportedAtMillis", 0L)
+            .takeIf { it in MIN_MILLIS..System.currentTimeMillis() } ?: 0L
         val profileObj = root.optJSONObject("profile")
         val arr = root.optJSONArray("dailyCounts") ?: JSONArray()
         val dayUpdatedAtMillisMap = mutableMapOf<String, Long>()
         val dayDailyTargetsMap = mutableMapOf<String, Int>()
+        val dayLastSyncedCountsMap = mutableMapOf<String, Long>()
         // Round 1 Area A: duplicate dateKeys collapse to the highest
         // count (restore merges by max anyway; duplicates previously
         // double-counted restoredItems and let the last copy win the
@@ -239,7 +336,10 @@ object BackupCodec {
         // Round 2 Area A P3-9: only INVALID entries count as dropped;
         // a valid duplicate collapsing into one row is not a skip.
         var invalidDays = 0
-        for (i in 0 until arr.length()) {
+        // Round 3 Area A P3: entries past the cap are dropped+counted,
+        // never iterated into Room.
+        if (arr.length() > MAX_BACKUP_DAYS) invalidDays += arr.length() - MAX_BACKUP_DAYS
+        for (i in 0 until minOf(arr.length(), MAX_BACKUP_DAYS)) {
             val item = arr.optJSONObject(i)
             if (item == null) { invalidDays++; continue }
             val dateKey = item.optString("dateKey", "").trim()
@@ -257,6 +357,15 @@ object BackupCodec {
                         val previousUpdatedAt = dayUpdatedAtMillisMap[dateKey] ?: 0L
                         if (updatedAt > previousUpdatedAt) {
                             dayUpdatedAtMillisMap[dateKey] = updatedAt
+                        }
+                    }
+                }
+                if (item.has("lastSyncedCount")) {
+                    val baseline = item.optLong("lastSyncedCount", -1L)
+                    if (baseline in 0L..MAX_COUNT) {
+                        val previousBaseline = dayLastSyncedCountsMap[dateKey] ?: -1L
+                        if (baseline > previousBaseline) {
+                            dayLastSyncedCountsMap[dateKey] = baseline
                         }
                     }
                 }
@@ -278,7 +387,10 @@ object BackupCodec {
         // 100M cap (see MAX_COUNT).
         val countersById = linkedMapOf<String, BackupCustomCounter>()
         var invalidCounters = 0
-        for (i in 0 until countersArr.length()) {
+        if (countersArr.length() > MAX_BACKUP_COUNTERS) {
+            invalidCounters += countersArr.length() - MAX_BACKUP_COUNTERS
+        }
+        for (i in 0 until minOf(countersArr.length(), MAX_BACKUP_COUNTERS)) {
             val item = countersArr.optJSONObject(i)
             if (item == null) { invalidCounters++; continue }
             val id = item.optString("id", "").trim()
@@ -288,7 +400,13 @@ object BackupCodec {
             if (isValidId(id) && name.isNotEmpty() &&
                 target in 1L..MAX_COUNT && current in 0L..MAX_COUNT
             ) {
-                val candidate = BackupCustomCounter(id, name.take(80), target, current)
+                val counterBaseline = item.optLong("lastSyncedCount", -1L)
+                    .takeIf { it in 0L..MAX_COUNT } ?: -1L
+                val counterUpdatedAt = item.optLong("updatedAtMillis", 0L)
+                    .takeIf { it in MIN_MILLIS..System.currentTimeMillis() } ?: 0L
+                val candidate = BackupCustomCounter(
+                    id, name.take(80), target, current, counterBaseline, counterUpdatedAt
+                )
                 val previous = countersById[id]
                 if (previous == null || current > previous.currentCount) {
                     countersById[id] = candidate
@@ -304,8 +422,11 @@ object BackupCodec {
         val groupsArr = root.optJSONArray("groups") ?: JSONArray()
         var invalidGroups = 0
         val seenGroupIds = mutableSetOf<String>()
+        if (groupsArr.length() > MAX_BACKUP_GROUPS) {
+            invalidGroups += groupsArr.length() - MAX_BACKUP_GROUPS
+        }
         val groups = buildList {
-            for (i in 0 until groupsArr.length()) {
+            for (i in 0 until minOf(groupsArr.length(), MAX_BACKUP_GROUPS)) {
                 val item = groupsArr.optJSONObject(i)
                 val gid = item?.optString("id", "")?.trim().orEmpty()
                 if (item != null && isValidId(gid)) {
@@ -324,8 +445,14 @@ object BackupCodec {
         val groupDailyLedger = buildMap {
             if (ledgerObj != null) {
                 val groupIds = ledgerObj.keys()
+                var ledgerGroupsSeen = 0
                 while (groupIds.hasNext()) {
                     val gid = groupIds.next()
+                    ledgerGroupsSeen++
+                    if (ledgerGroupsSeen > MAX_BACKUP_LEDGER_GROUPS) {
+                        droppedLedgerDays++
+                        continue
+                    }
                     val daysObj = ledgerObj.optJSONObject(gid)
                     if (!isValidId(gid) || daysObj == null) {
                         droppedLedgerDays++
@@ -333,8 +460,14 @@ object BackupCodec {
                     }
                     val daysMap = buildMap {
                         val dateKeys = daysObj.keys()
+                        var ledgerDaysSeen = 0
                         while (dateKeys.hasNext()) {
                             val dateKey = dateKeys.next()
+                            ledgerDaysSeen++
+                            if (ledgerDaysSeen > MAX_BACKUP_LEDGER_DAYS_PER_GROUP) {
+                                droppedLedgerDays++
+                                continue
+                            }
                             val count = daysObj.optLong(dateKey, -1L)
                             if (isValidDateKey(dateKey) && count in 1L..MAX_COUNT) {
                                 put(dateKey, count)
@@ -375,7 +508,9 @@ object BackupCodec {
             dayUpdatedAtMillis = dayUpdatedAtMillisMap,
             dayDailyTargets = dayDailyTargetsMap,
             groupDailyLedger = groupDailyLedger,
-            droppedLedgerDays = droppedLedgerDays
+            droppedLedgerDays = droppedLedgerDays,
+            exportedAtMillis = exportedAtMillis,
+            dayLastSyncedCounts = dayLastSyncedCountsMap
         )
     }
 
@@ -415,7 +550,8 @@ object BackupCodec {
                     dateKey = dateKey,
                     count = count,
                     updatedAtMillis = firstPass.dayUpdatedAtMillis[dateKey] ?: 0L,
-                    dailyTarget = firstPass.dayDailyTargets[dateKey] ?: 0
+                    dailyTarget = firstPass.dayDailyTargets[dateKey] ?: 0,
+                    lastSyncedCount = firstPass.dayLastSyncedCounts[dateKey] ?: -1L
                 )
             }
             val syntheticCounters = firstPass.customCounters.map { c ->
@@ -424,7 +560,9 @@ object BackupCodec {
                     userId = "verify_gate",
                     name = c.name,
                     targetCount = c.targetCount,
-                    currentCount = c.currentCount
+                    currentCount = c.currentCount,
+                    updatedAtMillis = c.updatedAtMillis,
+                    lastSyncedCount = c.lastSyncedCount
                 )
             }
             val reEncoded = encode(syntheticProfile, syntheticDays, syntheticCounters, firstPass.groups, firstPass.groupDailyLedger)
@@ -451,6 +589,9 @@ object BackupCodec {
             // R4-C9: per-day targets must survive the round-trip too.
             if (firstPass.dayDailyTargets != secondPass.dayDailyTargets) {
                 return Result.failure(IllegalStateException("Backup restore-test gate failed: day dailyTarget mismatch."))
+            }
+            if (firstPass.dayLastSyncedCounts != secondPass.dayLastSyncedCounts) {
+                return Result.failure(IllegalStateException("Backup restore-test gate failed: day baseline mismatch."))
             }
             if (firstPass.customCounters != secondPass.customCounters) {
                 return Result.failure(IllegalStateException("Backup restore-test gate failed: custom counters mismatch."))

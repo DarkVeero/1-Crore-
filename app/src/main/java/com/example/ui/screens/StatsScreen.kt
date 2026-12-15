@@ -94,8 +94,15 @@ fun StatsScreen(uiState: MainUiState) {
                     ) {
                         StatCell(
                             label = "TARGET STREAK",
-                            value = "${uiState.currentStreak} days",
-                            subtext = "Meeting ${formatNumber(uiState.dailyTarget.toLong())}/day",
+                            value = if (uiState.currentStreak == 1) {
+                                "1 day"
+                            } else {
+                                "${uiState.currentStreak} days"
+                            },
+                            // Round 3 Area A P3: the streak is judged
+                            // by each day's own recorded target, not
+                            // today's — the subtext said otherwise.
+                            subtext = "Meeting each day's target",
                             modifier = Modifier.weight(1f)
                         )
                         Box(

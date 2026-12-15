@@ -69,7 +69,11 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 .getSharedPreferences(TOKEN_PREFS_NAME, Context.MODE_PRIVATE)
             prefs.getString(KEY_WIDGET_TOKEN, null)?.takeIf { it.isNotBlank() }?.let { return it }
             val token = java.util.UUID.randomUUID().toString()
-            prefs.edit().putString(KEY_WIDGET_TOKEN, token).apply()
+            // Round 3 Area A P3: commit, not apply — a PendingIntent
+            // carrying this token can outlive the process, and an
+            // async apply lost on process death made every widget
+            // tap fail the token check after restart.
+            prefs.edit().putString(KEY_WIDGET_TOKEN, token).commit()
             return token
         }
 
@@ -81,6 +85,23 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                     it == ACTION_WIDGET_OPEN_COUNTER ||
                     it == ACTION_WIDGET_ENABLE_FLOATING
             }
+
+        // Round 3 Area A P3: the whitelist alone let any app drive
+        // MainActivity's widget actions (e.g. enable the floating
+        // pill) by sending the extra itself. The action is honoured
+        // only with the per-install token our PendingIntents carry.
+        fun verifiedWidgetAction(context: Context, intent: Intent?): String? {
+            val action = sanitizeWidgetAction(
+                intent?.getStringExtra(EXTRA_WIDGET_ACTION)
+            ) ?: return null
+            return if (intent?.getStringExtra(EXTRA_WIDGET_TOKEN) ==
+                widgetActionToken(context)
+            ) {
+                action
+            } else {
+                null
+            }
+        }
         const val EXTRA_WIDGET_ACTION = "extra_one_crore_widget_action"
         const val ACTION_WIDGET_ADD_CUSTOM = "widget_action_add_custom"
         const val ACTION_WIDGET_OPEN_COUNTER = "widget_action_open_counter"
@@ -128,6 +149,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP
                     putExtra(EXTRA_WIDGET_ACTION, ACTION_WIDGET_ENABLE_FLOATING)
+                    putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
                 }
                 val startedMain = runCatching {
                     appContext.startActivity(launchIntent)
@@ -161,6 +183,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_WIDGET_ACTION, ACTION_WIDGET_ADD_CUSTOM)
+                putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
             }
             val addCustomPendingIntent = PendingIntent.getActivity(
                 appContext,
@@ -176,6 +199,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_WIDGET_ACTION, ACTION_WIDGET_OPEN_COUNTER)
+                putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
             }
             val openCounterPendingIntent = PendingIntent.getActivity(
                 appContext,

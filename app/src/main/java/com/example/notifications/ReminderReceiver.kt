@@ -9,7 +9,10 @@ import kotlinx.coroutines.launch
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // Round 3 Area A P3: validate the slot; an invalid extra is
+        // ignored instead of firing as slot 2.
         val slot = intent.getIntExtra(ReminderScheduler.EXTRA_SLOT, 1)
+        if (!ReminderScheduler.isValidSlot(slot)) return
         val triggerMillis = intent
             .getLongExtra(ReminderScheduler.EXTRA_TRIGGER_MILLIS, 0L)
             .takeIf { it > 0L }
@@ -22,6 +25,8 @@ class ReminderReceiver : BroadcastReceiver() {
                     allowCatchUp = false,
                     expectedTriggerMillis = triggerMillis
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Bug-hunt 6 Dec 2026: the receiver coroutine had
                 // try/finally but no catch — a throw in the reminder

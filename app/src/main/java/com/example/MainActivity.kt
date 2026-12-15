@@ -42,9 +42,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ThemePreferenceStore.reloadFromDevicePrefs(this)
         pendingVerificationCode = extractVerificationOobCode(intent?.data)
-        pendingWidgetAction = OneCroreWidgetProvider.sanitizeWidgetAction(
-            intent?.getStringExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
-        )
+        // Round 3 Area A P3: token-verified widget action only.
+        pendingWidgetAction = OneCroreWidgetProvider.verifiedWidgetAction(this, intent)
         pendingAnnouncementRequest = AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)
         pendingOpenUpdateInstall = intent?.getBooleanExtra(
             UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
@@ -113,9 +112,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingVerificationCode = extractVerificationOobCode(intent.data)
-        OneCroreWidgetProvider.sanitizeWidgetAction(
-            intent.getStringExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
-        )?.let { action ->
+        OneCroreWidgetProvider.verifiedWidgetAction(this, intent)?.let { action ->
             pendingWidgetAction = action
         }
         AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)?.let { request ->

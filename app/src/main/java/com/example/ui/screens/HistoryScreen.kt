@@ -465,6 +465,12 @@ private fun AddPastDateDialog(
         false
     }
     val parsedCount = countInput.toLongOrNull()?.takeIf { it in 0L..100_000_000L }
+    // Round 3 Area A P3: logging a NEW date as 0 creates no row —
+    // Save stays disabled instead of closing as if it saved. Zero
+    // is only meaningful as a reduction of an existing day.
+    val existingCount = existingByDate[dateInput.trim()] ?: 0L
+    val isMeaningfulSave = parsedCount != null &&
+        (parsedCount > 0L || existingCount > 0L)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -499,6 +505,13 @@ private fun AddPastDateDialog(
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (parsedCount == 0L && existingCount == 0L) {
+                    Text(
+                        text = "Enter a count above 0 to log this date.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.onCardSubtext
+                    )
+                }
             }
         },
         confirmButton = {
@@ -508,9 +521,9 @@ private fun AddPastDateDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = validDate && parsedCount != null,
+                    enabled = validDate && isMeaningfulSave,
                     onClick = {
-                        if (validDate && parsedCount != null) {
+                        if (validDate && isMeaningfulSave && parsedCount != null) {
                             onSave(dateInput.trim(), parsedCount)
                         }
                     }

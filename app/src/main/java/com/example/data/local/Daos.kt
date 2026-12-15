@@ -33,6 +33,27 @@ interface UserProfileDao {
 
     @Query("DELETE FROM user_profiles WHERE userId = :userId")
     suspend fun deleteProfile(userId: String)
+
+    // Round 3 Area A P2-2: compare-and-upsert for the cloud profile
+    // pull — a Settings edit landing between the merge read and the
+    // pull upsert must not be overwritten by stale cloud values.
+    @Transaction
+    suspend fun upsertProfileIfUnchanged(
+        expectedUpdatedAtMillis: Long?,
+        expectedPendingSync: Boolean?,
+        entity: UserProfileEntity
+    ): Boolean {
+        val current = getProfile(entity.userId)
+        val unchanged = if (expectedUpdatedAtMillis == null) {
+            current == null
+        } else {
+            current != null && current.updatedAtMillis == expectedUpdatedAtMillis &&
+                (expectedPendingSync == null || current.pendingSync == expectedPendingSync)
+        }
+        if (!unchanged) return false
+        upsertProfile(entity)
+        return true
+    }
 }
 
 @Dao
@@ -136,7 +157,19 @@ interface DailyCountDao {
     suspend fun adjustDay(userId: String, dateKey: String, delta: Long, nowMillis: Long) {
         if (delta == 0L) return
         val existing = getDay(userId, dateKey)
-        val newCount = ((existing?.count ?: 0L) + delta).coerceIn(0L, 100_000_000L)
+        // Round 3 Area A P3: logging/editing an absent date to 0 (or
+        // below) must not create a zero row that then syncs/shows in
+        // History. Only a positive result creates the row.
+        if (existing == null && delta < 0L) return
+        // Round 3 Area A P3: an adjust never lowers a count already
+        // above the 100M cap by clamping it down (positive delta on a
+        // poisoned row); a deliberate negative adjust lowers from the
+        // actual value.
+        val rawCount = (existing?.count ?: 0L) + delta
+        val newCount = when {
+            delta > 0L -> maxOf(existing?.count ?: 0L, rawCount.coerceIn(0L, 100_000_000L))
+            else -> rawCount.coerceAtLeast(0L)
+        }
         upsertDay(
             DailyCountEntity(
                 userId = userId,
@@ -156,6 +189,8 @@ interface DailyCountDao {
     @Transaction
     suspend fun setDayCount(userId: String, dateKey: String, count: Long, nowMillis: Long) {
         val existing = getDay(userId, dateKey)
+        // Round 3 Area A P3: setting an absent date to 0 creates no row.
+        if (existing == null && count <= 0L) return
         upsertDay(
             DailyCountEntity(
                 userId = userId,
@@ -197,7 +232,7 @@ interface DailyCountDao {
     // the count.
     @Query(
         "UPDATE daily_counts SET " +
-            "count = :finalCount + MAX(count - :snapshotCount, 0), " +
+            "count = MIN(100000000, :finalCount + MAX(count - :snapshotCount, 0)), " +
             "pendingSync = CASE WHEN count > :snapshotCount THEN 1 ELSE 0 END, " +
             "isManualEdit = 0, lastSyncedCount = :finalCount " +
             "WHERE userId = :userId AND dateKey = :dateKey AND isManualEdit = 0"
@@ -236,6 +271,37 @@ interface DailyCountDao {
 
     @Query("UPDATE daily_counts SET pendingSync = 1 WHERE userId = :userId")
     suspend fun markAllDaysPendingSync(userId: String)
+
+    // Round 3 Area A P2-1: after a failed Auth delete the cloud docs
+    // may already be wiped — rows must re-push as never-pushed
+    // (baseline -1), or the deleted-elsewhere purge drops counters
+    // whose cloud doc the delete itself removed.
+    @Query("UPDATE daily_counts SET pendingSync = 1, lastSyncedCount = -1 WHERE userId = :userId")
+    suspend fun markAllDaysForRepush(userId: String)
+
+    // Round 3 Area A P2-2: compare-and-upsert for the cloud merge —
+    // the merge resolved from a fresh read, but a tap/edit landing
+    // between that read and a plain upsert was overwritten by the
+    // resolved value. The write lands only if the row is still
+    // exactly the snapshot the resolution was based on (or still
+    // absent, when expectedCount is null).
+    @Transaction
+    suspend fun upsertDayIfUnchanged(
+        expectedCount: Long?,
+        expectedUpdatedAtMillis: Long?,
+        entity: DailyCountEntity
+    ): Boolean {
+        val current = getDay(entity.userId, entity.dateKey)
+        val unchanged = if (expectedCount == null) {
+            current == null
+        } else {
+            current != null && current.count == expectedCount &&
+                current.updatedAtMillis == (expectedUpdatedAtMillis ?: current.updatedAtMillis)
+        }
+        if (!unchanged) return false
+        upsertDay(entity)
+        return true
+    }
 
     @Query("DELETE FROM daily_counts WHERE userId = :userId")
     suspend fun deleteAllForUser(userId: String)
@@ -287,9 +353,17 @@ interface CustomCounterDao {
         if (delta == 0L) return
         val existing = getCounter(counterId) ?: return
         if (existing.userId != userId || existing.isDeleted) return
+        // Round 3 Area A P3: same over-cap rule as adjustDay — a
+        // positive adjust must not clamp a >100M count down to the cap.
+        val rawCount = existing.currentCount + delta
+        val newCount = if (delta > 0L) {
+            maxOf(existing.currentCount, rawCount.coerceIn(0L, 100_000_000L))
+        } else {
+            rawCount.coerceAtLeast(0L)
+        }
         upsertCounter(
             existing.copy(
-                currentCount = (existing.currentCount + delta).coerceIn(0L, 100_000_000L),
+                currentCount = newCount,
                 pendingSync = true,
                 // Fix 115 (Round 6 S6-P3-5): an edit-dialog reduction is a
                 // manual edit, exactly like adjustDay — otherwise a sync
@@ -362,7 +436,7 @@ interface CustomCounterDao {
     // rebaseDayAfterPush for custom counters.
     @Query(
         "UPDATE custom_counters SET " +
-            "currentCount = :finalCount + MAX(currentCount - :snapshotCount, 0), " +
+            "currentCount = MIN(100000000, :finalCount + MAX(currentCount - :snapshotCount, 0)), " +
             "pendingSync = CASE WHEN currentCount > :snapshotCount THEN 1 ELSE 0 END, " +
             "isManualEdit = 0, lastSyncedCount = :finalCount " +
             "WHERE id = :id AND isManualEdit = 0"
@@ -391,6 +465,38 @@ interface CustomCounterDao {
 
     @Query("UPDATE custom_counters SET pendingSync = 1 WHERE userId = :userId")
     suspend fun markAllCountersPendingSync(userId: String)
+
+    // Round 3 Area A P2-1: counter twin of markAllDaysForRepush.
+    // Deleted tombstones stay deleted (pending so the delete retries);
+    // live rows re-push as never-pushed.
+    @Query("UPDATE custom_counters SET pendingSync = 1, lastSyncedCount = -1 WHERE userId = :userId")
+    suspend fun markAllCountersForRepush(userId: String)
+
+    // Round 3 Area A P2-2: counter twin of upsertDayIfUnchanged.
+    // Also refuses to steal another user's row (P2-4): if the row
+    // exists under a different userId the write never lands.
+    @Transaction
+    suspend fun upsertCounterIfUnchanged(
+        expected: CustomCounterEntity?,
+        entity: CustomCounterEntity
+    ): Boolean {
+        val current = getCounter(entity.id)
+        if (current != null && current.userId != entity.userId) return false
+        val unchanged = if (expected == null) {
+            current == null
+        } else {
+            current != null && current.userId == expected.userId &&
+                current.currentCount == expected.currentCount &&
+                current.updatedAtMillis == expected.updatedAtMillis &&
+                current.name == expected.name &&
+                current.targetCount == expected.targetCount &&
+                current.isDeleted == expected.isDeleted &&
+                current.isManualEdit == expected.isManualEdit
+        }
+        if (!unchanged) return false
+        upsertCounter(entity)
+        return true
+    }
 
     @Query("DELETE FROM custom_counters WHERE userId = :userId")
     suspend fun deleteAllForUser(userId: String)
