@@ -18,7 +18,15 @@ data class UserProfileEntity(
     val lastSyncedAtMillis: Long = 0L,
     val pendingSync: Boolean = false,
     val updatedAtMillis: Long = System.currentTimeMillis(),
-    val themeMode: String = "bw"
+    val themeMode: String = "bw",
+    // Round 6 Area A P2: per-field edit stamps for the profile
+    // merge. One whole-row timestamp meant a pending name edit on
+    // this phone reverted a newer plan/reminder edit from another
+    // phone (and vice versa). 0 = legacy row, no field evidence.
+    val displayNameUpdatedAtMillis: Long = 0L,
+    val dailyTargetUpdatedAtMillis: Long = 0L,
+    val remindersUpdatedAtMillis: Long = 0L,
+    val themeUpdatedAtMillis: Long = 0L
 )
 
 @Entity(
@@ -47,7 +55,13 @@ data class DailyCountEntity(
      * first sync treats the current cloud count as the baseline, so
      * nothing double-counts. maxOf stays only as the migration guard.
      */
-    val lastSyncedCount: Long = -1L
+    val lastSyncedCount: Long = -1L,
+    // Round 6 Area A P2: pendingSync alone could not tell a
+    // count-only pending row (taps) from a metadata-pending row
+    // (dailyTarget not yet uploaded) — a tap-pending row whose
+    // target merely differed from a newer cloud target blocked
+    // the ensure-clear and re-uploaded the stale target over it.
+    val metadataPendingSync: Boolean = false
 )
 
 @Entity(tableName = "custom_counters")

@@ -39,6 +39,64 @@ object WidgetAndFloatingBridge {
     private const val KEY_CACHED_USER_ID = "cached_user_id"
     private const val KEY_SIGNED_OUT = "signed_out"
     private const val KEY_UNSYNCED_TAP_COUNT = "unsynced_tap_count"
+    // Round 6 Area A P1: persisted account-deletion guard. The
+    // ViewModel's in-memory flag never reached the widget /
+    // floating pill / reminders — a widget tap during delete
+    // resolved the still-signed-in Firebase uid and wrote a fresh
+    // row under the account being wiped, and a reminder firing
+    // mid-delete re-armed itself after cancelAll. The guard is
+    // committed (not apply) so every entry point sees it, and it
+    // expires so a process death mid-delete cannot wedge taps
+    // forever (the delete itself is timeout-bounded well under
+    // the expiry).
+    private const val KEY_DELETING_USER_ID = "deleting_user_id"
+    private const val KEY_DELETING_SINCE_MILLIS = "deleting_since_millis"
+    const val DELETION_GUARD_EXPIRY_MILLIS = 10L * 60L * 1000L
+
+    fun beginAccountDeletion(context: Context, userId: String) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DELETING_USER_ID, userId)
+            .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
+            .commit()
+    }
+
+    fun endAccountDeletion(context: Context, userId: String) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return
+        prefs.edit()
+            .remove(KEY_DELETING_USER_ID)
+            .remove(KEY_DELETING_SINCE_MILLIS)
+            .commit()
+    }
+
+    /** The uid whose deletion is in progress, or null. An expired
+     *  guard (process died mid-delete) clears itself. */
+    fun deletingUserId(
+        context: Context,
+        nowMillis: Long = System.currentTimeMillis()
+    ): String? {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val uid = prefs.getString(KEY_DELETING_USER_ID, null)
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val since = prefs.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
+        if (since <= 0L || nowMillis - since > DELETION_GUARD_EXPIRY_MILLIS) {
+            prefs.edit()
+                .remove(KEY_DELETING_USER_ID)
+                .remove(KEY_DELETING_SINCE_MILLIS)
+                .commit()
+            return null
+        }
+        return uid
+    }
+
+    fun isDeletionInProgress(context: Context, userId: String? = null): Boolean {
+        val deleting = deletingUserId(context) ?: return false
+        return userId == null || userId == deleting
+    }
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -156,6 +214,9 @@ object WidgetAndFloatingBridge {
         userId: String? = null
     ) {
         if (userId?.trim() == FALLBACK_USER_ID) return
+        // Round 6 Area A P1: never cache counts for the account
+        // being deleted — the widget would keep showing them.
+        if (isDeletionInProgress(context, userId?.trim())) return
         val explicitOwner = userId?.trim()?.takeIf { it.isNotBlank() }
         val activeUserId = getStoredActiveUserId(context)
         // Round 2 Area A P2-6: counts resolved for a user who is no
@@ -247,6 +308,8 @@ object WidgetAndFloatingBridge {
     /** Synchronous check for a real signed-in user (no DB read). */
     fun hasRealUserId(context: Context): Boolean {
         val appContext = context.applicationContext
+        // Round 6 Area A P1: no pill start during deletion.
+        if (isDeletionInProgress(appContext)) return false
         val identity = firebaseIdentity()
         if (identity.authAvailable) return identity.uid != null
         val signedOut = appContext
@@ -283,7 +346,23 @@ object WidgetAndFloatingBridge {
         nowMillis: Long = System.currentTimeMillis()
     ): WidgetCountsSnapshot {
         val appContext = context.applicationContext
+        // Round 6 Area A P1: widget/floating taps refuse while an
+        // account deletion runs — checked before AND after the
+        // identity resolve, so a guard landing mid-resolve still
+        // blocks the write.
+        if (isDeletionInProgress(appContext)) {
+            return WidgetCountsSnapshot(
+                userId = FALLBACK_USER_ID, todayCount = 0L,
+                totalCount = 0L, accepted = false
+            )
+        }
         val userId = resolveUserId(appContext, db, userIdOverride)
+        if (isDeletionInProgress(appContext, userId)) {
+            return WidgetCountsSnapshot(
+                userId = userId, todayCount = 0L,
+                totalCount = 0L, accepted = false
+            )
+        }
         // R3-P2-27: never count under the fallback id — those taps were
         // orphaned on sign-in. Refuse the write (and the sync queue) and
         // return an empty snapshot; the user must sign in first.
@@ -324,7 +403,9 @@ object WidgetAndFloatingBridge {
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 bridgeScope.launch {
                     try {
-                        com.example.data.DuroodRepository(appContext).syncWithCloud()
+                        if (!isDeletionInProgress(appContext)) {
+                            com.example.data.DuroodRepository(appContext).syncWithCloud()
+                        }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (_: Exception) {

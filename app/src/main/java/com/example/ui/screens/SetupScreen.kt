@@ -112,9 +112,33 @@ fun SetupScreen(
                 ) {
                     OutlinedTextField(
                         value = nameInput,
-                        onValueChange = { if (it.length <= 60) nameInput = it },
+                        // Round 6 Area A (setup): an initial name
+                        // over 60 chars (cloud/Google allow more)
+                        // froze this field — even deleting a
+                        // character stayed over 60 and was
+                        // rejected, exactly like the Settings
+                        // edit-name field Round 5 fixed.
+                        // Shortening is always allowed, and the
+                        // warning below says it must come down to
+                        // 60 before Start (no silent truncation).
+                        onValueChange = {
+                            if (it.length <= 60 || it.length < nameInput.length) {
+                                nameInput = it
+                            }
+                        },
                         label = { Text("Your Name (Display Name)") },
                         singleLine = true,
+                        isError = nameInput.trim().length > 60,
+                        supportingText = if (nameInput.trim().length > 60) {
+                            {
+                                Text(
+                                    "Name is ${nameInput.trim().length} characters — " +
+                                        "please shorten it to 60 or less."
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         colors = appOutlinedTextFieldColors(),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -216,7 +240,8 @@ fun SetupScreen(
 
             BlackPillButton(
                 text = "Start Journey",
-                enabled = parsedDaily > 0 && nameInput.isNotBlank(),
+                enabled = parsedDaily > 0 && nameInput.isNotBlank() &&
+                    nameInput.trim().length <= 60,
                 onClick = {
                     onCompleteSetup(nameInput.trim(), parsedDaily)
                 },

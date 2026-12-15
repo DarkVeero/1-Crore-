@@ -1321,6 +1321,19 @@ private fun EditNameDialog(
                 },
                 label = { Text("Display Name") },
                 singleLine = true,
+                // Round 6 Area A: warn instead of silently
+                // truncating / saving an over-60 stored name.
+                isError = name.trim().length > 60,
+                supportingText = if (name.trim().length > 60) {
+                    {
+                        Text(
+                            "Name is ${name.trim().length} characters — " +
+                                "please shorten it to 60 or less."
+                        )
+                    }
+                } else {
+                    null
+                },
                 colors = appOutlinedTextFieldColors(),
                 modifier = Modifier.fillMaxWidth()
             )
@@ -1332,7 +1345,7 @@ private fun EditNameDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = name.isNotBlank(),
+                    enabled = name.isNotBlank() && name.trim().length <= 60,
                     onClick = { onSave(name.trim()) }
                 )
             }

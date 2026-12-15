@@ -56,7 +56,15 @@ data class BackupPayload(
     val exportedAtMillis: Long = 0L,
     // Round 3 Area A P1-2: per-day sync baseline at export (-1/absent
     // = old backup).
-    val dayLastSyncedCounts: Map<String, Long> = emptyMap()
+    val dayLastSyncedCounts: Map<String, Long> = emptyMap(),
+    // Round 6 Area A P2: profile per-field edit stamps at export
+    // (0 = old backup). Restore applies a backup profile field
+    // only when it is not older than the local field's stamp, so
+    // a stale backup cannot revert a newer name/plan/reminders.
+    val displayNameUpdatedAtMillis: Long = 0L,
+    val dailyTargetUpdatedAtMillis: Long = 0L,
+    val remindersUpdatedAtMillis: Long = 0L,
+    val themeUpdatedAtMillis: Long = 0L
 )
 
 object BackupCodec {
@@ -195,6 +203,14 @@ object BackupCodec {
                 isAllowedMillis(profile.startedAtMillis)) {
                 "Cannot export backup: start date is invalid."
             }
+            require(listOf(
+                profile.displayNameUpdatedAtMillis,
+                profile.dailyTargetUpdatedAtMillis,
+                profile.remindersUpdatedAtMillis,
+                profile.themeUpdatedAtMillis
+            ).all { it == 0L || isAllowedMillis(it) }) {
+                "Cannot export backup: profile edit time is invalid."
+            }
         }
         val seenDayKeys = mutableSetOf<String>()
         for (day in days) {
@@ -273,6 +289,18 @@ object BackupCodec {
                     put("remindersEnabled", profile.remindersEnabled)
                     put("startedAtMillis", profile.startedAtMillis)
                     put("themeMode", com.example.ui.theme.AppThemeMode.fromStorageKey(profile.themeMode).storageKey)
+                    if (profile.displayNameUpdatedAtMillis > 0L) {
+                        put("displayNameUpdatedAtMillis", profile.displayNameUpdatedAtMillis)
+                    }
+                    if (profile.dailyTargetUpdatedAtMillis > 0L) {
+                        put("dailyTargetUpdatedAtMillis", profile.dailyTargetUpdatedAtMillis)
+                    }
+                    if (profile.remindersUpdatedAtMillis > 0L) {
+                        put("remindersUpdatedAtMillis", profile.remindersUpdatedAtMillis)
+                    }
+                    if (profile.themeUpdatedAtMillis > 0L) {
+                        put("themeUpdatedAtMillis", profile.themeUpdatedAtMillis)
+                    }
                 })
             }
             val arr = JSONArray()
@@ -528,7 +556,19 @@ object BackupCodec {
             groupDailyLedger = groupDailyLedger,
             droppedLedgerDays = droppedLedgerDays,
             exportedAtMillis = exportedAtMillis,
-            dayLastSyncedCounts = dayLastSyncedCountsMap
+            dayLastSyncedCounts = dayLastSyncedCountsMap,
+            displayNameUpdatedAtMillis = profileObj
+                ?.optLong("displayNameUpdatedAtMillis", 0L)
+                ?.takeIf { isAllowedMillis(it) } ?: 0L,
+            dailyTargetUpdatedAtMillis = profileObj
+                ?.optLong("dailyTargetUpdatedAtMillis", 0L)
+                ?.takeIf { isAllowedMillis(it) } ?: 0L,
+            remindersUpdatedAtMillis = profileObj
+                ?.optLong("remindersUpdatedAtMillis", 0L)
+                ?.takeIf { isAllowedMillis(it) } ?: 0L,
+            themeUpdatedAtMillis = profileObj
+                ?.optLong("themeUpdatedAtMillis", 0L)
+                ?.takeIf { isAllowedMillis(it) } ?: 0L
         )
     }
 
@@ -560,7 +600,11 @@ object BackupCodec {
                 reminder2Hour = firstPass.reminder2Hour ?: 21,
                 reminder2Minute = firstPass.reminder2Minute ?: 0,
                 remindersEnabled = firstPass.remindersEnabled ?: true,
-                startedAtMillis = firstPass.startedAtMillis ?: 0L
+                startedAtMillis = firstPass.startedAtMillis ?: 0L,
+                displayNameUpdatedAtMillis = firstPass.displayNameUpdatedAtMillis,
+                dailyTargetUpdatedAtMillis = firstPass.dailyTargetUpdatedAtMillis,
+                remindersUpdatedAtMillis = firstPass.remindersUpdatedAtMillis,
+                themeUpdatedAtMillis = firstPass.themeUpdatedAtMillis
             )
             val syntheticDays = firstPass.days.map { (dateKey, count) ->
                 DailyCountEntity(
@@ -613,6 +657,13 @@ object BackupCodec {
             }
             if (firstPass.customCounters != secondPass.customCounters) {
                 return Result.failure(IllegalStateException("Backup restore-test gate failed: custom counters mismatch."))
+            }
+            if (firstPass.displayNameUpdatedAtMillis != secondPass.displayNameUpdatedAtMillis ||
+                firstPass.dailyTargetUpdatedAtMillis != secondPass.dailyTargetUpdatedAtMillis ||
+                firstPass.remindersUpdatedAtMillis != secondPass.remindersUpdatedAtMillis ||
+                firstPass.themeUpdatedAtMillis != secondPass.themeUpdatedAtMillis
+            ) {
+                return Result.failure(IllegalStateException("Backup restore-test gate failed: profile field stamps mismatch."))
             }
             if (firstPass.startedAtMillis != secondPass.startedAtMillis) {
                 return Result.failure(IllegalStateException("Backup restore-test gate failed: startedAtMillis mismatch."))

@@ -228,6 +228,12 @@ object ReminderScheduler {
         now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault())
     ) {
         val appContext = context.applicationContext
+        // Round 6 Area A P1: scheduling refuses during account
+        // deletion — a sync/profile path landing mid-delete used
+        // to re-arm reminders after the delete's cancelAll, and
+        // they then fired for the deleted account. The failed-
+        // delete restore reschedules after the guard clears.
+        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, userId)) return
         saveScheduleConfig(
             context = appContext,
             userId = userId,
@@ -575,6 +581,11 @@ object ReminderScheduler {
         val appContext = context.applicationContext
         val db = dbOverride ?: AppDatabase.getInstance(appContext)
         val uid = resolveReminderUserId(appContext, db) ?: return@withLock false
+        // Round 6 Area A P1: an alarm/work run already in flight
+        // when deletion starts must not send or re-arm.
+        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid)) {
+            return@withLock false
+        }
         // R3-P2-39: a surviving alarm/WorkManager run must not remind a
         // logged-out or deleted user. cancelAll is the only defence today,
         // and it can fail part-way (or a run can already be in flight), so

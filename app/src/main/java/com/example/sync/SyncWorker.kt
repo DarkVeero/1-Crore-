@@ -31,6 +31,14 @@ class SyncWorker(
 
     override suspend fun doWork(): Result {
         val currentUser = Firebase.auth.currentUser ?: return Result.success()
+        // Round 6 Area A P1: background sync/group flush refuse
+        // during account deletion (retry: by then the user is
+        // signed out and this returns success above).
+        if (com.example.widget.WidgetAndFloatingBridge
+                .isDeletionInProgress(applicationContext, currentUser.uid)
+        ) {
+            return Result.retry()
+        }
         val repository = DuroodRepository(applicationContext)
 
         // Fix 322 Step 1 (9 Dec 2026, full A–Z audit): the 15-min

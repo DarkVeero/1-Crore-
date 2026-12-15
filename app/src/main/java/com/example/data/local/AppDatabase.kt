@@ -12,7 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         UserProfileEntity::class, DailyCountEntity::class, CustomCounterEntity::class,
         LocalBookEntity::class, LocalQaEntity::class, LocalDataMetaEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -183,6 +183,32 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Round 6 Area A P2: profile per-field stamps +
+                // metadata-pending flags distinct from count
+                // pending. Field stamps backfill from the row's
+                // updatedAtMillis (best available evidence);
+                // metadata-pending backfills from pendingSync so a
+                // rename/target queued before the upgrade still
+                // uploads once instead of being dropped.
+                db.execSQL("ALTER TABLE `user_profiles` ADD COLUMN `displayNameUpdatedAtMillis` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `user_profiles` ADD COLUMN `dailyTargetUpdatedAtMillis` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `user_profiles` ADD COLUMN `remindersUpdatedAtMillis` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `user_profiles` ADD COLUMN `themeUpdatedAtMillis` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "UPDATE `user_profiles` SET displayNameUpdatedAtMillis = updatedAtMillis, " +
+                        "dailyTargetUpdatedAtMillis = updatedAtMillis, " +
+                        "remindersUpdatedAtMillis = updatedAtMillis, " +
+                        "themeUpdatedAtMillis = updatedAtMillis"
+                )
+                db.execSQL("ALTER TABLE `daily_counts` ADD COLUMN `metadataPendingSync` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `daily_counts` SET metadataPendingSync = pendingSync")
+                db.execSQL("ALTER TABLE `custom_counters` ADD COLUMN `metadataPendingSync` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `custom_counters` SET metadataPendingSync = pendingSync")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -190,7 +216,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "one_crore_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .build()
                     .also { instance = it }
             }

@@ -43,6 +43,12 @@ service cloud.firestore {
              // so deploying this file denied every first sync). Optional so older
              // clients without the field keep working.
              (!('startedAtMillis' in data) || (data.startedAtMillis is int && data.startedAtMillis >= 0)) &&
+             // Round 6 Area A P2: per-field profile edit stamps for
+             // the field-level merge. Optional (older clients).
+             (!('displayNameUpdatedAtMillis' in data) || (data.displayNameUpdatedAtMillis is int && data.displayNameUpdatedAtMillis >= 0)) &&
+             (!('dailyTargetUpdatedAtMillis' in data) || (data.dailyTargetUpdatedAtMillis is int && data.dailyTargetUpdatedAtMillis >= 0)) &&
+             (!('remindersUpdatedAtMillis' in data) || (data.remindersUpdatedAtMillis is int && data.remindersUpdatedAtMillis >= 0)) &&
+             (!('themeUpdatedAtMillis' in data) || (data.themeUpdatedAtMillis is int && data.themeUpdatedAtMillis >= 0)) &&
              // Fix 121 (Round 7 delete redesign): the account-deletion
              // tombstone. Optional so older clients keep working.
              (!('deleted' in data) || data.deleted is bool) &&

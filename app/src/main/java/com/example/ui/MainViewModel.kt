@@ -386,6 +386,15 @@ class MainViewModel(
     // while a delete runs; mutations check it in the VM.
     private val deleteInFlightFlow = MutableStateFlow(false)
     private val deleteInFlight: Boolean get() = deleteInFlightFlow.value
+    // Round 6 Area A P1: every launchSafe mutation is tracked so
+    // account deletion can cancel AND WAIT for in-flight
+    // mutations instead of racing them — the entry/execution
+    // check alone let a mutation that started a moment before
+    // Delete keep writing through the wipe.
+    private val mutationJobs: MutableSet<Job> =
+        java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<Job, Boolean>()
+        )
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     // R1 sync-error surfacing: the last sync failure, if any — shown
     // persistently in Settings DATA & BACKUP until the next successful sync.
@@ -1297,16 +1306,24 @@ class MainViewModel(
             optimisticBaseTodayFlow.value = latestPersistedToday
         }
         optimisticTapDeltaFlow.value += 1L
-        launchSafe {
-            val activeDateKey = refreshCurrentDate().toString()
-            try {
-            repository.incrementCount(currentUserId, activeDateKey, 1L)
-        } finally {
-            optimisticTapDeltaFlow.value -= 1L
+        // Round 6 Area A P2: if the queued tap is refused
+        // (delete started) or cancelled before running, the
+        // optimistic delta is rolled back — it used to leak a
+        // phantom +1 on screen forever.
+        fun rollbackOptimisticTap() {
+            optimisticTapDeltaFlow.value =
+                (optimisticTapDeltaFlow.value - 1L).coerceAtLeast(0L)
             if (optimisticTapDeltaFlow.value == 0L) {
                 optimisticBaseTotalFlow.value = null
                 optimisticBaseTodayFlow.value = null
             }
+        }
+        launchSafe(onRejected = ::rollbackOptimisticTap) {
+            val activeDateKey = refreshCurrentDate().toString()
+            try {
+            repository.incrementCount(currentUserId, activeDateKey, 1L)
+        } finally {
+            rollbackOptimisticTap()
         }
              
             SyncWorker.enqueueWhenOnline(appContext)
@@ -1343,7 +1360,15 @@ class MainViewModel(
 
     fun onEditDayCount(dateKey: String, newCount: Long, oldCount: Long) {
         launchSafe {
-            repository.adjustDayCount(currentUserId, dateKey, newCount - oldCount)
+            // Round 6 Area A P3: the History dialog edits an
+            // ABSOLUTE count ("Durood Count" typed value, and the
+            // reduction confirmation quotes the resulting total).
+            // Applying it as a delta from the dialog-open snapshot
+            // landed on a different number whenever the day moved
+            // while the dialog was open (tap/sync). Set it
+            // absolutely, as typed. oldCount stays for the
+            // caller's reduction detection.
+            repository.setDayCount(currentUserId, dateKey, newCount)
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
@@ -1523,17 +1548,36 @@ class MainViewModel(
         return true
     }
 
-    private fun launchSafe(block: suspend () -> Unit) {
-        viewModelScope.launch {
+    private fun launchSafe(
+        onRejected: () -> Unit = {},
+        block: suspend () -> Unit
+    ) {
+        var executed = false
+        val job = viewModelScope.launch {
             // Checked at EXECUTION too: a mutation queued just
             // before Delete was tapped must not run during it.
-            if (blockedByDelete()) return@launch
+            if (blockedByDelete()) {
+                onRejected()
+                return@launch
+            }
+            executed = true
             try {
                 block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 statusMessageFlow.value = e.message ?: "Something went wrong."
+            }
+        }
+        mutationJobs.add(job)
+        job.invokeOnCompletion { cause ->
+            mutationJobs.remove(job)
+            // Round 6 Area A P2: cancelled before it ever ran
+            // (delete cancelling queued mutations) — the caller
+            // still gets its rejection cleanup, e.g. the
+            // optimistic tap delta must not leak.
+            if (!executed && cause is CancellationException) {
+                onRejected()
             }
         }
     }
@@ -1869,6 +1913,8 @@ class MainViewModel(
                         (if (restoredGroups > 0) " Includes $restoredGroups group${if (restoredGroups == 1) "" else "s"}." else "") +
                         (if (restoredLedgerDays > 0) " Includes $restoredLedgerDays group history day${if (restoredLedgerDays == 1) "" else "s"}." else "") +
                         (if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else "") +
+                        // Round 6 Area A P2: stale-backup warning.
+                        (outcome.warning?.let { " $it" } ?: "") +
                         (if (groupRestoreFailed) " Groups could not be restored — try restoring again." else "")
                 },
                 onFailure = { error ->
@@ -4754,7 +4800,7 @@ class MainViewModel(
         // create is running are ignored; the first tap's callback
         // and status are the only ones that fire.
         if (!createGroupInFlight.compareAndSet(false, true)) return
-        viewModelScope.launch {
+        launchSafe(onRejected = { createGroupInFlight.set(false) }) {
             try {
             val today = refreshCurrentDate()
             val todayKey = today.toString()
@@ -4785,7 +4831,7 @@ class MainViewModel(
                     // Fix 313: seed this member's history doc in the new
                     // group so the other members can open it.
                     if (created.type == GroupType.MAIN_DUROOD) {
-                        viewModelScope.launch { runCatching { pushMemberHistoryForGroup(created.id) } }
+                        launchSafe { runCatching { pushMemberHistoryForGroup(created.id) } }
                     }
                     onCreated(created)
                 },
@@ -4803,10 +4849,15 @@ class MainViewModel(
     // in-flight guard returned silently, so a pending-invite join
     // arriving while a manual join ran lost its callbacks forever
     // (persisted invite never cleared, navigation never happened).
-    private data class PendingJoinRequest(
+    // Round 6 Area B P3 (join queue user/callbacks): the
+    // request is bound to the account that asked; callbacks
+    // are lists so a duplicate same-code request merges into
+    // the queued one instead of joining/navigating twice.
+    private class PendingJoinRequest(
         val code: String,
-        val onJoined: (GroupItem) -> Unit,
-        val onJoinFailed: (Throwable) -> Unit
+        val userId: String,
+        val onJoinedCallbacks: MutableList<(GroupItem) -> Unit>,
+        val onJoinFailedCallbacks: MutableList<(Throwable) -> Unit>
     )
 
     private val pendingJoinRequests = ArrayDeque<PendingJoinRequest>()
@@ -4819,14 +4870,70 @@ class MainViewModel(
         // whether the persisted invite may be cleared.
         onJoinFailed: (Throwable) -> Unit = {}
     ) {
-        if (blockedByDelete()) return
-        pendingJoinRequests.addLast(PendingJoinRequest(code, onJoined, onJoinFailed))
+        if (blockedByDelete()) {
+            // The caller must still learn the join did not run
+            // (transient — a persisted invite is preserved).
+            runCatching {
+                onJoinFailed(
+                    IllegalStateException("Account deletion in progress — please wait.")
+                )
+            }
+            return
+        }
+        val normalizedCode = GroupLogic.normalizeInviteCode(code)
+        val duplicate = pendingJoinRequests.firstOrNull {
+            it.userId == currentUserId && it.code == normalizedCode
+        }
+        if (duplicate != null) {
+            duplicate.onJoinedCallbacks += onJoined
+            duplicate.onJoinFailedCallbacks += onJoinFailed
+            return
+        }
+        pendingJoinRequests.addLast(
+            PendingJoinRequest(
+                normalizedCode, currentUserId,
+                mutableListOf(onJoined), mutableListOf(onJoinFailed)
+            )
+        )
         if (isJoiningGroupFlow.value) return
         isJoiningGroupFlow.value = true
-        viewModelScope.launch {
+        launchSafe(onRejected = {
+            // Delete refused the queued join: fail every queued
+            // request instead of wedging the joining flag/queue.
+            val queued = pendingJoinRequests.toList()
+            pendingJoinRequests.clear()
+            isJoiningGroupFlow.value = false
+            queued.forEach { request ->
+                request.onJoinFailedCallbacks.forEach { callback ->
+                    runCatching {
+                        callback(
+                            IllegalStateException(
+                                "Account deletion in progress — please wait."
+                            )
+                        )
+                    }
+                }
+            }
+        }) {
             try {
                 while (pendingJoinRequests.isNotEmpty()) {
                     val request = pendingJoinRequests.removeFirst()
+                    // Account switched while queued: never join
+                    // as the new account or fire the old
+                    // account's navigation. Transient failure —
+                    // the persisted invite survives.
+                    if (request.userId != currentUserId) {
+                        request.onJoinFailedCallbacks.forEach { callback ->
+                            runCatching {
+                                callback(
+                                    IllegalStateException(
+                                        "Account changed — please try joining again."
+                                    )
+                                )
+                            }
+                        }
+                        continue
+                    }
                     try {
                         val today = refreshCurrentDate()
                         val todayKey = today.toString()
@@ -4849,18 +4956,27 @@ class MainViewModel(
                                 // Fix 313: seed this member's history doc in the
                                 // joined group so the other members can open it.
                                 if (joined.type == GroupType.MAIN_DUROOD) {
-                                    viewModelScope.launch { runCatching { pushMemberHistoryForGroup(joined.id) } }
+                                    launchSafe { runCatching { pushMemberHistoryForGroup(joined.id) } }
                                 }
-                                request.onJoined(joined)
+                                // A throwing callback must not
+                                // kill the queue or re-fire as a
+                                // join failure.
+                                request.onJoinedCallbacks.forEach { callback ->
+                                    runCatching { callback(joined) }
+                                }
                             },
                             onFailure = { err ->
                                 statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Invalid code"
-                                request.onJoinFailed(err)
+                                request.onJoinFailedCallbacks.forEach { callback ->
+                                    runCatching { callback(err) }
+                                }
                             }
                         )
                     } catch (err: Exception) {
                         if (err is kotlinx.coroutines.CancellationException) throw err
-                        request.onJoinFailed(err)
+                        request.onJoinFailedCallbacks.forEach { callback ->
+                            runCatching { callback(err) }
+                        }
                     }
                 }
             } finally {
@@ -4871,7 +4987,7 @@ class MainViewModel(
 
     fun onRenameGroup(groupId: String, newName: String) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
+        launchSafe {
             val result = GroupRepository.renameGroup(
                 context = appContext,
                 userId = currentUserId,
@@ -4901,7 +5017,7 @@ class MainViewModel(
         targetPeriodEndDateKey: String = ""
     ) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
+        launchSafe {
             val result = GroupRepository.setWeeklyTarget(
                 context = appContext,
                 userId = currentUserId,
@@ -4932,7 +5048,7 @@ class MainViewModel(
 
     fun onLeaveGroup(groupId: String, onLeft: () -> Unit = {}) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
+        launchSafe {
             val before = GroupRepository.getGroupById(appContext, groupId)
             val result = GroupRepository.leaveGroup(appContext, currentUserId, groupId)
             result.fold(
@@ -4959,17 +5075,21 @@ class MainViewModel(
 
     fun onDeleteGroup(groupId: String, onDeleted: () -> Unit = {}) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
-            closeGroupDetail(groupId)
-            dirtyGroupSyncIds.remove(groupId)
+        launchSafe {
+            // Round 6 P3: close the detail only when the delete
+            // lands. Closing first stranded the user at the hub
+            // when the delete failed (e.g. demoted in cloud).
             val result = GroupRepository.deleteGroup(appContext, currentUserId, groupId)
             result.fold(
                 onSuccess = {
+                    closeGroupDetail(groupId)
+                    dirtyGroupSyncIds.remove(groupId)
                     reloadUserGroupsAndCelebrations()
                     statusMessageFlow.value = "Group deleted"
                     onDeleted()
                 },
                 onFailure = { err ->
+                    reloadUserGroupsAndCelebrations()
                     statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not delete group."
                 }
             )
@@ -4978,7 +5098,7 @@ class MainViewModel(
 
     fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
+        launchSafe {
             // Fix 142 (Round 9 L2-P1-2): the row's tap target is disabled
             // while the cloud write runs — a tap with no visible effect
             // ("nothing happens") is replaced by a busy row.
@@ -5003,7 +5123,7 @@ class MainViewModel(
 
     fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
+        launchSafe {
             // Fix 142 (Round 9 L2-P1-2): same busy-row rule as add.
             groupOwnerActionUserIdFlow.value = memberUserId
             try {
@@ -5026,7 +5146,7 @@ class MainViewModel(
 
     fun onRemoveGroupMember(groupId: String, memberUserId: String, memberDisplayName: String) {
         if (blockedByDelete()) return
-        viewModelScope.launch {
+        launchSafe {
             // Fix 244: same busy-row rule as the owner actions (Fix 142) —
             // the row goes busy while the cloud removal runs instead of
             // looking dead. The owner stays in the group, so unlike Leave
@@ -5053,7 +5173,7 @@ class MainViewModel(
     fun onAdjustMainGroupCount(groupId: String, delta: Long) {
         if (blockedByDelete()) return
         if (delta == 0L) return
-        viewModelScope.launch {
+        launchSafe {
             val today = refreshCurrentDate()
             val todayKey = today.toString()
             val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
@@ -5081,7 +5201,7 @@ class MainViewModel(
     fun onIncrementCustomZikrGroup(groupId: String, delta: Long) {
         if (blockedByDelete()) return
         if (delta == 0L) return
-        viewModelScope.launch {
+        launchSafe {
             val today = refreshCurrentDate()
             val todayKey = today.toString()
             val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
@@ -5125,25 +5245,60 @@ class MainViewModel(
             return
         }
         deleteInFlightFlow.value = true
+        // Round 6 Area A P1: persisted closed-system guard,
+        // committed BEFORE anything else so widget/floating taps,
+        // reminders, background sync and repository mutations all
+        // refuse from this instant — not only VM entry points.
+        runCatching {
+            WidgetAndFloatingBridge.beginAccountDeletion(appContext, currentUserId)
+        }
         // Round 4 Area A P1: cancel the in-flight sync and block new
         // ones (triggerSync checks deleteInFlight) so nothing
         // re-pushes counts while the account is being deleted. The
         // repository delete additionally waits on syncMutex.
+        // Round 6 Area A P1: also cancel every tracked in-flight
+        // mutation plus the group refresh/flush and initial-load
+        // jobs (their writes could land through the wipe or
+        // resurrect a left group in the local registry); the
+        // delete coroutine waits for them below.
         syncGeneration++
-        syncJob?.cancel()
+        // If the initial load is still running, cancelling it below
+        // leaves initializedFlow=false forever on a failed delete
+        // (stuck on the loading screen) — remember to restart it on
+        // every failure path.
+        val initialLoadWasPending = !initializedFlow.value
+        val jobsToCancel = buildList {
+            syncJob?.let { add(it) }
+            addAll(mutationJobs)
+            openGroupFlushJob?.let { add(it) }
+            openGroupRefreshJob?.let { add(it) }
+            initialLoadJob?.let { add(it) }
+        }
+        jobsToCancel.forEach { it.cancel() }
         syncJob = null
         isSyncingFlow.value = false
         syncInFlight.set(false)
+        // Round 6 Area A P2: release is idempotent and runs from
+        // the delete coroutine's finally (plus invokeOnCompletion
+        // for a job cancelled before it starts) — the old code
+        // released only on the paths it remembered, so an
+        // exception anywhere else wedged the guard (and every
+        // mutation) until process death.
+        val guardReleased = java.util.concurrent.atomic.AtomicBoolean(false)
         fun releaseDeleteGuard() {
+            if (!guardReleased.compareAndSet(false, true)) return
+            runCatching {
+                WidgetAndFloatingBridge.endAccountDeletion(appContext, currentUserId)
+            }
             deleteInFlightFlow.value = false
             accountOperationInFlight.set(false)
         }
-        val deleteJob = viewModelScope.launch {
-            if (!NetworkMonitor.isCurrentlyOnline(appContext)) {
-                statusMessageFlow.value = "Connect to the internet to delete your account"
-                releaseDeleteGuard()
-                return@launch
+        fun restartInitialLoadIfNeeded() {
+            if (initialLoadWasPending && !initializedFlow.value) {
+                loadInitialUserSession()
             }
+        }
+        val deleteJob = viewModelScope.launch {
             // Fix R4-U-P3-1 (Round 4): stop the floating button and clear
             // the widget user BEFORE the delete starts, not only on success
             // (signOutUser does it at the end). During the network-bound
@@ -5176,77 +5331,126 @@ class MainViewModel(
                     }
                 }
             }
-            runCatching { com.example.floating.FloatingCounterManager.stopFloatingButton(appContext) }
-            runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
-            // Fix 322 Step 2 (9 Dec 2026, full A–Z audit): the leave
-            // loop below only covered the LOCAL registry — a group
-            // joined on another device, or after local data was
-            // cleared, was never left in the cloud. Pull cloud
-            // membership first so the loop covers it too. A refresh
-            // failure does not block deleting the local groups.
+            var deleteSucceeded = false
             try {
-                GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // A refresh failure does not block deleting local groups.
-            }
-            // P3-22: snapshot the WHOLE group store (registry + ledger +
-            // baselines + pending/dirty + deleted markers), not just
-            // the registry — a failed delete must restore all of it.
-            val groupsSnapshot = GroupRepository.snapshotGroupStore(appContext)
-            val currentGroups = GroupRepository.getGroupsForUser(appContext, currentUserId)
-            for (group in currentGroups) {
-                // Fix 320: account deletion removes the user from every
-                // group even as an owner — this is deleting the whole
-                // account, not "leaving" a group.
-                // Fix 322 Step 2: requireCloudLeave — a leave whose
-                // cloud removal fails aborts the whole delete, so the
-                // deleted user is never orphaned in the cloud.
-                val leaveResult = GroupRepository.leaveGroup(appContext, currentUserId, group.id, allowOwnerLeave = true, requireCloudLeave = true)
-                if (leaveResult.isFailure) {
-                    GroupRepository.restoreGroupStoreSnapshot(appContext, groupsSnapshot)
-                    // Fix 322 Step 2 + Round 3 P3: restore the pill's
-                    // PRIOR state only (off stays off, group stays group).
-                    restorePriorPill()
-                    statusMessageFlow.value = leaveResult.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
+                // Wait (bounded) for the cancelled mutations/sync
+                // to actually finish — cancel alone is async, and
+                // a Room write already past its suspension point
+                // could still land during the group-leave loop.
+                withTimeoutOrNull(DELETE_MUTATION_WAIT_TIMEOUT_MS) {
+                    jobsToCancel.forEach { it.join() }
+                }
+                if (!NetworkMonitor.isCurrentlyOnline(appContext)) {
                     releaseDeleteGuard()
+                    restartInitialLoadIfNeeded()
+                    statusMessageFlow.value =
+                        "Connect to the internet to delete your account"
                     return@launch
                 }
-            }
-            ReminderScheduler.cancelAll(appContext)
-            val result = repository.deleteAllUserData(currentUserId)
-        if (result.isFailure) {
-                GroupRepository.restoreGroupStoreSnapshot(appContext, groupsSnapshot)
-                restorePriorPill()
-                // Round 2 Area A P3-13: reminders were cancelled
-                // above before the delete — a failed delete left the
-                // signed-in user with no reminders until restart.
-                // Reschedule from the surviving profile.
+                runCatching {
+                    com.example.floating.FloatingCounterManager
+                        .stopFloatingButton(appContext)
+                }
+                runCatching { WidgetAndFloatingBridge.setActiveUserId(appContext, null) }
+                // Fix 322 Step 2 (9 Dec 2026, full A–Z audit): the leave
+                // loop below only covered the LOCAL registry — a group
+                // joined on another device, or after local data was
+                // cleared, was never left in the cloud. Pull cloud
+                // membership first so the loop covers it too. A refresh
+                // failure does not block deleting the local groups.
+                // Round 6 Area A P2: timeout-bounded.
                 try {
-                    val profile = repository.getProfileOnce(currentUserId)
-                    if (profile != null && profile.setupCompleted) {
-                        ReminderScheduler.scheduleReminders(
-                            context = appContext,
-                            enabled = profile.remindersEnabled,
-                            r1Hour = profile.reminder1Hour,
-                            r1Minute = profile.reminder1Minute,
-                            r2Hour = profile.reminder2Hour,
-                            r2Minute = profile.reminder2Minute,
-                            userId = currentUserId
+                    withTimeoutOrNull(DELETE_PHASE_TIMEOUT_MS) {
+                        GroupRepository.refreshGroupsFromServer(
+                            appContext, currentUserId
                         )
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    // Reminder restore is best-effort on failed delete.
+                    // A refresh failure does not block deleting local groups.
                 }
-                statusMessageFlow.value = result.exceptionOrNull()?.localizedMessage ?: "Delete failed. Please try again."
-                releaseDeleteGuard()
-                return@launch
-            }
-        result.onSuccess({
-                // Guard above already returned on failure, so this always runs.
+                // P3-22: snapshot the WHOLE group store (registry + ledger +
+                // baselines + pending/dirty + deleted markers), not just
+                // the registry — a failed delete must restore all of it.
+                val groupsSnapshot = GroupRepository.snapshotGroupStore(appContext)
+                val currentGroups = GroupRepository.getGroupsForUser(
+                    appContext, currentUserId
+                )
+                for (group in currentGroups) {
+                    // Fix 320: account deletion removes the user from every
+                    // group even as an owner — this is deleting the whole
+                    // account, not "leaving" a group.
+                    // Fix 322 Step 2: requireCloudLeave — a leave whose
+                    // cloud removal fails aborts the whole delete, so the
+                    // deleted user is never orphaned in the cloud.
+                    // No outer cancelling timeout here: the group
+                    // layer bounds each Firestore op itself, and
+                    // cancelling mid-leave (cloud removal landed,
+                    // local completion not yet) then restoring the
+                    // pre-leave snapshot below would resurrect a
+                    // membership the cloud no longer has.
+                    val leaveResult = GroupRepository.leaveGroup(
+                        appContext, currentUserId, group.id,
+                        allowOwnerLeave = true, requireCloudLeave = true
+                    )
+                    if (leaveResult.isFailure) {
+                        GroupRepository.restoreGroupStoreSnapshot(
+                            appContext, groupsSnapshot
+                        )
+                        // Release before restoring pill/reminders so
+                        // their own deletion guards let them run.
+                        releaseDeleteGuard()
+                        restorePriorPill()
+                        restartInitialLoadIfNeeded()
+                        statusMessageFlow.value =
+                            leaveResult.exceptionOrNull()?.localizedMessage
+                                ?: "Delete failed. Please try again."
+                        return@launch
+                    }
+                }
+                ReminderScheduler.cancelAll(appContext)
+                // No outer cancelling timeout: every repository
+                // delete phase is timeout-bounded inside, and
+                // cancelling mid-delete could skip the tombstone
+                // rollback / repush marking that a failed Auth
+                // delete depends on.
+                val result = repository.deleteAllUserData(currentUserId)
+                if (result.isFailure) {
+                    GroupRepository.restoreGroupStoreSnapshot(
+                        appContext, groupsSnapshot
+                    )
+                    releaseDeleteGuard()
+                    restorePriorPill()
+                    restartInitialLoadIfNeeded()
+                    // Round 2 Area A P3-13: reminders were cancelled
+                    // above before the delete — a failed delete left the
+                    // signed-in user with no reminders until restart.
+                    // Reschedule from the surviving profile.
+                    try {
+                        val profile = repository.getProfileOnce(currentUserId)
+                        if (profile != null && profile.setupCompleted) {
+                            ReminderScheduler.scheduleReminders(
+                                context = appContext,
+                                enabled = profile.remindersEnabled,
+                                r1Hour = profile.reminder1Hour,
+                                r1Minute = profile.reminder1Minute,
+                                r2Hour = profile.reminder2Hour,
+                                r2Minute = profile.reminder2Minute,
+                                userId = currentUserId
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Reminder restore is best-effort on failed delete.
+                    }
+                    statusMessageFlow.value =
+                        result.exceptionOrNull()?.localizedMessage
+                            ?: "Delete failed. Please try again."
+                    return@launch
+                }
+                deleteSucceeded = true
                 AuthFlowStore.clearUser(appContext, currentUserId)
                 MilestoneBadgeManager.clearUser(appContext, currentUserId)
                 GroupCelebrationStore.clearUser(appContext, currentUserId)
@@ -5260,15 +5464,26 @@ class MainViewModel(
                 // groups with no way back. The surviving groups — and
                 // their pending-leave flags — belong to those accounts
                 // and must stay.
-                try {
-                    onSuccess()
-                } finally {
+                onSuccess()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Round 6 Area A P2: an unexpected throw must not
+                // wedge the guard or leave the pill/widget dead.
+                Log.w("MainViewModel", "Account deletion failed", e)
+                if (!deleteSucceeded) {
                     releaseDeleteGuard()
+                    restorePriorPill()
+                    restartInitialLoadIfNeeded()
+                    statusMessageFlow.value =
+                        e.localizedMessage ?: "Delete failed. Please try again."
                 }
-                }
-            )
+            } finally {
+                releaseDeleteGuard()
+            }
         }
-        // A cancelled delete must not wedge the guard forever.
+        // A delete cancelled before it starts must not wedge the
+        // guard forever (finally above covers every other path).
         deleteJob.invokeOnCompletion { cause ->
             if (cause is CancellationException) releaseDeleteGuard()
         }
@@ -5368,6 +5583,10 @@ class MainViewModel(
         const val BATCH_SYNC_TAP_THRESHOLD = 100
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
+        // Round 6 Area A P2: delete bounds (well under the
+        // persisted guard's 10-minute expiry).
+        const val DELETE_MUTATION_WAIT_TIMEOUT_MS = 10_000L
+        const val DELETE_PHASE_TIMEOUT_MS = 20_000L
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"

@@ -71,7 +71,9 @@ class AreaARound5Test {
             val local = DailyCountEntity(
                 userId = "u", dateKey = dateKey, count = 100L,
                 pendingSync = true, updatedAtMillis = 500L,
-                dailyTarget = 3100, lastSyncedCount = 100L
+                dailyTarget = 3100, lastSyncedCount = 100L,
+                // Round 6: metadata-pending is its own flag.
+                metadataPendingSync = true
             )
             val resolved = DuroodRepository.resolveDailyCountConflict(
                 uid = "u", dateKey = dateKey, todayDateKey = today,
@@ -100,19 +102,19 @@ class AreaARound5Test {
     fun metadataPendingCounterRenameWinsMerge() {
         assertFalse(
             DuroodRepository.preferCloudCounterMetadata(
-                localPendingSync = true,
+                localMetadataPending = true,
                 cloudUpdatedMillis = 9_999L, lastSyncedAtMillis = 100L
             )
         )
         assertTrue(
             DuroodRepository.preferCloudCounterMetadata(
-                localPendingSync = false,
+                localMetadataPending = false,
                 cloudUpdatedMillis = 9_999L, lastSyncedAtMillis = 100L
             )
         )
         assertFalse(
             DuroodRepository.preferCloudCounterMetadata(
-                localPendingSync = false,
+                localMetadataPending = false,
                 cloudUpdatedMillis = 50L, lastSyncedAtMillis = 100L
             )
         )
@@ -128,7 +130,9 @@ class AreaARound5Test {
             DailyCountEntity(
                 userId = userId, dateKey = today, count = 100L,
                 pendingSync = true, updatedAtMillis = 500L,
-                dailyTarget = 3100, lastSyncedCount = 100L
+                dailyTarget = 3100, lastSyncedCount = 100L,
+                // Round 6: metadata-pending is its own flag.
+                metadataPendingSync = true
             )
         )
         // Snapshot had target 2600; the row now carries 3100 with

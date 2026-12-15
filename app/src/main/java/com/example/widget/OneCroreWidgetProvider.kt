@@ -20,20 +20,35 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        val (cachedToday, cachedTotal) = WidgetAndFloatingBridge.getCachedCounts(context)
         // Round 5 Area A P3: same push lock as
         // updateAllWidgetsWithCounts — a system update must not
         // interleave with a counts push.
+        // Round 6 Area A P3: the cached-counts READ also runs
+        // inside the lock, and the push is recorded in the dedup
+        // state. Reading outside let a stale cache snapshot land
+        // after a newer push; not recording it meant the next
+        // updateAllWidgetsWithCounts with the pre-update numbers
+        // deduped away, leaving the stale system-update values
+        // on screen.
         synchronized(pushLock) {
+        val (cachedToday, cachedTotal) = WidgetAndFloatingBridge.getCachedCounts(context)
+        val isFloatingRunning = FloatingCounterManager.isRunning(context)
         for (appWidgetId in appWidgetIds) {
             // Round 4 Area A P3: a FRESH RemoteViews per widget id —
             // RemoteViews is a mutable action list, and handing the
             // same instance to several ids lets one widget's update
             // alias another's (stale counts/buttons on the second
             // widget until the next push).
-            val views = buildRemoteViews(context, cachedToday, cachedTotal)
+            val views = buildRemoteViews(
+                context, cachedToday, cachedTotal,
+                isFloatingRunning = isFloatingRunning
+            )
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
+        lastPushedToday = cachedToday
+        lastPushedTotal = cachedTotal
+        lastPushedFloating = isFloatingRunning
+        lastPushedUserId = WidgetAndFloatingBridge.getStoredActiveUserId(context)
         }
         // Also refresh asynchronously from the local Room database to guarantee exact live values
         WidgetAndFloatingBridge.refreshWidgetsFromDatabaseAsync(context)

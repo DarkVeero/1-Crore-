@@ -888,6 +888,24 @@ internal fun MainTabScaffold(
         onClearExternalStatusMessage()
     }
 
+    // Round 6 Area A P3: status feedback must be VISIBLE where
+    // the action happened. statusMessage only rendered as a
+    // banner in Settings and Groups, so a blocked tap / failed
+    // edit / conflict notice on Home, Counter, History, Stats or
+    // Custom Counters was set and silently never seen. Show it
+    // as a snackbar on those routes (Settings/Groups keep their
+    // banner, no double display), then clear it.
+    val statusHasBanner = currentRoute == AppTab.SETTINGS.route || isGroupsRoute
+    LaunchedEffect(uiState.statusMessage, statusHasBanner, canPresentPopups) {
+        if (!canPresentPopups || statusHasBanner) return@LaunchedEffect
+        val msg = uiState.statusMessage?.takeIf { it.isNotBlank() }
+            ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        if (uiState.statusMessage == msg) {
+            viewModel.clearStatusMessage()
+        }
+    }
+
     val palette = AppThemeColors.palette
 
     BoxWithConstraints(
