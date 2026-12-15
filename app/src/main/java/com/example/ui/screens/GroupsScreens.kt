@@ -298,7 +298,15 @@ internal fun GroupStatusBanner(
         modifier = modifier
             .fillMaxWidth()
             .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
-            .clickable {
+            // Round 26 Area A F1: the dismiss tap was a
+            // nameless clickable — TalkBack read the message
+            // text with no hint it could be dismissed, and
+            // no button role. Label + role name the action;
+            // the message text stays readable as content.
+            .clickable(
+                onClickLabel = "Dismiss message",
+                role = Role.Button
+            ) {
                 onClearStatusMessage(statusMessageGeneration)
             }
             .testTag(testTag)

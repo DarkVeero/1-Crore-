@@ -19,7 +19,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -66,6 +66,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -1149,20 +1151,32 @@ internal fun AppUpdateDialog(
             usePlatformDefaultWidth = false
         )
     ) {
-        val scrimInteraction = remember { MutableInteractionSource() }
+        // Round 26 Area A F3: the scrim was a nameless
+        // full-screen clickable — TalkBack landed on an
+        // unlabeled control covering the whole dialog.
+        // A raw tap gesture keeps the pointer dismiss
+        // with NO semantics node (clearAndSetSemantics on
+        // this Box would clear the dialog card's own
+        // semantics too, and would not remove the
+        // same-node clickable semantics anyway — see
+        // MonochromeComponents). Same pattern as the
+        // milestone / group-celebration scrims.
+        // rememberUpdatedState: canDismiss flips when the
+        // forced-update escape hatch opens, and the
+        // gesture detector must see the current value.
+        val currentCanDismiss by rememberUpdatedState(canDismiss)
+        val currentOnDismiss by rememberUpdatedState(onDismiss)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.scrim)
-                .clickable(
-                    interactionSource = scrimInteraction,
-                    indication = null,
-                    onClick = {
-                        if (canDismiss) {
-                            onDismiss()
+                .pointerInput(Unit) {
+                    detectTapGestures {
+                        if (currentCanDismiss) {
+                            currentOnDismiss()
                         }
                     }
-                )
+                }
                 .testTag("app_update_dialog_scrim"),
             contentAlignment = Alignment.Center
         ) {

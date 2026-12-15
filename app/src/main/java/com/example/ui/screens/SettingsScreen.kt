@@ -62,6 +62,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -660,6 +662,12 @@ fun SettingsScreen(
                         )
                     }
                     Switch(
+                        // Round 26 Area A F2: the switch had no
+                        // accessible name — TalkBack announced a
+                        // bare switch next to unassociated text.
+                        modifier = Modifier.semantics {
+                            contentDescription = "Incomplete Target Alerts"
+                        },
                         checked = remindersEnabled,
                         onCheckedChange = { enable ->
                             if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
