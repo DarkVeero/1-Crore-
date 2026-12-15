@@ -232,6 +232,10 @@ data class MainUiState(
     val pendingMilestoneBadge: MilestoneBadge? = null,
     val userGroups: List<GroupItem> = emptyList(),
     val userGroupsLoaded: Boolean = false,
+    // Round 6 Area B P3 (hub counting): slots actually
+    // occupied (pending delete/leave excluded), not raw
+    // list size.
+    val userGroupSlotCount: Int = 0,
     val pendingGroupCelebration: GroupCelebrationNotice? = null,
     val isGroupRefreshing: Boolean = false,
     val isJoiningGroup: Boolean = false,
@@ -451,6 +455,7 @@ class MainViewModel(
     private val userGroupsFlow =
         MutableStateFlow<List<GroupItem>>(emptyList())
     private val userGroupsLoadedFlow = MutableStateFlow(false)
+    private val userGroupSlotCountFlow = MutableStateFlow(0)
     private val pendingGroupCelebrationFlow = MutableStateFlow<GroupCelebrationNotice?>(null)
     private val openGroupIdFlow = MutableStateFlow<String?>(null)
     private val isGroupRefreshingFlow = MutableStateFlow(false)
@@ -663,6 +668,7 @@ class MainViewModel(
     private val groupUiStateFlow = combine(
         userGroupsFlow,
         userGroupsLoadedFlow,
+        userGroupSlotCountFlow,
         pendingGroupCelebrationFlow,
         isGroupRefreshingFlow,
         isJoiningGroupFlow,
@@ -672,10 +678,11 @@ class MainViewModel(
         GroupUiTuple(
             userGroups = args[0] as List<GroupItem>,
             userGroupsLoaded = args[1] as Boolean,
-            pendingGroupCelebration = args[2] as GroupCelebrationNotice?,
-            isGroupRefreshing = args[3] as Boolean,
-            isJoiningGroup = args[4] as Boolean,
-            groupOwnerActionUserId = args[5] as String?
+            userGroupSlotCount = args[2] as Int,
+            pendingGroupCelebration = args[3] as GroupCelebrationNotice?,
+            isGroupRefreshing = args[4] as Boolean,
+            isJoiningGroup = args[5] as Boolean,
+            groupOwnerActionUserId = args[6] as String?
         )
     }
 
@@ -694,6 +701,7 @@ class MainViewModel(
             pendingMilestoneBadge = pendingBadge,
             userGroups = groupState.userGroups,
             userGroupsLoaded = groupState.userGroupsLoaded,
+            userGroupSlotCount = groupState.userGroupSlotCount,
             pendingGroupCelebration = groupState.pendingGroupCelebration,
             isGroupRefreshing = groupState.isGroupRefreshing,
             isJoiningGroup = groupState.isJoiningGroup,
@@ -751,6 +759,7 @@ class MainViewModel(
             pendingMilestoneBadge = badgeAndGroup.pendingMilestoneBadge,
             userGroups = badgeAndGroup.userGroups,
             userGroupsLoaded = badgeAndGroup.userGroupsLoaded,
+            userGroupSlotCount = badgeAndGroup.userGroupSlotCount,
             pendingGroupCelebration = badgeAndGroup.pendingGroupCelebration,
             isGroupRefreshing = badgeAndGroup.isGroupRefreshing,
             isJoiningGroup = badgeAndGroup.isJoiningGroup,
@@ -825,6 +834,7 @@ class MainViewModel(
             pendingMilestoneBadge = base.pendingMilestoneBadge,
             userGroups = base.userGroups,
             userGroupsLoaded = base.userGroupsLoaded,
+            userGroupSlotCount = base.userGroupSlotCount,
             pendingGroupCelebration = base.pendingGroupCelebration,
             isGroupRefreshing = base.isGroupRefreshing,
             isJoiningGroup = base.isJoiningGroup,
@@ -855,6 +865,8 @@ class MainViewModel(
                 AnnouncementHistoryStore.getHistoryNewestFirst(appContext, currentUserId)
             announcementHistoryLoadedFlow.value = true
             userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
+            userGroupSlotCountFlow.value =
+                GroupRepository.groupSlotCountForUser(appContext, currentUserId)
             userGroupsLoadedFlow.value = true
             // Fix 134 (30 Nov 2026): restore groups from the cloud on
             // login/app start, like the main Durood counts — clear data must
@@ -867,6 +879,8 @@ class MainViewModel(
             runCatching { GroupRepository.refreshGroupsFromServer(appContext, currentUserId) }
                 .onFailure { Log.w("MainViewModel", "Groups restore on start failed", it) }
             userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
+            userGroupSlotCountFlow.value =
+                GroupRepository.groupSlotCountForUser(appContext, currentUserId)
         }
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
@@ -4764,6 +4778,8 @@ class MainViewModel(
     private fun reloadUserGroupsAndCelebrations() {
         val groups = GroupRepository.getGroupsForUser(appContext, currentUserId)
         userGroupsFlow.value = groups
+        userGroupSlotCountFlow.value =
+            GroupRepository.groupSlotCountForUser(appContext, currentUserId)
         userGroupsLoadedFlow.value = true
         com.example.floating.FloatingCounterManager.syncActiveGroupState(appContext, currentUserId)
         val today = currentDateFlow.value
@@ -5517,6 +5533,7 @@ class MainViewModel(
     private data class GroupUiTuple(
         val userGroups: List<GroupItem>,
         val userGroupsLoaded: Boolean,
+        val userGroupSlotCount: Int = 0,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean,
         val isJoiningGroup: Boolean,
@@ -5528,6 +5545,7 @@ class MainViewModel(
         val pendingMilestoneBadge: MilestoneBadge?,
         val userGroups: List<GroupItem>,
         val userGroupsLoaded: Boolean = false,
+        val userGroupSlotCount: Int = 0,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
         val isJoiningGroup: Boolean = false,
@@ -5573,6 +5591,7 @@ class MainViewModel(
         val pendingMilestoneBadge: MilestoneBadge?,
         val userGroups: List<GroupItem>,
         val userGroupsLoaded: Boolean = false,
+        val userGroupSlotCount: Int = 0,
         val pendingGroupCelebration: GroupCelebrationNotice?,
         val isGroupRefreshing: Boolean = false,
         val isJoiningGroup: Boolean = false,

@@ -57,8 +57,17 @@ class MainActivity : ComponentActivity() {
         // and stamp it for expiry.
         val inviteUid = runCatching { Firebase.auth.currentUser?.uid }
             .getOrNull().orEmpty()
-        InviteLink.extractCodeFromUri(intent?.data?.toString())?.let { code ->
-            PendingInviteStore.save(this, code, userId = inviteUid)
+        // Round 6 Area B P3 (intent recreation once): only a
+        // FRESH create consumes the launch intent. On recreation
+        // (theme switch, rotation, process restore) the same
+        // intent re-saved an already-consumed invite and
+        // refreshed its expiry, re-joining after the user had
+        // left. The persisted pending invite is still peeked.
+        if (savedInstanceState == null) {
+            InviteLink.extractCodeFromUri(intent?.data?.toString())?.let { code ->
+                PendingInviteStore.save(this, code, userId = inviteUid)
+            }
+            intent?.data = null
         }
         pendingInviteCode = PendingInviteStore.peek(this, userId = inviteUid)
         // Fix 323 Item F: the status/nav bars follow the SYSTEM theme —
@@ -137,5 +146,6 @@ class MainActivity : ComponentActivity() {
             PendingInviteStore.save(this, code, userId = inviteUid)
             pendingInviteCode = PendingInviteStore.peek(this, userId = inviteUid)
         }
+        intent.data = null
     }
 }

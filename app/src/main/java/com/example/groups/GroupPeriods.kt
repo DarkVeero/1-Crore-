@@ -165,6 +165,15 @@ fun sanitizeGroupMemberDays(
     member: GroupMemberProgress,
     today: LocalDate = LocalDate.now()
 ): Map<String, Long> {
+    // Round 6 Area B P1: a SYNTHESIZED zero row (memberIds
+    // without a members[] row) carries no aggregates to cap
+    // against — capping to its zeros hid the member's whole
+    // history on screen and zeroed them in the weekly Top 3.
+    // Absence of a row is not proof of zero reading; the
+    // history doc is the only source until a real row lands.
+    if (member.statsRowSynthesized) {
+        return days.filterValues { it > 0L }
+    }
     val result = days
         .filterValues { it > 0L }
         .toMutableMap()

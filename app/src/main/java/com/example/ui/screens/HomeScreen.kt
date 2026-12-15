@@ -677,7 +677,8 @@ fun HomeScreen(
 
             HomeMyGroupsCard(
                 groups = uiState.userGroups,
-                onOpenGroups = onOpenGroups
+                onOpenGroups = onOpenGroups,
+                slotCount = uiState.userGroupSlotCount
             )
 
             // Fix 172 (Round 10 L5-P2-2): the row reads "any pill running"

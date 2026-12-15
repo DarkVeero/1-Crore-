@@ -126,10 +126,14 @@ import java.util.Locale
 fun HomeMyGroupsCard(
     groups: List<GroupItem>,
     onOpenGroups: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // Round 6 Area B P3 (hub counting): occupied slots, not
+    // raw list size (pending delete/leave frees the slot).
+    slotCount: Int = groups.distinctBy { it.id }.size
 ) {
     val palette = AppThemeColors.palette
-    val leadGroup = groups.firstOrNull()
+    val distinctGroups = groups.distinctBy { it.id }
+    val leadGroup = distinctGroups.firstOrNull()
     Surface(
         color = palette.cardSurface,
         shape = RoundedCornerShape(16.dp),
@@ -183,7 +187,7 @@ fun HomeMyGroupsCard(
                             .border(1.dp, palette.hairline, RoundedCornerShape(999.dp))
                     ) {
                         Text(
-                            text = "${groups.size} / ${GroupLogic.MAX_GROUPS_PER_USER}",
+                            text = "$slotCount / ${GroupLogic.MAX_GROUPS_PER_USER}",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.onCard,
                             fontWeight = FontWeight.SemiBold,
@@ -195,7 +199,7 @@ fun HomeMyGroupsCard(
                 }
                 Text(
                     text = if (leadGroup != null) {
-                        val rest = if (groups.size > 1) " (+${groups.size - 1} more)" else ""
+                        val rest = if (distinctGroups.size > 1) " (+${distinctGroups.size - 1} more)" else ""
                         "${leadGroup.name}$rest · ${formatNumber(leadGroup.effectiveGroupTotal)} total"
                     } else {
                         "Create a group or join with an invite code"
@@ -221,6 +225,7 @@ fun HomeMyGroupsCard(
 fun GroupsHubScreen(
     groups: List<GroupItem>,
     groupsLoaded: Boolean = false,
+    slotCount: Int = groups.distinctBy { it.id }.size,
     statusMessage: String?,
     isJoiningGroup: Boolean = false,
     onClearStatusMessage: () -> Unit,
@@ -234,7 +239,7 @@ fun GroupsHubScreen(
 
     var joinCodeInput by remember { mutableStateOf("") }
     var showCreateDialog by remember { mutableStateOf(false) }
-    val atGroupLimit = groups.size >= GroupLogic.MAX_GROUPS_PER_USER
+    val atGroupLimit = slotCount >= GroupLogic.MAX_GROUPS_PER_USER
     val groupIdsSnapshot = remember(groups) { groups.map { it.id }.toSet() }
     var previousGroupIds by remember { mutableStateOf(groupIdsSnapshot) }
     androidx.compose.runtime.LaunchedEffect(groupIdsSnapshot) {
@@ -285,7 +290,7 @@ fun GroupsHubScreen(
                         color = palette.onCanvas
                     )
                     Text(
-                        text = "${groups.size} of ${GroupLogic.MAX_GROUPS_PER_USER} group slots used",
+                        text = "$slotCount of ${GroupLogic.MAX_GROUPS_PER_USER} group slots used",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.onCanvasSubtext
                     )
@@ -1413,35 +1418,52 @@ fun GroupDetailScreen(
             },
             text = {
                 Text(
-                    // Fix 322 Step 12: an owner tapping Leave used to
-                    // find out only from the failure after tapping —
-                    // owners cannot leave directly. Say so up front,
-                    // in the same words as the failure itself.
-                    // (isOwner lives in the detail Box scope above, so
-                    // the check is recomputed here from the dialog's
-                    // own non-null group.)
-                    "Leaving frees a group slot (up to ${GroupLogic.MAX_GROUPS_PER_USER} groups). You can rejoin later with the invite code." +
-                        if (group.isOwner(currentUserId)) " You are an owner — owners cannot leave directly. Make someone else an owner first, or delete the group." else "",
+                    // Fix 322 Step 12 + Round 6 Area B P3: an
+                    // owner cannot leave directly, and making
+                    // someone else an owner alone does not change
+                    // that — another owner must remove them as
+                    // owner first. Say exactly that, and offer
+                    // no Leave button that only fails.
+                    if (group.isOwner(currentUserId)) {
+                        if (group.effectiveOwnerUserIds().size > 1) {
+                            "You are an owner, so you cannot leave directly. Ask another owner to remove you as owner first, then leave."
+                        } else {
+                            "You are the only owner, so you cannot leave directly. Make another member an owner and ask them to remove you as owner, or delete the group."
+                        }
+                    } else {
+                        "Leaving frees a group slot (up to ${GroupLogic.MAX_GROUPS_PER_USER} groups). You can rejoin later with the invite code."
+                    },
                     color = palette.onCardSubtext
                 )
             },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        showLeaveConfirm = false
-                        onLeaveGroup(group.id)
-                    },
-                    modifier = Modifier.testTag("group_leave_confirm_button")
-                ) {
-                    Text("Leave", color = palette.accent, fontWeight = FontWeight.Bold)
+                if (group.isOwner(currentUserId)) {
+                    TextButton(
+                        onClick = { showLeaveConfirm = false },
+                        modifier = Modifier.testTag("group_leave_owner_ok_button")
+                    ) {
+                        Text("OK", color = palette.accent, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    TextButton(
+                        onClick = {
+                            showLeaveConfirm = false
+                            onLeaveGroup(group.id)
+                        },
+                        modifier = Modifier.testTag("group_leave_confirm_button")
+                    ) {
+                        Text("Leave", color = palette.accent, fontWeight = FontWeight.Bold)
+                    }
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { showLeaveConfirm = false },
-                    modifier = Modifier.testTag("group_leave_cancel_button")
-                ) {
-                    Text("Cancel", color = palette.onCardSubtext)
+                if (!group.isOwner(currentUserId)) {
+                    TextButton(
+                        onClick = { showLeaveConfirm = false },
+                        modifier = Modifier.testTag("group_leave_cancel_button")
+                    ) {
+                        Text("Cancel", color = palette.onCardSubtext)
+                    }
                 }
             }
         )

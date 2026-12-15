@@ -21,12 +21,19 @@ object InviteLink {
     fun buildInviteLink(inviteCode: String): String =
         "https://$HOST/join/${GroupLogic.normalizeInviteCode(inviteCode)}"
 
+    // Round 6 Area B P3 (URI parse strict): a code is EXACTLY
+    // six alphanumeric characters (the rules shape). The old
+    // normalize-then-accept stripped punctuation and accepted
+    // 4..10 chars, so /join/ABC-234, /join/ABCD and a query
+    // code buried in a malformed path all silently became a
+    // different (or invented) code.
     private fun validCode(raw: String?): String? {
-        val code = GroupLogic.normalizeInviteCode(raw.orEmpty())
-        // Real codes are 6 chars from the invite alphabet; accept 4..10
-        // so a future longer code still parses, reject everything else.
-        return code.takeIf { it.length in 4..10 }
+        val value = raw?.trim().orEmpty()
+        if (value.length != 6 || !value.all { it.isLetterOrDigit() }) return null
+        return value.uppercase(java.util.Locale.US)
     }
+
+    internal fun isValidInviteCode(raw: String?): Boolean = validCode(raw) != null
 
     /**
      * Extracts the invite code from a deep-link URI string, or null.
@@ -36,19 +43,40 @@ object InviteLink {
      */
     fun extractCodeFromUri(uriString: String?): String? {
         val uri = uriString?.trim().orEmpty()
-        if (uri.isEmpty()) return null
-        val lower = uri.lowercase()
-        val isHttpsJoin = lower.startsWith("https://$HOST/join")
-        val isSchemeJoin = lower.startsWith("$SCHEME://join")
-        if (!isHttpsJoin && !isSchemeJoin) return null
-        val pathPart = uri.substringBefore('?').substringBefore('#')
-        val fromPath = pathPart.substringAfter("/join/", "").substringBefore('/')
-        validCode(fromPath)?.let { return it }
-        val query = uri.substringAfter('?', "").substringBefore('#')
-        val fromQuery = query.split('&').firstNotNullOfOrNull { pair ->
-            pair.substringAfter("code=", "").takeIf { pair.startsWith("code=") }
+        if (uri.isEmpty() || uri.any { it.isWhitespace() }) return null
+        // Strict shape (Round 6 P3): scheme + host exact, path
+        // exactly /join/CODE (https) or /CODE under the join
+        // host (custom scheme), no extra segments, no userinfo,
+        // no port, no percent-escapes smuggling a separator.
+        // The old prefix check accepted /joinXYZ, /join/CODE/
+        // extra and ?code= on any /join* path.
+        val noFragment = uri.substringBefore('#')
+        val pathPart = noFragment.substringBefore('?')
+        val query = noFragment.substringAfter('?', "")
+        val lowerPath = pathPart.lowercase(java.util.Locale.US)
+        val httpsPrefix = "https://$HOST"
+        val schemePrefix = "$SCHEME://join"
+        val segments: List<String> = when {
+            lowerPath == httpsPrefix || lowerPath.startsWith("$httpsPrefix/") ->
+                pathPart.removePrefix(pathPart.substring(0, httpsPrefix.length))
+                    .split('/').filter { it.isNotEmpty() }
+            lowerPath == schemePrefix || lowerPath.startsWith("$schemePrefix/") ->
+                listOf("join") + pathPart
+                    .removePrefix(pathPart.substring(0, schemePrefix.length))
+                    .split('/').filter { it.isNotEmpty() }
+            else -> return null
         }
-        return validCode(fromQuery)
+        if (segments.size == 2 && segments[0] == "join") {
+            return validCode(segments[1])
+        }
+        if (segments.size == 1 && segments[0] == "join" && query.isNotEmpty()) {
+            val codeValues = query.split('&').mapNotNull { pair ->
+                pair.substringAfter("code=", "").takeIf { pair.startsWith("code=") }
+            }
+            if (codeValues.size != 1) return null
+            return validCode(codeValues.single())
+        }
+        return null
     }
 
     /**
@@ -64,8 +92,7 @@ object InviteLink {
         if (trimmed.isEmpty()) return null
         extractCodeFromUri(trimmed)?.let { return it }
         // Bare code only when the whole clipboard is the code.
-        val code = GroupLogic.normalizeInviteCode(trimmed)
-        return code.takeIf { trimmed.length == 6 && it.length == 6 }
+        return validCode(trimmed)
     }
 }
 
@@ -156,6 +183,60 @@ fun shouldClearPendingInviteForAccount(
 }
 
 /**
+ * Round 6 Area B P3: whether a fresh link tap may REPLACE the
+ * stored pending invite. A code bound to account A is never
+ * clobbered by a tap under account B (or signed out) — the old
+ * save overwrote code + binding unconditionally, so B's tap
+ * (or a signed-out recreation) destroyed A's still-owed join
+ * and handed A's slot to whoever signed in next. An expired
+ * stored code, an unbound code, or the same account's own
+ * code may be replaced.
+ */
+fun shouldSavePendingInvite(
+    existingCode: String?,
+    existingSavedAtMillis: Long,
+    existingBoundUserId: String,
+    newUserId: String,
+    nowMillis: Long
+): Boolean {
+    if (existingCode.isNullOrBlank()) return true
+    if (existingSavedAtMillis <= 0L ||
+        existingSavedAtMillis > nowMillis ||
+        nowMillis - existingSavedAtMillis > PendingInviteStore.PENDING_INVITE_TTL_MILLIS
+    ) {
+        return true
+    }
+    val bound = existingBoundUserId.trim()
+    return bound.isEmpty() || bound == newUserId.trim()
+}
+
+/**
+ * Round 6 Area B P3: clipboard-dismissal entries are per user
+ * and expire. Entry shape "CODE|userId|dismissedAtMillis";
+ * a dismissal by account A never suppresses the prompt for
+ * account B, and a stale dismissal (past the pending-invite
+ * TTL, or stamped in the future) asks again instead of
+ * suppressing the code forever.
+ */
+fun isClipboardDismissalActive(
+    entries: Set<String>,
+    code: String,
+    userId: String,
+    nowMillis: Long
+): Boolean {
+    val normalized = GroupLogic.normalizeInviteCode(code)
+    val uid = userId.trim()
+    return entries.any { entry ->
+        val parts = entry.split("|")
+        if (parts.size != 3) return@any false
+        val dismissedAt = parts[2].toLongOrNull() ?: return@any false
+        parts[0] == normalized && parts[1] == uid &&
+            dismissedAt > 0L && dismissedAt <= nowMillis &&
+            nowMillis - dismissedAt <= PendingInviteStore.PENDING_INVITE_TTL_MILLIS
+    }
+}
+
+/**
  * Persists a pending invite code across sign-in / setup / process
  * death: a link tapped while signed out (or before setup finishes)
  * must still join once the user reaches Home. Cleared only after the
@@ -170,6 +251,10 @@ object PendingInviteStore {
     private const val KEY_SAVED_AT_MILLIS = "pending_saved_at_millis"
     private const val KEY_BOUND_USER_ID = "pending_bound_user_id"
     private const val KEY_DISMISSED_CLIPBOARD_CODE = "dismissed_clipboard_code"
+    // Round 6 P3: per-user, expiring dismissals (see
+    // isClipboardDismissalActive). The legacy single-code key
+    // above is dropped on first use — its owner is unknown.
+    private const val KEY_DISMISSED_CLIPBOARD_ENTRIES = "dismissed_clipboard_entries"
 
     // Round 4 Area B P3: a persisted invite EXPIRES and is
     // ACCOUNT-BOUND. Before, a link tapped once (signed out, or
@@ -185,9 +270,26 @@ object PendingInviteStore {
         userId: String = "",
         nowMillis: Long = System.currentTimeMillis()
     ) {
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_CODE, GroupLogic.normalizeInviteCode(code))
+        // Round 6 P2/P3: only a well-formed code is ever
+        // persisted (a malformed pending code retried forever
+        // and could never clear), and another account's bound
+        // code is never clobbered (shouldSavePendingInvite).
+        val normalized = code.trim().uppercase(java.util.Locale.US)
+        if (!InviteLink.isValidInviteCode(normalized)) return
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!shouldSavePendingInvite(
+                existingCode = prefs.getString(KEY_CODE, null),
+                existingSavedAtMillis = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L),
+                existingBoundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty(),
+                newUserId = userId,
+                nowMillis = nowMillis
+            )
+        ) {
+            return
+        }
+        prefs.edit()
+            .putString(KEY_CODE, normalized)
             .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
             .putString(KEY_BOUND_USER_ID, userId.trim())
             .apply()
@@ -214,6 +316,17 @@ object PendingInviteStore {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val code = prefs.getString(KEY_CODE, null)?.takeIf { it.isNotBlank() }
             ?: return null
+        // Round 6 P2: a malformed stored code (legacy save,
+        // tampered prefs) can never join — drop it instead of
+        // retrying it on every cold start forever.
+        if (!InviteLink.isValidInviteCode(code)) {
+            prefs.edit()
+                .remove(KEY_CODE)
+                .remove(KEY_SAVED_AT_MILLIS)
+                .remove(KEY_BOUND_USER_ID)
+                .apply()
+            return null
+        }
         val savedAt = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L)
         val boundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty()
         return when (
@@ -262,15 +375,42 @@ object PendingInviteStore {
         }
     }
 
-    fun markClipboardDismissed(context: Context, code: String) {
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_DISMISSED_CLIPBOARD_CODE, GroupLogic.normalizeInviteCode(code))
+    fun markClipboardDismissed(
+        context: Context,
+        code: String,
+        userId: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val normalized = GroupLogic.normalizeInviteCode(code)
+        val uid = userId.trim()
+        // Prune expired entries on write so the set stays small.
+        val kept = (prefs.getStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, emptySet())
+            ?: emptySet()).filter { entry ->
+            val parts = entry.split("|")
+            val at = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+            parts.size == 3 && at > 0L && at <= nowMillis &&
+                nowMillis - at <= PENDING_INVITE_TTL_MILLIS &&
+                !(parts[0] == normalized && parts[1] == uid)
+        }.toMutableSet()
+        kept.add("$normalized|$uid|$nowMillis")
+        prefs.edit()
+            .putStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, kept)
+            .remove(KEY_DISMISSED_CLIPBOARD_CODE)
             .apply()
     }
 
-    fun isClipboardDismissed(context: Context, code: String): Boolean =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_DISMISSED_CLIPBOARD_CODE, null) ==
-            GroupLogic.normalizeInviteCode(code)
+    fun isClipboardDismissed(
+        context: Context,
+        code: String,
+        userId: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val entries = prefs.getStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, emptySet())
+            ?: emptySet()
+        return isClipboardDismissalActive(entries, code, userId, nowMillis)
+    }
 }

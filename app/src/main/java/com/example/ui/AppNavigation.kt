@@ -817,14 +817,21 @@ internal fun MainTabScaffold(
                 ?.getItemAt(0)?.coerceToText(context)?.toString()
         }.getOrNull()
         val code = InviteLink.extractCodeFromClipboardText(clipText)
-        if (code != null && !PendingInviteStore.isClipboardDismissed(context, code)) {
+        // Round 6 P3: dismissal is per account with expiry.
+        val clipboardUid = runCatching { Firebase.auth.currentUser?.uid }
+            .getOrNull().orEmpty()
+        if (code != null &&
+            !PendingInviteStore.isClipboardDismissed(context, code, userId = clipboardUid)
+        ) {
             clipboardInviteCode = code
         }
     }
     clipboardInviteCode?.let { code ->
+        val clipboardUid = runCatching { Firebase.auth.currentUser?.uid }
+            .getOrNull().orEmpty()
         AlertDialog(
             onDismissRequest = {
-                PendingInviteStore.markClipboardDismissed(context, code)
+                PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
                 clipboardInviteCode = null
             },
             title = { Text("Join group?") },
@@ -839,12 +846,12 @@ internal fun MainTabScaffold(
                             // cold starts — marked only once the join
                             // actually lands (or proves invalid below),
                             // so a transient failure can ask again.
-                            PendingInviteStore.markClipboardDismissed(context, code)
+                            PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
                             navController.navigate("group_detail/${joined.id}")
                         },
                         onJoinFailed = { err ->
                             if (shouldClearPendingInvite(err)) {
-                                PendingInviteStore.markClipboardDismissed(context, code)
+                                PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
                             }
                         }
                     )
@@ -852,7 +859,7 @@ internal fun MainTabScaffold(
             },
             dismissButton = {
                 TextButton(onClick = {
-                    PendingInviteStore.markClipboardDismissed(context, code)
+                    PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
                     clipboardInviteCode = null
                 }) { Text("Not now") }
             }
@@ -1177,6 +1184,7 @@ internal fun MainTabScaffold(
                         GroupsHubScreen(
                             groups = uiState.userGroups,
                             groupsLoaded = uiState.userGroupsLoaded,
+                            slotCount = uiState.userGroupSlotCount,
                             statusMessage = uiState.statusMessage,
                             isJoiningGroup = uiState.isJoiningGroup,
                             onClearStatusMessage = viewModel::clearStatusMessage,
@@ -1238,10 +1246,17 @@ internal fun MainTabScaffold(
                                 }
                             },
                             onDeleteGroup = { id ->
-                                if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_DETAIL) {
-                                    navController.popBackStack()
+                                // Round 6 P3 (delete navigation
+                                // result): pop only when the
+                                // delete actually lands — a
+                                // failed delete (demoted in the
+                                // cloud) used to strand the user
+                                // at the hub with no group.
+                                viewModel.onDeleteGroup(id) {
+                                    if (navController.currentBackStackEntry?.destination?.route == ROUTE_GROUP_DETAIL) {
+                                        navController.popBackStack()
+                                    }
                                 }
-                                viewModel.onDeleteGroup(id)
                             },
                             onAdjustMainGroupCount = viewModel::onAdjustMainGroupCount,
                             onIncrementCustomZikr = viewModel::onIncrementCustomZikrGroup,

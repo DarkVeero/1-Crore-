@@ -147,18 +147,14 @@ class GroupWeeklyTop3Worker(
         // aggregates capping the history sums, unmirrored own days)
         // — ranking on it posted wrong Top 3s and read history docs
         // the rules deny. Only when some (group, week) is unfired.
-        val unfiredBeforeRefresh = top3EligibleGroups(
-            GroupRepository.getAllGroups(context),
-            currentUser.uid
-        ).any { group ->
-            closedWeeks.any { (closedWeekKey, _) ->
-                !isFired(
-                    context,
-                    "group_top3_notified_${currentUser.uid}_${group.id}_$closedWeekKey"
-                )
-            }
-        }
-        if (unfiredBeforeRefresh) {
+        // Round 6 Area B P2 (Top3 discovery): ALWAYS refresh,
+        // not only when a locally-known group is unfired. A
+        // group joined on another device (or whose local copy
+        // was dropped) was never discovered when every local
+        // group had already fired, so its Top 3 never posted.
+        // The worker runs every 6 hours; a failed/cache
+        // refresh retries as before.
+        run {
             val refreshOutcome = runCatching {
                 GroupRepository.refreshGroupsFromServer(context, currentUser.uid)
             }
@@ -190,7 +186,12 @@ class GroupWeeklyTop3Worker(
         val eligibleGroups = top3EligibleGroups(
             GroupRepository.getAllGroups(context),
             currentUser.uid
-        )
+        ).filterNot { group ->
+            // Round 6 P2: a group deleted for THIS user (the
+            // registry copy may linger for another account)
+            // never notifies them.
+            GroupRepository.isGroupDeletedForUser(context, group.id, currentUser.uid)
+        }
         val groups = eligibleGroups.filterNot { it.id in pendingExcludedIds }
         var anyRetry = eligibleGroups.any { group ->
             group.id in pendingExcludedIds &&
@@ -219,14 +220,18 @@ class GroupWeeklyTop3Worker(
                     // P2-9: worker cancellation is not a retryable
                     // partial failure — let it cancel the run.
                     if (err is kotlinx.coroutines.CancellationException) throw err
-                    // Round 3 Area B P2-10: denied/dead group — stop
-                    // retrying it for this week (mark fired) instead
-                    // of Result.retry every run until the week rolls.
+                    // Round 6 Area B P2 (Top3 denial): a
+                    // permanent denial no longer marks the week
+                    // fired. Denial usually means membership /
+                    // history state is mid-heal (join landing,
+                    // rules deploy pending); marking fired lost
+                    // the Top 3 forever. Retry instead — the
+                    // two-closed-week window bounds retries.
                     val permanent = (err as?
                         GroupRepository.MemberHistoryFetchException)?.permanent == true
                     if (permanent) {
-                        Log.w(TAG, "Group ${group.id} Top 3 denied — not retrying this week")
-                        markFired(context, firedKey)
+                        Log.w(TAG, "Group ${group.id} Top 3 denied — will retry")
+                        anyRetry = true
                     } else {
                         Log.w(TAG, "Group ${group.id} Top 3 deferred (${err.message})")
                         anyRetry = true

@@ -296,8 +296,13 @@ object GroupLogic {
     // P3 (allocation): precompiled once — normalize/extract run on
     // every join-box keystroke and every registry scan.
     private val NON_CODE_CHARS = Regex("[^A-Z0-9]")
-    private val HTTPS_JOIN_LINK = Regex("""(?i)https?://[^\s]+/join/([A-Za-z0-9]+)""")
-    private val SCHEME_JOIN_LINK = Regex("""(?i)onecrore://join/([A-Za-z0-9]+)""")
+    // Round 6 Area B P3 (URI parse strict): only OUR invite
+    // host resolves a pasted link — the old any-host pattern
+    // extracted a "code" from any site's /join/ path.
+    private val HTTPS_JOIN_LINK =
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9])""")
+    private val SCHEME_JOIN_LINK =
+        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9])""")
     // One code TOKEN after "Invite Code:" — the old greedy capture ate
     // every following word of a pasted share message into the code.
     private val INVITE_CODE_LABEL =
@@ -316,16 +321,16 @@ object GroupLogic {
         // pasted share message) resolves to its code.
         HTTPS_JOIN_LINK.find(trimmed)
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
-            ?.takeIf { it.length in 4..10 }?.let { return it }
+            ?.takeIf { it.length == 6 }?.let { return it }
         SCHEME_JOIN_LINK.find(trimmed)
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
-            ?.takeIf { it.length in 4..10 }?.let { return it }
+            ?.takeIf { it.length == 6 }?.let { return it }
         val afterColon = INVITE_CODE_LABEL
             .find(trimmed)
             ?.groupValues
             ?.getOrNull(1)
             ?.let(::normalizeInviteCode)
-            ?.takeIf { it.length in 4..10 }
+            ?.takeIf { it.length == 6 }
         if (!afterColon.isNullOrBlank()) {
             return afterColon
         }

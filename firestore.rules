@@ -374,7 +374,13 @@ service cloud.firestore {
              // member — never as a reorder.
              data.memberIds.toSet().size() == data.memberIds.size() &&
              data.members is list &&
-             data.memberIds.size() == data.members.size() &&
+             // Round 6 Area B P1: members[] may be SHORTER
+             // than memberIds — the client omits synthesized
+             // zero rows (a member with no stats row yet)
+             // instead of writing a fake zero row that would
+             // cap their history/Top 3 at zero. Rows can
+             // never exceed membership.
+             data.members.size() <= data.memberIds.size() &&
              // Round 4 Area B P3: NO upper bound on serverTotalCount.
              // The Round 3 cap (100M x members) bricked legit groups:
              // a member lifetime can exceed 100M (pre-app counts are
@@ -460,6 +466,29 @@ service cloud.firestore {
       return incoming().memberIds == existing().memberIds;
     }
 
+    // Round 6 Area B P1 (duplicate remaining memberIds heal):
+    // a doc whose memberIds already contains duplicates of a
+    // REMAINING member was permanently bricked — every arm
+    // pinned the exact stored list, and isValidGroup requires
+    // incoming deduped, so no write could ever land. The heal
+    // lands only when the source list (existing, after the
+    // arm's own join/leave/remove) actually contains
+    // duplicates, incoming is exactly its distinct set, and
+    // the earliest slot memberIds[0] is unchanged. Rules
+    // cannot iterate to prove first-occurrence order of the
+    // tail in an already-corrupt doc, so a tail reorder
+    // during this one heal is theoretically possible; the
+    // earliest slot (owner/creator/delete heal) is pinned,
+    // and the alternative was a group no one could ever
+    // write to again. Clean docs still require exact order.
+    function groupMemberIdsDedupeHeal(sourceIds) {
+      return sourceIds.size() >= 1 &&
+             sourceIds.toSet().size() < sourceIds.size() &&
+             incoming().memberIds.size() == sourceIds.toSet().size() &&
+             incoming().memberIds.toSet() == sourceIds.toSet() &&
+             incoming().memberIds[0] == sourceIds[0];
+    }
+
     function groupMemberStatsUpdate() {
       // A member refreshes their stats entry (the tap-sync path).
       return request.auth.uid in existing().memberIds &&
@@ -478,7 +507,8 @@ service cloud.firestore {
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
-             incoming().memberIds == existing().memberIds + [request.auth.uid];
+             (incoming().memberIds == existing().memberIds + [request.auth.uid] ||
+              groupMemberIdsDedupeHeal(existing().memberIds + [request.auth.uid]));
     }
 
     function groupSelfLeave() {
@@ -493,8 +523,10 @@ service cloud.firestore {
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds.size() >= 1 &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             incoming().memberIds ==
-               existing().memberIds.removeAll([request.auth.uid]) &&
+             (incoming().memberIds ==
+               existing().memberIds.removeAll([request.auth.uid]) ||
+              groupMemberIdsDedupeHeal(
+                existing().memberIds.removeAll([request.auth.uid]))) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
@@ -517,9 +549,12 @@ service cloud.firestore {
              existing().memberIds.removeAll(incoming().memberIds).toSet().size() == 1 &&
              !(request.auth.uid in
                  existing().memberIds.removeAll(incoming().memberIds)) &&
-             incoming().memberIds ==
+             (incoming().memberIds ==
                existing().memberIds.removeAll(
-                 existing().memberIds.removeAll(incoming().memberIds)) &&
+                 existing().memberIds.removeAll(incoming().memberIds)) ||
+              groupMemberIdsDedupeHeal(
+                existing().memberIds.removeAll(
+                  existing().memberIds.removeAll(incoming().memberIds)))) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
@@ -538,7 +573,8 @@ service cloud.firestore {
       // path (P3-14) mints a fresh code when the stored code's
       // invite doc belongs to another group.
       return isEffectiveGroupOwner() &&
-             groupMemberIdsSameOrder() &&
+             (groupMemberIdsSameOrder() ||
+              groupMemberIdsDedupeHeal(existing().memberIds)) &&
              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
@@ -562,6 +598,10 @@ service cloud.firestore {
                        request.auth.uid == incoming().creatorUserId &&
                        incoming().memberIds == [request.auth.uid] &&
                        incoming().ownerUserIds == [request.auth.uid] &&
+                       // Round 6 P1: create carries exactly the
+                       // creator's one row (multi-member local
+                       // copies upload creator-only, joins follow).
+                       incoming().members.size() == 1 &&
                        incoming().keys().hasOnly([
                          'id', 'name', 'inviteCode', 'type', 'zikrName', 'targetCount',
                          'weeklyTargetCount',
