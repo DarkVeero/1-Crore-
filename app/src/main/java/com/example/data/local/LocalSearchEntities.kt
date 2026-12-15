@@ -135,6 +135,25 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
  * (one in data) shattered tokens the same way. The
  * date/verse separators U+0601/U+060D/U+060E stay
  * separators — removing them would glue a year to ھ.
+ *
+ * Round 31 Area C (P4): the remaining hamza letter
+ * forms fold to their base letters — ٶ (U+0676, in the
+ * notes data: مٶطا) to و so it meets مؤطا/موطا, ٵ/ٲ/ٳ
+ * (U+0675/U+0672/U+0673) to ا, ٷ (U+0677) to ی, and
+ * ٴ (U+0674, high hamza, x13 in the starter data)
+ * drops like the bare ء. The presentation ligatures
+ * ﷽ (U+FDFD) and ﷻ (U+FDFB) expand like ﷲ/ﷺ did —
+ * ﷽ to بسم اللہ (the spelled form a query carries;
+ * بسم is the discriminating word) and ﷻ to جل جلالہ.
+ * Latin query forms fold too: fullwidth letters
+ * (ｄｕｒｏｏｄ) to ASCII, accents/macrons stripped
+ * (ṣalāt -> salat, duʿā -> dua; ʿ/ʾ drop, combining
+ * marks U+0300-U+036F drop so a decomposed ā meets a).
+ * ھ (U+06BE) deliberately does NOT fold to ہ: it is
+ * the aspirate letter (بھائی/کھانا, x21k in the data),
+ * and folding merges real minimal pairs (بھار/بہار —
+ * بہار شریعت is a book) for a typing variant the
+ * skeleton already softens on the Roman side.
  */
 internal fun stripArabicDiacritics(text: String): String =
     buildString(text.length) {
@@ -157,10 +176,52 @@ internal fun stripArabicDiacritics(text: String): String =
                     ch.code in 0x202A..0x202E ||
                     ch.code in 0x2066..0x2069 ||
                     ch.code == 0xFE0E || ch.code == 0xFE0F ||
-                    ch.code == 0x0621 -> Unit // ء bare hamza
+                    ch.code == 0x0621 || // ء bare hamza
+                    // Round 31 Area C (P4): high hamza ٴ
+                    // drops like ء; Latin combining marks
+                    // (decomposed macrons/accents) drop.
+                    ch.code == 0x0674 ||
+                    ch.code in 0x0300..0x036F ||
+                    ch.code == 0x02BF || ch.code == 0x02BE -> Unit
                 // Round 29 Area C (P3): presentation forms.
                 ch == '\uFDF2' -> append("\u0627\u0644\u0644\u06C1") // ﷲ -> اللہ
                 ch == '\uFDFA' -> append("\u0635\u0644\u0648\u06C1") // ﷺ -> صلوہ
+                // Round 31 Area C (P4): ﷽ / ﷻ expand to
+                // their spelled forms (see above).
+                ch == '\uFDFD' -> append(
+                    "\u0628\u0633\u0645 \u0627\u0644\u0644\u06C1"
+                ) // ﷽ -> بسم اللہ
+                ch == '\uFDFB' -> append(
+                    "\u062C\u0644 \u062C\u0644\u0627\u0644\u06C1"
+                ) // ﷻ -> جل جلالہ
+                // Round 31 Area C (P4): hamza letter forms
+                // to their base letters (see above).
+                ch == '\u0676' -> append('\u0648') // ٶ -> و
+                ch == '\u0675' || ch == '\u0672' ||
+                    ch == '\u0673' -> append('\u0627') // ٵ/ٲ/ٳ -> ا
+                ch == '\u0677' -> append('\u06CC') // ٷ -> ی
+                // Round 31 Area C (P4): fullwidth Latin
+                // letters to ASCII (lowercase — every
+                // caller search-normalizes to lowercase).
+                ch.code in 0xFF21..0xFF3A ->
+                    append('a' + (ch.code - 0xFF21))
+                ch.code in 0xFF41..0xFF5A ->
+                    append('a' + (ch.code - 0xFF41))
+                // Round 31 Area C (P4): Latin accents /
+                // macrons strip to the plain letter.
+                ch in "āáàâäãåĀÁÀÂÄÃÅ" -> append('a')
+                ch in "ēéèêëĒÉÈÊË" -> append('e')
+                ch in "īíìîïĪÍÌÎÏı" -> append('i')
+                ch in "ōóòôöõŌÓÒÔÖÕ" -> append('o')
+                ch in "ūúùûüŪÚÙÛÜ" -> append('u')
+                ch in "ṣṢşŞ" -> append('s')
+                ch in "ṭṬ" -> append('t')
+                ch in "ḍḌ" -> append('d')
+                ch in "ḥḤ" -> append('h')
+                ch in "ẓẒ" -> append('z')
+                ch in "ñÑ" -> append('n')
+                ch in "çÇ" -> append('c')
+                ch in "ğĞ" -> append('g')
                 ch == '\uFC33' || ch == '\uFCD3' || // Quranic stop marks
                     ch == '\uFD3F' || ch == '\uFD3E' -> append(' ') // ﴿ ﴾
                 // Round 24 Area C (P2): variant folds (see above).
@@ -290,6 +351,41 @@ internal fun calendarYearKeywordParts(keyword: String): List<String>? {
     }
 }
 
+/**
+ * Round 31 Area C (P3-2): filler words that carry no
+ * matching signal, judged on the STORED side too.
+ * normSingles derived them into keywordsNorm/fetch
+ * text (an English question's in/on/to/and rode in as
+ * "keywords"), so an entry sharing only filler with
+ * the query passed the scorer's two-signal floor
+ * ("ruling on fasting in ramadan" matched an entry
+ * carrying only in+on). The query tokenizers drop the
+ * same words (QaRepository/BookRepository STOPWORDS —
+ * keep the three lists in step); filtering here makes
+ * the stored side agree. Census against starter-v12:
+ * "will" is filler in every Q&A (x185, all auxiliary)
+ * but content in one book ("madani will" =
+ * wasiyat-nama), so it is a stopword here and in
+ * QaRepository, deliberately NOT in BookRepository.
+ */
+internal val SEARCH_STOPWORDS = setOf(
+    "kya", "kia", "hai", "hain", "ha", "hy", "ka", "ki", "ke", "ko", "se",
+    "mein", "main", "mn", "aur", "ya", "yeh", "ye", "woh", "wo", "kis",
+    "kaisa", "kaise", "kahan", "kab", "toh", "bhi", "hi", "na", "nahi",
+    "ap", "aap", "mujhe", "mera", "meri", "mere", "iska", "iski", "us",
+    "uski", "uska", "kuch", "konsa", "konsi", "kitna", "kitni",
+    "what", "is", "the", "a", "an", "of", "how", "why", "when", "where",
+    "are", "do", "does", "can", "should", "please", "tell", "me", "about",
+    "in", "on", "for", "to", "and", "or", "with", "from", "by", "at",
+    "this", "that", "you", "not", "will",
+    "par", "per", "wala", "karna", "hota", "batao",
+    "کیا", "ہے", "ہیں", "کا", "کی", "کے", "کو", "سے", "میں", "اور", "یا",
+    "یہ", "وہ", "تو", "بھی", "نہیں", "مجھے", "میرا", "میری", "کچھ",
+    "کون", "کونسا", "کیسا", "کتنا",
+    "پر", "ہو", "لیے", "والا", "بعد", "کرنا",
+    "ما", "في", "من", "على", "هل", "كيف"
+).map { stripArabicDiacritics(it) }.toSet()
+
 private fun normSingles(texts: List<String>): List<String> =
     // Round 19 Area C (P3-4): strip airaab BEFORE the split —
     // the marks are Mn, so splitting first shatters a
@@ -304,8 +400,11 @@ private fun normSingles(texts: List<String>): List<String> =
             .flatMap { word -> splitGluedCalendarYearToken(word) }
     }
         .filter {
-            it.length >= 2 ||
-                (it.isNotEmpty() && it.all { c -> c.isDigit() })
+            (it.length >= 2 ||
+                (it.isNotEmpty() && it.all { c -> c.isDigit() })) &&
+                // Round 31 Area C (P3-2): filler never
+                // derives into the stored norm/fetch text.
+                it !in SEARCH_STOPWORDS
         }
         .map { normalizeSearchToken(it) }
         .filter { it.isNotEmpty() }
@@ -641,15 +740,20 @@ data class LocalBookEntity(
                 "https://drive.google.com/uc?export=download&id=$driveFileId"
             },
             coverUrl = cleanNullText(coverUrl),
-            bookName = cleanNullText(bookName),
-            topic = cleanNullText(topic),
+            // Round 31 Area C (P4): trimmed on read too
+            // (rows imported before the import trim).
+            bookName = cleanNullText(bookName).trim(),
+            topic = cleanNullText(topic).trim(),
             // Round 13 Area C (P3-1): darja trimmed — a stored
             // " Sadisa " never equalled the parsed label.
             darja = cleanNullText(darja).trim(),
             volume = normalizeBookVolume(volume),
-            year = cleanNullTextOrNull(year),
-            yearUr = cleanNullTextOrNull(yearUr),
-            audience = cleanNullTextOrNull(audience),
+            year = cleanNullTextOrNull(year)?.trim()
+                ?.takeIf { it.isNotEmpty() },
+            yearUr = cleanNullTextOrNull(yearUr)?.trim()
+                ?.takeIf { it.isNotEmpty() },
+            audience = cleanNullTextOrNull(audience)?.trim()
+                ?.takeIf { it.isNotEmpty() },
             language = cleanNullText(language).trim().lowercase().ifBlank { "ur" },
             sizeBytes = clampBookSizeBytes(sizeBytes),
             sizeMB = clampBookSizeMB(sizeMB),
@@ -743,11 +847,11 @@ data class LocalQaEntity(
             title = title,
             titleEn = titleEn,
             titleAr = titleAr,
-            bookName = cleanNullText(bookName),
+            bookName = cleanNullText(bookName).trim(),
             reference = cleanNullText(reference),
             category = cleanNullText(category),
             duroodTextAr = cleanNullText(duroodTextAr),
-            linkedDuroodId = cleanNullText(linkedDuroodId),
+            linkedDuroodId = cleanNullText(linkedDuroodId).trim(),
             linkedDuroodLabel = cleanNullText(linkedDuroodLabel),
             bookDownloadUrl = cleanNullText(bookDownloadUrl),
             bookPageUrl = cleanNullText(bookPageUrl),

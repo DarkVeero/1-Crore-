@@ -128,7 +128,13 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // to drop the owner's deleted announcement at once, even with the app
         // closed. Handle it before the announcement parse (a tombstoned doc
         // parses to nothing, so the parse path would just drop it silently).
-        if (message.data["type"] == "announcement_deleted") {
+        // Round 31 Area C (P4): type compared
+        // case-insensitively (and trimmed) — a sender
+        // writing "Announcement_Deleted" fell through to
+        // the announcement parse and the retract was lost.
+        if (message.data["type"]?.trim()
+                .equals("announcement_deleted", ignoreCase = true)
+        ) {
             // Round 9 Area C (P3-5): owner guard, same as the
             // parsed branch below.
             if (!fcmOwnerGuardPasses()) return
@@ -192,7 +198,9 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // announcement that was already pushed. Cancel the scheduled copy
         // and dismiss an on-screen popup, but keep the history entry (the
         // doc still exists; it reappears on unpause).
-        if (message.data["type"] == "announcement_paused") {
+        if (message.data["type"]?.trim()
+                .equals("announcement_paused", ignoreCase = true)
+        ) {
             // Round 9 Area C (P3-5): owner guard, same as the
             // parsed branch below.
             if (!fcmOwnerGuardPasses()) return

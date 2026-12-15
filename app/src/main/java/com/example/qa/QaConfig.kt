@@ -230,7 +230,11 @@ internal const val MAX_CONFIG_LANGUAGES = 20
 internal const val MAX_CONFIG_LANGUAGE_LENGTH = 16
 
 internal fun boundedConfigString(raw: String?, default: String, maxLength: Int): String =
-    raw?.takeIf { it.isNotBlank() }?.truncateSurrogateSafe(maxLength) ?: default
+    // Round 31 Area C (P4): trim at parse, like the
+    // website text/URL beside it — a padded cloud
+    // instruction/label rendered/sent with its padding.
+    raw?.trim()?.takeIf { it.isNotEmpty() }
+        ?.truncateSurrogateSafe(maxLength) ?: default
 
 internal fun boundedConfigUrl(raw: String?, default: String): String =
     raw?.trim()?.takeIf { it.isNotBlank() && it.length <= MAX_CONFIG_URL_LENGTH }

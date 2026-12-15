@@ -315,7 +315,10 @@ object AnnouncementNotificationHelper {
                 announcementTrayTag(announcementId),
                 ANNOUNCEMENT_TRAY_NOTIFICATION_ID
             )
-            nm.cancel(legacyAnnouncementTrayNotificationId(announcementId))
+            // Round 31 Area C (P4): never cancel a
+            // reserved tray id (1001/2001/2002/4000/7001)
+            // a legacy hash happens to land on.
+            legacyTrayCancelId(announcementId)?.let { nm.cancel(it) }
         }
     }
 
@@ -361,28 +364,46 @@ object AnnouncementNotificationHelper {
             val nm = appContext
                 .getSystemService(Context.NOTIFICATION_SERVICE)
                 as? NotificationManager ?: return
-            for (active in nm.activeNotifications) {
-                val isAnnouncement =
-                    (active.id == ANNOUNCEMENT_TRAY_NOTIFICATION_ID &&
-                        active.tag?.startsWith("announcement:") == true) ||
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                            active.notification.channelId == CHANNEL_ID)
-                if (isAnnouncement) nm.cancel(active.tag, active.id)
+            // Round 31 Area C (P3-4): guarded apart from
+            // the pre-26 sweep below — a throw here must
+            // not skip the legacy cancels.
+            runCatching {
+                for (active in nm.activeNotifications) {
+                    val isAnnouncement =
+                        (active.id == ANNOUNCEMENT_TRAY_NOTIFICATION_ID &&
+                            active.tag?.startsWith("announcement:") == true) ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                active.notification.channelId == CHANNEL_ID)
+                    if (isAnnouncement) nm.cancel(active.tag, active.id)
+                }
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                // Round 31 Area C (P3-4): each id source
+                // is guarded on its own — one corrupt
+                // prefs value (ClassCastException from a
+                // mistyped store) aborted the whole sweep
+                // inside the outer runCatching and NO
+                // legacy copy was cancelled. Corrupt =
+                // empty for that source only.
                 val knownIds = buildSet {
                     addAll(
-                        AnnouncementScheduleStore
-                            .getAllAnnouncements(appContext)
-                            .map { it.id }
+                        runCatching {
+                            AnnouncementScheduleStore
+                                .getAllAnnouncements(appContext)
+                                .map { it.id }
+                        }.getOrDefault(emptyList())
                     )
                     addAll(
-                        AnnouncementScheduleStore
-                            .allDispatchedAnnouncementIds(appContext)
+                        runCatching {
+                            AnnouncementScheduleStore
+                                .allDispatchedAnnouncementIds(appContext)
+                        }.getOrDefault(emptySet())
                     )
                     addAll(
-                        AnnouncementHistoryStore
-                            .allKnownAnnouncementIds(appContext)
+                        runCatching {
+                            AnnouncementHistoryStore
+                                .allKnownAnnouncementIds(appContext)
+                        }.getOrDefault(emptySet())
                     )
                 }
                 for (id in knownIds) {
@@ -391,7 +412,9 @@ object AnnouncementNotificationHelper {
                         announcementTrayTag(id),
                         ANNOUNCEMENT_TRAY_NOTIFICATION_ID
                     )
-                    nm.cancel(legacyAnnouncementTrayNotificationId(id))
+                    // Round 31 Area C (P4): skip reserved
+                    // ids a legacy hash lands on.
+                    legacyTrayCancelId(id)?.let { nm.cancel(it) }
                 }
             }
         }
@@ -707,7 +730,11 @@ object AnnouncementNotificationHelper {
         }
         return try {
             val nm = NotificationManagerCompat.from(context)
-            nm.cancel(legacyAnnouncementTrayNotificationId(traySeed))
+            // Round 31 Area C (P4): reserved-id guard,
+            // as in cancelTrayNotification — posting an
+            // announcement must not cancel the update
+            // tray (7001) on a hash collision.
+            legacyTrayCancelId(traySeed)?.let { nm.cancel(it) }
             nm.notify(trayTag, ANNOUNCEMENT_TRAY_NOTIFICATION_ID, notification)
             true
         } catch (_: SecurityException) {

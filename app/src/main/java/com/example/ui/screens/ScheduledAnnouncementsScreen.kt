@@ -253,12 +253,16 @@ internal fun scheduledAudienceLabel(
     AnnouncementAudience.ALL -> "Everyone"
     AnnouncementAudience.INCOMPLETE_DAILY_TARGET ->
         "Daily target incomplete"
-    AnnouncementAudience.INACTIVE_DAYS ->
-        if (inactiveDaysThreshold == 1) {
-            "Inactive 1 day"
-        } else {
-            "Inactive $inactiveDaysThreshold days"
-        }
+    AnnouncementAudience.INACTIVE_DAYS -> {
+        // Round 31 Area C (P4): display the clamped
+        // threshold eligibility actually uses — a stored
+        // 0/negative rendered "Inactive 0 days" while
+        // the gate judged 1.
+        val days = inactiveDaysThreshold.coerceIn(
+            1, AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD
+        )
+        if (days == 1) "Inactive 1 day" else "Inactive $days days"
+    }
     AnnouncementAudience.UNKNOWN ->
         "Unknown audience (not shown)"
 }

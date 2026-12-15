@@ -183,9 +183,23 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             "uski", "uska", "kuch", "konsa", "konsi", "kitna", "kitni",
             "what", "is", "the", "a", "an", "of", "how", "why", "when", "where",
             "are", "do", "does", "can", "should", "please", "tell", "me", "about",
+            // Round 31 Area C (P3-2): the remaining English
+            // filler + Urdu/Roman filler. in/on/to/and
+            // derived into stored keywordsNorm and passed
+            // the two-signal floor on filler alone (the
+            // stored side now filters them too — see
+            // SEARCH_STOPWORDS in LocalSearchEntities).
+            // "will" is auxiliary in every starter Q&A
+            // (census x185); the one content use is a
+            // BOOK ("madani will"), so BookRepository
+            // deliberately keeps it.
+            "in", "on", "for", "to", "and", "or", "with", "from", "by", "at",
+            "this", "that", "you", "not", "will",
+            "par", "per", "wala", "karna", "hota", "batao",
             "کیا", "ہے", "ہیں", "کا", "کی", "کے", "کو", "سے", "میں", "اور", "یا",
             "یہ", "وہ", "تو", "بھی", "نہیں", "مجھے", "میرا", "میری", "کچھ",
             "کون", "کونسا", "کیسا", "کتنا",
+            "پر", "ہو", "لیے", "والا", "بعد", "کرنا",
             // Round 24 Area C (P2): Arabic question words —
             // "ما حكم الصلاة" must search on حكم/الصلاة alone,
             // not burn tokens (and AND-fetch slots) on ما.
@@ -261,6 +275,28 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // Fix 288: in-memory search cache — last 20 queries, 10-min TTL.
         private const val SEARCH_CACHE_MAX_ENTRIES = 20
         private const val SEARCH_CACHE_TTL_MILLIS = 10 * 60 * 1000L
+
+        // Round 31 Area C (P1 compile blocker): these members
+        // lived in a SECOND companion-object at the end of
+        // the class (Round 10) — Kotlin allows only one
+        // companion per class, so the file did not compile.
+        // Merged here; behaviour unchanged.
+        // Round 10 Area C: the log id was millisecond-only, so
+        // two misses in the same millisecond (or two phones)
+        // collided on one doc and one log silently overwrote
+        // the other. The UUID suffix makes every log its own
+        // doc; the shape still passes the rules' isValidId
+        // (letters/digits/underscore/hyphen, well under 128).
+        internal fun unansweredLogId(
+            nowMillis: Long,
+            unique: String = java.util.UUID.randomUUID().toString()
+        ): String = "qa_${nowMillis}_$unique"
+
+        internal fun normalizedUnansweredType(type: String): String =
+            if (type == "book") "book" else "question"
+
+        // Round 11 Area C (P2-1): cap for the unanswered-log write.
+        internal const val UNANSWERED_LOG_TIMEOUT_MILLIS = 10_000L
     }
 
     // Round 20 Area C (P3-1): the raw (pre-skeleton) query
@@ -1022,22 +1058,4 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         }
     }
 
-    companion object {
-        // Round 10 Area C: the log id was millisecond-only, so
-        // two misses in the same millisecond (or two phones)
-        // collided on one doc and one log silently overwrote
-        // the other. The UUID suffix makes every log its own
-        // doc; the shape still passes the rules' isValidId
-        // (letters/digits/underscore/hyphen, well under 128).
-        internal fun unansweredLogId(
-            nowMillis: Long,
-            unique: String = java.util.UUID.randomUUID().toString()
-        ): String = "qa_${nowMillis}_$unique"
-
-        internal fun normalizedUnansweredType(type: String): String =
-            if (type == "book") "book" else "question"
-
-        // Round 11 Area C (P2-1): cap for the unanswered-log write.
-        internal const val UNANSWERED_LOG_TIMEOUT_MILLIS = 10_000L
-    }
 }

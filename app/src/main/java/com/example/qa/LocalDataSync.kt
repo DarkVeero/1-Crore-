@@ -22,6 +22,7 @@ import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
 import com.example.data.local.normalizeBookVolume
 import com.example.data.local.mergeKeywordsNorm
+import com.example.announcements.isValidHttpUrlWithHost
 import com.example.data.local.normalizeKeywords
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -1041,7 +1042,11 @@ object LocalDataSync {
                     keywordsText = com.example.data.local.keywordsToText(
                         stringList(obj.optJSONArray("keywords"))
                     ),
-                    active = true
+                    // Round 31 Area C (P4): honour an
+                    // explicit active=false like the qa/book
+                    // imports — a withdrawn Durood imported
+                    // active and kept showing.
+                    active = parseActiveFlag(obj)
                 )
             )
         }
@@ -1093,7 +1098,7 @@ object LocalDataSync {
                 return null
             }
             val obj = files.optJSONObject(key) ?: return null
-            val url = obj.strOr("url", "")
+            val url = obj.strOr("url", "").trim()
             // The bundled manifest has no URL (the file is an asset);
             // the remote manifest must have one. The durood file is
             // download-only (never bundled), so it needs one too.
@@ -1104,8 +1109,16 @@ object LocalDataSync {
             // Round 3 Area C: scheme compare is case-insensitive
             // ("HTTPS://…" is a valid https URL the old check
             // rejected, silently dropping the update).
+            // Round 31 Area C (P4): strict URL, not a
+            // scheme prefix — "https://trusted@evil/x",
+            // "https:///path" (no host) and a URL with
+            // spaces passed the prefix check and were
+            // downloaded as-is. The announcement
+            // validator is the one strict rule (https,
+            // real host, no userinfo/whitespace, bounded
+            // port/length).
             if ((requireHttpsUrls || key == KEY_BOOKS || key == KEY_DUROOD) &&
-                !url.startsWith("https://", ignoreCase = true)
+                !isValidHttpUrlWithHost(url)
             ) return reject()
             val entries = obj.optJSONObject("entries")
             // Round 1 Area C: a manifest entry with no/oversized byte
@@ -1587,14 +1600,22 @@ object LocalDataSync {
                     title = obj.strOr("title", ""),
                     titleEn = obj.strOr("titleEn", ""),
                     titleAr = obj.strOr("titleAr", ""),
-                    bookName = obj.strOr("bookName", ""),
+                    // Round 31 Area C (P4): trimmed at
+                    // import like category — a padded book
+                    // name missed exact book/topic matches.
+                    bookName = obj.strOr("bookName", "").trim(),
                     reference = obj.strOr("reference", ""),
                     // Round 3 Area C: trim — " Durood " / "Madani
                     // Muzakra " variants broke category equality
                     // (readiness counts, durood preservation).
                     category = obj.strOr("category", "").trim(),
                     duroodTextAr = obj.strOr("duroodTextAr", ""),
-                    linkedDuroodId = obj.strOr("linkedDuroodId", ""),
+                    // Round 31 Area C (P4): an id is trimmed
+                    // like every other identity field — a
+                    // padded linked id missed the exact
+                    // getById lookup and the Durood button
+                    // opened nothing.
+                    linkedDuroodId = obj.strOr("linkedDuroodId", "").trim(),
                     linkedDuroodLabel = obj.strOr("linkedDuroodLabel", ""),
                     bookDownloadUrl = obj.strOr("bookDownloadUrl", ""),
                     bookPageUrl = obj.strOr("bookPageUrl", ""),
@@ -1643,8 +1664,12 @@ object LocalDataSync {
                     driveUrl = obj.strOr("driveUrl", ""),
                     downloadUrl = obj.strOr("downloadUrl", ""),
                     coverUrl = obj.strOr("coverUrl", ""),
-                    bookName = obj.strOr("bookName", ""),
-                    topic = obj.strOr("topic", ""),
+                    // Round 31 Area C (P4): bookName/topic
+                    // trimmed at import — padded values
+                    // missed exact name/topic matches and
+                    // rendered padded on the card.
+                    bookName = obj.strOr("bookName", "").trim(),
+                    topic = obj.strOr("topic", "").trim(),
                     // Round 13 Area C (P3-1): trim darja at
                     // import like type/source/language — a
                     // padded darja missed the equality fetch.
@@ -1656,9 +1681,20 @@ object LocalDataSync {
                     // BookCard subtitle ("2022 • Book"). Course years
                     // are words ("Second year", "General"), never bare
                     // digits, so drop pure 4-digit years at import.
-                    year = obj.strOrNull("year")?.takeIf { !(it.length == 4 && it.all { c -> c.isDigit() }) },
-                    yearUr = obj.strOrNull("yearUr"),
-                    audience = obj.strOrNull("audience"),
+                    // Round 31 Area C (P4): year/yearUr/
+                    // audience trimmed (blank reads absent)
+                    // — a padded " 2022 " slipped the
+                    // 4-digit course-year drop (length 6),
+                    // a padded audience missed the exact
+                    // boys/girls equality, a padded yearUr
+                    // missed the darja label equality.
+                    year = obj.strOrNull("year")?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.takeIf { !(it.length == 4 && it.all { c -> c.isDigit() }) },
+                    yearUr = obj.strOrNull("yearUr")?.trim()
+                        ?.takeIf { it.isNotEmpty() },
+                    audience = obj.strOrNull("audience")?.trim()
+                        ?.takeIf { it.isNotEmpty() },
                     language = obj.strOr("language", "ur").trim().lowercase()
                         .ifBlank { "ur" },
                     // Round 14 Area C (P3-5): bounded at import —

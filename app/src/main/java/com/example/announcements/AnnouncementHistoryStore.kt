@@ -141,10 +141,20 @@ object AnnouncementHistoryStore {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val ids = mutableSetOf<String>()
-        for (key in prefs.all.keys) {
+        // Round 31 Area C (P3-4): each source is guarded
+        // on its own — a corrupt value (a StringSet or
+        // number where the JSON string belongs) threw
+        // ClassCastException out of getString and aborted
+        // the whole pre-26 tray sweep, so NO legacy copy
+        // was cancelled. Corrupt = empty for that key
+        // only; every other key still derives its ids.
+        val keys = runCatching { prefs.all.keys }.getOrDefault(emptySet())
+        for (key in keys) {
             when {
                 key.startsWith("history_items_") -> {
-                    val raw = prefs.getString(key, null) ?: continue
+                    val raw = runCatching {
+                        prefs.getString(key, null)
+                    }.getOrNull() ?: continue
                     try {
                         val arr = JSONArray(raw)
                         for (i in 0 until arr.length()) {
@@ -160,7 +170,8 @@ object AnnouncementHistoryStore {
                     }
                 }
                 key.startsWith("history_tombstones_") ->
-                    OrderedIdListStore.read(prefs, key)
+                    runCatching { OrderedIdListStore.read(prefs, key) }
+                        .getOrDefault(emptyList())
                         .map { tombstoneEntryId(it) }
                         .filter { it.isNotBlank() }
                         .forEach { ids.add(it) }
@@ -365,7 +376,12 @@ object AnnouncementHistoryStore {
         userId: String
     ): List<AnnouncementHistoryEntry> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(historyKey(userId), null) ?: return emptyList()
+        // Round 31 Area C (P3-4): getString itself throws
+        // ClassCastException on a corrupt-typed value —
+        // guard the read, not only the parse below.
+        val raw = runCatching {
+            prefs.getString(historyKey(userId), null)
+        }.getOrNull() ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             buildList {
@@ -438,7 +454,13 @@ object AnnouncementHistoryStore {
                 arr.put(obj)
             }
         val newRaw = arr.toString()
-        if (prefs.getString(historyKey(userId), null) == newRaw) return
+        // Round 31 Area C (P3-4): a corrupt-typed stored
+        // value reads as "different" and is overwritten
+        // with the good list, never a ClassCastException.
+        val storedRaw = runCatching {
+            prefs.getString(historyKey(userId), null)
+        }.getOrNull()
+        if (storedRaw == newRaw) return
         prefs.edit().putString(historyKey(userId), newRaw).apply()
         _historyUpdates.tryEmit(userId)
         }
@@ -490,11 +512,23 @@ object AnnouncementHistoryStore {
                 .take(MAX_HISTORY_ITEMS)
         }
 
+        // Round 31 Area C (P3-3): duplicate cloud ids keep
+        // the NEWEST copy by updatedAtMillis — first-wins
+        // let a stale first copy shadow the owner's newer
+        // correction sitting second in the list. A tie
+        // keeps the first copy (stable).
         val distinctCloud = buildList {
-            val seenIds = mutableSetOf<String>()
+            val indexById = mutableMapOf<String, Int>()
             cloudAnnouncements.forEach { item ->
-                if (item.id.isNotBlank() && seenIds.add(item.id)) {
+                if (item.id.isBlank()) return@forEach
+                val existingIndex = indexById[item.id]
+                if (existingIndex == null) {
+                    indexById[item.id] = size
                     add(item)
+                } else if (item.updatedAtMillis >
+                    this[existingIndex].updatedAtMillis
+                ) {
+                    this[existingIndex] = item
                 }
             }
         }
@@ -558,7 +592,7 @@ object AnnouncementHistoryStore {
                     // (v2 title/body) wholesale. The newer
                     // updatedAtMillis wins; a tie keeps the
                     // cloud-wins correction behaviour above.
-                    val winner = if (
+                    val versionWinner = if (
                         entry.announcement.updatedAtMillis >
                         cloudItem.updatedAtMillis
                     ) {
@@ -566,6 +600,32 @@ object AnnouncementHistoryStore {
                     } else {
                         cloudItem
                     }
+                    val loser = if (versionWinner === entry.announcement) {
+                        cloudItem
+                    } else {
+                        entry.announcement
+                    }
+                    // Round 31 Area C (P3-3): the record
+                    // path's borrow-body rule applies here
+                    // too — a title-only newer version (blank
+                    // body = "body unchanged") erased the
+                    // stored body in history because the
+                    // merge took the winner whole. The
+                    // winner keeps its title/window/audience
+                    // and borrows only the loser's body.
+                    // Pending flags clear on the winner: a
+                    // cloud copy exists, so this history
+                    // entry is not unpublished work (the
+                    // schedule store still holds the pending
+                    // item itself for its late publish);
+                    // carrying the flags made the entry
+                    // expiry-proof and shadowed corrections.
+                    val winner = versionWinner.copy(
+                        body = versionWinner.body.ifBlank { loser.body },
+                        cloudPublished = true,
+                        needsRepush = false,
+                        pendingOwnerUserId = ""
+                    )
                     // Fix 128 (Round 8 A-P3-3 + owner decision 13:21 PKT
                     // Nov 30): an expired announcement leaves Messages
                     // History on expiry — the timer deletes from EVERYWHERE

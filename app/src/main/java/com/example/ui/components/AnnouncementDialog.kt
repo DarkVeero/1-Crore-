@@ -102,8 +102,29 @@ import com.example.ui.theme.PureBlack
 // U+FF5E/U+FF40) rode inside the same way — a link
 // followed by ．next opened a wrong path (or died on
 // the validator). They stop the match too.
+// Round 31 Area C (P3-1): the class is closed
+// systematically instead of one round of leftovers at
+// a time. Every fullwidth PUNCTUATION range stops the
+// match (U+FF01-U+FF0F, U+FF1A-U+FF20, U+FF3B-U+FF40,
+// U+FF5B-U+FF65 — ＜＞＂＇／＿－＋％＆＄＊｟｠｡､･ and
+// their sisters), plus the CJK brackets/quotes
+// U+3008-U+3011 and U+3014-U+301B (〈〉《》「」『』〔〕
+// 〖〗〘〙〚〛), the small-form variants U+FE50-U+FE6B,
+// and the remaining ride-inside singles · (U+00B7),
+// ․/‥ (U+2024/U+2025), 〜 (U+301C), ‹› (U+2039/U+203A),
+// ‚/„ (U+201A/U+201E), †/‡ (U+2020/U+2021) and ⁄
+// (U+2044). Fullwidth LETTERS/DIGITS (U+FF10-U+FF19,
+// U+FF21-U+FF3A, U+FF41-U+FF5A) deliberately stay in
+// the match: in a path they are IRI letters the browser
+// percent-encodes (excluding them would truncate a
+// real path to the bare host), and in a host they are
+// invalid either way (the validator rejects the whole
+// match, exactly as an excluded stop would leave it
+// unlinked). Because the stops are excluded from the
+// match itself, no trailing-trim entries are needed
+// for them below.
 private val URL_REGEX = Regex(
-    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\uFF08\uFF09\uFF3B\uFF3D\uFF5B\uFF5D\uFF5C\uFF3C\uFF3E\u3001\uFF0E\uFF20\uFF03\uFF1D\uFF5E\uFF40]+""",
+    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044]+""",
     RegexOption.IGNORE_CASE
 )
 

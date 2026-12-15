@@ -214,9 +214,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "uski", "uska", "kuch", "konsa", "konsi", "kitna", "kitni",
             "what", "is", "the", "a", "an", "of", "how", "why", "when", "where",
             "are", "do", "does", "can", "should", "please", "tell", "me", "about",
+            // Round 31 Area C (P3-2): same filler as
+            // QaRepository EXCEPT "will" — census: it is
+            // content in one book ("madani will" =
+            // wasiyat-nama), so a book search keeps it.
+            "in", "on", "for", "to", "and", "or", "with", "from", "by", "at",
+            "this", "that", "you", "not",
+            "par", "per", "wala", "karna", "hota", "batao",
             "کیا", "ہے", "ہیں", "کا", "کی", "کے", "کو", "سے", "میں", "اور", "یا",
             "یہ", "وہ", "تو", "بھی", "نہیں", "مجھے", "میرا", "میری", "کچھ",
             "کون", "کونسا", "کیسا", "کتنا",
+            "پر", "ہو", "لیے", "والا", "بعد", "کرنا",
             "pdf", "book", "books", "kitab", "kitaab", "download", "chahiye",
             "de", "do", "link", "لنک", "کتاب", "ڈاؤن", "لوڈ",
             // Fix 270: set words describe the WANT (all volumes / first
@@ -289,8 +297,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // "third-year books" parses darja 3 like "third year books".
         private val ENGLISH_YEAR_REGEX = Regex("\\b(first|second|third|fourth|fifth|sixth|seventh|eighth)[\\s-]*year\\b")
         private val ORDINAL_YEAR_REGEX = Regex("\\b([1-8])(st|nd|rd|th)[\\s-]*year\\b")
-        private val YEAR_NUM_REGEX = Regex("\\byear\\s*([1-8])\\b")
-        private val DARJA_NUM_REGEX = Regex("\\bdarja\\s*([1-8])\\b")
+        // Round 31 Area C (P4): hyphen forms parse too —
+        // "darja-3" / "year-3" named no darja before.
+        private val YEAR_NUM_REGEX = Regex("\\byear[\\s-]*([1-8])\\b")
+        private val DARJA_NUM_REGEX = Regex("\\bdarja[\\s-]*([1-8])\\b")
         private val ENGLISH_ORDINAL_TO_LABEL = mapOf(
             "first" to "عامہ اول", "second" to "عامہ دوم",
             "third" to "خاصہ اول", "fourth" to "خاصہ دوم",
@@ -331,7 +341,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "پیپرز", "گائیڈ"
         ).map { stripArabicDiacritics(it) }.toSet()
         private val AUDIENCE_WORDS = setOf(
-            "boys", "girls", "لڑکوں", "لڑکیوں", "طلبہ", "طالبات",
+            "boys", "girls", "boy", "girl",
+            "لڑکوں", "لڑکیوں", "لڑکے", "لڑکیاں",
+            "طلبہ", "طالبات", "طلبا",
             "بوائز", "گرلز", "talaba", "talba", "talibat", "talibaat"
         ).map { stripArabicDiacritics(it) }.toSet()
         // Single tokens that are darja words, never book words —
@@ -678,15 +690,34 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Fix 295: boys / girls from the query, or null. Urdu: لڑکوں /
     // طلبہ / بوائز (boys), لڑکیوں / طالبات / گرلز (girls).
     internal fun parseAudience(query: String): String? {
+        // Round 31 Area C (P4): both genders named means
+        // BOTH — "boys girls dono" parsed boys-first and
+        // hard-filtered girls' books out of a both
+        // request. Both = no audience restriction (null,
+        // the unfiltered meaning every consumer already
+        // handles). The nominative/singular forms join:
+        // لڑکے / لڑکیاں / طلبا (hamza-less) / boy / girl.
+        val boys = containsWordTrigger(query, "لڑکوں") ||
+            containsWordTrigger(query, "لڑکے") ||
+            containsWordTrigger(query, "طلبہ") ||
+            containsWordTrigger(query, "طلبا") ||
+            containsWordTrigger(query, "بوائز") ||
+            containsWordTrigger(query, "boys") ||
+            containsWordTrigger(query, "boy") ||
+            containsWordTrigger(query, "talaba") ||
+            containsWordTrigger(query, "talba")
+        val girls = containsWordTrigger(query, "لڑکیوں") ||
+            containsWordTrigger(query, "لڑکیاں") ||
+            containsWordTrigger(query, "طالبات") ||
+            containsWordTrigger(query, "گرلز") ||
+            containsWordTrigger(query, "girls") ||
+            containsWordTrigger(query, "girl") ||
+            containsWordTrigger(query, "talibat") ||
+            containsWordTrigger(query, "talibaat")
         return when {
-            containsWordTrigger(query, "لڑکوں") || containsWordTrigger(query, "طلبہ") ||
-                containsWordTrigger(query, "بوائز") || containsWordTrigger(query, "boys") ||
-                containsWordTrigger(query, "talaba") ||
-                containsWordTrigger(query, "talba") -> "boys"
-            containsWordTrigger(query, "لڑکیوں") || containsWordTrigger(query, "طالبات") ||
-                containsWordTrigger(query, "گرلز") || containsWordTrigger(query, "girls") ||
-                containsWordTrigger(query, "talibat") ||
-                containsWordTrigger(query, "talibaat") -> "girls"
+            boys && girls -> null
+            boys -> "boys"
+            girls -> "girls"
             else -> null
         }
     }
@@ -708,7 +739,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // the backfill); last, the label's words in the title/keywords, in
     // either script ("خاصہ"+"اول", or "khasa"+"awwal").
     internal fun entryDarjaMatches(entry: BookEntry, label: String): Boolean {
-        if (entry.darja.isNotBlank()) return entry.darja.trim() == label
+        // Round 31 Area C (P4): a CANONICAL stored darja
+        // decides (the stored field wins); a
+        // NON-canonical one ("Sadisa" / "سادسہ" — a stage
+        // name, not the عالیہ دوم label) used to return
+        // false at once and never reach the yearUr /
+        // year / title fallbacks that would have matched
+        // it. Non-canonical falls through.
+        val storedDarja = entry.darja.trim()
+        if (storedDarja.isNotEmpty() &&
+            storedDarja in DARJA_ROMAN_WORDS
+        ) return storedDarja == label
+        if (storedDarja == label) return true
         if (!entry.yearUr.isNullOrBlank() && entry.yearUr.trim() == label) return true
         darjaLabelForYear(entry.year)?.let { return it == label }
         val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
@@ -805,7 +847,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // query parser accepts it (parseAudience) but the
                 // entry fallback missed it, so a girls book whose
                 // keywords say "talibaat" vanished from results.
-                val hits = if (aud == "boys") listOf("boys", "بوائز", "لڑکوں", "طلبہ", "talaba", "talba") else listOf("girls", "گرلز", "لڑکیوں", "طالبات", "talibat", "talibaat")
+                val hits = if (aud == "boys") listOf("boys", "boy", "بوائز", "لڑکوں", "لڑکے", "طلبہ", "طلبا", "talaba", "talba") else listOf("girls", "girl", "گرلز", "لڑکیوں", "لڑکیاں", "طالبات", "talibat", "talibaat")
                 if (hits.none { containsWordTrigger(haystack, it) }) return false
             }
         }
@@ -1479,8 +1521,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // (search proceeds over all volumes), never a
         // silent volume 2. "Jild 2.0" is volume 2, exactly
         // as stored.
-        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume)").find(normalized)
+        // Round 31 Area C (P4): hissa/part name a volume
+        // too ("hissa 2" / "part 2"), a colon may join
+        // the word and number ("jild:2"), and the number
+        // may be an ordinal ("2nd jild" / "dusri jild" /
+        // "دوسری جلد") — all parsed no volume before, so
+        // every volume came back.
+        val match = Regex("(?i)(jild|جلد|vol\\.?|volume|hissa|حصہ|part)\\s*[-:]?\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume|hissa|حصہ|part)").find(normalized)
+            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)\\s*(jild|جلد|volume|hissa|حصہ|part)").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -1489,6 +1538,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // anyway), so a class/year number cannot narrow
             // the results to one volume.
             ?: bareTrailingVolumeMatch(normalized)
+        if (match == null) {
+            ordinalWordVolume(normalized)?.let { return it }
+        }
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
         // and "jild 0" filtered to a volume that cannot exist.
@@ -1498,6 +1550,38 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // number and returned null. Take the numeric group,
         // whichever side of the volume word it sits on.
         return parseQueryVolumeMatch(match)
+    }
+
+    // Round 31 Area C (P4): an ordinal WORD before a
+    // volume word ("dusri jild" / "second volume" /
+    // "تیسری جلد") is that volume. The volume word must
+    // be present — a bare ordinal is a darja/name word
+    // ("dusri kitab" names no volume), never a volume.
+    private fun ordinalWordVolume(normalizedQuery: String): Int? {
+        val ordinals = mapOf(
+            "pehli" to 1, "pehla" to 1, "first" to 1, "پہلی" to 1, "پہلا" to 1,
+            "dusri" to 2, "dusra" to 2, "doosri" to 2, "second" to 2,
+            "دوسری" to 2, "دوسرا" to 2,
+            "teesri" to 3, "teesra" to 3, "third" to 3, "تیسری" to 3, "تیسرا" to 3,
+            "chauthi" to 4, "chautha" to 4, "fourth" to 4, "چوتھی" to 4, "چوتھا" to 4,
+            "panchvi" to 5, "panchwin" to 5, "fifth" to 5, "پانچویں" to 5, "پانچواں" to 5,
+            "chhati" to 6, "chhathi" to 6, "sixth" to 6, "چھٹی" to 6, "چھٹا" to 6,
+            "saatvi" to 7, "saatwin" to 7, "seventh" to 7, "ساتویں" to 7, "ساتواں" to 7,
+            "aathvi" to 8, "aathwin" to 8, "eighth" to 8, "آٹھویں" to 8, "آٹھواں" to 8,
+            "naavi" to 9, "nauvi" to 9, "ninth" to 9, "نویں" to 9, "نواں" to 9,
+            "dasvi" to 10, "daswin" to 10, "tenth" to 10, "دسویں" to 10, "دسواں" to 10
+        )
+        val volumeWords = listOf(
+            "jild", "جلد", "volume", "vol", "hissa", "حصہ", "part"
+        )
+        val words = stripArabicDiacritics(normalizedQuery.lowercase())
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.isNotEmpty() }
+        for (i in 0 until words.size - 1) {
+            val volume = ordinals[words[i]] ?: continue
+            if (words[i + 1] in volumeWords) return volume
+        }
+        return null
     }
 
     // Round 16 Area C (P3-3): the bare-volume match for
@@ -1574,7 +1658,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             containsWordTrigger(query, "first")
     }
 
-    // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3; no number -> all.
+    // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3.
+    // Round 31 Area C (P4): "pehli jild" / "first
+    // volume" (singular, no number) is the FIRST volume
+    // only — it returned the whole set. A plural
+    // ("pehli jilden" / "first volumes") keeps the
+    // no-number all-volumes meaning.
     internal fun firstVolumesCount(query: String): Int? {
         val normalized = normalizeUrduDigits(query)
         // Round 29 Area C (P3): decimal captured whole —
@@ -1583,6 +1672,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // volumes, the no-number meaning), never first 2.
         val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
             ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume)").find(normalized)
+        if (match == null) {
+            val singularFirst = Regex(
+                "(?i)(pehli|first|پہلی)\\s+(jild|جلد|volume|hissa|حصہ|part)(?![a-z])"
+            ).containsMatchIn(normalized)
+            if (singularFirst) return 1
+        }
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
         // and "jild 0" filtered to a volume that cannot exist.
@@ -1630,10 +1725,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         if (!entry.volume.isNullOrBlank()) {
             // A present-but-invalid numeric volume must not fall
             // through to a title number it does not carry.
-            val clean = entry.volume.trim()
-            if (clean.toLongOrNull() != null ||
-                Regex("(?i)(jild|جلد|vol\\.?|volume)").containsMatchIn(clean)
-            ) return null
+            // Round 31 Area C (P4): judge the DIGIT-
+            // NORMALIZED whole — "2.5" (fractional),
+            // "۹۹۹۹" / "９９９９" (out of range, non-ASCII
+            // digits) slipped past toLongOrNull/prefix and
+            // fell through to a title volume. A prefix
+            // word with NO number ("Jild Awwal") is a
+            // label like "Hissa Awwal" and falls back to
+            // the title instead of blocking it.
+            val normalizedVolume =
+                normalizeUrduDigits(entry.volume.trim())
+            val invalidNumeric =
+                normalizedVolume.matches(Regex("-?\\d+(\\.\\d+)?")) ||
+                    Regex(
+                        "(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*-?\\d"
+                    ).containsMatchIn(normalizedVolume)
+            if (invalidNumeric) return null
         }
         // Round 30 Area C (P3): a non-numeric volume LABEL
         // ("Hissa Awwal") blocked the title parse — text

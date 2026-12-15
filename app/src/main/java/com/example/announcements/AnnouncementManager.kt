@@ -331,6 +331,28 @@ internal fun legacyAnnouncementTrayNotificationId(announcementId: String): Int =
     announcementId.hashCode() + 4000
 
 /**
+ * Round 31 Area C (P4): tray ids owned by other
+ * surfaces — foreground service 1001, reminders
+ * 2001/2002, the tagged announcement id 4000, update
+ * 7001. A legacy hash id (hashCode()+4000) can land
+ * exactly on one of these; cancelling it untagged
+ * would kill that surface's tray item (e.g. the
+ * update install item) instead of the announcement's
+ * legacy copy. The legacy cancel is skipped for a
+ * reserved id — the tagged cancel still retracts
+ * every copy this build posted, and a pre-tag legacy
+ * copy whose hash collides with a reserved id is the
+ * documented residual (it is indistinguishable from
+ * the reserved item anyway).
+ */
+internal val RESERVED_TRAY_NOTIFICATION_IDS =
+    setOf(1001, 2001, 2002, ANNOUNCEMENT_TRAY_NOTIFICATION_ID, 7001)
+
+internal fun legacyTrayCancelId(announcementId: String): Int? =
+    legacyAnnouncementTrayNotificationId(announcementId)
+        .takeIf { it !in RESERVED_TRAY_NOTIFICATION_IDS }
+
+/**
  * Round 16 Area C (P3-14): PendingIntent identity widened
  * past the 32-bit request code. Intent.filterEquals ignores
  * extras, so two announcements whose id hashes collided
@@ -901,10 +923,21 @@ object AnnouncementParser {
     // values keep the legacy meaning; a targeted value wins
     // over a stray "all" beside it.
     internal fun parseTargetAudience(data: Map<String, Any?>): AnnouncementAudience {
-        val targetMap = (data["targeting"] as? Map<*, *>)
-            ?: (data["audience"] as? Map<*, *>)
+        // Round 31 Area C (P4): BOTH maps are read. The
+        // old targeting-?:-audience pick silently ignored
+        // an audience map sitting beside a targeting map,
+        // so a doc carrying both (one targeted, one
+        // conflicting) parsed as the targeting value
+        // alone. No precedence: both values join the
+        // present list and the conflict rule below fails
+        // closed (UNKNOWN) on two different targeted
+        // audiences, exactly like the scalar aliases.
+        val targetMaps = listOfNotNull(
+            data["targeting"] as? Map<*, *>,
+            data["audience"] as? Map<*, *>
+        )
         val present = mutableListOf<Any?>()
-        if (targetMap != null) {
+        targetMaps.forEach { targetMap ->
             listOf("type", "targetAudience").forEach { key ->
                 if (targetMap.containsKey(key) && targetMap[key] != null) {
                     present.add(targetMap[key])
@@ -1087,14 +1120,25 @@ object AnnouncementParser {
             defaultVal = 0
         )
 
-        val targetMap = (data["targeting"] as? Map<*, *>) ?: (data["audience"] as? Map<*, *>)
+        // Round 31 Area C (P4): threshold aliases read
+        // from BOTH maps, like parseTargetAudience — an
+        // audience map's days beside a targeting map was
+        // silently ignored. First present alias wins
+        // (targeting map first, then audience map).
+        val targetMaps = listOfNotNull(
+            data["targeting"] as? Map<*, *>,
+            data["audience"] as? Map<*, *>
+        )
         val targetAudience = parseTargetAudience(data)
 
         val inactiveDaysThreshold = parseBoundedIntAlias(
-            listOf(
-                targetMap?.get("inactiveDays"),
-                targetMap?.get("inactiveDaysThreshold"),
-                targetMap?.get("days"),
+            targetMaps.flatMap { targetMap ->
+                listOf(
+                    targetMap["inactiveDays"],
+                    targetMap["inactiveDaysThreshold"],
+                    targetMap["days"]
+                )
+            } + listOf(
                 data["inactiveDays"], data["inactive_days"],
                 data["inactiveDaysThreshold"],
                 data["inactive_days_threshold"]
@@ -1861,7 +1905,14 @@ object AnnouncementScheduleStore {
 
     fun getAllAnnouncements(context: Context): List<AnnouncementItem> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_ITEMS, null) ?: return emptyList()
+        // Round 31 Area C (P3-4): getString throws
+        // ClassCastException on a corrupt-typed value,
+        // outside the parse try below — one corrupt
+        // store aborted every reader (incl. the pre-26
+        // tray sweep). Corrupt reads as empty.
+        val raw = runCatching {
+            prefs.getString(KEY_ITEMS, null)
+        }.getOrNull() ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             buildList {
@@ -1979,7 +2030,13 @@ object AnnouncementScheduleStore {
      */
     fun allDispatchedAnnouncementIds(context: Context): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        // Round 31 Area C (P3-4): getStringSet throws
+        // ClassCastException when the guard was stored
+        // as another type — corrupt reads as empty for
+        // this source only, never aborting the sweep.
+        val set = runCatching {
+            prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet())
+        }.getOrNull() ?: emptySet()
         return set.map { dispatchedEntryId(it) }
             .filter { it.isNotBlank() }
             .toSet()
@@ -2774,7 +2831,13 @@ object AnnouncementFrequencyStore {
             return false
         }
 
-        val resolvedAudienceContext = audienceContext ?: readCachedAudienceContext(context, userId)
+        // Round 31 Area C (P4): judge the cached audience
+        // context at the CALLER's now/zone — the defaults
+        // re-read the wall clock, so a check pinned to a
+        // passed instant (tests, scheduled dispatch)
+        // resolved eligibility against a different day.
+        val resolvedAudienceContext = audienceContext
+            ?: readCachedAudienceContext(context, userId, nowMillis, zoneId)
         if (!isAudienceEligible(announcement, resolvedAudienceContext, nowMillis, zoneId)) {
             return false
         }
