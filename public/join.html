@@ -35,9 +35,30 @@
 <script>
   var DOWNLOAD_URL = "https://drive.usercontent.google.com/download?id=1y4-ujfC3TNr_QYGh0Hr8wULWEGc5Kc39&export=download&confirm=t";
   var PACKAGE = "com.aistudio.onecrore.xkmqzp";
-  var match = location.pathname.match(/\/join\/([A-Za-z0-9]+)/);
-  var code = (match ? match[1] : new URLSearchParams(location.search).get("code") || "")
-    .toUpperCase().replace(/[^A-Z0-9]/g, "");
+  // Round 8 Share S1 (strict code): a code is EXACTLY six
+  // alphanumeric characters and the WHOLE path must be
+  // /join/CODE (or /join with a single ?code=CODE), matching
+  // InviteLink.extractCodeFromUri in the app. The old parse
+  // took any length, stripped punctuation into a different
+  // code (/join/ABC-234 became ABC234), and ignored extra
+  // segments — then auto-opened / auto-downloaded for a
+  // code that could never join.
+  function strictCode(raw) {
+    if (!raw || !/^[A-Za-z0-9]{6}$/.test(raw)) return "";
+    return raw.toUpperCase();
+  }
+  var code = "";
+  var pathMatch = location.pathname.match(/^\/join\/([A-Za-z0-9]{6})$/);
+  if (pathMatch) {
+    code = strictCode(pathMatch[1]);
+  } else if (location.pathname === "/join" || location.pathname === "/join/") {
+    var codeValues = new URLSearchParams(location.search).getAll("code");
+    if (codeValues.length === 1) code = strictCode(codeValues[0]);
+  }
+  var statusEl = document.getElementById("status");
+  var openEl = document.getElementById("openApp");
+  var downloadEl = document.getElementById("download");
+  var copyEl = document.getElementById("copyCode");
   document.getElementById("code").textContent = code || "------";
   var inviteLink = location.origin + "/join/" + code;
   // intent:// opens the installed app directly; if the app is missing,
@@ -45,8 +66,17 @@
   var intentUrl = "intent://join/" + code +
     "#Intent;scheme=onecrore;package=" + PACKAGE +
     ";S.browser_fallback_url=" + encodeURIComponent(inviteLink) + ";end";
-  document.getElementById("openApp").href = intentUrl;
-  document.getElementById("download").href = DOWNLOAD_URL;
+  downloadEl.href = DOWNLOAD_URL;
+  if (code) {
+    openEl.href = intentUrl;
+  } else {
+    // Invalid link: never auto-open, never auto-download,
+    // never copy a garbage code. Manual download still works.
+    openEl.removeAttribute("href");
+    openEl.setAttribute("aria-disabled", "true");
+    copyEl.disabled = true;
+    statusEl.textContent = "This invite link is not valid.";
+  }
   function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       return navigator.clipboard.writeText(text).catch(function () {});
@@ -56,14 +86,59 @@
     try { document.execCommand("copy"); } catch (e) {}
     ta.remove(); return Promise.resolve();
   }
-  // Deferred join: copy the invite link BEFORE the download starts, so
-  // the app finds it on the clipboard at first open and offers to join.
-  document.getElementById("download").addEventListener("click", function () {
-    copyText(inviteLink);
+  // Round 8 S1 (no auto-download after open): once the app
+  // has opened — page hidden, then visible again on return,
+  // or the user tapped Open — every pending auto timer is
+  // cancelled and autoDownload refuses to run, including
+  // after its clipboard copy resolves. Returning from the
+  // app also records inviteOpened for this tab session, so
+  // a later reload of this page does not auto-download
+  // either. (The intent-fallback reload never became
+  // visible again, so the not-installed flow still works.)
+  var appOpened = false;
+  var wasHidden = false;
+  var autoTimers = [];
+  function cancelAuto() {
+    autoTimers.forEach(function (t) { clearTimeout(t); });
+    autoTimers = [];
+  }
+  function markOpened() {
+    appOpened = true;
+    cancelAuto();
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      wasHidden = true;
+      markOpened();
+    } else if (wasHidden) {
+      // Back from the app: remember for this tab session.
+      try { sessionStorage.setItem("inviteOpened:" + code, "1"); } catch (e) {}
+      if (code) statusEl.textContent = "";
+    }
   });
-  document.getElementById("copyCode").addEventListener("click", function () {
+  window.addEventListener("pagehide", markOpened);
+  openEl.addEventListener("click", function (event) {
+    if (!code) { event.preventDefault(); return; }
+    markOpened();
+  });
+  // Deferred join: copy the invite link BEFORE the download
+  // starts, so the app finds it on the clipboard at first
+  // open and offers to join. Round 8 S1 (clipboard await):
+  // the click is held until the copy settles — navigating
+  // immediately could cancel the clipboard write and the
+  // deferred join silently never happened.
+  downloadEl.addEventListener("click", function (event) {
+    cancelAuto();
+    if (!code) return; // plain manual download, nothing to copy
+    event.preventDefault();
+    copyText(inviteLink).then(function () {
+      location.href = DOWNLOAD_URL;
+    });
+  });
+  copyEl.addEventListener("click", function () {
+    if (!code) return;
     copyText(code).then(function () {
-      document.getElementById("copyCode").textContent = "Copied";
+      copyEl.textContent = "Copied";
     });
   });
   // App installed? Open it straight away. Not installed (page still
@@ -71,34 +146,41 @@
   // page): copy the invite link, then AUTO-START the download.
   // Manual buttons above stay as fallback. If the app opens, the page
   // hides and the download never starts.
-  var statusEl = document.getElementById("status");
-  var appOpened = false;
-  document.addEventListener("visibilitychange", function () {
-    if (document.hidden) appOpened = true;
-  });
-  window.addEventListener("pagehide", function () { appOpened = true; });
   function autoDownload() {
-    if (appOpened || document.hidden) return;
+    if (!code || appOpened || document.hidden) return;
     statusEl.textContent = "App not found — download starting…";
     copyText(inviteLink).then(function () {
-      setTimeout(function () {
+      // The app may have opened while the copy was in flight.
+      if (appOpened || document.hidden) return;
+      autoTimers.push(setTimeout(function () {
         if (!appOpened && !document.hidden) location.href = DOWNLOAD_URL;
-      }, 400);
+      }, 400));
     });
   }
   if (/Android/i.test(navigator.userAgent) && code) {
     var triedKey = "inviteTried:" + code;
     var alreadyTried = false;
-    try { alreadyTried = sessionStorage.getItem(triedKey) === "1"; } catch (e) {}
-    if (alreadyTried) {
+    var alreadyOpened = false;
+    try {
+      alreadyTried = sessionStorage.getItem(triedKey) === "1";
+      alreadyOpened = sessionStorage.getItem("inviteOpened:" + code) === "1";
+    } catch (e) {}
+    if (alreadyOpened) {
+      // The app already opened from this link in this tab:
+      // manual buttons only, never auto-download.
+      appOpened = true;
+      statusEl.textContent = "";
+    } else if (alreadyTried) {
       // Android fell back here: the app is not installed.
-      setTimeout(autoDownload, 800);
+      autoTimers.push(setTimeout(autoDownload, 800));
     } else {
       try { sessionStorage.setItem(triedKey, "1"); } catch (e) {}
-      setTimeout(function () { location.href = intentUrl; }, 600);
-      setTimeout(autoDownload, 3000);
+      autoTimers.push(setTimeout(function () {
+        if (!appOpened && !document.hidden) location.href = intentUrl;
+      }, 600));
+      autoTimers.push(setTimeout(autoDownload, 3000));
     }
-  } else {
+  } else if (code) {
     statusEl.textContent = "";
   }
 </script>

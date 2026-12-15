@@ -292,11 +292,40 @@ fun AppNavigation(
     }
 
     val user = remember(currentUser, authRefreshTick) { auth.currentUser }
+
     val hasPasswordLinked = remember(user, authRefreshTick) {
         user?.providerData?.any { it.providerId == EmailAuthProvider.PROVIDER_ID } == true
     }
     val isGoogleSignedIn = remember(user, authRefreshTick) {
         user?.providerData?.any { it.providerId == GoogleAuthProvider.PROVIDER_ID } == true
+    }
+
+    // Round 8 Share S2 (pending invite re-peek on sign-in):
+    // MainActivity peeks the persisted invite ONCE at create,
+    // under whoever was signed in then. A code bound to
+    // account A was hidden from a signed-out / account-B
+    // peek, and signing in as A in the same session never
+    // re-peeked — the owed join waited for a cold restart.
+    // Re-peek whenever a verified account arrives; the
+    // join effect in MainTabScaffold re-validates binding +
+    // expiry before joining, and consuming clears both the
+    // local copy and MainActivity's.
+    var effectivePendingInviteCode by remember {
+        mutableStateOf(pendingInviteCode)
+    }
+    LaunchedEffect(pendingInviteCode) {
+        if (pendingInviteCode != null) {
+            effectivePendingInviteCode = pendingInviteCode
+        }
+    }
+    LaunchedEffect(user?.uid, user?.isEmailVerified, isGoogleSignedIn) {
+        val uid = user?.uid ?: return@LaunchedEffect
+        if (!user.isEmailVerified && !isGoogleSignedIn) {
+            return@LaunchedEffect
+        }
+        PendingInviteStore.peek(context, userId = uid)?.let { code ->
+            effectivePendingInviteCode = code
+        }
     }
 
     // If a verification App Link arrives while signed out or already verified, apply and consume cleanly
@@ -401,8 +430,11 @@ fun AppNavigation(
                     onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,
                     pendingOpenUpdateInstall = pendingOpenUpdateInstall,
                     onConsumeOpenUpdateInstall = onConsumeOpenUpdateInstall,
-                    pendingInviteCode = pendingInviteCode,
-                    onConsumeInviteCode = onConsumeInviteCode,
+                    pendingInviteCode = effectivePendingInviteCode,
+                    onConsumeInviteCode = {
+                        effectivePendingInviteCode = null
+                        onConsumeInviteCode()
+                    },
                     externalStatusMessage = verificationErrorMessage,
                     onClearExternalStatusMessage = { verificationErrorMessage = null },
                     onPasswordLinked = {

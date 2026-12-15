@@ -606,7 +606,31 @@ object GroupRepository {
      * or actor: the member list is about to change). The
      * worker excludes them WITHOUT marking fired.
      */
-    internal fun top3ExcludedPendingGroupIds(context: Context, userId: String): Set<String> {
+    internal fun top3ExcludedPendingGroupIds(context: Context, userId: String): Set<String> =
+        top3ExcludedPendingGroupIds(context, userId, includeDirty = true)
+
+    /**
+     * Round 8 Area B B3: the excluded groups whose exclusion
+     * warrants an IMMEDIATE WorkManager retry — every pending
+     * op EXCEPT dirty. Unpushed taps (possibly another
+     * account's, which this user can never flush) excluded
+     * the group correctly, but anyRetry then re-ran the whole
+     * refresh + history fetch on exponential backoff from
+     * 30s, burning quota against a flag only the periodic
+     * run / the tap owner's next flush can clear. Dirty-only
+     * exclusion waits for the 6-hour periodic run, unmarked.
+     */
+    internal fun top3ImmediateRetryExcludedGroupIds(
+        context: Context,
+        userId: String
+    ): Set<String> =
+        top3ExcludedPendingGroupIds(context, userId, includeDirty = false)
+
+    private fun top3ExcludedPendingGroupIds(
+        context: Context,
+        userId: String,
+        includeDirty: Boolean
+    ): Set<String> {
         if (userId.isBlank()) return emptySet()
         val excluded = mutableSetOf<String>()
         for (key in listOf(
@@ -641,9 +665,11 @@ object GroupRepository {
         // left the dirty flag and ranking proceeded anyway,
         // marking the week fired on partial counts. Dirty
         // groups exclude unmarked until the flush lands.
-        excluded += pendingGroupIdsAnyUser(
-            readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
-        )
+        if (includeDirty) {
+            excluded += pendingGroupIdsAnyUser(
+                readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
+            )
+        }
         // Owner-removals are "groupId|targetUid[|actorUid]":
         // exclude when this user is the target (about to be
         // removed) or the actor (removal not landed yet).
@@ -1043,6 +1069,51 @@ object GroupRepository {
 
     private fun markPendingInvitePublishSync(context: Context, groupId: String, pending: Boolean, userId: String = "") {
         markPendingEntry(context, KEY_PENDING_INVITE_PUBLISH_IDS, groupId, userId, pending)
+    }
+
+    /**
+     * Round 8 Area B B2: entries left after an invite publish
+     * lands (or the group proves gone). Publication is a
+     * property of the GROUP, not of one creator: clearing
+     * only the current creator's entry stranded entries keyed
+     * to a previous creator (creator transfer) or legacy bare
+     * forms — hasPendingGroupOps woke SyncWorker forever and
+     * the old creator's refresh retried a publish that had
+     * already landed, clearing the new creator's entry each
+     * time and never their own. Every entry for the group
+     * goes; other groups' entries stay.
+     */
+    internal fun remainingPendingInvitePublishEntries(
+        entries: Set<String>,
+        groupId: String
+    ): Set<String> = entries.filterNot { entry ->
+        entry == groupId || entry.startsWith("$groupId|")
+    }.toSet()
+
+    private fun clearAllPendingInvitePublish(context: Context, groupId: String) {
+        if (groupId.isBlank()) return
+        updateStringSet(context, KEY_PENDING_INVITE_PUBLISH_IDS) { set ->
+            val remaining = remainingPendingInvitePublishEntries(set, groupId)
+            if (remaining.size == set.size) {
+                false
+            } else {
+                set.clear()
+                set.addAll(remaining)
+                true
+            }
+        }
+        // Denied-op backoff stamps are keyed per creator too
+        // ("invite|groupId|creatorUid") — a stale creator's
+        // stamp must not outlive the publish it backed off.
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val backoffPrefix = "${KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX}invite|$groupId|"
+        val staleKeys = prefs.all.keys.filter { it.startsWith(backoffPrefix) }
+        if (staleKeys.isNotEmpty()) {
+            val editor = prefs.edit()
+            staleKeys.forEach { editor.remove(it) }
+            editor.apply()
+        }
     }
 
     private fun markPendingOwnerSync(
@@ -3163,6 +3234,12 @@ object GroupRepository {
         val written = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 Area B B1: Firestore may re-run
+                    // this lambda on contention — classification
+                    // from an aborted attempt must not survive
+                    // into the attempt that commits.
+                    notOwnerInCloud.set(false)
+                    cloudBase.set(null)
                     val snap = tx.get(docRef)
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
                     if (base == null) return@runTransaction null
@@ -3214,12 +3291,12 @@ object GroupRepository {
             }
             Log.i(LOG_TAG, "Group $groupId weekly target deferred (${err.message})")
         }.getOrNull()
-        if (notOwnerInCloud.get()) {
-            val base = cloudBase.get()
-            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
-        }
-        if (written != null) return OwnerWriteOutcome.Written(written)
-        return if (deniedByServer.get()) OwnerWriteOutcome.Denied else OwnerWriteOutcome.Failed
+        return classifyOwnerWriteOutcome(
+            written = written,
+            notOwnerInCloud = notOwnerInCloud.get(),
+            cloudBase = cloudBase.get(),
+            deniedByServer = deniedByServer.get()
+        )
     }
 
     // Fix 324 Item 5: push a pending target period to the cloud (used
@@ -3248,6 +3325,9 @@ object GroupRepository {
         val written = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 B1: reset per-attempt classification.
+                    notOwnerInCloud.set(false)
+                    cloudBase.set(null)
                     val snap = tx.get(docRef)
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
                     if (base == null) return@runTransaction null
@@ -3276,12 +3356,12 @@ object GroupRepository {
             }
             Log.i(LOG_TAG, "Group $groupId target period deferred (${err.message})")
         }.getOrNull()
-        if (notOwnerInCloud.get()) {
-            val base = cloudBase.get()
-            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
-        }
-        if (written != null) return OwnerWriteOutcome.Written(written)
-        return if (deniedByServer.get()) OwnerWriteOutcome.Denied else OwnerWriteOutcome.Failed
+        return classifyOwnerWriteOutcome(
+            written = written,
+            notOwnerInCloud = notOwnerInCloud.get(),
+            cloudBase = cloudBase.get(),
+            deniedByServer = deniedByServer.get()
+        )
     }
 
     suspend fun deleteGroup(
@@ -5998,7 +6078,9 @@ object GroupRepository {
             val group = localGroup ?: when (val fetch = fetchCloudGroup(context, pendingId)) {
                 is CloudGroupFetch.Found -> fetch.group
                 CloudGroupFetch.Missing -> {
-                    markPendingInvitePublishSync(context, pendingId, pending = false, userId = userId)
+                    // Group gone: every creator's publish
+                    // entry for it is moot (Round 8 B2).
+                    clearAllPendingInvitePublish(context, pendingId)
                     continue
                 }
                 CloudGroupFetch.Failed -> continue
@@ -6543,11 +6625,33 @@ object GroupRepository {
         collisionAttempts: Int = 0
     ): Boolean {
         if (!GROUPS_CLOUD_SYNC_ENABLED) return false
-        val db = firestoreOrNull(context) ?: return false
-        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
-        if (authUser.uid.isBlank()) return false
+        // Round 8 Share S4: every early return below still
+        // MARKS the publish pending (keyed to the creator).
+        // The old bare `return false` shared a dead link with
+        // no retry owed: Firestore init failure, an expired
+        // session at share time, or a malformed local code
+        // (healed by a later refresh merge) never re-published
+        // until someone happened to share again.
+        val db = firestoreOrNull(context) ?: run {
+            markPendingInvitePublishSync(
+                context, group.id, pending = true, userId = group.creatorUserId
+            )
+            return false
+        }
+        val authUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+        if (authUser == null || authUser.uid.isBlank()) {
+            markPendingInvitePublishSync(
+                context, group.id, pending = true, userId = group.creatorUserId
+            )
+            return false
+        }
         val code = GroupLogic.normalizeInviteCode(group.inviteCode)
-        if (code.length != 6) return false
+        if (code.length != 6) {
+            markPendingInvitePublishSync(
+                context, group.id, pending = true, userId = group.creatorUserId
+            )
+            return false
+        }
         val docRef = db.collection("group_invites").document(code)
         val result = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
@@ -6621,8 +6725,10 @@ object GroupRepository {
             onSuccess = { publish ->
                 when (publish) {
                     InvitePublishResult.Published -> {
-                        markPendingInvitePublishSync(context, group.id, pending = false, userId = group.creatorUserId)
-                        clearPendingOpBackoff(context, "invite|${group.id}|${group.creatorUserId}")
+                        // Round 8 B2: clear EVERY creator's
+                        // entry (+ backoff), not just the
+                        // current creator's.
+                        clearAllPendingInvitePublish(context, group.id)
                         true
                     }
                     InvitePublishResult.Collision -> {
@@ -7046,7 +7152,7 @@ object GroupRepository {
     // 141) retried it forever behind the lying "will sync" message.
     // Distinguish it: Written / NotOwnerInCloud (carries the cloud copy
     // so the stale local list can be corrected) / Failed (transient).
-    private sealed interface OwnerWriteOutcome {
+    internal sealed interface OwnerWriteOutcome {
         data class Written(val group: GroupItem) : OwnerWriteOutcome
         data class NotOwnerInCloud(val cloudGroup: GroupItem) : OwnerWriteOutcome
         // Adversarial trace fix (15 Dec 2026): the proposed owner list
@@ -7064,6 +7170,36 @@ object GroupRepository {
         // so Denied here means the write shape itself is refused.
         data object Denied : OwnerWriteOutcome
         data object Failed : OwnerWriteOutcome
+    }
+
+    /**
+     * Round 8 Area B B1: classify an owner-write transaction,
+     * SUCCESS FIRST. The lambda resets its classification
+     * flags at every attempt start, but a committed write is
+     * proof on its own: the old order checked notOwner /
+     * invalidOwners before the written group, so a stale flag
+     * from an aborted attempt (contention retry that then
+     * committed) reported a landed write as void — callers
+     * rolled the local value back and cleared the pending
+     * intent for a change the cloud had accepted.
+     */
+    internal fun classifyOwnerWriteOutcome(
+        written: GroupItem?,
+        notOwnerInCloud: Boolean,
+        cloudBase: GroupItem?,
+        invalidOwnersReason: String? = null,
+        deniedByServer: Boolean = false
+    ): OwnerWriteOutcome = when {
+        written != null -> OwnerWriteOutcome.Written(written)
+        notOwnerInCloud ->
+            cloudBase?.let { OwnerWriteOutcome.NotOwnerInCloud(it) }
+                ?: OwnerWriteOutcome.Failed
+        invalidOwnersReason != null ->
+            cloudBase?.let {
+                OwnerWriteOutcome.InvalidOwners(it, invalidOwnersReason)
+            } ?: OwnerWriteOutcome.Failed
+        deniedByServer -> OwnerWriteOutcome.Denied
+        else -> OwnerWriteOutcome.Failed
     }
 
     /**
@@ -7138,6 +7274,10 @@ object GroupRepository {
         val written = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 B1: reset per-attempt classification.
+                    notOwnerInCloud.set(false)
+                    invalidOwnersReason.set(null)
+                    cloudBase.set(null)
                     val snap = tx.get(docRef)
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
                     if (base == null) return@runTransaction null
@@ -7186,21 +7326,13 @@ object GroupRepository {
             }
             Log.w(LOG_TAG, "Group $groupId owner update failed (${code ?: err.message})", err)
         }.getOrNull()
-        if (notOwnerInCloud.get()) {
-            val base = cloudBase.get()
-            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
-        }
-        val invalidReason = invalidOwnersReason.get()
-        if (invalidReason != null) {
-            val base = cloudBase.get()
-            return if (base != null) {
-                OwnerWriteOutcome.InvalidOwners(base, invalidReason)
-            } else {
-                OwnerWriteOutcome.Failed
-            }
-        }
-        if (written != null) return OwnerWriteOutcome.Written(written)
-        return if (deniedByServer.get()) OwnerWriteOutcome.Denied else OwnerWriteOutcome.Failed
+        return classifyOwnerWriteOutcome(
+            written = written,
+            notOwnerInCloud = notOwnerInCloud.get(),
+            cloudBase = cloudBase.get(),
+            invalidOwnersReason = invalidOwnersReason.get(),
+            deniedByServer = deniedByServer.get()
+        )
     }
 
     // P2-7: classified like the other owner writes (Written /
@@ -7227,6 +7359,9 @@ object GroupRepository {
         val written = runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 B1: reset per-attempt classification.
+                    notOwnerInCloud.set(false)
+                    cloudBase.set(null)
                     val snap = tx.get(docRef)
                     val base = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else return@runTransaction null
                     if (base == null) return@runTransaction null
@@ -7258,12 +7393,12 @@ object GroupRepository {
             }
             Log.i(LOG_TAG, "Group $groupId rename deferred (${err.message})")
         }.getOrNull()
-        if (notOwnerInCloud.get()) {
-            val base = cloudBase.get()
-            return if (base != null) OwnerWriteOutcome.NotOwnerInCloud(base) else OwnerWriteOutcome.Failed
-        }
-        if (written != null) return OwnerWriteOutcome.Written(written)
-        return if (deniedByServer.get()) OwnerWriteOutcome.Denied else OwnerWriteOutcome.Failed
+        return classifyOwnerWriteOutcome(
+            written = written,
+            notOwnerInCloud = notOwnerInCloud.get(),
+            cloudBase = cloudBase.get(),
+            deniedByServer = deniedByServer.get()
+        )
     }
 
     // Round 2 Area B P2-7: classified cloud delete. A demoted
@@ -7274,7 +7409,7 @@ object GroupRepository {
     // ownership on the cloud base first (no history doc is touched
     // when the actor is not an owner), then deletes histories +
     // group atomically.
-    private sealed interface GroupDeleteOutcome {
+    internal sealed interface GroupDeleteOutcome {
         data object Deleted : GroupDeleteOutcome
         data class NotOwnerInCloud(val cloudGroup: GroupItem) : GroupDeleteOutcome
         // Round 6 P1: a last-member-leave delete found other
@@ -7283,6 +7418,20 @@ object GroupRepository {
         data class NotSoleMember(val cloudGroup: GroupItem) : GroupDeleteOutcome
         data object Denied : GroupDeleteOutcome
         data object Failed : GroupDeleteOutcome
+    }
+
+    /** Round 8 B1: success first (see classifyOwnerWriteOutcome). */
+    internal fun classifyGroupDeleteOutcome(
+        deleted: Boolean,
+        notOwner: GroupItem?,
+        notSole: GroupItem?,
+        deniedByServer: Boolean = false
+    ): GroupDeleteOutcome = when {
+        deleted -> GroupDeleteOutcome.Deleted
+        notOwner != null -> GroupDeleteOutcome.NotOwnerInCloud(notOwner)
+        notSole != null -> GroupDeleteOutcome.NotSoleMember(notSole)
+        deniedByServer -> GroupDeleteOutcome.Denied
+        else -> GroupDeleteOutcome.Failed
     }
 
     /** History docs a group delete must take with it (see above). */
@@ -7321,6 +7470,9 @@ object GroupRepository {
         runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 B1: reset per-attempt classification.
+                    notOwner.set(null)
+                    notSole.set(null)
                     val snap = tx.get(docRef)
                     if (!snap.exists()) {
                         // Already gone in the cloud — the delete has
@@ -7396,11 +7548,12 @@ object GroupRepository {
             }
             Log.i(LOG_TAG, "Group $groupId cloud delete deferred (${err.message})")
         }
-        notOwner.get()?.let { return GroupDeleteOutcome.NotOwnerInCloud(it) }
-        notSole.get()?.let { return GroupDeleteOutcome.NotSoleMember(it) }
-        if (deleted) return GroupDeleteOutcome.Deleted
-        return if (deniedByServer.get()) GroupDeleteOutcome.Denied
-        else GroupDeleteOutcome.Failed
+        return classifyGroupDeleteOutcome(
+            deleted = deleted,
+            notOwner = notOwner.get(),
+            notSole = notSole.get(),
+            deniedByServer = deniedByServer.get()
+        )
     }
 
     // Fix 138 (Round 9 L1-P1-2): the last group-stats push failure
@@ -7524,6 +7677,12 @@ object GroupRepository {
             // op — the old 3.5 s timeout fired first on slow mobile data.
             withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 B1: reset per-attempt classification
+                    // (and the timeout-verification candidate).
+                    groupMissing.set(false)
+                    parseFailed.set(false)
+                    memberGone.set(false)
+                    attemptedMember.set(null)
                     val snap = tx.get(docRef)
                     val remote = if (snap.exists()) parseFirestoreGroupDoc(snap.id, snap.data) else null
                     val base = remote ?: run {
@@ -7757,11 +7916,23 @@ object GroupRepository {
     // Round 2 Area B P2-7: classified removal — a demoted owner's
     // removal of another member is void (NotOwnerInCloud: rollback
     // + clear pending), not a transient failure retrying forever.
-    private sealed interface MemberRemoveOutcome {
+    internal sealed interface MemberRemoveOutcome {
         data object Removed : MemberRemoveOutcome
         data class NotOwnerInCloud(val cloudGroup: GroupItem) : MemberRemoveOutcome
         data object Denied : MemberRemoveOutcome
         data object Failed : MemberRemoveOutcome
+    }
+
+    /** Round 8 B1: success first (see classifyOwnerWriteOutcome). */
+    internal fun classifyMemberRemoveOutcome(
+        succeeded: Boolean,
+        notOwner: GroupItem?,
+        deniedByServer: Boolean = false
+    ): MemberRemoveOutcome = when {
+        succeeded -> MemberRemoveOutcome.Removed
+        notOwner != null -> MemberRemoveOutcome.NotOwnerInCloud(notOwner)
+        deniedByServer -> MemberRemoveOutcome.Denied
+        else -> MemberRemoveOutcome.Failed
     }
 
     private suspend fun removeMemberInFirestoreTransactionBestEffort(
@@ -7806,7 +7977,9 @@ object GroupRepository {
         runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    // Round 8 B1: reset per-attempt classification.
                     soleDeletedInviteCode.set(null)
+                    notOwner.set(null)
                     val snap = tx.get(docRef)
                     // Missing doc: member already gone with the group.
                     if (!snap.exists()) return@runTransaction true
@@ -7882,17 +8055,19 @@ object GroupRepository {
             }
             Log.i(LOG_TAG, "Group $groupId leave deferred (${err.message})")
         }
-        notOwner.get()?.let { return MemberRemoveOutcome.NotOwnerInCloud(it) }
-        if (succeeded) {
+        val outcome = classifyMemberRemoveOutcome(
+            succeeded = succeeded,
+            notOwner = notOwner.get(),
+            deniedByServer = deniedByServer.get()
+        )
+        if (outcome == MemberRemoveOutcome.Removed) {
             soleDeletedInviteCode.get()?.takeIf { it.isNotBlank() }?.let { code ->
                 // Pending-tracked inside; a failed delete
                 // retries from refresh (group gone = cleanup).
                 deleteGroupInviteBestEffort(context, code, groupId, authUser.uid)
             }
-            return MemberRemoveOutcome.Removed
         }
-        return if (deniedByServer.get()) MemberRemoveOutcome.Denied
-        else MemberRemoveOutcome.Failed
+        return outcome
     }
 
     internal fun mergeRemoteAndLocalGroup(

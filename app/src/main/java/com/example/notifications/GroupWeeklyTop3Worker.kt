@@ -199,6 +199,10 @@ class GroupWeeklyTop3Worker(
         // run retries so a landed join ranks promptly.
         val pendingExcludedIds = GroupRepository
             .top3ExcludedPendingGroupIds(context, currentUser.uid)
+        // Round 8 Area B B3: dirty-only exclusion waits for
+        // the periodic run (see top3ImmediateRetryExcludedGroupIds).
+        val immediateRetryExcludedIds = GroupRepository
+            .top3ImmediateRetryExcludedGroupIds(context, currentUser.uid)
         val eligibleGroups = top3EligibleGroups(
             GroupRepository.getAllGroups(context),
             currentUser.uid
@@ -210,7 +214,7 @@ class GroupWeeklyTop3Worker(
         }
         val groups = eligibleGroups.filterNot { it.id in pendingExcludedIds }
         var anyRetry = eligibleGroups.any { group ->
-            group.id in pendingExcludedIds &&
+            group.id in immediateRetryExcludedIds &&
                 closedWeeks.any { (closedWeekKey, _) ->
                     !isFired(
                         context,

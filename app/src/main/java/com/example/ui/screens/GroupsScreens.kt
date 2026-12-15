@@ -235,8 +235,24 @@ internal fun hubJoinEnabled(
     joinCodeInput: String,
     isJoiningGroup: Boolean
 ): Boolean =
-    GroupLogic.extractInviteCodeInput(joinCodeInput).length >= 4 &&
+    // Round 8 Share S3: EXACTLY six — the old >= 4 enabled
+    // Join for 4/5-char fragments and 7+ char strings that
+    // extractInviteCodeInput could not resolve to a code, so
+    // the tap only ever answered "invalid code".
+    GroupLogic.extractInviteCodeInput(joinCodeInput).length == 6 &&
         !isJoiningGroup
+
+/**
+ * Round 8 Share S3 (create stale enable): Create stays
+ * enabled even when the slot count reads full — like Join
+ * (Round 7), the count can be stale (a slot freed in the
+ * cloud, refresh still running, a pending leave/delete not
+ * yet reflected), and the repository create rechecks max-5
+ * against the cloud list and answers honestly. Disabling
+ * here stranded a user with a free slot behind a stale
+ * count with no way to even attempt.
+ */
+internal fun hubCreateEnabled(slotCount: Int): Boolean = true
 
 /** True when [joinCodeInput] resolves to a group already joined. */
 internal fun hubJoinCodeAlreadyMember(
@@ -423,7 +439,7 @@ fun GroupsHubScreen(
             item {
             BlackPillButton(
                 text = "Create Group",
-                enabled = !atGroupLimit,
+                enabled = hubCreateEnabled(slotCount),
                 onClick = { showCreateDialog = true },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1162,22 +1178,37 @@ fun GroupDetailScreen(
             // (previously dead) launchMergedWhatsAppInvite. Shown for
             // every group type; anyone holding the link/code can join.
             val shareScope = rememberCoroutineScope()
+            // Round 8 Share S4 (busy guard): a double tap used
+            // to launch two publishes + two choosers. The
+            // button disables and the click re-checks until
+            // the publish + chooser launch settles.
+            var shareInviteBusy by remember(group.id) {
+                mutableStateOf(false)
+            }
             WhiteBorderPillButton(
-                text = "Share invite",
+                text = if (shareInviteBusy) "Sharing..." else "Share invite",
+                enabled = !shareInviteBusy,
                 onClick = {
+                    if (shareInviteBusy) return@WhiteBorderPillButton
+                    shareInviteBusy = true
                     shareScope.launch {
-                        // Round 3 Area B P3-12: warn when the invite
-                        // lookup could not be published — the shared
-                        // link may not resolve yet (it retries on
-                        // refresh). The share still goes out.
-                        val published = GroupRepository
-                            .launchMergedWhatsAppInvite(context, group)
-                        if (!published) {
-                            Toast.makeText(
-                                context,
-                                "Invite link may not work yet — it will sync automatically. Share again after reconnecting if it does not open.",
-                                Toast.LENGTH_LONG
-                            ).show()
+                        try {
+                            // Round 3 Area B P3-12: warn when the
+                            // invite lookup could not be published
+                            // — the shared link may not resolve yet
+                            // (it retries on refresh). The share
+                            // still goes out.
+                            val published = GroupRepository
+                                .launchMergedWhatsAppInvite(context, group)
+                            if (!published) {
+                                Toast.makeText(
+                                    context,
+                                    "Invite link may not work yet — it will sync automatically. Share again after reconnecting if it does not open.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        } finally {
+                            shareInviteBusy = false
                         }
                     }
                 },
