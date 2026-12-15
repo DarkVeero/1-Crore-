@@ -901,6 +901,14 @@ object AnnouncementNotificationHelper {
                 // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
                 // local edit of the same announcement.
                 AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
+                // Round 20 Area C (P3-3): the stored copy as
+                // the banner download starts. A preserved
+                // pending local edit is the baseline too —
+                // what matters is that it does not CHANGE
+                // (pause / edit / retract / delete) while the
+                // banner downloads.
+                val storedBaseline =
+                    AnnouncementScheduleStore.getAnnouncementById(appContext, item.id)
                 val shown = showAnnouncementPushNotification(
                     context = appContext,
                     title = item.title,
@@ -914,7 +922,76 @@ object AnnouncementNotificationHelper {
                     startAtMillis = item.effectiveStartAtMillis,
                     updatedAtMillis = item.updatedAtMillis,
                     // Round 11 Area C (P3-1): tray re-check uid.
-                    expectedUserId = resolvedUserId
+                    expectedUserId = resolvedUserId,
+                    // Round 20 Area C (P3-3): the dispatcher's
+                    // pre-post gate, twinned onto the FCM
+                    // immediate path — it had none, so the
+                    // banner download (up to the 15s deadline)
+                    // straddled expiry, an audience change
+                    // (daily target completed meanwhile),
+                    // show-once/cap consumption by a popup,
+                    // and a retract/pause/delete, and the tray
+                    // post landed on entry-time judgements.
+                    // Re-judge everything fresh at the post:
+                    // owner, stored copy unchanged, window,
+                    // milestone, tombstone, dispatched, and
+                    // eligibility (expiry / show-once /
+                    // audience / caps) on a re-resolved
+                    // audience. A caller-supplied audience
+                    // override is the caller's asserted
+                    // snapshot and stays (production passes
+                    // none, so production re-resolves).
+                    prePostGate = {
+                        val postNowMillis = maxOf(
+                            nowMillis, System.currentTimeMillis()
+                        )
+                        val current = AnnouncementScheduleStore
+                            .getAnnouncementById(appContext, item.id)
+                        val gatePasses = ownerGuardPasses() &&
+                            current == storedBaseline &&
+                            postNowMillis in
+                                item.effectiveStartAtMillis..item.endAtMillis &&
+                            !(MilestoneAnnouncementManager
+                                .isMilestoneAnnouncementId(item.id) &&
+                                (AnnouncementScheduleStore
+                                    .wasPushDispatched(appContext, item.id) ||
+                                    MilestoneAnnouncementManager
+                                        .isMilestoneCompletedForUser(
+                                            appContext, resolvedUserId, item.id
+                                        ))) &&
+                            !AnnouncementScheduleStore.wasPushDispatched(
+                                appContext, item.id, item.updatedAtMillis
+                            ) &&
+                            !AnnouncementHistoryStore.isTombstoneBlocking(
+                                AnnouncementHistoryStore.getTombstonedIds(
+                                    appContext, resolvedUserId
+                                ),
+                                item.id, item.updatedAtMillis
+                            )
+                        if (!gatePasses) {
+                            false
+                        } else {
+                            val (postUserId, postAudience) =
+                                if (audienceContextOverride != null) {
+                                    resolvedUserId to resolvedAudience
+                                } else {
+                                    AnnouncementScheduledDispatcher
+                                        .resolveAudienceContextFromDatabase(
+                                            context = appContext,
+                                            userIdOverride = resolvedUserId,
+                                            nowMillis = postNowMillis
+                                        )
+                                }
+                            postUserId == resolvedUserId &&
+                                AnnouncementFrequencyStore.isEligibleForPush(
+                                    context = appContext,
+                                    userId = resolvedUserId,
+                                    announcement = item,
+                                    nowMillis = postNowMillis,
+                                    audienceContext = postAudience
+                                )
+                        }
+                    }
                 )
                 if (shown) {
                     // R3-P2-38: mark dispatched only once the push was actually

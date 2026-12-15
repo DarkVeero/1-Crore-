@@ -107,13 +107,49 @@ internal fun normalizeSearchToken(token: String): String {
 /** Cap for a merged keywordsNorm (stored + derived). */
 internal const val MAX_KEYWORDS_NORM = 192
 
+/**
+ * Round 20 Area C (P3-4): split a calendar year glued to a
+ * NON-LATIN word at the digit boundary (پیپر2023 /
+ * 2023پیپر); every other token passes through whole —
+ * Latin-glued (paper2023) and longer numbers (12023) are
+ * codes, not years (Round 19 Area C P3-5 rule, now shared
+ * here so the query tokenizer, the stored matcher and the
+ * import/write fetch text all judge by the one rule).
+ */
+internal fun splitGluedCalendarYearToken(token: String): List<String> {
+    val prefixGlued = Regex(
+        "^([^\\d\\x00-\\x7F]+)((?:19|20)\\d\\d)$"
+    ).matchEntire(token)
+    if (prefixGlued != null) {
+        return listOf(
+            prefixGlued.groupValues[1],
+            prefixGlued.groupValues[2]
+        )
+    }
+    val suffixGlued = Regex(
+        "^((?:19|20)\\d\\d)([^\\d\\x00-\\x7F]+)$"
+    ).matchEntire(token)
+    if (suffixGlued != null) {
+        return listOf(
+            suffixGlued.groupValues[1],
+            suffixGlued.groupValues[2]
+        )
+    }
+    return listOf(token)
+}
+
 private fun normSingles(texts: List<String>): List<String> =
     // Round 19 Area C (P3-4): strip airaab BEFORE the split —
     // the marks are Mn, so splitting first shatters a
     // vocalised word into single letters.
+    // Round 20 Area C (P3-4): a glued Urdu year in a stored
+    // keyword/title (پیپر2023) expands to its parts, so the
+    // scorer's singles meet the split query tokens (پیپر /
+    // 2023) instead of one glued token nothing equals.
     texts.flatMap {
-        stripArabicDiacritics(it.lowercase())
+        stripArabicDiacritics(normalizeUrduDigits(it.lowercase()))
             .split(Regex("[^\\p{L}\\p{N}]+"))
+            .flatMap { word -> splitGluedCalendarYearToken(word) }
     }
         .filter {
             it.length >= 2 ||
@@ -209,7 +245,30 @@ internal fun mergeKeywordsNorm(
     )
 
 internal fun keywordsToText(keywords: List<String>): String =
-    normalizeKeywords(keywords).joinToString(" ")
+    // Round 20 Area C (P3-4): expand glued Urdu-year parts
+    // at import/write. The fetch is a whole-word LIKE over
+    // this padded text, so a stored keyword "پیپر2023" sat
+    // in the text as one word and a "2023" (or "پیپر")
+    // fetch token never matched it — the entry was
+    // unfindable by its own year however well the scorer
+    // and year filter judged it. The whole glued form
+    // stays (a glued query token still meets it) and its
+    // parts join it. Rows already on the phone refresh on
+    // the next data-file import, like every fetch-text fix.
+    normalizeKeywords(keywords)
+        .flatMap { keyword ->
+            val words = keyword.split(Regex("\\s+"))
+            val parts = words.flatMap { word ->
+                splitGluedCalendarYearToken(word)
+            }
+            // Only a keyword actually carrying a glued year
+            // expands; every other keyword's text is exactly
+            // as before.
+            if (parts == words) listOf(keyword)
+            else listOf(keyword) + parts
+        }
+        .distinct()
+        .joinToString(" ")
         .let { if (it.isBlank()) "" else " $it " }
 
 internal fun keywordsToJson(keywords: List<String>): String =

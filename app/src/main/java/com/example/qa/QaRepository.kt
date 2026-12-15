@@ -7,6 +7,8 @@ import com.example.data.local.buildTokenQuery
 import com.example.data.local.expandKeywordsNorm
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeSearchToken
+import com.example.data.local.normalizeUrduDigits
+import com.example.data.local.splitGluedCalendarYearToken
 import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
@@ -192,16 +194,28 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // flooded the results. These tokens carry no
         // discriminating signal and never count toward the
         // floor (a distinctive fazilat word — khwab / shifa /
-        // rizq — still does). Stored normalized, like the
-        // query tokens they are compared against.
-        private val GENERIC_MATCH_TOKENS = listOf(
+        // rizq — still does).
+        // Round 20 Area C (P3-1): genericity is judged on the
+        // RAW token, pre-skeleton. Judged on the skeleton,
+        // real words colliding with a generic skeleton were
+        // treated as generic themselves — islam / aslam /
+        // salim (slm, like salam), dard (drd, like durood)
+        // and fazal (fzl, like fazail) all scored zero, so
+        // "islam kya hai" answered "Not available yet". The
+        // raw set below is the genericity judge; the
+        // skeleton set only marks which skeletons need the
+        // raw check (see scoreQaEntries).
+        private val GENERIC_MATCH_RAW_TOKENS = listOf(
             "durood", "darood", "dorood", "fazilat", "fazeelat",
             "fazail", "sharif", "shareef", "pak", "salat",
             "salaat", "salawat", "salam", "salaam", "virtue",
             "blessing", "blessings",
             "درود", "فضیلت", "فضائل", "شریف", "پاک",
             "صلوٰة", "صلوۃ", "صلاۃ", "سلام"
-        ).map { normalizeSearchToken(it) }.toSet()
+        ).map { stripArabicDiacritics(it.lowercase()) }.toSet()
+        private val GENERIC_MATCH_TOKENS =
+            GENERIC_MATCH_RAW_TOKENS
+                .map { normalizeSearchToken(it) }.toSet()
 
         // array-contains-any accepts at most 10 values.
         private const val MAX_QUERY_TOKENS = 10
@@ -216,13 +230,24 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         private const val SEARCH_CACHE_TTL_MILLIS = 10 * 60 * 1000L
     }
 
-    internal fun tokenize(question: String): List<String> {
+    // Round 20 Area C (P3-1): the raw (pre-skeleton) query
+    // tokens — tokenize() below is this list skeletonized.
+    // The scorer needs the raw forms to judge genericity
+    // (islam vs salam, both slm), so both ride the one
+    // pipeline and can never drift.
+    private fun rawTokenList(question: String): List<String> =
         // Round 19 Area C (P3-4): strip airaab BEFORE the
         // split — the marks are Mn and shatter a vocalised
         // word (دُرُود) into single letters the length
         // floor then drops.
-        return stripArabicDiacritics(question.lowercase())
+        stripArabicDiacritics(normalizeUrduDigits(question.lowercase()))
             .split(Regex("[^\\p{L}\\p{N}]+"))
+            // Round 20 Area C (P3-4): a glued Urdu year
+            // (پیپر2023) splits at the digit boundary, the
+            // BookRepository rule — the stored side now
+            // carries the parts (keywordsToText / normSingles),
+            // so the query must ask in parts too.
+            .flatMap { splitGluedCalendarYearToken(it) }
             // Fix 312: a lone digit IS a token ("5" in "5 Nehry") —
             // the old length>=2 rule dropped every numeral, so the
             // rivers question never got credit for its "paanch".
@@ -236,6 +261,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                     (it.length >= 2 || it.all { c -> c.isDigit() }) &&
                     it !in STOPWORDS
             }
+
+    internal fun tokenize(question: String): List<String> =
+        rawTokenList(question)
             // Round 16 Area C (P3-2): normalize BEFORE the cap.
             // Distinct-then-take on the raw forms let synonyms
             // ("paanch" + "five" + "۵", all -> "5") burn three
@@ -244,6 +272,18 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             .map { normalizeToken(it) }
             .distinct()
             .take(MAX_QUERY_TOKENS)
+
+    // Round 20 Area C (P3-1): the raw forms behind the
+    // skeleton tokens tokenize() kept (cap included) — a
+    // raw form whose skeleton fell past the cap judges
+    // nothing. Every kept raw form rides along, so a query
+    // carrying both "salam" and "islam" (one slm skeleton)
+    // still shows the scorer its non-generic raw word.
+    internal fun rawQueryTokens(question: String): List<String> {
+        val skeletons = tokenize(question).toSet()
+        return rawTokenList(question)
+            .filter { normalizeToken(it) in skeletons }
+            .distinct()
     }
 
     // Fix 292 (owner 4 Dec 2026): Roman Urdu has no fixed spelling —
@@ -268,8 +308,40 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // same scorer — the pass is decisive by the same gate (Fix 296).
     internal fun scoreQaEntries(
         entries: List<QaEntry>,
-        tokens: List<String>
+        tokens: List<String>,
+        // Round 20 Area C (P3-1): the raw query forms behind
+        // [tokens] (rawQueryTokens). Empty only for a direct
+        // skeleton-only caller, which keeps the old
+        // skeleton-generic judgement — production always
+        // passes the raw forms.
+        rawTokens: List<String> = emptyList()
     ): List<Pair<QaEntry, Int>> {
+        // Round 20 Area C (P3-1): skeletons whose raw query
+        // form is a REAL word, not a generic one (islam ->
+        // slm, dard -> drd, fazal -> fzl). Such a skeleton
+        // counts as signal only for an entry whose own raw
+        // words carry a non-generic word on that skeleton —
+        // the islam entry answers "islam", while every
+        // Durood entry (raw durood/salam/fazail only) still
+        // scores zero for it and never floods. A generic
+        // raw form (salam / durood / fazail itself) counts
+        // for nobody, exactly as Round 19.
+        val nonGenericRawSkeletons = rawTokens
+            .map { stripArabicDiacritics(it.lowercase()) }
+            .filter { it !in GENERIC_MATCH_RAW_TOKENS }
+            .map { normalizeToken(it) }
+            .toSet()
+        fun signalCounts(
+            skeleton: String,
+            storedRawWords: Set<String>
+        ): Boolean {
+            if (skeleton !in GENERIC_MATCH_TOKENS) return true
+            if (skeleton !in nonGenericRawSkeletons) return false
+            return storedRawWords.any { raw ->
+                raw !in GENERIC_MATCH_RAW_TOKENS &&
+                    normalizeToken(raw) == skeleton
+            }
+        }
         return entries.mapNotNull { entry ->
             if (!entry.active || entry.question.isEmpty() || entry.answer.isEmpty()) {
                 return@mapNotNull null
@@ -290,6 +362,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val normKeywords = expandKeywordsNorm(entry.keywordsNorm).ifEmpty {
                 normalizeKeywords(entry.keywords)
                     .flatMap { it.split(Regex("[^\\p{L}\\p{N}]+")) }
+                    // Round 20 Area C (P3-4): glued Urdu-year
+                    // parts, like normSingles.
+                    .flatMap { splitGluedCalendarYearToken(it) }
                     .filter { it.isNotEmpty() }
                     .map { normalizeToken(it) }.distinct()
             }.ifEmpty {
@@ -303,11 +378,37 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             }
             val matchedTokens = normKeywords.filter { it in tokens }
             if (matchedTokens.isEmpty()) return@mapNotNull null
+            // Round 20 Area C (P3-1): the entry's raw words,
+            // for the generic-collision check above — its
+            // question/title words, its keyword words, and
+            // (a Durood's answer IS its fazilat text, the
+            // same source the keywordsNorm derivation uses)
+            // its answer words. keywordsNorm itself is NOT a
+            // raw source: a stored skeleton ("drd") is not a
+            // real word and must not vouch for "dard".
+            val qRawWords = storedRawWords(
+                entry.question + " " + entry.questionUr + " " +
+                    entry.questionEn + " " + entry.questionAr + " " +
+                    entry.title + " " + entry.titleEn + " " + entry.titleAr
+            )
+            val allRawWords = qRawWords +
+                storedRawWords(entry.keywords.joinToString(" ")) +
+                if (entry.category.equals(
+                        LocalDataSync.DUROOD_CATEGORY, ignoreCase = true
+                    )
+                ) {
+                    storedRawWords(entry.answer)
+                } else {
+                    emptySet()
+                }
             // Round 19 Area C (P3-2): generic tokens do not
             // inflate the matched count either — it feeds the
             // decisive gate (matched >= 4 / 2x) and the sort.
+            // Round 20 Area C (P3-1): genericity judged raw
+            // (signalCounts) — a non-generic collision word
+            // the entry itself carries counts normally.
             val matched = matchedTokens.count {
-                it !in GENERIC_MATCH_TOKENS
+                signalCounts(it, allRawWords)
             }
             // Fix 306 (exact answer first, owner 5 Dec 2026): the
             // keyword count alone puts a SPECIFIC question on top of
@@ -350,10 +451,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // derivation); qSignalHits is the title/question
             // signal with generic tokens removed.
             val keywordSignal = matchedTokens.count {
-                it !in GENERIC_MATCH_TOKENS && it !in qWords
+                signalCounts(it, allRawWords) && it !in qWords
             }
             val qSignalHits = tokens.count {
-                it in qWords && it !in GENERIC_MATCH_TOKENS
+                it in qWords && signalCounts(it, qRawWords)
             }
             Quad(
                 entry, matched, qHits, bHits, coverage,
@@ -470,7 +571,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 downloading = !LocalDataSync.isBooksReady(localDb)
             )
         }
-        return searchWithTokens(tokens)
+        // Round 20 Area C (P3-1): raw forms ride along for
+        // the scorer's genericity judge.
+        return searchWithTokens(tokens, rawQueryTokens(question))
     }
 
     // Fix 301: the keyword fetch + score, split out so Stage 2a can run
@@ -479,7 +582,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // aiFindable is true whenever the result is NOT decisive (and the
     // read did not fail), including an empty result — the dialog's
     // background Stage 2 runs on it.
-    private suspend fun searchWithTokens(tokens: List<String>): QaSearchOutcome {
+    private suspend fun searchWithTokens(
+        tokens: List<String>,
+        rawTokens: List<String> = emptyList()
+    ): QaSearchOutcome {
         // Fix 303: the starter file may not have landed yet (first
         // seconds after install — it is bundled, so this is only the
         // import window) — the caller shows the downloading line
@@ -575,7 +681,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // "chanda" as "chnd" instead of matching nothing and letting a
         // generic token ("jaiz") hijack the results with off-topic
         // answers. The scorer is scoreQaEntries (shared with Stage 2a).
-        val scoredList = scoreQaEntries(fetched.orEmpty(), tokens)
+        val scoredList = scoreQaEntries(fetched.orEmpty(), tokens, rawTokens)
         // Fix 288: no rerank here — the caller shows this keyword order
         // at once and reranks in the background (rerankAnswers). A
         // decisive keyword result skips the rerank entirely: top score
@@ -720,16 +826,27 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // it and the entry lost its qHits/bHits/topic credit. A
     // single LETTER still drops (stopword noise), as before.
     internal fun storedScorerWords(text: String): Set<String> =
+        storedRawWords(text)
+            .map { normalizeToken(it) }
+            .toSet()
+
+    // Round 20 Area C (P3-1): stored-side words in their
+    // RAW form (airaab folded, digits folded, glued Urdu
+    // years split — P3-4 — stopwords dropped, NO skeleton),
+    // the judge for generic-collision skeletons in
+    // scoreQaEntries. storedScorerWords is this set
+    // skeletonized, so the two can never drift.
+    internal fun storedRawWords(text: String): Set<String> =
         // Round 19 Area C (P3-4): stored side folds airaab
         // the same way (see tokenize).
-        stripArabicDiacritics(text.lowercase())
+        stripArabicDiacritics(normalizeUrduDigits(text.lowercase()))
             .split(Regex("[^\\p{L}\\p{N}]+"))
+            .flatMap { splitGluedCalendarYearToken(it) }
             .filter {
                 it.isNotEmpty() &&
                     (it.length >= 2 || it.all { c -> c.isDigit() }) &&
                     it !in STOPWORDS
             }
-            .map { normalizeToken(it) }
             .toSet()
 
     // Fix 293: one stored entry by id, for a topic-list tap. Unlike
@@ -796,7 +913,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             )
             var pool = entries
             if (found.terms.isNotEmpty()) {
-                val second = searchWithTokens(tokenize(found.terms.joinToString(" ")))
+                val termsText = found.terms.joinToString(" ")
+                val second = searchWithTokens(
+                    tokenize(termsText), rawQueryTokens(termsText)
+                )
                 if (second.entries.isNotEmpty()) {
                     // A decisive second pass is the answer — same rule
                     // as Stage 1 (Fix 296): no rerank needed.

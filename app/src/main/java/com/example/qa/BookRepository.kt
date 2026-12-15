@@ -7,6 +7,7 @@ import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeUrduDigits
+import com.example.data.local.splitGluedCalendarYearToken
 import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForType
 import kotlinx.coroutines.async
@@ -140,8 +141,17 @@ internal fun containsWordTrigger(
     trigger: String,
     allowPlural: Boolean = false
 ): Boolean {
-    val lower = text.lowercase()
-    val needle = trigger.lowercase()
+    // Round 20 Area C (P3-5): airaab folds on BOTH sides,
+    // here in the one trigger matcher every routing parse
+    // shares (book/question words, type, darja, audience,
+    // set/volume). The query side was raw, so a vocalised
+    // شَرْح / پِیپر / کِتاب / کَیَا never contained the bare
+    // trigger شرح / پیپر / کتاب / کیا and the request was
+    // misrouted; a vocalised stored trigger (اولیٰ) likewise
+    // never met a bare query. Display text is untouched —
+    // this is matching only.
+    val lower = stripArabicDiacritics(text.lowercase())
+    val needle = stripArabicDiacritics(trigger.lowercase())
     if (needle.isEmpty()) return false
     if (needle.any { it.code > 127 }) return lower.contains(needle)
     val pattern = needle.split(" ").joinToString("\\s+") { Regex.escape(it) }
@@ -620,28 +630,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     /** Split پیپر2023 / 2023پیپر at the digit boundary;
-     * every other token passes through whole. */
-    internal fun splitGluedCalendarYear(token: String): List<String> {
-        val prefixGlued = Regex(
-            "^([^\\d\\x00-\\x7F]+)((?:19|20)\\d\\d)$"
-        ).matchEntire(token)
-        if (prefixGlued != null) {
-            return listOf(
-                prefixGlued.groupValues[1],
-                prefixGlued.groupValues[2]
-            )
-        }
-        val suffixGlued = Regex(
-            "^((?:19|20)\\d\\d)([^\\d\\x00-\\x7F]+)$"
-        ).matchEntire(token)
-        if (suffixGlued != null) {
-            return listOf(
-                suffixGlued.groupValues[1],
-                suffixGlued.groupValues[2]
-            )
-        }
-        return listOf(token)
-    }
+     * every other token passes through whole. Round 20
+     * Area C (P3-4): the rule itself lives in
+     * LocalSearchEntities (splitGluedCalendarYearToken) so
+     * the import/write fetch-text expansion judges by the
+     * exact same rule as this tokenizer/matcher. */
+    internal fun splitGluedCalendarYear(token: String): List<String> =
+        splitGluedCalendarYearToken(token)
 
     internal fun parseCalendarYear(query: String): Int? {
         val normalized = stripArabicDiacritics(
@@ -1785,9 +1780,31 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // and an empty keyword/token prefix-matches
             // everything (startsWith("") is always true).
             val cleanTokens = normalizeKeywords(tokens)
-            val matched = normalizeKeywords(entry.keywords).count { kw ->
-                cleanTokens.any { tok -> bookKeywordMatches(kw, tok) }
-            }
+            // Round 20 Area C (P3-4): a glued Urdu-year
+            // keyword (پیپر2023) scores as its parts — the
+            // fetch text now carries the parts (keywordsToText),
+            // but the scorer still judged the glued whole, so
+            // a bare "2023" query fetched the row and then
+            // scored it zero (digit tokens never prefix-match).
+            // Parts replace the whole, distinct, so one glued
+            // keyword counts exactly like the same two
+            // keywords stored separately.
+            val matched = normalizeKeywords(entry.keywords)
+                .flatMap { kw ->
+                    // Only a keyword actually carrying a
+                    // glued year expands; every other keyword
+                    // (phrases included) scores exactly as
+                    // before.
+                    val words = kw.split(Regex("\\s+"))
+                    val parts = words.flatMap {
+                        splitGluedCalendarYear(it)
+                    }
+                    if (parts == words) listOf(kw) else parts
+                }
+                .distinct()
+                .count { kw ->
+                    cleanTokens.any { tok -> bookKeywordMatches(kw, tok) }
+                }
             if (matched <= 0) return@mapNotNull null
             entry to matched
         }.sortedWith(

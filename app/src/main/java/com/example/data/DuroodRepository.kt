@@ -6374,6 +6374,47 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         else -> RetryFirstPublishGate.WRITE_NEW
     }
 
+    /**
+     * Round 20 Area C (P3-2): the retry first-publish
+     * POST-WRITE judgement, twinning the direct publish
+     * path's post-write deleted check. The exists-read
+     * gate above cannot see a tombstone that lands
+     * between that read and the merge write (TOCTOU), and
+     * a FAILED exists-read fell back to write-and-stamp —
+     * either way the merge landed on a deleted doc, the
+     * item was marked published, its pending delete was
+     * dropped, and the announcement silently died. Now
+     * the retry re-reads the doc from the server after a
+     * landed write and judges here:
+     * - read failed / timed out -> STILL_PENDING: the
+     *   write may have landed, but published is not
+     *   claimed on a guess; the item keeps its pending
+     *   flags and the next retry's exists-read re-judges
+     *   (a landed doc rewrites without re-stamping).
+     * - doc gone or tombstoned -> DELETED: a successful
+     *   merge set guarantees the doc existed at the
+     *   write, so absence at the re-read is a delete
+     *   (tombstone since hard-deleted included) — never
+     *   marked published, dead local copy dropped, exactly
+     *   like the exists-read gate.
+     * - live doc -> PUBLISHED.
+     */
+    internal enum class RetryPostWriteOutcome {
+        PUBLISHED, DELETED, STILL_PENDING
+    }
+
+    internal fun retryPostWriteOutcome(
+        readSucceeded: Boolean,
+        exists: Boolean,
+        data: Map<String, Any?>?
+    ): RetryPostWriteOutcome = when {
+        !readSucceeded -> RetryPostWriteOutcome.STILL_PENDING
+        !exists -> RetryPostWriteOutcome.DELETED
+        AnnouncementParser.isDeletedDocument(data) ->
+            RetryPostWriteOutcome.DELETED
+        else -> RetryPostWriteOutcome.PUBLISHED
+    }
+
     private suspend fun clearPushMarkerIfPresent(
         announcementId: String,
         expectedUid: String? = null
@@ -6845,11 +6886,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // item is NOT marked published, and the
                     // dead local copy is dropped below with a
                     // log, exactly like an edit of a deleted
-                    // doc. Residual: a FAILED exists-read
-                    // (existingSnap null) keeps the old
-                    // write-and-stamp fallback — the direct
-                    // publish path's post-write check is the
-                    // backstop when the phone publishes online.
+                    // doc. A FAILED exists-read (existingSnap
+                    // null) still writes-and-stamps, but Round
+                    // 20 Area C (P3-2) adds the post-write
+                    // deleted check below as its backstop —
+                    // and for a tombstone landing between
+                    // this read and the write (TOCTOU).
                     retryOverTombstone =
                         retryFirstPublishGate(
                             alreadyExists, existingSnap?.data
@@ -6896,7 +6938,47 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                     published = cloudWrite.isSuccess && cloudWrite.getOrNull() != null
                     if (published) {
-                        Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
+                        // Round 20 Area C (P3-2): post-write
+                        // deleted check, the direct path's
+                        // twin. A tombstone landing between
+                        // the exists-read and this merge (or
+                        // hidden by a failed exists-read)
+                        // left the item marked published over
+                        // a dead doc. Re-read from the server
+                        // and judge before anything below
+                        // (missed-window record, marker clear,
+                        // outcome save, pending-delete drop)
+                        // treats it as published. An account
+                        // switch skips the read and keeps the
+                        // item pending for its owner.
+                        val postSnap = if (!authStillCurrent(retryUid)) {
+                            null
+                        } else {
+                            runCatchingCancellable {
+                                withTimeoutOrNull(4_000L) {
+                                    firestore.collection("announcements")
+                                        .document(item.id)
+                                        .get(Source.SERVER).await()
+                                }
+                            }.getOrNull()
+                        }
+                        when (retryPostWriteOutcome(
+                            readSucceeded = postSnap != null,
+                            exists = postSnap?.exists() == true,
+                            data = postSnap?.data
+                        )) {
+                            RetryPostWriteOutcome.PUBLISHED ->
+                                Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
+                            RetryPostWriteOutcome.DELETED -> {
+                                published = false
+                                retryOverTombstone = true
+                                Log.i(ANNOUNCEMENT_LOG_TAG, "retry write landed over a deleted doc, not published: ${item.id}")
+                            }
+                            RetryPostWriteOutcome.STILL_PENDING -> {
+                                published = false
+                                Log.i(ANNOUNCEMENT_LOG_TAG, "retry post-write check unreadable, item stays pending: ${item.id}")
+                            }
+                        }
                     }
                 }
                 // Fix 166 (Round 10 L4-P2-2): this item was still unpublished

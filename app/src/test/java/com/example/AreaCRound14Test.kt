@@ -145,7 +145,11 @@ class AreaCRound14Test {
             )
         )
         assertEquals(listOf("durood"), qa[0].toQaEntry().keywords)
-        assertEquals(listOf("drd"), qa[0].toQaEntry().keywordsNorm)
+        // Round 20 Area C (stale test): keywordsNorm is the
+        // MERGED derivation (stored + keywords + title/
+        // question words, Round 18) — a superset carrying
+        // "drd", never the exact stored list.
+        assertTrue("drd" in qa[0].toQaEntry().keywordsNorm)
 
         val durood = LocalDataSync.parseDuroodArray(
             JSONArray(
@@ -155,7 +159,7 @@ class AreaCRound14Test {
             )
         )
         assertEquals(listOf("durood"), durood[0].toQaEntry().keywords)
-        assertEquals(listOf("drd"), durood[0].toQaEntry().keywordsNorm)
+        assertTrue("drd" in durood[0].toQaEntry().keywordsNorm)
 
         // Book scorer: mixed-case/padded/duplicate keywords
         // match once; an empty keyword matches nothing.
@@ -190,7 +194,12 @@ class AreaCRound14Test {
                     keywordsNorm = listOf(" Hidayah ", "hidayah", "fiqh")
                 )
             ),
-            listOf("hidayah", "fiqh")
+            // Round 20 Area C (stale test): the scorer judges
+            // SKELETON tokens — raw "hidayah"/"fiqh" never
+            // equal the stored skeletons. Tokenize like the
+            // production query path does.
+            qaRepo.tokenize("hidayah fiqh"),
+            qaRepo.rawQueryTokens("hidayah fiqh")
         )
         assertEquals(1, qaScored.size)
         assertEquals(2, qaScored[0].second)
