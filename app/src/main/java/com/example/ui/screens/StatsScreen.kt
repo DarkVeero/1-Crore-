@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -253,7 +254,14 @@ fun StatsScreen(uiState: MainUiState) {
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // Round 29 Area A F6: the bare
+                            // day letters (T / W / T) were
+                            // extra TalkBack stops after
+                            // the chart summary already
+                            // speaks every date.
+                            .clearAndSetSemantics {},
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         last14Days.forEachIndexed { index, (date, _) ->

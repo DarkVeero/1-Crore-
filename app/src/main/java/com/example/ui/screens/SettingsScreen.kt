@@ -242,6 +242,22 @@ fun SettingsScreen(
         uiState.isRestoringBackup || uiState.isExportingBackup ||
         uiState.isSigningOut ||
         exportInFlightLocal || restoreReadInFlight
+    // Round 29 Area A F2: profile/plan/reminder saves
+    // and manual sync are refused by the VM while
+    // deleting / signing out (launchSafe fence) — the
+    // controls must present DISABLED in that window
+    // (Round 28 pattern), not as enabled silent
+    // no-ops, and an already-open dialog must not
+    // close as if it saved.
+    val saveBlocked = uiState.isDeletingAccount ||
+        deleteConfirmInFlight || uiState.isSigningOut
+    val saveBlockedMessage = if (uiState.isSigningOut &&
+        !uiState.isDeletingAccount && !deleteConfirmInFlight
+    ) {
+        "Signing out — please wait."
+    } else {
+        "Account deletion in progress — please wait."
+    }
     val logoutBlockedSubtitle = when {
         uiState.isSigningOut ->
             "Signing out — please wait"
@@ -634,7 +650,8 @@ fun SettingsScreen(
                 SettingsActionRow(
                     title = "Display Name",
                     subtitle = uiState.displayName,
-                    onClick = { showNameDialog = true }
+                    onClick = { showNameDialog = true },
+                    enabled = !saveBlocked
                 )
                 HorizontalDivider(color = palette.hairline)
                 // Round 1 Area A: years from what is LEFT, not the full
@@ -651,7 +668,8 @@ fun SettingsScreen(
                         "${formatNumber(uiState.dailyTarget.toLong())} / day (${formatEstimatedDuration(yrs)})"
                     },
                     onClick = { showPlanDialog = true },
-                    testTag = "settings_change_plan"
+                    testTag = "settings_change_plan",
+                    enabled = !saveBlocked
                 )
             }
 
@@ -684,6 +702,7 @@ fun SettingsScreen(
                             contentDescription = "Incomplete Target Alerts"
                         },
                         checked = remindersEnabled,
+                        enabled = !saveBlocked,
                         onCheckedChange = { enable ->
                             if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 val granted = ContextCompat.checkSelfPermission(
@@ -777,7 +796,8 @@ fun SettingsScreen(
                 SettingsActionRow(
                     title = "Reminder 1",
                     subtitle = formatTime12h(r1Hour, r1Min),
-                    onClick = { editingReminderSlot = 1 }
+                    onClick = { editingReminderSlot = 1 },
+                    enabled = !saveBlocked
                 )
                 HorizontalDivider(color = palette.hairline)
                 SettingsActionRow(
@@ -789,7 +809,8 @@ fun SettingsScreen(
                     // with the switch off nothing rings at all.
                     subtitle = formatTime12h(r2Hour, r2Min) +
                         if (remindersEnabled && r1Hour == r2Hour && r1Min == r2Min) " — same as Reminder 1, only one will ring" else "",
-                    onClick = { editingReminderSlot = 2 }
+                    onClick = { editingReminderSlot = 2 },
+                    enabled = !saveBlocked
                 )
             }
 
@@ -839,7 +860,11 @@ fun SettingsScreen(
                         }
                         BlackPillButton(
                             text = if (uiState.isSyncing) "Syncing..." else "Sync Now",
-                            enabled = !uiState.isSyncing,
+                            // Round 29 Area A F2: disabled
+                            // while deleting/signing out —
+                            // triggerSync refuses there.
+                            enabled = !uiState.isSyncing &&
+                                !saveBlocked,
                             onClick = onSyncNow,
                             modifier = Modifier.testTag("settings_sync_now_button")
                         )
@@ -1282,10 +1307,20 @@ fun SettingsScreen(
     if (showNameDialog) {
         EditNameDialog(
             initialName = uiState.displayName,
+            saveEnabled = !saveBlocked,
             onDismiss = { showNameDialog = false },
             onSave = {
-                onUpdateDisplayName(it)
-                showNameDialog = false
+                // Round 29 Area A F2: a delete/sign-out
+                // that started while this dialog was
+                // open refuses the save in the VM — keep
+                // the dialog open and say so instead of
+                // closing as if saved.
+                if (saveBlocked) {
+                    setLocalNotice(saveBlockedMessage)
+                } else {
+                    onUpdateDisplayName(it)
+                    showNameDialog = false
+                }
             }
         )
     }
@@ -1294,10 +1329,15 @@ fun SettingsScreen(
         EditPlanDialog(
             initialDailyTarget = uiState.dailyTarget,
             remainingCount = uiState.remaining,
+            saveEnabled = !saveBlocked,
             onDismiss = { showPlanDialog = false },
             onSave = {
-                onUpdatePlan(it)
-                showPlanDialog = false
+                if (saveBlocked) {
+                    setLocalNotice(saveBlockedMessage)
+                } else {
+                    onUpdatePlan(it)
+                    showPlanDialog = false
+                }
             }
         )
     }
@@ -1320,14 +1360,19 @@ fun SettingsScreen(
         ReminderTimePickerDialog(
             initialHour = if (slot == 1) r1Hour else r2Hour,
             initialMinute = if (slot == 1) r1Min else r2Min,
+            saveEnabled = !saveBlocked,
             onDismiss = { editingReminderSlot = null },
             onConfirm = { h, m ->
-                if (slot == 1) {
-                    onUpdateReminders(remindersEnabled, h, m, r2Hour, r2Min)
+                if (saveBlocked) {
+                    setLocalNotice(saveBlockedMessage)
                 } else {
-                    onUpdateReminders(remindersEnabled, r1Hour, r1Min, h, m)
+                    if (slot == 1) {
+                        onUpdateReminders(remindersEnabled, h, m, r2Hour, r2Min)
+                    } else {
+                        onUpdateReminders(remindersEnabled, r1Hour, r1Min, h, m)
+                    }
+                    editingReminderSlot = null
                 }
-                editingReminderSlot = null
             }
         )
     }
@@ -1396,10 +1441,24 @@ fun SettingsScreen(
                     TextButton(onClick = { showLogoutDialog = false }) {
                         Text("Cancel", color = palette.onCardSubtext)
                     }
-                    TextButton(onClick = {
-                        showLogoutDialog = false
-                        onSyncNow()
-                    }) {
+                    TextButton(
+                        // Round 29 Area A F2: disabled
+                        // while a sync runs or a
+                        // delete/sign-out fence is up —
+                        // was an enabled silent no-op
+                        // that also closed the dialog.
+                        enabled = !uiState.isSyncing &&
+                            !saveBlocked,
+                        onClick = {
+                            if (uiState.isSyncing ||
+                                saveBlocked
+                            ) {
+                                return@TextButton
+                            }
+                            showLogoutDialog = false
+                            onSyncNow()
+                        }
+                    ) {
                         Text("Sync now", color = palette.onCard)
                     }
                     BlackPillButton(
@@ -1623,7 +1682,15 @@ private fun ChangePasswordDialog(
                         text = dialogError.orEmpty(),
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.error,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        // Round 29 Area A F7: announce
+                        // the error when it appears —
+                        // it was a silent visual-only
+                        // change for TalkBack.
+                        modifier = Modifier.semantics {
+                            liveRegion =
+                                LiveRegionMode.Assertive
+                        }
                     )
                 }
             }
@@ -1870,7 +1937,10 @@ private fun SettingsActionRow(
 private fun EditNameDialog(
     initialName: String,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit
+    onSave: (String) -> Unit,
+    // Round 29 Area A F2: false while deleting /
+    // signing out — Save presents disabled.
+    saveEnabled: Boolean = true
 ) {
     val palette = AppThemeColors.palette
     var name by remember { mutableStateOf(initialName) }
@@ -1922,7 +1992,9 @@ private fun EditNameDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = name.isNotBlank() && name.trim().length <= 60,
+                    enabled = saveEnabled &&
+                        name.isNotBlank() &&
+                        name.trim().length <= 60,
                     onClick = { onSave(name.trim()) }
                 )
             }
@@ -1990,6 +2062,7 @@ internal fun editPlanSaveEnabled(
 @Composable
 private fun EditPlanDialog(
     initialDailyTarget: Int,
+    saveEnabled: Boolean = true,
     // Round 1 Area A: years/daily conversions use the remaining count,
     // not the full crore (defaults to the full target for a fresh plan).
     remainingCount: Long = DuroodRepository.ONE_CRORE,
@@ -2161,7 +2234,7 @@ private fun EditPlanDialog(
                     // of range and blocked Save silently;
                     // typed-invalid years already block
                     // via yearsEditInvalid.
-                    enabled = editPlanSaveEnabled(
+                    enabled = saveEnabled && editPlanSaveEnabled(
                         parsedDaily, dailyOverMax,
                         yearsEditInvalid, targetComplete
                     ),
@@ -2178,7 +2251,8 @@ private fun ReminderTimePickerDialog(
     initialHour: Int,
     initialMinute: Int,
     onDismiss: () -> Unit,
-    onConfirm: (Int, Int) -> Unit
+    onConfirm: (Int, Int) -> Unit,
+    saveEnabled: Boolean = true
 ) {
     val palette = AppThemeColors.palette
     val state = rememberTimePickerState(
@@ -2226,6 +2300,7 @@ private fun ReminderTimePickerDialog(
                 }
                 BlackPillButton(
                     text = "Save",
+                    enabled = saveEnabled,
                     onClick = { onConfirm(state.hour, state.minute) }
                 )
             }
@@ -2313,7 +2388,14 @@ fun DeleteAccountConfirmDialog(
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.error,
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier.testTag("delete_account_password_error")
+                        modifier = Modifier
+                            .testTag("delete_account_password_error")
+                            // Round 29 Area A F7: see
+                            // Change Password error.
+                            .semantics {
+                                liveRegion =
+                                    LiveRegionMode.Assertive
+                            }
                     )
                 }
             }

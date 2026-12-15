@@ -272,6 +272,22 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             views.setTextViewText(R.id.widget_today_count, formatNumber(todayCount.coerceAtLeast(0L)))
             views.setTextViewText(R.id.widget_total_count, formatNumber(totalCount.coerceAtLeast(0L)))
 
+            // Round 29 Area A F4: spoken names for the
+            // three buttons (real <Button> elements in
+            // the layout now, so TalkBack also gets the
+            // button class — RemoteViews has no public
+            // className setter). The floating toggle's
+            // description carries its state, set below
+            // with the ON/OFF rendering.
+            views.setContentDescription(
+                R.id.widget_btn_add_custom,
+                "Add custom amount"
+            )
+            views.setContentDescription(
+                R.id.widget_btn_open_counter,
+                "Open counter"
+            )
+
             // 1. "Add Custom" -> opens the Counter page with the Add Custom Amount dialog open
             val addCustomIntent = Intent(appContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -313,6 +329,10 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 )
                 views.setTextColor(R.id.widget_btn_floating, Color.WHITE)
                 views.setTextViewText(R.id.widget_btn_floating, "Floating ON")
+                views.setContentDescription(
+                    R.id.widget_btn_floating,
+                    "Floating button on. Tap to turn off"
+                )
             } else {
                 views.setInt(
                     R.id.widget_btn_floating,
@@ -321,6 +341,10 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 )
                 views.setTextColor(R.id.widget_btn_floating, Color.BLACK)
                 views.setTextViewText(R.id.widget_btn_floating, "Floating Button")
+                views.setContentDescription(
+                    R.id.widget_btn_floating,
+                    "Floating button off. Tap to turn on"
+                )
             }
             val floatingBroadcastIntent = Intent(appContext, OneCroreWidgetProvider::class.java).apply {
                 action = ACTION_WIDGET_ENABLE_FLOATING_BROADCAST

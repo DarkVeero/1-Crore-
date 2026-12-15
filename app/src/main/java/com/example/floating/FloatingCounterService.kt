@@ -113,6 +113,13 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+// Round 29 Area A F5: group pill height — 48dp, the
+// minimum touch target (was 46dp on both the overlay
+// view and its Compose twin). One constant so the two
+// surfaces and the drag/close maths (which measure the
+// laid-out bubble) can never drift apart.
+internal const val GROUP_PILL_HEIGHT_DP = 48f
+
 class FloatingCounterService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -870,7 +877,7 @@ internal class OneCroreFloatingBubbleView(context: Context) : View(context) {
         val maxPillW = (140f * density).roundToInt()
         val rawW = (max(totalW, nameW) + 28f * density).roundToInt()
         val pillW = rawW.coerceIn(minPillW, maxPillW)
-        val pillH = (46f * density).roundToInt()
+        val pillH = (GROUP_PILL_HEIGHT_DP * density).roundToInt()
         return pillW to pillH
     }
 
@@ -1194,7 +1201,7 @@ fun FloatingCounterBubbleComposable(
             Modifier
                 .defaultMinSize(minWidth = 72.dp)
                 .widthIn(max = 148.dp)
-                .height(46.dp)
+                .height(GROUP_PILL_HEIGHT_DP.dp)
         } else {
             Modifier.size(54.dp)
         }

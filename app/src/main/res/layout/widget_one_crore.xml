@@ -106,8 +106,14 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <!-- Round 29 Area A F4: real Button (button semantics for TalkBack), not a clickable TextView. -->
+            <Button
                 android:id="@+id/widget_btn_add_custom"
+                android:contentDescription="Add custom amount"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:stateListAnimator="@null"
+            android:textAllCaps="false"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_marginEnd="3dp"
@@ -128,8 +134,14 @@
                 android:textSize="12sp"
                 android:textStyle="bold" />
 
-            <TextView
+            <!-- Round 29 Area A F4: real Button (button semantics for TalkBack), not a clickable TextView. -->
+            <Button
                 android:id="@+id/widget_btn_open_counter"
+                android:contentDescription="Open counter"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:stateListAnimator="@null"
+            android:textAllCaps="false"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
@@ -153,8 +165,14 @@
         <!-- FIX: narrow 2-cell widget (minWidth 110dp) — "Floating Button" clipped to
              "Floating But..." at 13sp / autosize max 15sp. Smaller base and a tighter
              autosize range so the label (and "Floating ON") always fits legibly. -->
-        <TextView
+        <!-- Round 29 Area A F4: real Button; contentDescription carries the toggle state, updated per push. -->
+        <Button
             android:id="@+id/widget_btn_floating"
+            android:contentDescription="Floating button off. Tap to turn on"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:stateListAnimator="@null"
+            android:textAllCaps="false"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="3dp"

@@ -1,11 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Round 29 Area A F4: min resize was 40x40dp, which
+     crushed the three buttons into unusable slivers.
+     110dp wide matches minWidth; 80dp tall keeps the
+     counts header + two button rows usable. Already-
+     placed widgets keep their current size until the
+     user resizes or re-adds them (minResize only
+     bounds future resizes). -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/widget_description"
     android:initialLayout="@layout/widget_one_crore"
     android:minWidth="110dp"
     android:minHeight="110dp"
-    android:minResizeWidth="40dp"
-    android:minResizeHeight="40dp"
+    android:minResizeWidth="110dp"
+    android:minResizeHeight="80dp"
     android:previewLayout="@layout/widget_one_crore"
     android:resizeMode="horizontal|vertical"
     android:targetCellWidth="2"

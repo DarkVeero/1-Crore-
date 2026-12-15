@@ -81,9 +81,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -1295,7 +1297,14 @@ internal fun AppUpdateDialog(
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.onCardSubtext,
-                            modifier = Modifier.testTag("update_download_status_text")
+                            modifier = Modifier
+                                .testTag("update_download_status_text")
+                                // Round 29 Area A F7: status
+                                // changes announce politely.
+                                .semantics {
+                                    liveRegion =
+                                        LiveRegionMode.Polite
+                                }
                         )
                     }
                     if (needsInstallPermission) {
@@ -1303,7 +1312,12 @@ internal fun AppUpdateDialog(
                             text = "Download complete. Allow 'Install unknown apps' for 1 Crore once in Settings so Android can install this update.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.onCard,
-                            modifier = Modifier.testTag("update_install_permission_notice")
+                            modifier = Modifier
+                                .testTag("update_install_permission_notice")
+                                .semantics {
+                                    liveRegion =
+                                        LiveRegionMode.Polite
+                                }
                         )
                     }
                     if (errorMessage != null) {
@@ -1321,6 +1335,12 @@ internal fun AppUpdateDialog(
                                 modifier = Modifier
                                     .padding(10.dp)
                                     .testTag("update_error_banner")
+                                    // Round 29 Area A F7:
+                                    // errors assert.
+                                    .semantics {
+                                        liveRegion =
+                                            LiveRegionMode.Assertive
+                                    }
                             )
                         }
                     }
@@ -1741,7 +1761,11 @@ private fun AkQurbatBrandCard(
                 // "logo must NOT get bigger" order and the 80x61.25 box.)
                 Image(
                     painter = painterResource(id = R.drawable.ak_qurbat_logo_black),
-                    contentDescription = "AK Qurbat",
+                    // Round 29 Area A F6: decorative —
+                    // the "AK Qurbat" title sits right
+                    // beside it; TalkBack read the name
+                    // twice in a row.
+                    contentDescription = null,
                     // Fix 323 Item F: the only logo drawable is black —
                     // tint it white on a dark phone (the art is black on
                     // transparent, so the tint inverts it cleanly).

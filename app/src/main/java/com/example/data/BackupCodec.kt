@@ -121,6 +121,25 @@ object BackupCodec {
     const val MAX_BACKUP_LEDGER_GROUPS = 1_000
     const val MAX_BACKUP_LEDGER_DAYS_PER_GROUP = 36_600
 
+    // Round 29 Area A F3: the backup format this build
+    // writes and can read. Encode has always stamped
+    // app="1 Crore" + a version (1 in the first builds,
+    // 2 now); decode ignored both, so a future v3 file —
+    // or a foreign app's JSON that happens to carry
+    // dailyCounts — restored partially and silently.
+    // Fail closed instead: a newer version is refused
+    // with an update prompt, a foreign app tag is
+    // refused outright. A MISSING version/app (very old
+    // or hand-carried backups) still restores when the
+    // structure is valid, as before.
+    const val BACKUP_APP_NAME = "1 Crore"
+    const val BACKUP_FORMAT_VERSION = 2
+    const val NEWER_BACKUP_MESSAGE =
+        "This backup was made by a newer version of 1 Crore. " +
+            "Please update the app and try again."
+    const val FOREIGN_BACKUP_MESSAGE =
+        "This backup file is not from 1 Crore — nothing was restored."
+
     private fun isValidId(id: String): Boolean =
         id.length in 1..MAX_ID_LENGTH && idRegex.matches(id)
 
@@ -280,8 +299,8 @@ object BackupCodec {
             }
         }
         val root = JSONObject().apply {
-            put("app", "1 Crore")
-            put("version", 2)
+            put("app", BACKUP_APP_NAME)
+            put("version", BACKUP_FORMAT_VERSION)
             put("exportedAtMillis", System.currentTimeMillis())
             if (profile != null) {
                 put("profile", JSONObject().apply {
@@ -451,6 +470,30 @@ object BackupCodec {
 
     fun decode(jsonText: String): BackupPayload {
         val root = JSONObject(jsonText)
+        // Round 29 Area A F3 (fail closed, see
+        // BACKUP_FORMAT_VERSION): refuse a backup this
+        // build cannot fully understand instead of
+        // restoring the parts it recognises. The version
+        // must be an exact integer when present — a
+        // fractional or non-numeric version is not a
+        // format any build wrote. Missing version/app stays the
+        // legacy path (structure judged below and by
+        // verifyBackupRoundTrip).
+        if (root.has("app") && !root.isNull("app")) {
+            val appTag = root.opt("app") as? String
+            require(appTag?.trim() == BACKUP_APP_NAME) {
+                FOREIGN_BACKUP_MESSAGE
+            }
+        }
+        if (root.has("version") && !root.isNull("version")) {
+            val version = boundedLong(root, "version", 1L..Long.MAX_VALUE / 4)
+                ?: throw IllegalArgumentException(
+                    "Unrecognized backup format."
+                )
+            require(version <= BACKUP_FORMAT_VERSION) {
+                NEWER_BACKUP_MESSAGE
+            }
+        }
         val exportedAtMillis = boundedLong(
             root, "exportedAtMillis", MIN_MILLIS..maxAllowedMillis()
         ) ?: 0L
@@ -864,7 +907,7 @@ object BackupCodec {
                 root.has("profile") ||
                 root.has("customCounters") ||
                 root.has("groups") ||
-                root.optString("app") == "1 Crore"
+                root.optString("app") == BACKUP_APP_NAME
             if (!hasRecognizedStructure) {
                 return Result.failure(IllegalArgumentException("Unrecognized backup format."))
             }

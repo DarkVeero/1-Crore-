@@ -875,24 +875,33 @@ private fun CustomCounterAmountDialog(
                     value = input,
                     onValueChange = { raw -> input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9) },
                     label = { Text("Enter Amount") },
+                    // Round 29 Area A F7: the range hint
+                    // is the field's supporting text (with
+                    // isError when out of range), like the
+                    // other dialogs — it was a detached
+                    // Text TalkBack read unassociated.
+                    // (Round 3 P3 wording preserved: say
+                    // the limit instead of silently
+                    // truncating a longer amount.)
+                    supportingText = {
+                        Text(
+                            text = if (input.isNotEmpty() &&
+                                parsed == null
+                            ) {
+                                "Enter an amount from 1 to 1,000,000."
+                            } else {
+                                "Maximum 1,000,000."
+                            },
+                            color = palette.onCardSubtext
+                        )
+                    },
+                    isError = input.isNotEmpty() && parsed == null,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("custom_counter_amount_input")
-                )
-                // Round 3 Area A P3: say the limit instead of
-                // silently truncating a longer amount into a
-                // different (valid-looking) number.
-                Text(
-                    text = if (input.isNotEmpty() && parsed == null) {
-                        "Enter an amount from 1 to 1,000,000."
-                    } else {
-                        "Maximum 1,000,000."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.onCardSubtext
                 )
             }
         },

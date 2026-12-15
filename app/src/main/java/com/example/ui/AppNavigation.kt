@@ -291,11 +291,18 @@ internal enum class AppTab(
 // Settings tab icon is the TaperIcon vector above (clarified ⌬); it is drawn with
 // Icon like every other tab so the NavigationBar/Rail tint (selected/unselected)
 // applies the same way. No text glyph is used here.
+// Internal (not private) so the Round 29 F6 test can
+// pin the decorative icon directly.
 @Composable
-private fun TabIcon(tab: AppTab, selected: Boolean) {
+internal fun TabIcon(tab: AppTab, selected: Boolean) {
     Icon(
         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-        contentDescription = tab.label
+        // Round 29 Area A F6: decorative — the tab's
+        // visible label text is right beside it in both
+        // the NavigationBar and the NavigationRail, so
+        // TalkBack read "Home, Home". The item itself
+        // keeps the label + selected state semantics.
+        contentDescription = null
         // Fix 111: user order 01:08 PKT 30 Nov — leave the ⌬ shape as it
         // is, just make the Settings icon SMALLER again (back to the
         // default 24dp, same as the other tabs). The 30dp version from fix

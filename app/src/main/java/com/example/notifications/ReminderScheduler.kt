@@ -64,6 +64,13 @@ object ReminderScheduler {
     const val EXTRA_TRIGGER_MILLIS = "extra_trigger_millis"
     private const val REQUEST_CODE_SLOT_1 = 1001
     private const val REQUEST_CODE_SLOT_2 = 1002
+    // Round 29 Area A F1: the tray ids the two reminder
+    // slots post under (2000 + slot). Named so cancelAll
+    // retracts exactly what evaluateAndSendReminder posts.
+    // Announcement tray items (id 4000, tagged) belong to
+    // AnnouncementNotificationHelper, not this scheduler.
+    internal const val NOTIFICATION_ID_SLOT_1 = 2001
+    internal const val NOTIFICATION_ID_SLOT_2 = 2002
     private const val MAX_NOTIFICATIONS_PER_DAY = 2
 
     private const val SCHEDULE_PREFS_NAME = "one_crore_reminder_schedule_prefs"
@@ -608,6 +615,23 @@ object ReminderScheduler {
                 cancelAlarmsOnly(context, am)
             }
             cancelReminderWork(context)
+            // Round 29 Area A F1: also retract any reminder
+            // already POSTED to the tray — cancelling
+            // alarms/work/prefs left "Today's target of X
+            // is not complete yet (today / target,
+            // remaining)" sitting in the shade after
+            // sign-out / account deletion, naming the
+            // previous account's counts. Only this
+            // scheduler's two slot ids; announcement tray
+            // items are AnnouncementNotificationHelper's.
+            try {
+                val nm = NotificationManagerCompat.from(
+                    context.applicationContext
+                )
+                nm.cancel(NOTIFICATION_ID_SLOT_1)
+                nm.cancel(NOTIFICATION_ID_SLOT_2)
+            } catch (_: Exception) {
+            }
         }
         cancellation?.let { throw it }
     }
@@ -992,13 +1016,20 @@ object ReminderScheduler {
             return false
         }
         return try {
-            NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
+            NotificationManagerCompat.from(appContext).notify(
+                if (slot == 1) NOTIFICATION_ID_SLOT_1
+                else NOTIFICATION_ID_SLOT_2,
+                notification
+            )
             if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
                 WidgetAndFloatingBridge.isSignedOut(appContext) ||
                 runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
             ) {
                 runCatching {
-                    NotificationManagerCompat.from(appContext).cancel(2000 + slot)
+                    NotificationManagerCompat.from(appContext).cancel(
+                        if (slot == 1) NOTIFICATION_ID_SLOT_1
+                        else NOTIFICATION_ID_SLOT_2
+                    )
                 }
                 // Not delivered — give the claim back.
                 try {

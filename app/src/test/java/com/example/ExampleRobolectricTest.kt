@@ -3632,7 +3632,8 @@ class ExampleRobolectricTest {
 
     @Test
     fun `run5WidgetSmallSquare providerMetadata2x2 and layoutRendersAll5FeaturesWithoutClippingOrOverlap`() {
-        // 1. Verify one_crore_widget_info.xml configures a small square 110dp x 110dp (2x2) default and 40dp x 40dp horizontal|vertical resize
+        // 1. Verify one_crore_widget_info.xml configures a small square 110dp x 110dp (2x2) default and
+        // (Round 29 Area A F4) a usable 110dp x 80dp minimum resize, horizontal|vertical
         val parser = context.resources.getXml(R.xml.one_crore_widget_info)
         val attrs = mutableMapOf<String, String>()
         var eventType = parser.eventType
@@ -3646,8 +3647,8 @@ class ExampleRobolectricTest {
         }
         assertEquals("110.0dip", attrs["minWidth"])
         assertEquals("110.0dip", attrs["minHeight"])
-        assertEquals("40.0dip", attrs["minResizeWidth"])
-        assertEquals("40.0dip", attrs["minResizeHeight"])
+        assertEquals("110.0dip", attrs["minResizeWidth"])
+        assertEquals("80.0dip", attrs["minResizeHeight"])
         assertEquals("2", attrs["targetCellWidth"])
         assertEquals("2", attrs["targetCellHeight"])
 

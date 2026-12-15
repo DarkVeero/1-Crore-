@@ -1309,6 +1309,14 @@ class MainViewModel(
     // when a tap snapshots its base (combine + tap both run on Main).
     private var latestPersistedTotal = 0L
     private var latestPersistedToday = 0L
+    // Round 29 Area A F8: WHICH day latestPersistedToday
+    // belongs to. After midnight it still holds
+    // yesterday's count until the collector emits the
+    // new day — judging today's cap (or snapshotting
+    // today's optimistic base) from it refused the
+    // first tap of a fresh day when yesterday sat at
+    // the 100M cap.
+    private var latestPersistedTodayDate: LocalDate? = null
     // S-P2-3 (SM-C1): Eagerly, not WhileSubscribed(5000L). With WhileSubscribed
     // the first History/Stats open rendered the initial emptyList() — Stats
     // showed 0 streak/best/average and History showed "No counts saved yet"
@@ -1344,6 +1352,7 @@ class MainViewModel(
         val optimisticBaseToday = args[7] as Long?
         latestPersistedTotal = total
         latestPersistedToday = todayPair.second
+        latestPersistedTodayDate = todayPair.first
         // C-P3-1: never add the delta on top of a persisted value that
         // already contains the tap (see the base flows above).
         val shownTotal = if (optimisticDelta > 0 && optimisticBaseTotal != null) {
@@ -2130,6 +2139,14 @@ class MainViewModel(
 
     fun getUnsyncedTapCountForTest(): Int = getPersistedUnsyncedTapCount()
 
+    // Round 29 Area A F8 test seam: park the VM's
+    // current date (e.g. yesterday at the cap) so a
+    // test can roll over to the real today through
+    // onTapPlusOne's own refresh.
+    internal fun setCurrentDateForTest(date: LocalDate) {
+        currentDateFlow.value = date
+    }
+
     /**
      * Round 28 Area A F9/F10: [onAccepted] (the tap
      * vibration) fires ONLY when the tap actually
@@ -2141,7 +2158,23 @@ class MainViewModel(
      */
     fun onTapPlusOne(onAccepted: () -> Unit = {}) {
         if (blockedByDelete()) return
-        if (latestPersistedToday >= DuroodRepository.MAX_COUNT) {
+        // Round 29 Area A F8: refresh the date FIRST and
+        // judge the cap only from a count that belongs
+        // to that date. Yesterday at 100M + midnight
+        // rollover refused the first tap of the empty
+        // new day (the stale pre-check ran before the
+        // refresh inside launchSafe). When the persisted
+        // count is another day's, the DAO's zero-move
+        // guard is the judge and its result path below
+        // gives the same single cap message.
+        val tapDate = refreshCurrentDate()
+        val persistedTodayForTapDate =
+            if (latestPersistedTodayDate == tapDate) {
+                latestPersistedToday
+            } else {
+                0L
+            }
+        if (persistedTodayForTapDate >= DuroodRepository.MAX_COUNT) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = 1L, added = 0L)
             return
@@ -2150,7 +2183,7 @@ class MainViewModel(
         // later taps in the same burst share the same base.
         if (optimisticTapDeltaFlow.value == 0L) {
             optimisticBaseTotalFlow.value = latestPersistedTotal
-            optimisticBaseTodayFlow.value = latestPersistedToday
+            optimisticBaseTodayFlow.value = persistedTodayForTapDate
         }
         optimisticTapDeltaFlow.value += 1L
         // Round 6 Area A P2: if the queued tap is refused
@@ -2672,7 +2705,20 @@ class MainViewModel(
         // Round 4 Area A P1: no sync may start during account
         // deletion — it could re-push counts after the tombstone.
         // Round 10 Area A P2-1: nor during sign-out.
-        if (deleteInFlight || isSignOutInFlight()) return
+        // Round 29 Area A F2: a MANUAL sync refused here
+        // says so (the Settings button is also disabled
+        // in this window now); silent internal syncs
+        // stay silent.
+        if (deleteInFlight || isSignOutInFlight()) {
+            if (!silent) {
+                statusMessageFlow.value = if (deleteInFlight) {
+                    "Account deletion in progress — please wait."
+                } else {
+                    "Signing out — please wait."
+                }
+            }
+            return
+        }
         val now = System.currentTimeMillis()
         val currentJob = syncJob
         val isReallyActive = currentJob?.isActive == true
@@ -3107,6 +3153,20 @@ class MainViewModel(
                             "empty", ignoreCase = true
                         ) == true ->
                             "Backup file is empty — nothing was restored."
+                        // Round 29 Area A F3: the fail-closed
+                        // version/app refusals carry their
+                        // own honest wording — the generic
+                        // line would hide the update prompt.
+                        error.message ==
+                            com.example.data.BackupCodec
+                                .NEWER_BACKUP_MESSAGE ->
+                            com.example.data.BackupCodec
+                                .NEWER_BACKUP_MESSAGE
+                        error.message ==
+                            com.example.data.BackupCodec
+                                .FOREIGN_BACKUP_MESSAGE ->
+                            com.example.data.BackupCodec
+                                .FOREIGN_BACKUP_MESSAGE
                         else -> "Invalid backup file."
                     }
                 }
