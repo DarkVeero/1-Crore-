@@ -77,6 +77,18 @@ data class GroupMemberProgress(
     }
 }
 
+/**
+ * Round 7 Area B P2: a server-confirmed read of one group —
+ * when it was confirmed and the group version
+ * (updatedAtMillis) that read actually saw. Celebration
+ * freshness expires and never transfers to a newer local
+ * version the server has not confirmed.
+ */
+data class GroupServerConfirmation(
+    val atMillis: Long,
+    val groupUpdatedAtMillis: Long
+)
+
 data class GroupCelebrationNotice(
     val id: String,
     val groupId: String,

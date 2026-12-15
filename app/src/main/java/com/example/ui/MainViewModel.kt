@@ -473,6 +473,10 @@ class MainViewModel(
     private val groupPeriodHistoriesFlow = MutableStateFlow(GroupPeriodHistoriesUiState())
     val groupPeriodHistoriesState: StateFlow<GroupPeriodHistoriesUiState> = groupPeriodHistoriesFlow.asStateFlow()
     private var openGroupPeriodHistoriesJob: Job? = null
+    // Round 7 Area B P3 (history generation): bumped on
+    // every period-history load so a superseded load can
+    // never write state, even before its cancellation lands.
+    private var groupPeriodHistoriesGeneration = 0
     // Fix 142 (Round 9 L2-P1-2): the member whose Make/Remove owner tap
     // is in flight (null when idle).
     private val groupOwnerActionUserIdFlow = MutableStateFlow<String?>(null)
@@ -4082,6 +4086,20 @@ class MainViewModel(
      */
     fun openGroupDetail(groupId: String) {
         if (groupId.isBlank()) return
+        // Round 7 Area B P3 (detail membership verify): a
+        // detail route for a group this user is not a member
+        // of (stale navigation, removed elsewhere, another
+        // account's group on this phone) must not attach the
+        // listener, refresh-merge the group into the
+        // registry, or load member histories. Membership is
+        // judged on the fresh registry copy for THIS user.
+        val isMember = GroupRepository.getGroupsForUser(appContext, currentUserId)
+            .any { it.id == groupId }
+        if (!isMember) {
+            statusMessageFlow.value =
+                "This group is only available to its members."
+            return
+        }
         openGroupIdFlow.value = groupId
         attachOpenGroupSingleDocListener(groupId)
         openGroupRefreshJob?.cancel()
@@ -4246,6 +4264,12 @@ class MainViewModel(
                         GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId),
                         group.createdAtMillis, member.joinedAtMillis
                     )
+                    // Round 7 P3: generation guard — a close /
+                    // reopen (even of the same member) or an
+                    // account switch supersedes this merge;
+                    // group/member equality alone let the stale
+                    // merge overwrite the fresh screen.
+                    if (loadGeneration != memberHistoryLoadGeneration) return@launch
                     val merged = sanitizeGroupMemberDays(mergeSelfGroupDays(freshLedgerDays, docDays), member)
                     if (merged != freshLedgerDays) {
                         val current = memberHistoryStateFlow.value
@@ -4396,6 +4420,7 @@ class MainViewModel(
     // the card never blanks to a full-card spinner.
     fun loadGroupPeriodHistories(groupId: String) {
         if (groupId.isBlank()) return
+        val loadGeneration = ++groupPeriodHistoriesGeneration
         openGroupPeriodHistoriesJob?.cancel()
         openGroupPeriodHistoriesJob = viewModelScope.launch {
             // P2-9: a superseded load (another group opened, or a
@@ -4405,7 +4430,9 @@ class MainViewModel(
             // here as a fake partial load.
             val thisJob = coroutineContext[Job]
             fun stillCurrent(): Boolean =
-                thisJob?.isActive == true && openGroupPeriodHistoriesJob == thisJob
+                thisJob?.isActive == true &&
+                    openGroupPeriodHistoriesJob == thisJob &&
+                    loadGeneration == groupPeriodHistoriesGeneration
             // Fix 323 Item A: prefer the LIVE group from userGroupsFlow
             // (same precedent as openMemberHistory) — the registry copy
             // can be stale (e.g. todayCount from before the last sync),
@@ -4414,12 +4441,20 @@ class MainViewModel(
             // screen ended up all-zeros while members[] had real counts.
             val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
                 ?: GroupRepository.getGroupById(appContext, groupId)
-            if (group == null || group.type != GroupType.MAIN_DUROOD) {
+            // Round 7 P3: histories load only for a group
+            // this user actually belongs to (see
+            // openGroupDetail) — a non-member load fetched
+            // every member's doc against the rules and
+            // rendered the denial as a partial history.
+            if (group == null || group.type != GroupType.MAIN_DUROOD ||
+                group.members.none { it.userId == currentUserId }
+            ) {
                 if (stillCurrent()) {
                     groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId)
                 }
                 return@launch
             }
+            if (!stillCurrent()) return@launch
             val previous = groupPeriodHistoriesFlow.value
             val previousHistories = if (previous.groupId == groupId) previous.histories else emptyMap()
             groupPeriodHistoriesFlow.value = GroupPeriodHistoriesUiState(groupId = groupId, histories = previousHistories, isLoading = true)

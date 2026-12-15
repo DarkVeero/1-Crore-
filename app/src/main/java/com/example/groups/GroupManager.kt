@@ -41,8 +41,17 @@ object GroupCelebrationStore {
 
     fun getSeenIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet()
+        // Round 7 Area B P2: entries are "id|seenAtMillis"
+        // (legacy plain ids parse as themselves, stamp 0).
+        return (prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet())
+            .mapTo(mutableSetOf()) { seenIdOf(it) }
     }
+
+    internal fun seenIdOf(entry: String): String =
+        entry.substringBeforeLast('|').ifBlank { entry }
+
+    internal fun seenStampOf(entry: String): Long =
+        entry.substringAfterLast('|', "").toLongOrNull() ?: 0L
 
     // Round 6 Area B P3: seen ids are capped — one id per
     // group per week accumulated forever in prefs. The cap is
@@ -54,21 +63,27 @@ object GroupCelebrationStore {
 
     internal fun pruneSeenIds(ids: Set<String>, keepId: String): Set<String> {
         if (ids.size <= MAX_SEEN_CELEBRATION_IDS) return ids
-        val kept = ids.filter { it != keepId }
+        // Round 7 Area B P2: prune the OLDEST by seen stamp —
+        // the old arbitrary set-order take could drop last
+        // week's id (re-firing its notice) and keep ancient
+        // ones. Legacy unstamped entries are oldest.
+        val keepEntry = ids.firstOrNull { seenIdOf(it) == keepId } ?: keepId
+        val kept = ids.filter { seenIdOf(it) != keepId }
+            .sortedByDescending { seenStampOf(it) }
             .take(MAX_SEEN_CELEBRATION_IDS - 1).toMutableSet()
-        kept.add(keepId)
+        kept.add(keepEntry)
         return kept
     }
 
     fun markSeen(context: Context, userId: String, celebrationId: String) {
         if (celebrationId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = (prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet()).toMutableSet()
-        if (updated.add(celebrationId)) {
-            prefs.edit().putStringSet(
-                seenKey(userId), pruneSeenIds(updated, celebrationId)
-            ).apply()
-        }
+        val updated = (prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet())
+            .filterNot { seenIdOf(it) == celebrationId }.toMutableSet()
+        updated.add("$celebrationId|${System.currentTimeMillis()}")
+        prefs.edit().putStringSet(
+            seenKey(userId), pruneSeenIds(updated, celebrationId)
+        ).apply()
     }
 
     fun getNextUnseenCelebration(
@@ -92,15 +107,26 @@ object GroupCelebrationStore {
         // user; groups absent from it are unconfirmed. [dataFresh]
         // remains only as a legacy all-groups fallback for tests.
         dataFresh: Boolean = false,
-        serverConfirmedAtByGroup: Map<String, Long> = emptyMap()
+        serverConfirmedAtByGroup: Map<String, GroupServerConfirmation> = emptyMap()
     ): GroupCelebrationNotice? {
         val seen = getSeenIds(context, userId)
         val allNotices = groups.flatMap { group ->
             // Fix 314: a just-closed week's notice (complete or missed)
             // comes first — it is older than this week's live notices.
+            // Round 7 Area B P2 (stamp expiry/version): a
+            // confirmation stamp expires after a week and is
+            // bound to the group version it confirmed — an old
+            // stamp, a future stamp, or a stamp for a version
+            // the local copy has since moved past (offline
+            // taps/ops never server-confirmed) must not stamp
+            // the current total fresh.
             val confirmedAt = serverConfirmedAtByGroup[group.id]
-                ?.takeIf { it > 0L }
-                ?.coerceAtMost(nowMillis)
+                ?.takeIf { stamp ->
+                    stamp.atMillis > 0L &&
+                        stamp.atMillis <= nowMillis + 5 * 60_000L &&
+                        nowMillis - stamp.atMillis <= SERVER_CONFIRMATION_TTL_MILLIS &&
+                        group.updatedAtMillis <= stamp.groupUpdatedAtMillis
+                }?.atMillis?.coerceAtMost(nowMillis)
             val freshStampMillis = confirmedAt ?: if (dataFresh) nowMillis else 0L
             val rollover = evaluateWeeklyTargetRollover(
                 context, userId, group, today, nowMillis, freshStampMillis
@@ -131,6 +157,8 @@ object GroupCelebrationStore {
     // Fix 322 Step 9: lastSeenMillis records every look at the group
     // (not only a higher total), so a MISSED judgement can tell a
     // fresh snapshot from a stale one — see evaluateWeeklyTargetRollover.
+    internal const val SERVER_CONFIRMATION_TTL_MILLIS = 7L * 24L * 60L * 60L * 1_000L
+
     private const val KEY_WEEK_SNAPSHOT_PREFIX = "week_snapshot_"
 
     private fun weekSnapshotKey(userId: String, groupId: String): String {
@@ -588,6 +616,16 @@ object GroupRepository {
                 excluded += parts[0]
             }
         }
+        // Round 7 Area B P2 (Top3 dirty flush): unpushed
+        // taps (any account on this phone) mean the stats
+        // row / history doc ranking would read is stale —
+        // the pre-rank refresh flushes, but a failed flush
+        // left the dirty flag and ranking proceeded anyway,
+        // marking the week fired on partial counts. Dirty
+        // groups exclude unmarked until the flush lands.
+        excluded += pendingGroupIdsAnyUser(
+            readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
+        )
         // Owner-removals are "groupId|targetUid[|actorUid]":
         // exclude when this user is the target (about to be
         // removed) or the actor (removal not landed yet).
@@ -1412,15 +1450,18 @@ object GroupRepository {
         val today = parts[1].toLongOrNull() ?: return null
         val weekly = parts[3].toLongOrNull() ?: return null
         val updatedAt = parts[5].toLongOrNull() ?: return null
+        // Round 7 P2 (history/baseline bounds): a tampered
+        // baseline must not carry overflow counts, garbage
+        // date/week keys or a future stamp into delta math.
         return GroupMemberProgress(
             userId = userId,
             displayName = "",
-            todayCount = today,
-            todayDateKey = parts[2],
-            lifetimeTotalCount = lifetime,
-            weeklyCount = weekly,
-            weeklyDateKey = parts[4],
-            updatedAtMillis = updatedAt
+            todayCount = today.coerceIn(0L, 100_000_000L),
+            todayDateKey = boundedDateKey(parts[2]),
+            lifetimeTotalCount = lifetime.coerceIn(0L, 1_000_000_000_000L),
+            weeklyCount = weekly.coerceIn(0L, 100_000_000L),
+            weeklyDateKey = boundedWeeklyKey(parts[4]),
+            updatedAtMillis = boundedTimestamp(updatedAt)
         )
     }
 
@@ -2050,12 +2091,23 @@ object GroupRepository {
             // A pending DELETE retry survives local removal
             // (P2-7) — clearPendingGroupOpsForUser would take
             // it, so restore the actor's entry after.
+            // Round 7 Area B P1: a pending LEAVE survives the
+            // same way — the unverifiable-last-member leave
+            // and the NotSoleMember paths mark the leave and
+            // then remove locally, and this cleanup silently
+            // cleared the only retry that would ever remove
+            // the actor from the cloud group.
             val hadPendingDelete = hasPendingForUser(
                 context, KEY_PENDING_DELETE_SYNC_IDS, groupId, userId
             )
+            val hadPendingLeave = pendingLeaveEntry(groupId, userId) in
+                readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS)
             clearPendingGroupOpsForUser(context, groupId, userId)
             if (hadPendingDelete) {
                 markPendingDeleteSync(context, groupId, pending = true, userId = userId)
+            }
+            if (hadPendingLeave) {
+                markPendingLeaveSync(context, groupId, userId, pending = true)
             }
             val remaining = local.members.filterNot { it.userId == userId }
             if (remaining.isEmpty()) {
@@ -2611,7 +2663,11 @@ object GroupRepository {
                                     context, fetch.group,
                                     preserveLocalMemberUserId = preserveMember
                                 )
-                                clearGroupDeletedLocally(context, targetGroup.id)
+                                // Round 7 P2: per-user marker
+                                // clear — this join must not
+                                // unhide the group for another
+                                // account that deleted it.
+                                clearGroupDeletedLocally(context, targetGroup.id, userId)
                                 markPendingJoinSync(context, targetGroup.id, pending = false, userId = userId)
                                 clearPendingRemovalSync(context, targetGroup.id, userId)
                                 return Result.success(refreshed)
@@ -3273,6 +3329,39 @@ object GroupRepository {
             requireSoleMember = pendingDeleteKind == "leave"
         )
         val cloudDeleted = outcome == GroupDeleteOutcome.Deleted
+        if (outcome is GroupDeleteOutcome.NotOwnerInCloud &&
+            pendingDeleteKind == "leave" && !explicitOwnerDelete
+        ) {
+            // Round 7 P2: last-member leave, cloud says the
+            // actor is a plain member among others (or already
+            // gone) — finish as a self-leave, never park a
+            // pending delete that restores the group later.
+            markPendingDeleteSync(context, groupId, pending = false, userId = actorUserId)
+            markPendingDeleteMembers(context, groupId, emptyList())
+            markPendingDeleteInvite(context, groupId, "")
+            markPendingDeleteKind(context, groupId, "")
+            if (outcome.cloudGroup.members.any { it.userId == actorUserId }) {
+                if (requireCloudDelete) {
+                    val removed = removeMemberInFirestoreTransactionBestEffort(
+                        context, groupId, actorUserId, System.currentTimeMillis()
+                    )
+                    if (removed != MemberRemoveOutcome.Removed) return false
+                } else {
+                    markPendingLeaveSync(context, groupId, actorUserId, pending = true)
+                    if (removeMemberInFirestoreTransactionBestEffort(
+                            context, groupId, actorUserId, System.currentTimeMillis()
+                        ) == MemberRemoveOutcome.Removed
+                    ) {
+                        markPendingLeaveSync(context, groupId, actorUserId, pending = false)
+                    }
+                }
+                upsertRemoteGroupLocally(context, outcome.cloudGroup)
+            }
+            removeGroupLocally(context, groupId, actorUserId)
+            com.example.floating.FloatingCounterManager
+                .onGroupRemovedOrLeft(context, groupId)
+            return true
+        }
         if (outcome is GroupDeleteOutcome.NotOwnerInCloud && explicitOwnerDelete) {
             correctLocalOwnersFromCloud(
                 context, groupId, outcome.cloudGroup.effectiveOwnerUserIds()
@@ -3880,6 +3969,26 @@ object GroupRepository {
             }.toSet()
         fun actorHasPending(key: String) =
             hasPendingForUser(context, key, outcome.id, actorUserId)
+        // Round 7 Area B P2 (intent scope): the registry copy
+        // is SHARED between accounts on this phone — another
+        // account's still-owed rename/target/period/owner
+        // intent lives in that same local copy. The actor-only
+        // scope reverted their intent on screen whenever the
+        // actor's own write landed (their stored value still
+        // retried later, but the screen lied meanwhile and a
+        // later local write could compose over the reverted
+        // copy). Preserve when ANY keyed account still owes
+        // the field; the caller's just-landed flag only
+        // supersedes the ACTOR's own intent.
+        fun otherAccountHasPending(key: String) =
+            readStringSet(context, key).any { entry ->
+                val (entryGroupId, owner) = parsePendingEntry(entry)
+                entryGroupId == outcome.id &&
+                    owner != null && owner != actorUserId
+            }
+        fun preserveIntent(callerFlag: Boolean, key: String) =
+            (callerFlag && actorHasPending(key)) ||
+                otherAccountHasPending(key)
         val merged = mergeOutcomeGroup(
             local = local,
             outcome = outcome,
@@ -3887,14 +3996,18 @@ object GroupRepository {
             pendingJoinUserIds = pendingJoinUserIdsForGroup(context, outcome.id),
             pendingRemovedUserIds =
                 readPendingRemovedUserIdsByGroup(context)[outcome.id].orEmpty(),
-            preserveName = preserveName &&
-                actorHasPending(KEY_PENDING_RENAME_SYNC_IDS),
-            preserveWeeklyTarget = preserveWeeklyTarget &&
-                actorHasPending(KEY_PENDING_WEEKLY_TARGET_SYNC_IDS),
-            preserveTargetPeriod = preserveTargetPeriod &&
-                actorHasPending(KEY_PENDING_TARGET_PERIOD_SYNC_IDS),
-            preserveOwners = preserveOwners &&
-                actorHasPending(KEY_PENDING_OWNER_SYNC_IDS)
+            preserveName = preserveIntent(
+                preserveName, KEY_PENDING_RENAME_SYNC_IDS
+            ),
+            preserveWeeklyTarget = preserveIntent(
+                preserveWeeklyTarget, KEY_PENDING_WEEKLY_TARGET_SYNC_IDS
+            ),
+            preserveTargetPeriod = preserveIntent(
+                preserveTargetPeriod, KEY_PENDING_TARGET_PERIOD_SYNC_IDS
+            ),
+            preserveOwners = preserveIntent(
+                preserveOwners, KEY_PENDING_OWNER_SYNC_IDS
+            )
         )
         putGroupInRegistry(context, merged)
         merged
@@ -3929,10 +4042,18 @@ object GroupRepository {
                 }
             }
         val outcomeUids = outcomeMembers.mapTo(mutableSetOf()) { it.userId }
+        // Round 7 Area B P2 (local-only real member): a
+        // local-only member with unpushed (dirty) taps is a
+        // real member whose join flag may already have
+        // cleared (permanent-denial clear, another account's
+        // outcome) — dropping them here erased their row and
+        // stranded the dirty taps with no member to flush.
+        // Pending-removed still wins over both.
         val pendingJoinMembers = local?.members.orEmpty().filter {
             it.userId !in outcomeUids &&
                 it.userId !in pendingRemovedUserIds &&
-                it.userId in pendingJoinUserIds
+                (it.userId in pendingJoinUserIds ||
+                    it.userId in dirtyUserIds)
         }
         val members = outcomeMembers + pendingJoinMembers
         // Round 6 Area B P3 (outcome empty guard): an outcome
@@ -4104,6 +4225,25 @@ object GroupRepository {
                     )
                 }
                 is OwnerWriteOutcome.InvalidOwners -> {
+                    // Round 7 P1: invalid ONLY because a proposed
+                    // owner's join is still owed — keep the
+                    // intent pending instead of clearing it and
+                    // correcting the owed owner away.
+                    if (ownerIntentWaitsForOwedJoin(
+                            composedIntent.second,
+                            outcome.cloudGroup.members.map { it.userId },
+                            pendingJoinUserIdsForGroup(context, groupId)
+                        )
+                    ) {
+                        markPendingOwnerSync(
+                            context, groupId, pending = true, userId = userId,
+                            intentBase = composedIntent.first,
+                            intentProposed = composedIntent.second
+                        )
+                        return@withLock Result.failure(
+                            IllegalStateException("Saved on this phone — will sync when the connection allows.")
+                        )
+                    }
                     // The proposed list is invalid against the cloud
                     // base — void, never pending; local owners are
                     // corrected from the cloud copy.
@@ -4215,6 +4355,24 @@ object GroupRepository {
                     )
                 }
                 is OwnerWriteOutcome.InvalidOwners -> {
+                    // Round 7 P1: same owed-join guard as
+                    // addGroupOwner — the surviving owner list
+                    // may name a member whose join is owed.
+                    if (ownerIntentWaitsForOwedJoin(
+                            composedIntent.second,
+                            outcome.cloudGroup.members.map { it.userId },
+                            pendingJoinUserIdsForGroup(context, groupId)
+                        )
+                    ) {
+                        markPendingOwnerSync(
+                            context, groupId, pending = true, userId = userId,
+                            intentBase = composedIntent.first,
+                            intentProposed = composedIntent.second
+                        )
+                        return@withLock Result.failure(
+                            IllegalStateException("Saved on this phone — will sync when the connection allows.")
+                        )
+                    }
                     markPendingOwnerSync(context, groupId, pending = false, userId = userId)
                     correctLocalOwnersFromCloud(context, groupId, outcome.cloudGroup.effectiveOwnerUserIds())
                     return@withLock Result.failure(IllegalStateException(outcome.reason))
@@ -4341,11 +4499,16 @@ object GroupRepository {
         val db = firestoreOrNull(context) ?: return false
         return try {
             val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
-            val daysMap = days.mapValues { it.value.coerceAtLeast(0L) }.filterValues { it > 0L }
+            // Round 7 Area B P2 (history push bounds): only
+            // valid, non-future date keys with bounded counts,
+            // capped at the rules' 4000-day limit (newest
+            // kept) — an unbounded/invalid map was denied by
+            // the rules forever and the mirror stayed owed.
+            val daysMap = boundedHistoryDays(days)
             val data = mapOf(
                 "userId" to userId,
                 "displayName" to cleanName,
-                "dailyTarget" to dailyTarget.coerceAtLeast(1),
+                "dailyTarget" to dailyTarget.coerceIn(1, 10_000_000),
                 "days" to daysMap,
                 "updatedAtMillis" to System.currentTimeMillis()
             )
@@ -4412,19 +4575,30 @@ object GroupRepository {
                 return Result.success(MemberHistoryDoc(userId = memberId))
             }
             val data = snapshot.data.orEmpty()
-            val daysRaw = data["days"] as? Map<*, *> ?: emptyMap<String, Any>()
-            val days = daysRaw.entries.mapNotNull { (key, value) ->
-                val dateKey = key as? String ?: return@mapNotNull null
-                val count = (value as? Number)?.toLong() ?: return@mapNotNull null
-                dateKey to count.coerceAtLeast(0L)
-            }.toMap()
+            // Round 7 Area B P2 (history parse bounds): a
+            // tampered doc must not carry invalid/future date
+            // keys, overflow counts (sumOf wraps), an
+            // unbounded day map, or unbounded name/target/
+            // timestamp into ranking, sanitize or display.
+            val days = boundedHistoryDays(
+                (data["days"] as? Map<*, *>)?.entries?.mapNotNull { (key, value) ->
+                    val dateKey = key as? String ?: return@mapNotNull null
+                    val count = (value as? Number)?.toLong() ?: return@mapNotNull null
+                    dateKey to count
+                }?.toMap().orEmpty(),
+                keepZeroDays = true
+            )
             Result.success(
                 MemberHistoryDoc(
                     userId = memberId,
-                    displayName = (data["displayName"] as? String).orEmpty(),
-                    dailyTarget = (data["dailyTarget"] as? Number)?.toInt() ?: 0,
+                    displayName = (data["displayName"] as? String)
+                        ?.trim()?.take(80).orEmpty(),
+                    dailyTarget = ((data["dailyTarget"] as? Number)?.toLong() ?: 0L)
+                        .coerceIn(0L, 10_000_000L).toInt(),
                     days = days,
-                    updatedAtMillis = (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+                    updatedAtMillis = boundedTimestamp(
+                        (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+                    )
                 )
             )
         } catch (e: CancellationException) {
@@ -4445,6 +4619,29 @@ object GroupRepository {
                 )
             )
         }
+    }
+
+    /**
+     * Round 7 Area B P2: the one history-days bound, shared
+     * by parse and push — valid date keys only, never future
+     * days, counts in the rules' range, at most 4000 days
+     * (the newest survive; older days are beyond every
+     * period view and the rules cap).
+     */
+    internal fun boundedHistoryDays(
+        days: Map<String, Long>,
+        today: LocalDate = LocalDate.now(),
+        keepZeroDays: Boolean = false
+    ): Map<String, Long> {
+        val todayKey = today.toString()
+        return days.entries
+            .filter { (dateKey, count) ->
+                (count > 0L || (keepZeroDays && count == 0L)) &&
+                    dateKey <= todayKey && isValidGroupDateKey(dateKey)
+            }
+            .sortedByDescending { it.key }
+            .take(4_000)
+            .associate { it.key to it.value.coerceIn(0L, 100_000_000L) }
     }
 
     /** P2-10: [permanent] = PERMISSION_DENIED (denied/dead group). */
@@ -4602,7 +4799,8 @@ object GroupRepository {
         todayDateKey = existingMember?.todayDateKey ?: todayDateKey,
         lifetimeTotalCount = existingMember?.lifetimeTotalCount ?: 0L,
         weeklyCount = existingMember?.weeklyCount ?: 0L,
-        weeklyDateKey = existingMember?.weeklyDateKey?.takeIf { it.isNotBlank() }
+        weeklyDateKey = existingMember?.weeklyDateKey
+            ?.takeIf { isValidIsoWeekKey(it) }
             ?: currentWeekKey,
         updatedAtMillis = nowMillis,
         joinedAtMillis = existingMember?.joinedAtMillis?.takeIf { it > 0L } ?: nowMillis
@@ -4927,7 +5125,7 @@ object GroupRepository {
             return getGroupById(context, groupId) to false
         }
         lastGroupReadError = null
-        recordServerConfirmedGroup(authUser.uid, groupId)
+        recordServerConfirmedGroup(authUser.uid, groupId, remote.updatedAtMillis)
         // Fix 188: while this group has unpushed local taps, the merge
         // must not adopt the remote member over them (see
         // mergeRemoteAndLocalGroup). The flush in performOpenGroupRefresh
@@ -4997,9 +5195,19 @@ object GroupRepository {
                         }
                         return@addSnapshotListener
                     }
-                    val remote = parseFirestoreGroupDoc(snapshot.id, snapshot.data) ?: return@addSnapshotListener
+                    // Round 7 P3: a malformed server doc is a
+                    // failed read, not silence — surface it like
+                    // a listener error instead of presenting the
+                    // stale copy as live.
+                    val remote = parseFirestoreGroupDoc(snapshot.id, snapshot.data) ?: run {
+                        val message =
+                            "Could not read the group from the server — showing the saved copy."
+                        lastGroupReadError = message
+                        onError?.invoke(message)
+                        return@addSnapshotListener
+                    }
                     lastGroupReadError = null
-                    recordServerConfirmedGroup(authUser.uid, groupId)
+                    recordServerConfirmedGroup(authUser.uid, groupId, remote.updatedAtMillis)
                     // Fix 188: while this group has unpushed local taps,
                     // the listener merge must not adopt the remote member
                     // over them (see mergeRemoteAndLocalGroup).
@@ -5366,9 +5574,33 @@ object GroupRepository {
                     markPendingDeleteMembers(context, pendingId, emptyList())
                     markPendingDeleteInvite(context, pendingId, "")
                     markPendingDeleteKind(context, pendingId, "")
-                    // The group lives on — bring the local copy back.
-                    clearGroupDeletedLocally(context, pendingId, userId)
-                    upsertRemoteGroupLocally(context, outcome.cloudGroup)
+                    if (deleteKind == "leave") {
+                        // Round 7 P2: this was a last-member
+                        // LEAVE, not an owner delete — NotOwner
+                        // (plain member, others present, or
+                        // already removed) must finish the
+                        // leave, never resurrect the group
+                        // locally. Remove only the actor; the
+                        // invite stays live.
+                        if (outcome.cloudGroup.members.any { it.userId == userId }) {
+                            markPendingLeaveSync(context, pendingId, userId, pending = true)
+                            if (removeMemberInFirestoreTransactionBestEffort(
+                                    context, pendingId, userId,
+                                    System.currentTimeMillis()
+                                ) == MemberRemoveOutcome.Removed
+                            ) {
+                                markPendingLeaveSync(
+                                    context, pendingId, userId, pending = false
+                                )
+                            }
+                            upsertRemoteGroupLocally(context, outcome.cloudGroup)
+                        }
+                        removeGroupLocally(context, pendingId, userId)
+                    } else {
+                        // The group lives on — bring the local copy back.
+                        clearGroupDeletedLocally(context, pendingId, userId)
+                        upsertRemoteGroupLocally(context, outcome.cloudGroup)
+                    }
                 }
                 is GroupDeleteOutcome.NotSoleMember -> {
                     // Leave-kind delete, others present: remove
@@ -5614,6 +5846,39 @@ object GroupRepository {
             val ownerIntent = readPendingOwnerIntent(context, pendingId, userId)
             val pendingOwners = ownerIntent?.second
                 ?: pendingGroup.effectiveOwnerUserIds()
+            // Round 7 P1: a proposed owner whose join is
+            // still owed is not a cloud member yet — writing
+            // now classifies InvalidOwners and clears the
+            // intent. Keep it owed; join retry runs earlier
+            // in the refresh, so it lands the same pass once
+            // the join does. (Cloud membership unknown here:
+            // any pending-join uid in the proposal waits.)
+            val owedJoinUids = pendingJoinUserIdsForGroup(context, pendingId)
+            if (pendingOwners.any { it in owedJoinUids }) {
+                // Prove cloud membership before waiting: a
+                // stale join flag for a member who already
+                // landed (joined from their own phone) must
+                // not park the owner intent forever.
+                when (val fetch = fetchCloudGroup(context, pendingId)) {
+                    is CloudGroupFetch.Found -> {
+                        val cloudMemberIds =
+                            fetch.group.members.mapTo(mutableSetOf()) { it.userId }
+                        owedJoinUids.filter { it in cloudMemberIds }.forEach { uid ->
+                            markPendingJoinSync(
+                                context, pendingId, pending = false, userId = uid
+                            )
+                        }
+                        if (ownerIntentWaitsForOwedJoin(
+                                pendingOwners, cloudMemberIds, owedJoinUids
+                            )
+                        ) {
+                            continue
+                        }
+                    }
+                    // Unproven: keep the intent owed.
+                    CloudGroupFetch.Missing, CloudGroupFetch.Failed -> continue
+                }
+            }
             when (val outcome = updateGroupOwnersTransactionBestEffort(
                 context, pendingId, pendingOwners, System.currentTimeMillis(),
                 intentBaseUserIds = ownerIntent?.first
@@ -5678,10 +5943,12 @@ object GroupRepository {
         }
 
         // P2-7: retry still-owed invite-doc deletes for this user.
-        // A group that LIVES again (delete was void / group
-        // restored) with a different creator voids the entry —
-        // its invite must stay. A gone group lets the delete land
-        // (rules: dead-group invite cleanup).
+        // Round 7 Area B P2: a group that LIVES again voids
+        // the entry whoever its creator is — the old
+        // same-creator arm deleted the invite of a live,
+        // restored/recreated group, killing its join link.
+        // Only a gone group lets the delete land (rules:
+        // dead-group invite cleanup).
         for (entry in readStringSet(context, KEY_PENDING_INVITE_DELETE_IDS).toList()) {
             val parts = entry.split("|")
             if (parts.size < 3 || parts[2] != userId) continue
@@ -5689,13 +5956,10 @@ object GroupRepository {
             if (!isPendingOpDue(context, "invitedelete|$pendingGroupId|$userId")) continue
             when (val fetch = fetchCloudGroup(context, pendingGroupId)) {
                 is CloudGroupFetch.Found -> {
-                    if (fetch.group.creatorUserId != userId) {
-                        markPendingInviteDelete(
-                            context, code, pendingGroupId, userId, pending = false
-                        )
-                        continue
-                    }
-                    deleteGroupInviteBestEffort(context, code, pendingGroupId, userId)
+                    markPendingInviteDelete(
+                        context, code, pendingGroupId, userId, pending = false
+                    )
+                    continue
                 }
                 CloudGroupFetch.Missing ->
                     deleteGroupInviteBestEffort(context, code, pendingGroupId, userId)
@@ -5731,6 +5995,7 @@ object GroupRepository {
         // Registry-lock fix (15 Dec 2026): the merge read-modify-write
         // runs under registryLock so a tap (or listener merge) cannot
         // interleave and be clobbered by this stale snapshot.
+        var bulkMalformedRemote = false
         val staleLocalGroups = synchronized(registryLock) {
             val all = readAllGroups(context)
             // Round 5 Area B P2: ANY account's pending create
@@ -5759,12 +6024,22 @@ object GroupRepository {
                 readStringSet(context, KEY_PENDING_RENAME_SYNC_IDS)
             )
             val remoteIds = hashSetOf<String>()
+            var malformedRemote = false
             var changed = false
             val dirtyAfterFlush = getDirtyGroupSyncIds(context, userId)
 
             snap.documents.forEach { doc ->
                 remoteIds.add(doc.id)
-                val remote = parseFirestoreGroupDoc(doc.id, doc.data) ?: return@forEach
+                // Round 7 Area B P3 (malformed remote): an
+                // unparseable server doc keeps its local copy
+                // (and its stale-drop protection via remoteIds)
+                // but the refresh is NOT a clean confirmation —
+                // judging callers (Top 3) must retry instead of
+                // ranking the stale local copy as fresh.
+                val remote = parseFirestoreGroupDoc(doc.id, doc.data) ?: run {
+                    malformedRemote = true
+                    return@forEach
+                }
                 // Round 6 P2: deleted markers are per-user —
                 // only this user's (or a legacy bare) marker
                 // gates their merge; another account's marker
@@ -5783,12 +6058,21 @@ object GroupRepository {
                 // are optimistic, deleted-pending are on their way
                 // out — neither is a confirmed look).
                 if (serverConfirmed) {
-                    recordServerConfirmedGroup(userId, remote.id)
+                    recordServerConfirmedGroup(userId, remote.id, remote.updatedAtMillis)
                 }
                 val local = all[remote.id]
                 val merged = mergeRemoteAndLocalGroup(
                     local,
                     remote,
+                    // Round 7 Area B P1 (bulk owed joins): the
+                    // bulk merge dropped local-only members
+                    // whose join is still owed (creator-only
+                    // create shape) — only the single/listener
+                    // merge preserved them, so one bulk refresh
+                    // erased the owed joiner and their pending
+                    // retry then found no member row.
+                    preserveLocalOnlyMemberIds =
+                        pendingJoinUserIdsForGroup(context, remote.id),
                     preserveLocalOwners = remote.id in pendingOwnerIds,
                     preserveLocalMemberUserId = if (remote.id in dirtyAfterFlush) userId else null,
                     dirtyUserIds = dirtyUserIdsForGroup(context, remote.id),
@@ -5803,6 +6087,7 @@ object GroupRepository {
                     changed = true
                 }
             }
+            bulkMalformedRemote = malformedRemote
             if (changed) {
                 writeAllGroups(context, all)
             }
@@ -5910,6 +6195,11 @@ object GroupRepository {
                 com.example.floating.FloatingCounterManager
                     .onGroupRemovedOrLeft(context, staleId)
             }
+        }
+        if (bulkMalformedRemote) {
+            lastGroupReadError =
+                "Could not read a group from the server — showing the saved copy."
+            return false
         }
         return serverConfirmed
     }
@@ -6710,6 +7000,24 @@ object GroupRepository {
      * cloud, or owners added on another phone, would otherwise be
      * written straight over the cloud list).
      */
+    /**
+     * Round 7 Area B P1: true when a proposed owner list
+     * names a member whose join is still owed (not in the
+     * cloud base yet). Validating that list now classifies
+     * InvalidOwners ("only a member can become an owner")
+     * and the callers cleared the pending intent + corrected
+     * local owners from the cloud — permanently losing an
+     * owner change that would have landed right after the
+     * join. While joins are owed the intent stays pending.
+     */
+    internal fun ownerIntentWaitsForOwedJoin(
+        proposedOwnerUserIds: List<String>,
+        cloudMemberUserIds: Collection<String>,
+        pendingJoinUserIds: Set<String>
+    ): Boolean = proposedOwnerUserIds.any { uid ->
+        uid in pendingJoinUserIds && uid !in cloudMemberUserIds
+    }
+
     internal fun validateProposedOwners(
         base: GroupItem,
         proposedOwnerUserIds: List<String>,
@@ -6959,6 +7267,23 @@ object GroupRepository {
                         ?: return@runTransaction false
                     val soleMember = base.members.size == 1 &&
                         base.members.first().userId == authUser.uid
+                    // Round 7 Area B P2 (last-member NotOwner
+                    // self-leave): a leave-kind delete by a
+                    // plain member who is NOT actually last
+                    // (stale sole local copy, others joined in
+                    // the cloud) classified NotOwnerInCloud —
+                    // the refresh then restored the group
+                    // locally instead of letting them leave.
+                    // Member-but-not-sole is NotSoleMember
+                    // whatever their ownership; only a
+                    // non-member or a non-owner asking for a
+                    // real delete is NotOwner.
+                    if (requireSoleMember && !soleMember &&
+                        base.members.any { it.userId == authUser.uid }
+                    ) {
+                        notSole.set(base)
+                        return@runTransaction false
+                    }
                     // P1-2: membership + ownership (effective owners
                     // are members by construction; sole member is
                     // the ownerless case). A departed owner can
@@ -6967,10 +7292,6 @@ object GroupRepository {
                         (authUser.uid !in base.effectiveOwnerUserIds() && !soleMember)
                     ) {
                         notOwner.set(base)
-                        return@runTransaction false
-                    }
-                    if (requireSoleMember && !soleMember) {
-                        notSole.set(base)
                         return@runTransaction false
                     }
                     // P2-9: the actor's own history doc always goes,
@@ -7036,19 +7357,25 @@ object GroupRepository {
     // read of that group records a stamp, keyed by the reading
     // user so another account on this phone never inherits it.
     private val serverConfirmedAtByUserGroup =
-        java.util.concurrent.ConcurrentHashMap<String, Long>()
+        java.util.concurrent.ConcurrentHashMap<String, GroupServerConfirmation>()
 
     internal fun recordServerConfirmedGroup(
         userId: String,
         groupId: String,
+        groupUpdatedAtMillis: Long = Long.MAX_VALUE,
         atMillis: Long = System.currentTimeMillis()
     ) {
         if (userId.isBlank() || groupId.isBlank()) return
-        serverConfirmedAtByUserGroup["$userId|$groupId"] = atMillis
+        // Round 7 P2: prune expired stamps on write so the
+        // map cannot grow with every group ever read.
+        val cutoff = atMillis - GroupCelebrationStore.SERVER_CONFIRMATION_TTL_MILLIS
+        serverConfirmedAtByUserGroup.entries.removeIf { it.value.atMillis < cutoff }
+        serverConfirmedAtByUserGroup["$userId|$groupId"] =
+            GroupServerConfirmation(atMillis, groupUpdatedAtMillis)
     }
 
-    /** groupId -> last server-confirmed read millis, for [userId]. */
-    fun serverConfirmedAtByGroup(userId: String): Map<String, Long> {
+    /** groupId -> server confirmation (time + version), for [userId]. */
+    fun serverConfirmedAtByGroup(userId: String): Map<String, GroupServerConfirmation> {
         if (userId.isBlank()) return emptyMap()
         val prefix = "$userId|"
         return serverConfirmedAtByUserGroup.entries
@@ -7393,11 +7720,19 @@ object GroupRepository {
         // No loss (the pending-leave flag is kept on failure), just
         // slower convergence.
         var succeeded = false
+        // Round 7 Area B P2 (sole removal invite): when this
+        // removal deletes the whole group (last member out),
+        // its invite doc must be deleted too — pending-tracked
+        // — or the code squats forever pointing at a dead
+        // group. Captured inside the tx, acted on after it.
+        val soleDeletedInviteCode =
+            java.util.concurrent.atomic.AtomicReference<String?>(null)
         val notOwner = java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
         val deniedByServer = java.util.concurrent.atomic.AtomicBoolean(false)
         runCatching {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
+                    soleDeletedInviteCode.set(null)
                     val snap = tx.get(docRef)
                     // Missing doc: member already gone with the group.
                     if (!snap.exists()) return@runTransaction true
@@ -7431,6 +7766,7 @@ object GroupRepository {
                         // delete never deletes its subcollections).
                         tx.delete(historyRef)
                         tx.delete(docRef)
+                        soleDeletedInviteCode.set(base.inviteCode)
                         return@runTransaction true
                     }
                     // Groups sync (30 Nov 2026): the leave used to drop the
@@ -7473,7 +7809,14 @@ object GroupRepository {
             Log.i(LOG_TAG, "Group $groupId leave deferred (${err.message})")
         }
         notOwner.get()?.let { return MemberRemoveOutcome.NotOwnerInCloud(it) }
-        if (succeeded) return MemberRemoveOutcome.Removed
+        if (succeeded) {
+            soleDeletedInviteCode.get()?.takeIf { it.isNotBlank() }?.let { code ->
+                // Pending-tracked inside; a failed delete
+                // retries from refresh (group gone = cleanup).
+                deleteGroupInviteBestEffort(context, code, groupId, authUser.uid)
+            }
+            return MemberRemoveOutcome.Removed
+        }
         return if (deniedByServer.get()) MemberRemoveOutcome.Denied
         else MemberRemoveOutcome.Failed
     }
@@ -7794,6 +8137,32 @@ object GroupRepository {
     private fun boundedDateKey(raw: String?): String =
         raw?.trim()?.takeIf { isValidGroupDateKey(it) }.orEmpty()
 
+    /**
+     * Round 7 Area B P1: weeklyDateKey is an ISO week key
+     * ("2026-W51"), NOT a date key. The Round 6 parse bounds
+     * ran it through the yyyy-MM-dd validator, clearing every
+     * weekly key on cloud/local parse — effectiveWeeklyCount
+     * then read 0 for every member (weekly target, Top 3
+     * aggregates, sanitize caps all judged on zeros).
+     * Accept only a real ISO week (W01..W53, and the year
+     * must actually have that week).
+     */
+    internal fun isValidIsoWeekKey(key: String): Boolean {
+        if (key.length != 8 || key[4] != '-' || key[5] != 'W') return false
+        val year = key.substring(0, 4).toIntOrNull() ?: return false
+        val week = key.substring(6, 8).toIntOrNull() ?: return false
+        if (year !in 1970..9999 || week !in 1..53) return false
+        return runCatching {
+            val monday = java.time.LocalDate.of(year, 1, 4)
+                .with(java.time.temporal.WeekFields.ISO.dayOfWeek(), 1L)
+                .plusWeeks((week - 1).toLong())
+            GroupLogic.currentIsoWeekKey(monday) == key
+        }.getOrDefault(false)
+    }
+
+    private fun boundedWeeklyKey(raw: String?): String =
+        raw?.trim()?.takeIf { isValidIsoWeekKey(it) }.orEmpty()
+
     private fun boundedTimestamp(raw: Long): Long {
         val ceiling = System.currentTimeMillis() + 5 * 60_000L
         return raw.coerceIn(0L, ceiling)
@@ -7865,7 +8234,7 @@ object GroupRepository {
                     .coerceIn(0L, 1_000_000_000_000L),
                 weeklyCount = ((m["weeklyCount"] as? Number)?.toLong() ?: 0L)
                     .coerceIn(0L, 100_000_000L),
-                weeklyDateKey = boundedDateKey(m["weeklyDateKey"] as? String),
+                weeklyDateKey = boundedWeeklyKey(m["weeklyDateKey"] as? String),
                 updatedAtMillis = boundedTimestamp(
                     (m["updatedAtMillis"] as? Number)?.toLong() ?: 0L
                 ),
@@ -8003,7 +8372,7 @@ object GroupRepository {
                             .coerceIn(0L, 1_000_000_000_000L),
                         weeklyCount = m.optLong("weeklyCount", 0L)
                             .coerceIn(0L, 100_000_000L),
-                        weeklyDateKey = boundedDateKey(m.optString("weeklyDateKey", "")),
+                        weeklyDateKey = boundedWeeklyKey(m.optString("weeklyDateKey", "")),
                         updatedAtMillis = boundedTimestamp(
                             m.optLong("updatedAtMillis", 0L)
                         ),

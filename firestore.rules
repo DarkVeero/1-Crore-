@@ -491,8 +491,15 @@ service cloud.firestore {
 
     function groupMemberStatsUpdate() {
       // A member refreshes their stats entry (the tap-sync path).
+      // Round 7 Area B P1: the dedupe heal lands here too —
+      // join/leave/remove/owner arms accepted it but the
+      // stats arm (the one write every member makes daily)
+      // pinned the exact stored list, so a duplicate-
+      // memberIds doc stayed bricked for tap-sync until an
+      // owner/join/leave write happened to heal it.
       return request.auth.uid in existing().memberIds &&
-             groupMemberIdsSameOrder() &&
+             (groupMemberIdsSameOrder() ||
+              groupMemberIdsDedupeHeal(existing().memberIds)) &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();

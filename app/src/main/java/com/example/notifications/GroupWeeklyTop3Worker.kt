@@ -76,12 +76,28 @@ fun top3EligibleGroups(groups: List<GroupItem>, currentUserId: String): List<Gro
  * "1.  (500)".
  */
 fun rankClosedWeekTopThree(totals: List<Pair<String, Long>>): List<Pair<String, Long>> =
+    rankClosedWeekTopThreeByMember(
+        totals.map { (name, count) -> Triple(name, name, count) }
+    ).map { (_, name, count) -> name to count }
+
+/**
+ * Round 7 Area B P2 (tie uid): (userId, displayName, count)
+ * ranking — name ties (two members sharing a display name
+ * and count) break by uid, so every phone ranks the same
+ * Top 3 instead of member-list order.
+ */
+fun rankClosedWeekTopThreeByMember(
+    totals: List<Triple<String, String, Long>>
+): List<Triple<String, String, Long>> =
     totals
-        .map { (name, count) -> name.trim().ifBlank { "Member" } to count }
-        .filter { it.second > 0 }
+        .map { (uid, name, count) ->
+            Triple(uid, name.trim().ifBlank { "Member" }, count)
+        }
+        .filter { it.third > 0 }
         .sortedWith(
-            compareByDescending<Pair<String, Long>> { it.second }
-                .thenBy { it.first.lowercase() }
+            compareByDescending<Triple<String, String, Long>> { it.third }
+                .thenBy { it.second.lowercase() }
+                .thenBy { it.second }
                 .thenBy { it.first }
         )
         .take(3)
@@ -203,67 +219,70 @@ class GroupWeeklyTop3Worker(
                 }
         }
         for (group in groups) {
-            for ((closedWeekKey, weekRange) in closedWeeks) {
-                val (weekStart, weekEnd) = weekRange
-                // P3: fired key is PER USER — two accounts on one phone
-                // each get their own Top 3 (the old key let the first
-                // account's notification suppress the second's).
-                val firedKey = "group_top3_notified_${currentUser.uid}_${group.id}_$closedWeekKey"
-                if (isFired(context, firedKey)) continue
-                val outcome = runCatching {
-                    notifyTopThreeForGroup(
-                        context, group, closedWeekKey, weekStart, weekEnd,
-                        currentUser.uid, firedKey
-                    )
+            // Round 7 Area B P2 (quota): both closed weeks
+            // rank from ONE history fetch per member — the
+            // old per-week loop re-read every member_history
+            // doc twice per run.
+            val unfiredWeeks = closedWeeks.filter { (closedWeekKey, _) ->
+                !isFired(
+                    context,
+                    "group_top3_notified_${currentUser.uid}_${group.id}_$closedWeekKey"
+                )
+            }
+            if (unfiredWeeks.isEmpty()) continue
+            val outcome = runCatching {
+                notifyTopThreeForGroup(
+                    context, group, unfiredWeeks, currentUser.uid
+                )
+            }
+            outcome.onFailure { err ->
+                // P2-9: worker cancellation is not a retryable
+                // partial failure — let it cancel the run.
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                // Round 6 P2 + Round 7 P2 (denial/quota): a
+                // permanent denial never marks fired, and
+                // does NOT request an immediate WorkManager
+                // retry either — exponential retry against a
+                // denial burned quota every run; the 6-hour
+                // periodic run is the bounded retry, inside
+                // the two-closed-week window. Transient
+                // failures still retry promptly.
+                val permanent = (err as?
+                    GroupRepository.MemberHistoryFetchException)?.permanent == true
+                if (permanent) {
+                    Log.w(TAG, "Group ${group.id} Top 3 denied — next periodic run retries")
+                } else {
+                    Log.w(TAG, "Group ${group.id} Top 3 deferred (${err.message})")
+                    anyRetry = true
                 }
-                outcome.onFailure { err ->
-                    // P2-9: worker cancellation is not a retryable
-                    // partial failure — let it cancel the run.
-                    if (err is kotlinx.coroutines.CancellationException) throw err
-                    // Round 6 Area B P2 (Top3 denial): a
-                    // permanent denial no longer marks the week
-                    // fired. Denial usually means membership /
-                    // history state is mid-heal (join landing,
-                    // rules deploy pending); marking fired lost
-                    // the Top 3 forever. Retry instead — the
-                    // two-closed-week window bounds retries.
-                    val permanent = (err as?
-                        GroupRepository.MemberHistoryFetchException)?.permanent == true
-                    if (permanent) {
-                        Log.w(TAG, "Group ${group.id} Top 3 denied — will retry")
-                        anyRetry = true
-                    } else {
-                        Log.w(TAG, "Group ${group.id} Top 3 deferred (${err.message})")
-                        anyRetry = true
-                    }
-                }
-                // Round 3 Area C: marking happens inside
-                // notifyTopThreeForGroup BEFORE the post (see
-                // there) — nothing to mark here.
             }
         }
         return if (anyRetry) Result.retry() else Result.success()
     }
 
     /**
-     * Returns true if the notification posted, false if nobody read in
-     * the closed week (skip silently, marked fired — P2-10: after the
-     * pre-rank refresh the nobody-read verdict is final, and the old
-     * unmarked skip re-read every history doc every 6 hours all
-     * week) or the post itself failed (unmarked, retried). Throws on
-     * a Firestore failure so the caller retries instead of ranking on
-     * partial data.
+     * Ranks every unfired closed week for [group] from ONE
+     * history fetch per member (Round 7 quota). Throws on a
+     * Firestore failure so the caller retries instead of
+     * ranking on partial data.
+     *
+     * Round 7 Area B P2 (nobody): a nobody-read week is NOT
+     * marked fired — another member's mirror may simply not
+     * have landed yet, and marking it lost that week's
+     * Top 3 forever. It stays unfired for the periodic runs
+     * inside the two-week window (no immediate retry: the
+     * re-read cost is bounded by the periodic cadence).
      */
     private suspend fun notifyTopThreeForGroup(
         context: Context,
         group: GroupItem,
-        closedWeekKey: String,
-        weekStart: LocalDate,
-        weekEnd: LocalDate,
-        currentUserId: String,
-        firedKey: String
-    ): Boolean {
-        val totals = ArrayList<Pair<String, Long>>(group.members.size)
+        unfiredWeeks: List<Pair<String, Pair<LocalDate, LocalDate>>>,
+        currentUserId: String
+    ) {
+        // (userId, displayName, sanitized days) per member.
+        val memberDays = ArrayList<Triple<String, String, Map<String, Long>>>(
+            group.members.size
+        )
         // Round 3 Area C: dedupe members by userId — a duplicated
         // member entry counted (and could rank) the same reader
         // twice.
@@ -302,27 +321,45 @@ class GroupWeeklyTop3Worker(
                 ).getOrThrow()
                 filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, member.joinedAtMillis)
             }
-            totals += member.displayName to sumDaysInRange(sanitizeGroupMemberDays(days, member), weekStart, weekEnd)
+            memberDays += Triple(
+                member.userId,
+                member.displayName,
+                sanitizeGroupMemberDays(days, member)
+            )
         }
-        val topThree = rankClosedWeekTopThree(totals)
-        if (topThree.isEmpty()) {
+        for ((closedWeekKey, weekRange) in unfiredWeeks) {
+            val (weekStart, weekEnd) = weekRange
+            // P3: fired key is PER USER — two accounts on one phone
+            // each get their own Top 3 (the old key let the first
+            // account's notification suppress the second's).
+            val firedKey =
+                "group_top3_notified_${currentUserId}_${group.id}_$closedWeekKey"
+            if (isFired(context, firedKey)) continue
+            val totals = memberDays.map { (uid, name, days) ->
+                Triple(uid, name, sumDaysInRange(days, weekStart, weekEnd))
+            }
+            val topThree = rankClosedWeekTopThreeByMember(totals)
+            if (topThree.isEmpty()) {
+                // Nobody read (yet): skip silently, unmarked.
+                continue
+            }
+            // Round 3 Area C: mark fired BEFORE posting, idempotently
+            // (same key, same notification id per group). Marking
+            // after left a crash window — post landed, process died
+            // before the mark, next run posted the same Top 3 again.
+            // A KNOWN post failure (channel off / permission revoked)
+            // unmarks, so a later run can still post it; only an
+            // actual crash between mark and post can lose the week,
+            // which is the accepted trade against duplicates.
             markFired(context, firedKey)
-            return false
+            val posted = postNotification(
+                context, group, closedWeekKey, currentUserId,
+                formatTopThreeMessage(
+                    topThree.map { (_, name, count) -> name to count }
+                )
+            )
+            if (!posted) unmarkFired(context, firedKey)
         }
-        // Round 3 Area C: mark fired BEFORE posting, idempotently
-        // (same key, same notification id per group). Marking
-        // after left a crash window — post landed, process died
-        // before the mark, next run posted the same Top 3 again.
-        // A KNOWN post failure (channel off / permission revoked)
-        // unmarks, so a later run can still post it; only an
-        // actual crash between mark and post can lose the week,
-        // which is the accepted trade against duplicates.
-        markFired(context, firedKey)
-        val posted = postNotification(
-            context, group, closedWeekKey, currentUserId, formatTopThreeMessage(topThree)
-        )
-        if (!posted) unmarkFired(context, firedKey)
-        return posted
     }
 
     private fun postNotification(

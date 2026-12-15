@@ -221,6 +221,34 @@ fun HomeMyGroupsCard(
     }
 }
 
+/**
+ * Round 7 Area B P3 (hub slot stale / already-member join
+ * enable): Join stays enabled for a valid code even when
+ * the slot count reads full — the count can be stale (a
+ * slot freed in the cloud, refresh still running) and a
+ * code for a group the user already belongs to consumes
+ * no slot at all (restore/rejoin). The repository join
+ * rechecks max-5 against the cloud list and answers
+ * GROUP_LIMIT honestly, so enabling here cannot over-join.
+ */
+internal fun hubJoinEnabled(
+    joinCodeInput: String,
+    isJoiningGroup: Boolean
+): Boolean =
+    GroupLogic.extractInviteCodeInput(joinCodeInput).length >= 4 &&
+        !isJoiningGroup
+
+/** True when [joinCodeInput] resolves to a group already joined. */
+internal fun hubJoinCodeAlreadyMember(
+    joinCodeInput: String,
+    groups: List<GroupItem>
+): Boolean {
+    val code = GroupLogic.extractInviteCodeInput(joinCodeInput)
+    return code.length == 6 && groups.any {
+        GroupLogic.normalizeInviteCode(it.inviteCode) == code
+    }
+}
+
 @Composable
 fun GroupsHubScreen(
     groups: List<GroupItem>,
@@ -371,16 +399,16 @@ fun GroupsHubScreen(
                         )
                         BlackPillButton(
                             text = if (isJoiningGroup) "Joining..." else "Join",
-                            enabled = GroupLogic.extractInviteCodeInput(joinCodeInput).length >= 4 &&
-                                !atGroupLimit &&
-                                !isJoiningGroup,
+                            enabled = hubJoinEnabled(joinCodeInput, isJoiningGroup),
                             onClick = {
                                 onJoinByCode(joinCodeInput)
                             },
                             modifier = Modifier.testTag("groups_join_button")
                         )
                     }
-                    if (atGroupLimit) {
+                    if (atGroupLimit &&
+                        !hubJoinCodeAlreadyMember(joinCodeInput, groups)
+                    ) {
                         Text(
                             text = "You are in ${GroupLogic.MAX_GROUPS_PER_USER} groups (max). Open a group and tap Leave Group to free a slot.",
                             style = MaterialTheme.typography.labelMedium,
