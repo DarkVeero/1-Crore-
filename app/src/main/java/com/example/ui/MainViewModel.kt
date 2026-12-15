@@ -181,9 +181,18 @@ internal fun directTapFailureMessage(
 /** Round 20 Area A P3-7: restore success wording —
  *  singular/plural record + entry, and a profile-only
  *  restore (0 records) says so instead of "Restored 0
- *  records safely". */
+ *  records safely".
+ *  Round 21 Area A P3-4: [restoredItems] counts PERSONAL
+ *  records only. Groups were folded into the record
+ *  total and then re-announced by the "Includes N
+ *  groups" line (double-counted in the telling), and
+ *  a ledger-only restore (0 records, group history
+ *  days > 0) claimed a profile-only restore while
+ *  announcing group history days. Groups/ledger are
+ *  announced once, as their own lines; the base says
+ *  "backup" when only they restored. */
 internal fun restoreSuccessMessage(
-    totalRestored: Int,
+    restoredItems: Int,
     restoredGroups: Int,
     restoredLedgerDays: Int,
     skippedEntries: Int,
@@ -191,11 +200,14 @@ internal fun restoreSuccessMessage(
     groupRestoreFailed: Boolean
 ): String {
     val base = when {
-        totalRestored == 1 ->
+        restoredItems == 1 ->
             "Restored 1 record safely " +
                 "(higher local counts preserved)."
-        totalRestored > 1 ->
-            "Restored $totalRestored records safely " +
+        restoredItems > 1 ->
+            "Restored $restoredItems records safely " +
+                "(higher local counts preserved)."
+        restoredGroups > 0 || restoredLedgerDays > 0 ->
+            "Restored your backup safely " +
                 "(higher local counts preserved)."
         else ->
             "Restored your profile safely " +
@@ -2910,11 +2922,11 @@ class MainViewModel(
             }
             statusMessageFlow.value = result.fold(
                 onSuccess = { outcome ->
-                    val totalRestored = outcome.restoredItems + restoredGroups
-                    // P3-7: grammar + profile-only wording
-                    // in restoreSuccessMessage.
+                    // P3-4: personal records only —
+                    // groups/ledger announce separately,
+                    // never folded into the record total.
                     restoreSuccessMessage(
-                        totalRestored = totalRestored,
+                        restoredItems = outcome.restoredItems,
                         restoredGroups = restoredGroups,
                         restoredLedgerDays = restoredLedgerDays,
                         skippedEntries = outcome.skippedEntries,

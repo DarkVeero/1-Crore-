@@ -35,12 +35,12 @@ import com.example.data.DuroodRepository
 import com.example.groups.GroupLogic
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
+import com.example.ui.components.formatEstimatedDuration
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.appOutlinedTextFieldColors
 import java.util.Locale
 import kotlin.math.ceil
-import kotlin.math.roundToInt
 
 /**
  * Round 19 Area A P3-7: Setup twins of the Settings
@@ -195,16 +195,23 @@ fun SetupScreen(
                         },
                         label = { Text("Your Name (Display Name)") },
                         singleLine = true,
-                        isError = nameInput.trim().length > 60,
-                        supportingText = if (nameInput.trim().length > 60) {
-                            {
-                                Text(
-                                    "Name is ${nameInput.trim().length} characters — " +
-                                        "please shorten it to 60 or less."
-                                )
+                        isError = nameInput.isBlank() ||
+                            nameInput.trim().length > 60,
+                        supportingText = when {
+                            // P3-7: blank name explains
+                            // the disabled Start.
+                            nameInput.isBlank() -> {
+                                { Text("Enter your name.") }
                             }
-                        } else {
-                            null
+                            nameInput.trim().length > 60 -> {
+                                {
+                                    Text(
+                                        "Name is ${nameInput.trim().length} characters — " +
+                                            "please shorten it to 60 or less."
+                                    )
+                                }
+                            }
+                            else -> null
                         },
                         colors = appOutlinedTextFieldColors(),
                         modifier = Modifier
@@ -293,17 +300,38 @@ fun SetupScreen(
                             }
                         },
                         label = { Text("Daily Target") },
-                        supportingText = if (dailyOverMax) {
-                            {
-                                Text(
-                                    "Maximum is 10,000,000 per day.",
-                                    color = palette.onCardSubtext
-                                )
+                        supportingText = when {
+                            dailyOverMax -> {
+                                {
+                                    Text(
+                                        "Maximum is 10,000,000 per day.",
+                                        color = palette.onCardSubtext
+                                    )
+                                }
                             }
-                        } else {
-                            null
+                            // P3-7: blank/zero daily
+                            // explains the disabled Start.
+                            dailyInput.isBlank() -> {
+                                {
+                                    Text(
+                                        "Enter a daily target, or edit the years above.",
+                                        color = palette.onCardSubtext
+                                    )
+                                }
+                            }
+                            dailyInput.toLongOrNull() == 0L -> {
+                                {
+                                    Text(
+                                        "Daily target must be at least 1.",
+                                        color = palette.onCardSubtext
+                                    )
+                                }
+                            }
+                            else -> null
                         },
-                        isError = dailyOverMax,
+                        isError = dailyOverMax ||
+                            dailyInput.isBlank() ||
+                            dailyInput.toLongOrNull() == 0L,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = appOutlinedTextFieldColors(),
@@ -360,17 +388,21 @@ fun SetupScreen(
                                             if (typedYears != null &&
                                                 typedYears > 0.0
                                             ) {
-                                                val rounded = (typedYears * 10.0).roundToInt() / 10.0
-                                                "≈ $rounded years"
+                                                // P3-3: days
+                                                // under a year,
+                                                // singular year.
+                                                formatEstimatedDuration(
+                                                    typedYears
+                                                )
                                             } else {
                                                 "—"
                                             }
                                         }
                                         dailyOverMax -> "—"
-                                        yearsValue > 0.0 -> {
-                                            val rounded = (yearsValue * 10.0).roundToInt() / 10.0
-                                            "≈ $rounded years"
-                                        }
+                                        yearsValue > 0.0 ->
+                                            formatEstimatedDuration(
+                                                yearsValue
+                                            )
                                         else -> "—"
                                     },
                                     style = MaterialTheme.typography.titleMedium,

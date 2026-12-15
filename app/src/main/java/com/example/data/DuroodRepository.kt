@@ -236,46 +236,67 @@ class DuroodRepository(
     // in-process while the on-disk copy survived to
     // process death and resurrected as a spent record.
     // Entries are exact keys, or a "userId|*" prefix for
-    // the clear-for-user sweep. Guarded by
-    // pendingClearLock; the stamp key below forces every
-    // retry editor to be a REAL write — a bare re-remove
-    // of an already-removed-from-memory key is a no-change
-    // commit Android may report as success without ever
-    // writing the map the failed commit left unwritten.
-    private val pendingClearLock = Any()
-    private val pendingClearRetries = mutableSetOf<String>()
-
-    private fun retryPendingClears() {
+    // the clear-for-user sweep, each carrying the exact
+    // key->value map the failed clear meant to remove.
+    // The stamp key below forces every retry editor to
+    // be a REAL write — a bare re-remove of an already-
+    // removed-from-memory key is a no-change commit
+    // Android may report as success without ever writing
+    // the map the failed commit left unwritten.
+    // Round 21 Area A P2-1: the retry set + its lock and
+    // deltaDeviceKeyLock live in the companion — a
+    // repository is created per call site (VM, workers,
+    // widget bridge, GroupManager), so per-instance
+    // state serialized nothing across instances: a
+    // failed clear remembered by one instance was never
+    // retried by the next, and two instances could mint
+    // rival device keys.
+    // Round 21 Area A P3-1: retry holds pendingClearLock
+    // across its commit and claim/clear take the same
+    // lock, and a retry removes a key only when its
+    // current value is still the exact value the failed
+    // clear captured (or already absent). The old retry
+    // snapshotted entries, released the lock, then
+    // removed by key/prefix — a record claimed in that
+    // window (same key, or any new key under the swept
+    // prefix) was deleted by the retry commit, and its
+    // landing-unknown delta could double-count.
+    internal fun retryPendingClears() {
         val prefs = pendingDeltaPrefs() ?: return
-        val retries = synchronized(pendingClearLock) {
-            pendingClearRetries.toList()
-        }
-        if (retries.isEmpty()) return
-        val editor = prefs.edit()
-        for (entry in retries) {
-            if (entry.endsWith("|*")) {
-                val prefix = entry.dropLast(1)
-                for (key in prefs.all.keys) {
-                    if (key.startsWith(prefix)) editor.remove(key)
-                }
-            } else {
-                editor.remove(entry)
+        synchronized(pendingClearLock) {
+            if (pendingClearRetries.isEmpty()) return
+            val retries = pendingClearRetries.toMap()
+            val editor = prefs.edit()
+            for (key in pendingClearRetryRemovals(
+                retries, prefs.all
+            )) {
+                editor.remove(key)
             }
-        }
-        editor.putLong(
-            KEY_PENDING_CLEAR_ATTEMPT, System.nanoTime()
-        )
-        if (editor.commit()) {
-            synchronized(pendingClearLock) {
-                pendingClearRetries.removeAll(retries.toSet())
+            editor.putLong(
+                KEY_PENDING_CLEAR_ATTEMPT, System.nanoTime()
+            )
+            if (editor.commit()) {
+                // Entries whose keys now hold a newer
+                // claimed value are superseded, not
+                // pending: the stamped commit flushed the
+                // map, and the new record stands.
+                for (entry in retries.keys) {
+                    pendingClearRetries.remove(entry)
+                }
             }
         }
     }
 
-    // Round 19 Area A P3-5: minting is serialized so two
-    // concurrent pushes cannot mint rival keys and
-    // overwrite each other's stamp identity.
-    private val deltaDeviceKeyLock = Any()
+    /** Remember a failed clear with the exact values it
+     *  meant to remove. Caller holds pendingClearLock. */
+    private fun notePendingClearRetry(
+        entry: String,
+        expected: Map<String, String?>
+    ) {
+        val merged = (pendingClearRetries[entry]
+            ?: emptyMap()) + expected
+        pendingClearRetries[entry] = merged
+    }
 
     /** The already-minted device key, or null. Never
      *  mints: a stamp of ours can only exist if a key was
@@ -362,7 +383,12 @@ class DuroodRepository(
         snapshotCount: Long,
         snapshotUpdatedAtMillis: Long,
         baseline: Long
-    ): PendingDeltaPush {
+    ): PendingDeltaPush = synchronized(pendingClearLock) {
+        // P3-1: claim under the same lock retry/clear
+        // hold across their commits — a retry can never
+        // interleave between this claim's commit and
+        // remove the record it just wrote. The lock is
+        // reentrant for loadPendingDeltaPush's retry.
         loadPendingDeltaPush(userId, kind, id)?.let { existing ->
             // A spent record must not be reused: its pushId
             // stamp is already in the cloud, so the NEXT
@@ -376,7 +402,7 @@ class DuroodRepository(
                     existing, baseline, snapshotCount
                 )
             ) {
-                return existing
+                return@synchronized existing
             }
         }
         val claimed = PendingDeltaPush(
@@ -429,7 +455,7 @@ class DuroodRepository(
                 )
             }
         }
-        return claimed
+        claimed
     }
 
     // Round 18 Area A P2-2: clears COMMIT, like the
@@ -446,9 +472,16 @@ class DuroodRepository(
     // claim path's spent-record check.
     private fun clearPendingDeltaPush(
         userId: String, kind: String, id: String
-    ) {
-        val prefs = pendingDeltaPrefs() ?: return
+    ) = synchronized(pendingClearLock) {
+        val prefs = pendingDeltaPrefs()
+            ?: return@synchronized
         val key = pendingDeltaKey(userId, kind, id)
+        // P3-1: exact value this clear means to remove,
+        // captured before the first attempt drops it
+        // from memory.
+        val expected = mapOf(
+            key to prefs.getString(key, null)
+        )
         // P3-2: every attempt carries a fresh stamp, so
         // the retry is a real write even though the first
         // failed commit already removed the key from
@@ -463,22 +496,30 @@ class DuroodRepository(
             )
             .commit()
         if (!clearOnce() && !clearOnce()) {
-            synchronized(pendingClearLock) {
-                pendingClearRetries.add(key)
-            }
+            notePendingClearRetry(key, expected)
         }
     }
 
     /** Restore/delete: no stamp from before may skip a
      *  delta the restored/recreated rows still owe. */
-    internal fun clearPendingDeltaPushesForUser(userId: String) {
-        val prefs = pendingDeltaPrefs() ?: return
+    internal fun clearPendingDeltaPushesForUser(
+        userId: String
+    ) = synchronized(pendingClearLock) {
+        val prefs = pendingDeltaPrefs()
+            ?: return@synchronized
+        // P3-1: exact keys+values this sweep means to
+        // remove — a record claimed under this prefix
+        // after a failed sweep is not the retry's to
+        // delete.
+        val expected = prefs.all.entries
+            .filter { it.key.startsWith("$userId|") }
+            .associate {
+                it.key to (it.value as? String)
+            }
         fun clearOnce(): Boolean {
             val editor = prefs.edit()
-            for (key in prefs.all.keys) {
-                if (key.startsWith("$userId|")) {
-                    editor.remove(key)
-                }
+            for (key in expected.keys) {
+                editor.remove(key)
             }
             // P2-2: commit (see clearPendingDeltaPush).
             // P3-2: stamped, so a retry after a failed
@@ -491,9 +532,7 @@ class DuroodRepository(
             return editor.commit()
         }
         if (!clearOnce() && !clearOnce()) {
-            synchronized(pendingClearLock) {
-                pendingClearRetries.add("$userId|*")
-            }
+            notePendingClearRetry("$userId|*", expected)
         }
     }
 
@@ -4207,7 +4246,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // Account the landed delta as the
                         // baseline, manual row preserved.
                         val fresh = dailyDao.getDay(uid, dateKey)
-                        if (fresh != null &&
+                        // Round 21 Area A P3-5: a claimed
+                        // day whose row was deleted between
+                        // the read and the rebase accounts
+                        // like the counter twin (fresh ==
+                        // null returns accounted there) —
+                        // the old day branch never added
+                        // it, so the pending record stood
+                        // forever for a row that no longer
+                        // exists and could be resurrected
+                        // against a recreated day.
+                        if (fresh == null) {
+                            accountedKeys.add(dateKey)
+                        } else if (
                             manualEditReconcileAdvancesBaseline(
                                 claimedDelta = true,
                                 snapshotWasManual =
@@ -4327,16 +4378,61 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // for its own manual push (taps are subsumed by maxOf,
                     // but a changed row is still safe to leave pending).
                     val snap = reconcileSnapshotByKey[dateKey]
+                    var adoptedRows = 0
                     if (snap != null && localAfter.count == snap.first && localAfter.updatedAtMillis == snap.second) {
                         // Round 2 Area A P3-10: atomic compare-and-adopt.
-                        val adoptedRows =
+                        adoptedRows =
                             dailyDao.adoptCloudDayCountIfUnchanged(
                                 uid, dateKey, snap.first, snap.second,
                                 finalCount.coerceIn(0L, MAX_COUNT), System.currentTimeMillis(),
                                 dailyTarget = snap.fourth
                             )
-                        if (adoptedRows > 0) {
-                            accountedKeys.add(dateKey)
+                    }
+                    if (adoptedRows > 0) {
+                        accountedKeys.add(dateKey)
+                    } else {
+                        // Round 21 Area A P3-5: changed-row
+                        // twin of the else branch below —
+                        // a manual edit landing after the
+                        // localAfter read (snapshot mismatch
+                        // or a 0-row adopt) advances ONLY
+                        // the baseline to the landed value
+                        // and accounts, instead of leaving
+                        // the baseline stale for the manual
+                        // conflict check to read our own
+                        // landed value as a cloud move. A
+                        // deleted row accounts; a baseline
+                        // already at the landed value too.
+                        val fresh = dailyDao.getDay(uid, dateKey)
+                        when {
+                            fresh == null ||
+                                reconcileAccountedAfterRebase(
+                                    adoptedRows,
+                                    fresh.lastSyncedCount,
+                                    finalCount.coerceIn(
+                                        0L, MAX_COUNT
+                                    )
+                                ) ->
+                                accountedKeys.add(dateKey)
+                            manualEditReconcileAdvancesBaseline(
+                                claimedDelta =
+                                    claimedPush != null,
+                                snapshotWasManual =
+                                    dateKey in manualSnapshotKeys,
+                                localIsManual =
+                                    fresh.isManualEdit,
+                                rowChangedSinceSnapshot = true
+                            ) -> {
+                                dailyDao.updateLastSyncedCount(
+                                    uid, dateKey,
+                                    finalCount.coerceIn(
+                                        0L, MAX_COUNT
+                                    )
+                                )
+                                accountedKeys.add(dateKey)
+                            }
+                            // else: not accounted — the
+                            // pending record stands.
                         }
                     }
                 } else {
@@ -4821,14 +4917,43 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // Round 2 Area A P3-10: atomic compare-and-adopt — an edit
             // landing between the read above and this write stays
             // pending instead of being overwritten/cleared.
+            var adoptedRows = 0
             if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
-                val adoptedRows =
+                adoptedRows =
                     customDao.adoptCloudCounterCountIfUnchanged(
                         snapshot.id, snapshot.currentCount, snapshot.updatedAtMillis,
                         finalCount, System.currentTimeMillis(),
                         name = snapshot.name, targetCount = snapshot.targetCount
                     )
-                return adoptedRows > 0
+            }
+            if (adoptedRows > 0) return true
+            // Round 21 Area A P3-5: changed-row twin of
+            // the mark-synced branch below (day twin in
+            // pushPendingDaysRaceSafeBatch) — re-read: a
+            // deleted row accounts, a baseline already at
+            // the landed value accounts, and a manual
+            // edit landing after the localAfter read
+            // advances ONLY the baseline so the pending
+            // record is spent honestly.
+            val fresh = customDao.getCounter(snapshot.id)
+                ?: return true
+            if (reconcileAccountedAfterRebase(
+                    adoptedRows, fresh.lastSyncedCount,
+                    finalCount
+                )
+            ) return true
+            if (manualEditReconcileAdvancesBaseline(
+                    claimedDelta =
+                        deltaClaimed || landedAlready != null,
+                    snapshotWasManual = snapshot.isManualEdit,
+                    localIsManual = fresh.isManualEdit,
+                    rowChangedSinceSnapshot = true
+                )
+            ) {
+                customDao.updateCounterLastSyncedCount(
+                    snapshot.id, finalCount
+                )
+                return true
             }
             return false
         }
@@ -7561,6 +7686,61 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // had just landed (or publish over a concurrent
         // delete), each acting on the other's stale snapshot.
         private val announcementWriteMutex = Mutex()
+
+        // Round 21 Area A P2-1: pending-clear retries +
+        // device-key minting are process-wide (see
+        // retryPendingClears) — repository instances are
+        // created per call site.
+        private val pendingClearLock = Any()
+        private val pendingClearRetries =
+            mutableMapOf<String, Map<String, String?>>()
+        // Round 19 Area A P3-5: minting is serialized so
+        // two concurrent pushes cannot mint rival keys
+        // and overwrite each other's stamp identity.
+        private val deltaDeviceKeyLock = Any()
+
+        /** Round 21 Area A P3-1: keys a pending-clear
+         *  retry may remove — only those still holding
+         *  the exact value the failed clear captured,
+         *  or already absent (the stamped commit then
+         *  flushes the on-disk copy). A key holding a
+         *  newer claimed value, and any key the sweep
+         *  never captured, stands. */
+        internal fun pendingClearRetryRemovals(
+            retries: Map<String, Map<String, String?>>,
+            current: Map<String, *>
+        ): Set<String> {
+            val removals = mutableSetOf<String>()
+            for (expected in retries.values) {
+                for ((key, value) in expected) {
+                    if (!current.containsKey(key) ||
+                        current[key] == value
+                    ) {
+                        removals.add(key)
+                    }
+                }
+            }
+            return removals
+        }
+
+        /** Test seam: seed a failed-clear retry entry
+         *  exactly as notePendingClearRetry records it. */
+        internal fun notePendingClearRetryForTest(
+            entry: String,
+            expected: Map<String, String?>
+        ) {
+            synchronized(pendingClearLock) {
+                pendingClearRetries[entry] =
+                    (pendingClearRetries[entry]
+                        ?: emptyMap()) + expected
+            }
+        }
+
+        internal fun clearPendingClearRetriesForTest() {
+            synchronized(pendingClearLock) {
+                pendingClearRetries.clear()
+            }
+        }
 
         // Round 16 Area A P1-2: per-op Firestore bounds
         // inside the detached sync + bounded syncMutex

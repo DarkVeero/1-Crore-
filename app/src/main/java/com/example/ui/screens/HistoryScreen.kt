@@ -491,11 +491,17 @@ private fun EditDayCountDialog(
                             .filter { it.isDigit() }.take(12)
                     },
                     label = { Text("Durood Count") },
-                    isError = overMax,
-                    supportingText = if (overMax) {
-                        { Text("Maximum is 100,000,000.") }
-                    } else {
-                        null
+                    isError = overMax || input.isBlank(),
+                    supportingText = when {
+                        overMax -> {
+                            { Text("Maximum is 100,000,000.") }
+                        }
+                        // P3-7: cleared count explains
+                        // the disabled Save.
+                        input.isBlank() -> {
+                            { Text("Enter a count.") }
+                        }
+                        else -> null
                     },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -585,11 +591,15 @@ private fun AddPastDateDialog(
                 OutlinedTextField(
                     value = countInput,
                     onValueChange = { raw -> countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
-                    isError = countOverMax,
-                    supportingText = if (countOverMax) {
-                        { Text("Maximum is 100,000,000.") }
-                    } else {
-                        null
+                    isError = countOverMax || countInput.isBlank(),
+                    supportingText = when {
+                        countOverMax -> {
+                            { Text("Maximum is 100,000,000.") }
+                        }
+                        countInput.isBlank() -> {
+                            { Text("Enter a count.") }
+                        }
+                        else -> null
                     },
                     label = {
                         val existing = existingByDate[dateInput.trim()]

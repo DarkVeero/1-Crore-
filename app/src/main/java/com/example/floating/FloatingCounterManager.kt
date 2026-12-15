@@ -35,6 +35,14 @@ enum class FloatingTargetMode {
     GROUP
 }
 
+/** Round 21 Area A P3-6: the two drag surfaces — the
+ *  overlay bubble and the in-app Compose bubble. Each
+ *  owns its own drag slot/token (see dragSlots). */
+enum class FloatingDragSurface {
+    OVERLAY,
+    COMPOSE
+}
+
 data class FloatingBubbleUiState(
     val isRunning: Boolean = false,
     val mode: FloatingTargetMode = FloatingTargetMode.MAIN,
@@ -109,10 +117,31 @@ object FloatingCounterManager {
     // target) STOP the new pill. Guarded by the
     // deletion-guard lock; bumpGeneration (start/stop,
     // under that lock) clears it.
-    private var dragGeneration: Long? = null
+    // Round 21 Area A P3-6: ONE slot served TWO
+    // surfaces (overlay bubble + Compose bubble): the
+    // second surface's start overwrote the first's
+    // identity, the first surface's end cleared the
+    // slot under the second's live drag (its dropped-
+    // on-close end then no-oped), and a tap completion
+    // cleared isDragging while LEAVING the generation
+    // standing, so a queued stale end could still stop
+    // the pill. Each surface now owns a slot holding a
+    // unique drag token + the pill generation; hover/
+    // end must present their surface's token, end
+    // clears only its own slot, and tap completion
+    // clears its surface's slot (see
+    // onFloatingButtonTapped).
+    internal data class DragIdentity(
+        val token: Long,
+        val generation: Long
+    )
+
+    private val dragSlots =
+        mutableMapOf<FloatingDragSurface, DragIdentity>()
+    private var nextDragToken = 0L
 
     private fun bumpGeneration(): Long {
-        dragGeneration = null
+        dragSlots.clear()
         return generationCounter.incrementAndGet()
     }
 
@@ -123,6 +152,26 @@ object FloatingCounterManager {
         currentGeneration: Long
     ): Boolean = dragGeneration != null &&
         dragGeneration == currentGeneration
+
+    /** P3-6 decision: a hover/end callback applies only
+     *  for its own surface's live token, on the pill
+     *  generation that started that drag. A null token
+     *  is the legacy caller form (tests): it applies
+     *  only while that surface has a live drag on the
+     *  current generation. */
+    internal fun dragTokenApplies(
+        slot: DragIdentity?,
+        callbackToken: Long?,
+        currentGeneration: Long
+    ): Boolean = slot != null &&
+        slot.generation == currentGeneration &&
+        (callbackToken == null || callbackToken == slot.token)
+
+    /** Test seam: live drag token for a surface. */
+    internal fun dragTokenForTest(
+        surface: FloatingDragSurface
+    ): Long? = WidgetAndFloatingBridge
+        .withDeletionGuardLock { dragSlots[surface]?.token }
 
     @Volatile
     private var overlayPermissionOverrideForTest: Boolean? = null
@@ -866,11 +915,34 @@ object FloatingCounterManager {
      * - In GROUP mode: increments ONLY that specific MAIN_DUROOD group (+1) locally with batched Firestore sync,
      *   updates the live group total on the floating pill, and NEVER touches Main Durood, other groups, or custom zikr.
      */
+    /** P3-6: tap completion ends the tapping surface's
+     *  drag identity with its isDragging reset — a
+     *  queued stale hover/end for that drag then finds
+     *  no slot and cannot stop/un-drag the pill. Caller
+     *  holds the deletion-guard lock and has verified
+     *  the pill generation. Returns whether any drag
+     *  slot remains live (the other surface). */
+    private fun clearDragSlotOnTapCompletion(
+        dragSurface: FloatingDragSurface?
+    ): Boolean {
+        if (dragSurface == null) {
+            dragSlots.clear()
+        } else {
+            dragSlots.remove(dragSurface)
+        }
+        return dragSlots.isNotEmpty()
+    }
+
     suspend fun onFloatingButtonTapped(
         context: Context,
         db: AppDatabase = AppDatabase.getInstance(context),
         userIdOverride: String? = null,
-        todayKey: String = LocalDate.now().toString()
+        todayKey: String = LocalDate.now().toString(),
+        // P3-6: which surface tapped — its drag slot is
+        // cleared on completion. Null (legacy/tests)
+        // clears every slot, matching the isDragging
+        // reset completion already did.
+        dragSurface: FloatingDragSurface? = null
     ): Pair<Long, WidgetCountsSnapshot> {
         val appContext = context.applicationContext
         val (current, tapGeneration) = capturePillIdentity()
@@ -1084,6 +1156,14 @@ object FloatingCounterManager {
             // land between check and mutation, and the old
             // tap's session/pulse stamped onto the new pill.
             WidgetAndFloatingBridge.withDeletionGuardLock {
+                // P3-6: clear this surface's drag slot
+                // with the completion (generation-gated).
+                val dragRemains =
+                    if (generation == tapGeneration) {
+                        clearDragSlotOnTapCompletion(dragSurface)
+                    } else {
+                        dragSlots.isNotEmpty()
+                    }
                 // S-P3-3: atomic increment — the old read-modify-write
                 // could lose a tap when two taps landed at once.
                 _state.update {
@@ -1099,7 +1179,7 @@ object FloatingCounterManager {
                             sessionCount = it.sessionCount + 1L,
                             flashingNumber = null,
                             tapPulseTick = it.tapPulseTick + 1L,
-                            isDragging = false,
+                            isDragging = dragRemains,
                             isOverCloseTarget = false
                         )
                     }
@@ -1143,6 +1223,14 @@ object FloatingCounterManager {
         // compute the same nextSessionCount twice.
         val updatedState =
             WidgetAndFloatingBridge.withDeletionGuardLock {
+                // P3-6: clear this surface's drag slot
+                // with the completion (generation-gated).
+                val dragRemains =
+                    if (generation == tapGeneration) {
+                        clearDragSlotOnTapCompletion(dragSurface)
+                    } else {
+                        dragSlots.isNotEmpty()
+                    }
                 _state.updateAndGet {
                     if (generation != tapGeneration ||
                         !it.isRunning ||
@@ -1153,7 +1241,7 @@ object FloatingCounterManager {
                         it.copy(
                             sessionCount = it.sessionCount + 1L,
                             flashingNumber = it.sessionCount + 1L,
-                            isDragging = false,
+                            isDragging = dragRemains,
                             isOverCloseTarget = false
                         )
                     }
@@ -1188,31 +1276,48 @@ object FloatingCounterManager {
         }
     }
 
-    fun onDragStarted() {
-        // P3-3: capture the dragging pill's generation and
-        // set the drag state in one lock section (the old
-        // read-copy-write could resurrect a stopped pill's
-        // fields onto its replacement).
+    /** P3-6: start a drag on [surface]; returns its
+     *  unique token (null when no pill is running).
+     *  The other surface's live drag is untouched. */
+    fun onDragStarted(
+        surface: FloatingDragSurface =
+            FloatingDragSurface.OVERLAY
+    ): Long? =
         WidgetAndFloatingBridge.withDeletionGuardLock {
-            if (_state.value.isRunning) {
-                dragGeneration = generation
-                _state.update {
-                    if (it.isRunning) {
-                        it.copy(
-                            isDragging = true,
-                            isOverCloseTarget = false
-                        )
-                    } else {
-                        it
-                    }
+            // P3-3: capture the dragging pill's
+            // generation and set the drag state in one
+            // lock section (the old read-copy-write
+            // could resurrect a stopped pill's fields
+            // onto its replacement).
+            if (!_state.value.isRunning) {
+                return@withDeletionGuardLock null
+            }
+            val token = ++nextDragToken
+            dragSlots[surface] = DragIdentity(token, generation)
+            _state.update {
+                if (it.isRunning) {
+                    it.copy(
+                        isDragging = true,
+                        isOverCloseTarget = false
+                    )
+                } else {
+                    it
                 }
             }
+            token
         }
-    }
 
-    fun onDragTargetHoverChanged(hovered: Boolean) {
+    fun onDragTargetHoverChanged(
+        hovered: Boolean,
+        surface: FloatingDragSurface =
+            FloatingDragSurface.OVERLAY,
+        token: Long? = null
+    ) {
         WidgetAndFloatingBridge.withDeletionGuardLock {
-            if (!dragCallbackApplies(dragGeneration, generation)) {
+            if (!dragTokenApplies(
+                    dragSlots[surface], token, generation
+                )
+            ) {
                 return@withDeletionGuardLock
             }
             _state.update {
@@ -1227,17 +1332,28 @@ object FloatingCounterManager {
         }
     }
 
-    fun onDragEnded(context: Context, droppedOnClose: Boolean): Boolean =
+    fun onDragEnded(
+        context: Context,
+        droppedOnClose: Boolean,
+        surface: FloatingDragSurface =
+            FloatingDragSurface.OVERLAY,
+        token: Long? = null
+    ): Boolean =
         WidgetAndFloatingBridge.withDeletionGuardLock {
-            // P3-3: only the generation that started the
-            // drag may end it. A stale drag ending over
-            // the close target stopped whatever pill was
-            // running by then; a stale plain end un-dragged
-            // the new pill mid-drag.
-            if (!dragCallbackApplies(dragGeneration, generation)) {
+            // P3-3/P3-6: only the surface+token that
+            // started a drag may end it, on the pill
+            // generation that started it. A stale drag
+            // ending over the close target stopped
+            // whatever pill was running by then; a stale
+            // plain end un-dragged the new pill mid-drag;
+            // one surface's end cleared the other's drag.
+            if (!dragTokenApplies(
+                    dragSlots[surface], token, generation
+                )
+            ) {
                 return@withDeletionGuardLock false
             }
-            dragGeneration = null
+            dragSlots.remove(surface)
             if (!_state.value.isRunning) {
                 return@withDeletionGuardLock false
             }
@@ -1245,9 +1361,10 @@ object FloatingCounterManager {
                 stopFloatingButton(context)
                 return@withDeletionGuardLock true
             }
+            val dragRemains = dragSlots.isNotEmpty()
             _state.update {
                 it.copy(
-                    isDragging = false,
+                    isDragging = dragRemains,
                     isOverCloseTarget = false
                 )
             }

@@ -86,8 +86,8 @@ import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.ScheduleAnnouncementDialog
 import com.example.ui.components.WhiteBorderPillButton
 import com.example.ui.components.formatNumber
-import com.example.ui.components.formatPendingSyncSummary
-import com.example.ui.components.formatSyncTime
+import com.example.ui.components.formatEstimatedDuration
+import com.example.ui.components.settingsSyncStatusLine
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.AppThemeColors
@@ -553,7 +553,14 @@ fun SettingsScreen(
                 val yrs = uiState.remaining.toDouble() / (uiState.dailyTarget * 365.0)
                 SettingsActionRow(
                     title = "Daily Plan",
-                    subtitle = "${formatNumber(uiState.dailyTarget.toLong())} / day (≈ ${String.format(Locale.US, "%.1f", yrs)} years)",
+                    // P3-3: days under a year, singular
+                    // 1.0 year, target-complete instead
+                    // of "≈ 0.0 years".
+                    subtitle = if (uiState.remaining <= 0L) {
+                        "${formatNumber(uiState.dailyTarget.toLong())} / day (Target complete)"
+                    } else {
+                        "${formatNumber(uiState.dailyTarget.toLong())} / day (${formatEstimatedDuration(yrs)})"
+                    },
                     onClick = { showPlanDialog = true },
                     testTag = "settings_change_plan"
                 )
@@ -702,19 +709,15 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 color = palette.onCard
                             )
-                            val syncStatusLine = buildString {
-                                append("Last synced: ${formatSyncTime(uiState.profile?.lastSyncedAtMillis ?: 0L)}")
-                                if (uiState.hasPendingSync) {
-                                    append(
-                                        " · ${
-                                            formatPendingSyncSummary(
-                                                pendingDuroodCount = uiState.pendingSyncDuroodCount,
-                                                pendingDaysCount = uiState.pendingSyncDaysCount
-                                            )
-                                        }"
-                                    )
-                                }
-                            }
+                            // P3-3: never "Last synced:
+                            // Not synced yet".
+                            val syncStatusLine =
+                                settingsSyncStatusLine(
+                                    lastSyncedAtMillis = uiState.profile?.lastSyncedAtMillis ?: 0L,
+                                    hasPendingSync = uiState.hasPendingSync,
+                                    pendingDuroodCount = uiState.pendingSyncDuroodCount,
+                                    pendingDaysCount = uiState.pendingSyncDaysCount
+                                )
                             Text(
                                 text = syncStatusLine,
                                 style = MaterialTheme.typography.labelMedium,
@@ -1722,16 +1725,23 @@ private fun EditNameDialog(
                 singleLine = true,
                 // Round 6 Area A: warn instead of silently
                 // truncating / saving an over-60 stored name.
-                isError = name.trim().length > 60,
-                supportingText = if (name.trim().length > 60) {
-                    {
-                        Text(
-                            "Name is ${name.trim().length} characters — " +
-                                "please shorten it to 60 or less."
-                        )
+                isError = name.isBlank() ||
+                    name.trim().length > 60,
+                supportingText = when {
+                    // P3-7: blank name explains the
+                    // disabled Save instead of silence.
+                    name.isBlank() -> {
+                        { Text("Enter your name.") }
                     }
-                } else {
-                    null
+                    name.trim().length > 60 -> {
+                        {
+                            Text(
+                                "Name is ${name.trim().length} characters — " +
+                                    "please shorten it to 60 or less."
+                            )
+                        }
+                    }
+                    else -> null
                 },
                 colors = appOutlinedTextFieldColors(),
                 modifier = Modifier.fillMaxWidth()
@@ -1750,6 +1760,42 @@ private fun EditNameDialog(
             }
         }
     )
+}
+
+/**
+ * Round 21 Area A P2-2: Settings twin of Setup's
+ * years-invalid logic (Round 20 P3-4), against the
+ * REMAINING count. A typed years value that is blank
+ * (cleared), "." / not a number, zero, or implying a
+ * daily target outside 1..10,000,000 cannot stand as a
+ * plan: Save blocks and no clamped/stale daily is
+ * written. Target-complete (remaining <= 0) years is
+ * inert and never invalid.
+ */
+internal fun editPlanYearsOutOfRange(
+    yearsInput: String,
+    remainingCount: Long
+): Boolean {
+    if (remainingCount <= 0L) return false
+    val parsedYears = GroupLogic.normalizeDigitInput(yearsInput)
+        .trim().toDoubleOrNull()
+    if (parsedYears == null || parsedYears <= 0.0) return false
+    val impliedDaily = remainingCount.toDouble() /
+        (parsedYears * 365.0)
+    return impliedDaily >
+        DuroodRepository.ONE_CRORE.toDouble() ||
+        impliedDaily < 1.0
+}
+
+internal fun editPlanYearsInputInvalid(
+    yearsInput: String,
+    remainingCount: Long
+): Boolean {
+    if (remainingCount <= 0L) return false
+    val parsed = GroupLogic.normalizeDigitInput(yearsInput)
+        .trim().toDoubleOrNull()
+    return parsed == null || parsed <= 0.0 ||
+        editPlanYearsOutOfRange(yearsInput, remainingCount)
 }
 
 @Composable
@@ -1785,13 +1831,17 @@ private fun EditPlanDialog(
     // years conversion divided zero and overwrote the daily field
     // with 1/day when the user touched Years. Years is inert then.
     val targetComplete = remainingCount <= 0L
-    val parsedYears = yearsInput.toDoubleOrNull()
-    val yearsOutOfRange = remainingCount > 0L &&
-        parsedYears != null && parsedYears > 0.0 &&
-        run {
-            val impliedDaily = remainingCount.toDouble() / (parsedYears * 365.0)
-            impliedDaily > DuroodRepository.ONE_CRORE.toDouble() || impliedDaily < 1.0
-        }
+    val yearsOutOfRange = editPlanYearsOutOfRange(
+        yearsInput, remainingCount
+    )
+    // P2-2: true while the YEARS field holds a typed
+    // value that is not a valid plan (cleared / 0 / "."
+    // / out of range). Editing daily clears it (daily
+    // drives, years reformats); target-complete never
+    // sets it. The old dialog left Save enabled on the
+    // stale daily when years was cleared, and wrote a
+    // clamped daily for out-of-range years.
+    var yearsEditInvalid by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1808,34 +1858,57 @@ private fun EditPlanDialog(
                         val filtered = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() || it == '.' }
                         if (filtered.count { it == '.' } <= 1) {
                             yearsInput = filtered
-                            val yrs = filtered.toDoubleOrNull()
-                            if (yrs != null && yrs > 0.0) {
+                            if (!editPlanYearsInputInvalid(
+                                    filtered, remainingCount
+                                )
+                            ) {
+                                // In-range: implied daily is
+                                // within 1..ONE_CRORE, no
+                                // clamp needed or shown.
+                                val yrs = filtered.toDouble()
                                 val computedDaily = ceil(
                                     remainingCount.toDouble() / (yrs * 365.0)
-                                ).toLong().coerceIn(1L, DuroodRepository.ONE_CRORE)
+                                ).toLong()
                                 dailyInput = computedDaily.toString()
+                                yearsEditInvalid = false
+                            } else {
+                                // Cleared / 0 / "." / out of
+                                // range: do NOT write a
+                                // clamped or stale daily —
+                                // Save blocks until years or
+                                // daily holds a valid plan.
+                                yearsEditInvalid = true
                             }
                         }
                     },
                     label = { Text("Years to finish") },
-                    supportingText = if (targetComplete) {
-                        {
-                            Text(
-                                "Target complete — years no longer applies.",
-                                color = palette.onCardSubtext
-                            )
+                    supportingText = when {
+                        targetComplete -> {
+                            {
+                                Text(
+                                    "Target complete — years no longer applies.",
+                                    color = palette.onCardSubtext
+                                )
+                            }
                         }
-                    } else if (yearsOutOfRange) {
-                        {
-                            Text(
-                                "That needs a daily target outside 1 to 10,000,000.",
-                                color = palette.onCardSubtext
-                            )
+                        yearsEditInvalid -> {
+                            {
+                                Text(
+                                    when {
+                                        yearsInput.isBlank() ->
+                                            "Enter the years, or edit the daily target below."
+                                        yearsOutOfRange ->
+                                            "That needs a daily target outside 1 to 10,000,000."
+                                        else ->
+                                            "Enter a valid number of years."
+                                    },
+                                    color = palette.onCardSubtext
+                                )
+                            }
                         }
-                    } else {
-                        null
+                        else -> null
                     },
-                    isError = yearsOutOfRange,
+                    isError = yearsEditInvalid && !targetComplete,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     colors = appOutlinedTextFieldColors(),
@@ -1851,6 +1924,10 @@ private fun EditPlanDialog(
                         // above to show and block Save instead.
                         val filtered = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
                         dailyInput = filtered
+                        // P2-2: daily drives again — a
+                        // standing invalid years edit no
+                        // longer blocks Save (Setup twin).
+                        yearsEditInvalid = false
                         val daily = filtered.toLongOrNull()
                         if (daily != null && daily > 0L && !targetComplete) {
                             val computedYears = remainingCount.toDouble() / (daily * 365.0)
@@ -1858,12 +1935,23 @@ private fun EditPlanDialog(
                         }
                     },
                     label = { Text("Daily Target") },
-                    supportingText = if (dailyOverMax) {
-                        { Text("Maximum is 10,000,000 per day.", color = palette.onCardSubtext) }
-                    } else {
-                        null
+                    supportingText = when {
+                        dailyOverMax -> {
+                            { Text("Maximum is 10,000,000 per day.", color = palette.onCardSubtext) }
+                        }
+                        // P3-7: blank/zero daily explains
+                        // the disabled Save.
+                        dailyInput.isBlank() -> {
+                            { Text("Enter a daily target, or edit the years above.", color = palette.onCardSubtext) }
+                        }
+                        dailyInput.toLongOrNull() == 0L -> {
+                            { Text("Daily target must be at least 1.", color = palette.onCardSubtext) }
+                        }
+                        else -> null
                     },
-                    isError = dailyOverMax,
+                    isError = dailyOverMax ||
+                        dailyInput.isBlank() ||
+                        dailyInput.toLongOrNull() == 0L,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = appOutlinedTextFieldColors(),
@@ -1878,7 +1966,9 @@ private fun EditPlanDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = parsedDaily > 0 && !dailyOverMax && !yearsOutOfRange,
+                    enabled = parsedDaily > 0 && !dailyOverMax &&
+                        !yearsOutOfRange &&
+                        (!yearsEditInvalid || targetComplete),
                     onClick = { onSave(parsedDaily) }
                 )
             }

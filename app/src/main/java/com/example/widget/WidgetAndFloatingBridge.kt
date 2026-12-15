@@ -102,6 +102,11 @@ object WidgetAndFloatingBridge {
     // the expiry).
     private const val KEY_DELETING_USER_ID = "deleting_user_id"
     private const val KEY_DELETING_SINCE_MILLIS = "deleting_since_millis"
+    // Round 21 Area A P3-2: attempt stamp forcing a real
+    // write on deletion-guard clear retries (see
+    // endAccountDeletion).
+    private const val KEY_DELETING_CLEAR_ATTEMPT =
+        "deleting_clear_attempt"
     const val DELETION_GUARD_EXPIRY_MILLIS = 10L * 60L * 1000L
     // Round 7 Area A P1: the WHOLE delete (mutation wait +
     // group refresh/leaves + repository phases) runs inside
@@ -186,6 +191,16 @@ object WidgetAndFloatingBridge {
     private var unsyncedMigrationDurable: Boolean? = null
     @Volatile
     private var countsScrubDurable: Boolean? = null
+    // Round 21 Area A P3-2: uid whose deletion-guard
+    // clear commit failed (end or expiry). commit()
+    // dropped the guard from memory, so the prefs read
+    // alone can no longer tell a clean release from a
+    // failed one whose on-disk guard resurrects at
+    // process death. While set, identityWriteDurable is
+    // false and the next identityPrefs access retries
+    // the stamped write; a success clears this.
+    @Volatile
+    private var deletionGuardClearPendingUid: String? = null
 
     /** P3-8 decision: a first sign-in with no previous
      *  active user and no cached-counts owner is ownerless
@@ -317,6 +332,11 @@ object WidgetAndFloatingBridge {
                     System.nanoTime()
                 )
                 identityWriteDurable = retry.commit()
+                if (identityWriteDurable == true) {
+                    // The retry flushed the whole identity
+                    // map, guard removal included.
+                    deletionGuardClearPendingUid = null
+                }
             }
             // P3-8: unsynced-tap counter lives in this
             // backup-excluded identity file now. Migrate a
@@ -424,8 +444,13 @@ object WidgetAndFloatingBridge {
         // wait (production default unchanged).
         waitMillis: Long = 5_000L // BEGIN_DELETION_WAIT_MILLIS
     ) {
+        // P3-7: a padded uid is the same identity —
+        // store/compare trimmed everywhere, or the guard
+        // fences nobody (checks compare trimmed uids)
+        // and endAccountDeletion cannot clear its own.
+        val cleanUserId = userId.trim()
         synchronized(deletionGuardLock) {
-            pendingDeletionUserId = userId
+            pendingDeletionUserId = cleanUserId
         }
         try {
             // Wait out an in-flight widget-tap write (a short Room
@@ -452,7 +477,7 @@ object WidgetAndFloatingBridge {
                 // so the caller aborts before anything destructive.
                 val committed = identityPrefs(context)
                     .edit()
-                    .putString(KEY_DELETING_USER_ID, userId)
+                    .putString(KEY_DELETING_USER_ID, cleanUserId)
                     .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
                     .commit()
                 if (!committed) {
@@ -460,7 +485,7 @@ object WidgetAndFloatingBridge {
                         "Account deletion could not start — please try again."
                     )
                 }
-                if (pendingDeletionUserId == userId) {
+                if (pendingDeletionUserId == cleanUserId) {
                     pendingDeletionUserId = null
                 }
             }
@@ -476,7 +501,7 @@ object WidgetAndFloatingBridge {
             // stood, wedging taps on a pending uid with no
             // expiry even after that guard expired.
             synchronized(deletionGuardLock) {
-                if (pendingDeletionUserId == userId) {
+                if (pendingDeletionUserId == cleanUserId) {
                     pendingDeletionUserId = null
                 }
             }
@@ -493,16 +518,56 @@ object WidgetAndFloatingBridge {
      */
     fun endAccountDeletion(context: Context, userId: String): Boolean {
         synchronized(deletionGuardLock) {
-            if (pendingDeletionUserId == userId) {
+            // P3-7: padded uid clears its own guard.
+            val cleanUserId = userId.trim()
+            if (pendingDeletionUserId?.trim() == cleanUserId) {
                 pendingDeletionUserId = null
             }
             val prefs = identityPrefs(context)
-            if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return true
+            val storedUid = prefs.getString(
+                KEY_DELETING_USER_ID, null
+            )?.trim()?.takeIf { it.isNotBlank() }
+            // P3-2: no guard in memory is a clean release
+            // only when no earlier clear for this uid is
+            // still undurable — that failed commit dropped
+            // the guard from memory while the on-disk copy
+            // stands, and the old bare re-remove retry was
+            // a no-change commit that could report a false
+            // true without ever writing. Every attempt
+            // carries a fresh stamp (a real write), the
+            // result is honoured, and a still-failing
+            // clear is remembered + retried on the next
+            // identity access (identityWriteDurable).
+            if (storedUid != cleanUserId &&
+                deletionGuardClearPendingUid != cleanUserId
+            ) {
+                return@synchronized true
+            }
+            if (storedUid != null && storedUid != cleanUserId) {
+                // A different account's guard stands; this
+                // uid's clear is not ours to force.
+                return@synchronized true
+            }
             fun clearOnce(): Boolean = prefs.edit()
                 .remove(KEY_DELETING_USER_ID)
                 .remove(KEY_DELETING_SINCE_MILLIS)
+                .putLong(
+                    KEY_DELETING_CLEAR_ATTEMPT,
+                    System.nanoTime()
+                )
                 .commit()
-            return clearOnce() || clearOnce()
+            val cleared = clearOnce() || clearOnce()
+            if (cleared) {
+                if (deletionGuardClearPendingUid ==
+                    cleanUserId
+                ) {
+                    deletionGuardClearPendingUid = null
+                }
+            } else {
+                deletionGuardClearPendingUid = cleanUserId
+                identityWriteDurable = false
+            }
+            cleared
         }
     }
 
@@ -514,17 +579,38 @@ object WidgetAndFloatingBridge {
     ): String? = synchronized(deletionGuardLock) {
         // A begin still waiting out the tap-write mutex counts
         // as deleting from the instant it was published.
-        pendingDeletionUserId?.takeIf { it.isNotBlank() }
+        pendingDeletionUserId?.trim()
+            ?.takeIf { it.isNotBlank() }
             ?.let { return@synchronized it }
         val prefs = identityPrefs(context)
         val uid = prefs.getString(KEY_DELETING_USER_ID, null)
-            ?.takeIf { it.isNotBlank() } ?: return@synchronized null
+            ?.trim()?.takeIf { it.isNotBlank() }
+            ?: return@synchronized null
         val since = prefs.getLong(KEY_DELETING_SINCE_MILLIS, 0L)
         if (since <= 0L || nowMillis - since > DELETION_GUARD_EXPIRY_MILLIS) {
-            prefs.edit()
+            // P3-2: expiry clear is stamped + honoured
+            // like endAccountDeletion — the old commit
+            // result was ignored, so a failed clear left
+            // the on-disk guard to resurrect at process
+            // death (and fence again if the clock moved
+            // back inside the expiry window). The guard
+            // is expired either way, so null stands; a
+            // still-failing clear retries on the next
+            // identity access.
+            fun clearOnce(): Boolean = prefs.edit()
                 .remove(KEY_DELETING_USER_ID)
                 .remove(KEY_DELETING_SINCE_MILLIS)
+                .putLong(
+                    KEY_DELETING_CLEAR_ATTEMPT,
+                    System.nanoTime()
+                )
                 .commit()
+            if (!clearOnce() && !clearOnce()) {
+                deletionGuardClearPendingUid = uid
+                identityWriteDurable = false
+            } else if (deletionGuardClearPendingUid == uid) {
+                deletionGuardClearPendingUid = null
+            }
             return@synchronized null
         }
         uid
@@ -532,7 +618,11 @@ object WidgetAndFloatingBridge {
 
     fun isDeletionInProgress(context: Context, userId: String? = null): Boolean {
         val deleting = deletingUserId(context) ?: return false
-        return userId == null || userId == deleting
+        // P3-7: padded uid is the same identity; a blank
+        // uid names nobody, so it matches no guard (the
+        // null form still asks "any deletion?").
+        return userId == null ||
+            (userId.isNotBlank() && userId.trim() == deleting)
     }
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -548,7 +638,11 @@ object WidgetAndFloatingBridge {
     internal data class FirebaseIdentity(val authAvailable: Boolean, val uid: String?)
 
     internal fun firebaseIdentity(): FirebaseIdentity = try {
-        FirebaseIdentity(true, Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() })
+        FirebaseIdentity(
+            true,
+            Firebase.auth.currentUser?.uid?.trim()
+                ?.takeIf { it.isNotBlank() }
+        )
     } catch (_: Exception) {
         FirebaseIdentity(false, null)
     }
@@ -607,13 +701,16 @@ object WidgetAndFloatingBridge {
         storedActiveUserId: String?
     ): Boolean {
         if (signedOut) return false
-        if (userId.isBlank() || userId == FALLBACK_USER_ID) {
+        val cleanUserId = userId.trim()
+        if (cleanUserId.isBlank() ||
+            cleanUserId == FALLBACK_USER_ID
+        ) {
             return false
         }
         if (identity.authAvailable) {
-            return identity.uid == userId
+            return identity.uid?.trim() == cleanUserId
         }
-        return storedActiveUserId?.trim() == userId
+        return storedActiveUserId?.trim() == cleanUserId
     }
 
     fun setActiveUserId(context: Context, userId: String?) =
@@ -635,7 +732,15 @@ object WidgetAndFloatingBridge {
         // tap counter is per-user too. KEY_SIGNED_OUT also stops
         // resolveUserId's database fallback from resurrecting the
         // signed-out user (their profile row is still in Room).
-        val previousUserId = identity.getString(KEY_ACTIVE_USER_ID, null)
+        // P3-7: a blank stored active uid is no owner at
+        // all — the old raw compare treated "   " as a
+        // different previous user and cleared the cached
+        // counts even when the cached owner WAS this
+        // user; a padded previous/cached uid likewise
+        // cleared its own cache. Trim, blank = absent.
+        val previousUserId = identity.getString(
+            KEY_ACTIVE_USER_ID, null
+        )?.trim()?.takeIf { it.isNotBlank() }
         val editor = prefs.edit()
         val identityEditor = identity.edit()
         if (userId.isNullOrBlank()) {
@@ -651,7 +756,9 @@ object WidgetAndFloatingBridge {
             // (sign-out cleared the active id in an older build, or
             // the cache outlived it) — getCachedCounts already hid
             // it, but it must not survive to be re-attributed.
-            val cachedOwner = identity.getString(KEY_CACHED_USER_ID, null)
+            val cachedOwner = identity.getString(
+                KEY_CACHED_USER_ID, null
+            )?.trim()?.takeIf { it.isNotBlank() }
             // P3-8: ownerless first sign-in (no previous
             // active user, no cached owner — e.g. counts
             // restored from another phone) clears too: a
@@ -703,7 +810,7 @@ object WidgetAndFloatingBridge {
     fun getStoredActiveUserId(context: Context): String? =
         identityPrefs(context)
             .getString(KEY_ACTIVE_USER_ID, null)
-            ?.takeIf { it.isNotBlank() }
+            ?.trim()?.takeIf { it.isNotBlank() }
 
     // Round 7 Area C (P2): the explicit signed-out marker
     // setActiveUserId(null) writes — distinct from "Firebase auth
@@ -862,12 +969,15 @@ object WidgetAndFloatingBridge {
         userId: String,
         expectedEpoch: Long
     ): Boolean = synchronized(deletionGuardLock) {
-        if (userId.isBlank() || userId == FALLBACK_USER_ID) {
+        val cleanUserId = userId.trim()
+        if (cleanUserId.isBlank() ||
+            cleanUserId == FALLBACK_USER_ID
+        ) {
             return@synchronized false
         }
         if (isSignedOut(context) ||
-            isDeletionInProgress(context, userId) ||
-            getStoredActiveUserId(context) != userId
+            isDeletionInProgress(context, cleanUserId) ||
+            getStoredActiveUserId(context) != cleanUserId
         ) {
             return@synchronized false
         }
@@ -921,7 +1031,15 @@ object WidgetAndFloatingBridge {
         // while the read was in flight) must not be cached — they
         // rendered as the new user's counts. Signed-out (no active
         // user) caches nothing either.
-        if (explicitOwner != null && explicitOwner != activeUserId) return
+        // P3-7: a blank/absent active uid does not block
+        // an explicit owner (early boot / restored
+        // identity where only the cached owner stands) —
+        // the signed-out marker still blocks, and the
+        // Firebase check below still binds the owner.
+        if (explicitOwner != null && activeUserId != null &&
+            explicitOwner != activeUserId
+        ) return
+        if (isSignedOut(context)) return
         val ownerId = explicitOwner ?: activeUserId ?: return
         // Round 3 Area A P2-7: never cache counts for a user who is
         // not the signed-in Firebase user.
@@ -949,9 +1067,15 @@ object WidgetAndFloatingBridge {
         // Round 1 Area A: only the active user's cache is readable —
         // after sign-out or an account switch the previous user's
         // counts must not render, even before the async refresh lands.
-        val activeUserId = getStoredActiveUserId(context)
         val cachedUserId = identityPrefs(context)
             .getString(KEY_CACHED_USER_ID, null)
+            ?.trim()?.takeIf { it.isNotBlank() }
+        // P3-7: blank active uid falls back to the
+        // cached owner (unless signed out) instead of
+        // blanking the widget; a present active uid
+        // still must match the cached owner exactly.
+        val activeUserId = getStoredActiveUserId(context)
+            ?: cachedUserId?.takeIf { !isSignedOut(context) }
         if (activeUserId == null || cachedUserId != activeUserId) {
             return 0L to 0L
         }
@@ -998,7 +1122,8 @@ object WidgetAndFloatingBridge {
         }
         // Auth not initialized yet (early boot): DB fallback as before.
         val latestFromDb = runCatching { db.userProfileDao().getLatestUserId() }.getOrNull()
-        if (!latestFromDb.isNullOrBlank()) {
+            ?.trim()?.takeIf { it.isNotBlank() }
+        if (latestFromDb != null) {
             setActiveUserId(context, latestFromDb)
             return latestFromDb
         }
@@ -1205,6 +1330,7 @@ object WidgetAndFloatingBridge {
             identityWriteDurable = null
             unsyncedMigrationDurable = null
             countsScrubDurable = null
+            deletionGuardClearPendingUid = null
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()

@@ -672,6 +672,14 @@ private fun CreateOrEditCustomCounterDialog(
                     value = nameInput,
                     onValueChange = { if (it.trim().length <= 80 || it.length < nameInput.length) nameInput = it },
                     label = { Text("Counter Name") },
+                    // P3-7: blank name explains the
+                    // disabled Save.
+                    isError = cleanName.isEmpty(),
+                    supportingText = if (cleanName.isEmpty()) {
+                        { Text("Enter a counter name.") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier
@@ -682,11 +690,22 @@ private fun CreateOrEditCustomCounterDialog(
                     value = targetInput,
                     onValueChange = { raw -> targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
                     label = { Text("Target Count") },
-                    isError = targetOverMax,
-                    supportingText = if (targetOverMax) {
-                        { Text("Maximum is 100,000,000.") }
-                    } else {
-                        null
+                    isError = targetOverMax ||
+                        targetInput.isBlank() ||
+                        targetInput.toLongOrNull() == 0L,
+                    supportingText = when {
+                        targetOverMax -> {
+                            { Text("Maximum is 100,000,000.") }
+                        }
+                        // P3-7: empty/zero target explains
+                        // the disabled Save.
+                        targetInput.isBlank() -> {
+                            { Text("Enter a target count.") }
+                        }
+                        targetInput.toLongOrNull() == 0L -> {
+                            { Text("Target must be at least 1.") }
+                        }
+                        else -> null
                     },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -700,11 +719,16 @@ private fun CreateOrEditCustomCounterDialog(
                         value = countInput,
                         onValueChange = { raw -> countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
                         label = { Text("Current Count") },
-                        isError = countOverMax,
-                        supportingText = if (countOverMax) {
-                            { Text("Maximum is 100,000,000.") }
-                        } else {
-                            null
+                        isError = countOverMax ||
+                            countInput.isBlank(),
+                        supportingText = when {
+                            countOverMax -> {
+                                { Text("Maximum is 100,000,000.") }
+                            }
+                            countInput.isBlank() -> {
+                                { Text("Enter the current count.") }
+                            }
+                            else -> null
                         },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),

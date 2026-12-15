@@ -113,8 +113,8 @@ import com.example.ui.components.OfflineSyncBadge
 import com.example.ui.components.RollingNumberText
 import com.example.ui.components.WhiteBorderPillButton
 import com.example.ui.components.formatNumber
-import com.example.ui.components.formatPendingSyncSummary
 import com.example.ui.components.formatSyncTime
+import com.example.ui.components.homeLastSyncedSubtext
 import com.example.ui.components.isAllowedAskLink
 import com.example.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
@@ -614,14 +614,14 @@ fun HomeScreen(
                         HomeMetricCell(
                             label = "LAST SYNCED",
                             value = formatSyncTime(uiState.profile?.lastSyncedAtMillis ?: 0L),
-                            subtext = if (uiState.hasPendingSync) {
-                                formatPendingSyncSummary(
-                                    pendingDuroodCount = uiState.pendingSyncDuroodCount,
-                                    pendingDaysCount = uiState.pendingSyncDaysCount
-                                )
-                            } else {
-                                "Up to date"
-                            },
+                            // P3-3: never "Up to date"
+                            // under "Not synced yet".
+                            subtext = homeLastSyncedSubtext(
+                                hasPendingSync = uiState.hasPendingSync,
+                                lastSyncedAtMillis = uiState.profile?.lastSyncedAtMillis ?: 0L,
+                                pendingDuroodCount = uiState.pendingSyncDuroodCount,
+                                pendingDaysCount = uiState.pendingSyncDaysCount
+                            ),
                             modifier = Modifier.weight(1f)
                         )
                     }

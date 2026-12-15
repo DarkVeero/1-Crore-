@@ -72,6 +72,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -393,6 +394,10 @@ internal object FloatingOverlayController {
         var startWinY = 0
         var wasDragged = false
         var wasHoveringClose = false
+        // P3-6: this surface's drag token — hover/end
+        // present it, so they can never act on (or
+        // clear) the Compose surface's drag.
+        var dragToken: Long? = null
 
         bubble.setOnTouchListener { _, event ->
             val currentBubbleW = bubble.width.takeIf { it > 0 } ?: bubbleParams.width
@@ -405,6 +410,7 @@ internal object FloatingOverlayController {
                     startWinY = bubbleParams.y
                     wasDragged = false
                     wasHoveringClose = false
+                    dragToken = null
                     bubble.setPressedScale(true)
                     true
                 }
@@ -415,7 +421,10 @@ internal object FloatingOverlayController {
                     if (!wasDragged && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         wasDragged = true
                         bubble.setPressedScale(false)
-                        FloatingCounterManager.onDragStarted()
+                        dragToken = FloatingCounterManager
+                            .onDragStarted(
+                                FloatingDragSurface.OVERLAY
+                            )
                         closeTarget.setHovered(hovered = false, animate = false)
                         closeTarget.alpha = 0f
                         closeTarget.visibility = View.VISIBLE
@@ -441,7 +450,11 @@ internal object FloatingOverlayController {
                         )
                         if (hoveringNow != wasHoveringClose) {
                             wasHoveringClose = hoveringNow
-                            FloatingCounterManager.onDragTargetHoverChanged(hoveringNow)
+                            FloatingCounterManager.onDragTargetHoverChanged(
+                                hoveringNow,
+                                FloatingDragSurface.OVERLAY,
+                                dragToken
+                            )
                             closeTarget.setHovered(hovered = hoveringNow, animate = true)
                             if (hoveringNow) {
                                 vibrateTick(appContext, strong = true)
@@ -467,21 +480,38 @@ internal object FloatingOverlayController {
                             hitRadiusPx = hitRadiusPx
                         )
                         if (droppedOnClose) {
-                            vibrateTick(appContext, strong = true)
-                            FloatingCounterManager.onDragEnded(
-                                context = appContext,
-                                droppedOnClose = true
-                            )
-                            removeOverlayViews()
+                            // P3-6: remove the overlay only
+                            // when this surface's drag end
+                            // actually stopped the pill — a
+                            // stale end must not tear down a
+                            // restarted pill's views.
+                            val stopped = FloatingCounterManager
+                                .onDragEnded(
+                                    context = appContext,
+                                    droppedOnClose = true,
+                                    surface = FloatingDragSurface.OVERLAY,
+                                    token = dragToken
+                                )
+                            if (stopped) {
+                                vibrateTick(appContext, strong = true)
+                                removeOverlayViews()
+                            } else {
+                                closeTarget.animate().cancel()
+                                closeTarget.setHovered(hovered = false, animate = false)
+                                closeTarget.visibility = View.GONE
+                            }
                         } else {
                             closeTarget.animate().cancel()
                             closeTarget.setHovered(hovered = false, animate = false)
                             closeTarget.visibility = View.GONE
                             FloatingCounterManager.onDragEnded(
                                 context = appContext,
-                                droppedOnClose = false
+                                droppedOnClose = false,
+                                surface = FloatingDragSurface.OVERLAY,
+                                token = dragToken
                             )
                         }
+                        dragToken = null
                     }
                     true
                 }
@@ -494,8 +524,11 @@ internal object FloatingOverlayController {
                         closeTarget.visibility = View.GONE
                         FloatingCounterManager.onDragEnded(
                             context = appContext,
-                            droppedOnClose = false
+                            droppedOnClose = false,
+                            surface = FloatingDragSurface.OVERLAY,
+                            token = dragToken
                         )
+                        dragToken = null
                     }
                     true
                 }
@@ -536,7 +569,10 @@ internal object FloatingOverlayController {
             var flashShown = false
             try {
                 val (resultValue, snapshot) = withContext(Dispatchers.IO) {
-                    FloatingCounterManager.onFloatingButtonTapped(appContext)
+                    FloatingCounterManager.onFloatingButtonTapped(
+                        appContext,
+                        dragSurface = FloatingDragSurface.OVERLAY
+                    )
                 }
                 // Round 1 Area A: a refused tap (signed out) flashes
                 // nothing — the finally below fades any pending flash
@@ -1019,6 +1055,10 @@ fun FloatingCounterBubbleComposable(
     val initialX = with(density) { 16.dp.toPx() }
     val initialY = with(density) { 120.dp.toPx() }
 
+    // P3-6: this surface's drag token (see overlay).
+    var dragToken by remember {
+        mutableStateOf<Long?>(null)
+    }
     var bubbleOffsetX by remember { mutableFloatStateOf(initialX) }
     var bubbleOffsetY by remember { mutableFloatStateOf(initialY) }
     var measuredBubbleW by remember { mutableFloatStateOf(defaultMainSizePx) }
@@ -1090,7 +1130,8 @@ fun FloatingCounterBubbleComposable(
                                 FloatingCounterManager.onFloatingButtonTapped(
                                     context = context,
                                     db = db ?: AppDatabase.getInstance(context),
-                                    userIdOverride = userIdOverride
+                                    userIdOverride = userIdOverride,
+                                    dragSurface = FloatingDragSurface.COMPOSE
                                 )
                             }
                         }
@@ -1099,7 +1140,10 @@ fun FloatingCounterBubbleComposable(
                 .pointerInput(stageWidthPx, stageHeightPx, measuredBubbleW, measuredBubbleH) {
                     detectDragGestures(
                         onDragStart = {
-                            FloatingCounterManager.onDragStarted()
+                            dragToken = FloatingCounterManager
+                                .onDragStarted(
+                                    FloatingDragSurface.COMPOSE
+                                )
                         },
                         onDrag = { change, dragAmount ->
                             change.consume()
@@ -1121,7 +1165,11 @@ fun FloatingCounterBubbleComposable(
                                 targetCenterY = targetCenterY,
                                 hitRadiusPx = hitRadiusPx
                             )
-                            FloatingCounterManager.onDragTargetHoverChanged(hoveringNow)
+                            FloatingCounterManager.onDragTargetHoverChanged(
+                                hoveringNow,
+                                FloatingDragSurface.COMPOSE,
+                                dragToken
+                            )
                         },
                         onDragEnd = {
                             val droppedOnClose = FloatingCounterManager.isBubbleOverCloseTarget(
@@ -1131,12 +1179,24 @@ fun FloatingCounterBubbleComposable(
                                 targetCenterY = targetCenterY,
                                 hitRadiusPx = hitRadiusPx
                             )
-                            if (FloatingCounterManager.onDragEnded(context, droppedOnClose)) {
+                            val stopped = FloatingCounterManager
+                                .onDragEnded(
+                                    context, droppedOnClose,
+                                    FloatingDragSurface.COMPOSE,
+                                    dragToken
+                                )
+                            dragToken = null
+                            if (stopped) {
                                 onClosed()
                             }
                         },
                         onDragCancel = {
-                            FloatingCounterManager.onDragEnded(context, droppedOnClose = false)
+                            FloatingCounterManager.onDragEnded(
+                                context, droppedOnClose = false,
+                                surface = FloatingDragSurface.COMPOSE,
+                                token = dragToken
+                            )
+                            dragToken = null
                         }
                     )
                 }

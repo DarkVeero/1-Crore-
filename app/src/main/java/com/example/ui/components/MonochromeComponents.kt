@@ -386,6 +386,67 @@ fun formatPendingSyncSummary(
     }
 }
 
+/**
+ * Round 21 Area A P3-3: Home LAST SYNCED subtext. Never
+ * "Up to date" under a "Not synced yet" value — a phone
+ * that has never synced with nothing pending says so
+ * plainly instead of claiming currency.
+ */
+fun homeLastSyncedSubtext(
+    hasPendingSync: Boolean,
+    lastSyncedAtMillis: Long,
+    pendingDuroodCount: Long = 0L,
+    pendingDaysCount: Int = 0
+): String = when {
+    hasPendingSync -> formatPendingSyncSummary(
+        pendingDuroodCount, pendingDaysCount
+    )
+    lastSyncedAtMillis <= 0L -> "Nothing pending"
+    else -> "Up to date"
+}
+
+/** P3-3: Settings sync line — never the contradictory
+ *  "Last synced: Not synced yet". */
+fun settingsSyncStatusLine(
+    lastSyncedAtMillis: Long,
+    hasPendingSync: Boolean,
+    pendingDuroodCount: Long = 0L,
+    pendingDaysCount: Int = 0
+): String {
+    val base = if (lastSyncedAtMillis <= 0L) {
+        "Not synced yet"
+    } else {
+        "Last synced: ${formatSyncTime(lastSyncedAtMillis)}"
+    }
+    return if (hasPendingSync) {
+        base + " · " + formatPendingSyncSummary(
+            pendingDuroodCount, pendingDaysCount
+        )
+    } else {
+        base
+    }
+}
+
+/**
+ * P3-3: estimated duration wording. Under a year shows
+ * days (never "≈ 0.0 years" at a high daily target);
+ * ~1 year is singular ("≈ 1.0 year", never "1.0
+ * years"); non-positive / non-finite shows "—".
+ */
+fun formatEstimatedDuration(years: Double): String {
+    if (!years.isFinite() || years <= 0.0) return "—"
+    val days = kotlin.math.ceil(years * 365.0).toLong()
+        .coerceAtLeast(1L)
+    if (days < 365L) {
+        return "≈ $days ${if (days == 1L) "day" else "days"}"
+    }
+    val rounded = kotlin.math.round(years * 10.0) / 10.0
+    val text = String.format(
+        java.util.Locale.US, "%.1f", rounded
+    )
+    return "≈ $text ${if (rounded == 1.0) "year" else "years"}"
+}
+
 fun formatOfflineSyncBadgeLabel(
     isOnline: Boolean,
     hasPendingSync: Boolean,
