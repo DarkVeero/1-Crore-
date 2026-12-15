@@ -124,13 +124,20 @@ data class QaSearchOutcome(
 // no answers ride along (the largest book is 230 questions); the full
 // entry loads on tap through getEntryById(). Titles ride in all three
 // languages so the rows follow the picked language like the card does.
+// Round 25 Area C (P3): questionEn/questionAr ride too — the topic
+// filter (topicRowHits) judged only question/questionUr/titles, so an
+// Arabic or English query that found the open entry through its
+// questionAr/questionEn (as the main scorer does) dropped sibling rows
+// whose only hit was in those fields.
 data class QaTopicRow(
     val id: String,
     val title: String,
     val titleEn: String = "",
     val titleAr: String = "",
     val question: String,
-    val questionUr: String
+    val questionUr: String,
+    val questionEn: String = "",
+    val questionAr: String = ""
 )
 
 class QaRepository(private val context: Context, private val localDb: AppDatabase) {
@@ -802,7 +809,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 titleEn = entry.titleEn,
                 titleAr = entry.titleAr,
                 question = entry.question,
-                questionUr = entry.questionUr
+                questionUr = entry.questionUr,
+                questionEn = entry.questionEn,
+                questionAr = entry.questionAr
             )
         }.sortedBy { it.id.substringAfterLast("_").toIntOrNull() ?: Int.MAX_VALUE }
         // Fix 312 (owner 6 Dec 2026 — the topic list showed the
@@ -825,9 +834,12 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // Fix 312: how many query tokens appear in a topic row's own
     // question/title words — the same normalized words the scorer
     // uses, minus the keyword list the light rows do not carry.
+    // Round 25 Area C (P3): every language's question counts, like
+    // the scorer — questionEn/questionAr included.
     internal fun topicRowHits(row: QaTopicRow, tokens: List<String>): Int {
         val words = storedScorerWords(
             row.question + " " + row.questionUr + " " +
+                row.questionEn + " " + row.questionAr + " " +
                 row.title + " " + row.titleEn + " " + row.titleAr
         )
         return tokens.count { it in words }
