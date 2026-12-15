@@ -25,6 +25,8 @@ import com.example.update.UpdateDownloadCompleteReceiver
 import com.example.ui.theme.OneCroreTheme
 import com.example.ui.theme.ThemePreferenceStore
 import com.example.widget.OneCroreWidgetProvider
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 
 class MainActivity : ComponentActivity() {
     private var pendingVerificationCode by mutableStateOf<String?>(null)
@@ -50,10 +52,15 @@ class MainActivity : ComponentActivity() {
         ) == true
         // Group invite link: persist first (survives sign-in/setup and
         // process death), then hand to navigation for the direct join.
+        // Round 4 P3: bind the persisted invite to the signed-in
+        // account (blank when signed out — claimed at sign-in)
+        // and stamp it for expiry.
+        val inviteUid = runCatching { Firebase.auth.currentUser?.uid }
+            .getOrNull().orEmpty()
         InviteLink.extractCodeFromUri(intent?.data?.toString())?.let { code ->
-            PendingInviteStore.save(this, code)
+            PendingInviteStore.save(this, code, userId = inviteUid)
         }
-        pendingInviteCode = PendingInviteStore.peek(this)
+        pendingInviteCode = PendingInviteStore.peek(this, userId = inviteUid)
         // Fix 323 Item F: the status/nav bars follow the SYSTEM theme —
         // light icons on a dark phone, dark icons on a light phone. The
         // Activity has no uiMode configChanges, so it recreates on a
@@ -125,8 +132,10 @@ class MainActivity : ComponentActivity() {
             pendingOpenUpdateInstall = true
         }
         InviteLink.extractCodeFromUri(intent.data?.toString())?.let { code ->
-            PendingInviteStore.save(this, code)
-            pendingInviteCode = code
+            val inviteUid = runCatching { Firebase.auth.currentUser?.uid }
+                .getOrNull().orEmpty()
+            PendingInviteStore.save(this, code, userId = inviteUid)
+            pendingInviteCode = PendingInviteStore.peek(this, userId = inviteUid)
         }
     }
 }

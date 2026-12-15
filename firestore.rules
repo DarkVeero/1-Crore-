@@ -357,17 +357,25 @@ service cloud.firestore {
              (!('targetPeriodEndDateKey' in data) || (data.targetPeriodEndDateKey is string && (data.targetPeriodEndDateKey == '' || isValidDateKey(data.targetPeriodEndDateKey)))) &&
              data.creatorUserId is string && data.creatorUserId.size() >= 1 &&
              data.ownerUserIds is list && data.ownerUserIds.size() >= 1 && data.ownerUserIds.size() <= 5 &&
+             data.ownerUserIds.toSet().size() == data.ownerUserIds.size() &&
              data.memberIds is list && data.memberIds.size() >= 1 &&
+             // Round 4 Area B P1: incoming memberIds are deduped
+             // (the client reconciles members[] against memberIds
+             // on parse); an existing doc with duplicates heals on
+             // its next write instead of denying it forever.
+             data.memberIds.toSet().size() == data.memberIds.size() &&
              data.members is list &&
              data.memberIds.size() == data.members.size() &&
+             // Round 4 Area B P3: NO upper bound on serverTotalCount.
+             // The Round 3 cap (100M x members) bricked legit groups:
+             // a member lifetime can exceed 100M (pre-app counts are
+             // added at once, no jump limit), and then EVERY write
+             // carrying the true sum was denied forever. The field
+             // is display-dead anyway — the client recomputes the
+             // exact members[] sum always (effectiveGroupTotal
+             // ignores this field), so an inflated stored total can
+             // never display or celebrate.
              data.serverTotalCount is int && data.serverTotalCount >= 0 &&
-             // Round 3 Area B P2-11: rules cannot iterate members[]
-             // to sum lifetimes, so bound the total by the per-member
-             // cap (100M, same as targetCount) times the member
-             // count. The client recomputes the exact sum always
-             // (effectiveGroupTotal ignores this field), so an
-             // inflated stored total can never display or celebrate.
-             data.serverTotalCount <= 100000000 * data.memberIds.size() &&
              data.createdAtMillis is int && data.createdAtMillis >= 0 &&
              data.updatedAtMillis is int && data.updatedAtMillis >= 0;
     }
@@ -420,16 +428,32 @@ service cloud.firestore {
                request.auth.uid == existing().memberIds[0]));
     }
 
+    // Round 4 Area B P1: memberIds order is NOT exact-matched any
+    // more. The client reconciles members[] against memberIds on
+    // parse (order by memberIds, dedupe, drop non-member rows,
+    // synthesize missing rows), so a healed write legitimately
+    // reorders/dedupes memberIds and changes several members[]
+    // rows at once — the old exact-order + one-row-diff arms
+    // denied that heal forever. Membership stays strict as a SET
+    // (plus memberIds[0], the earliest member the heal formulas
+    // install, can never be swapped by a reorder). members[] row
+    // diffs are unbounded for the same reason; the residual is
+    // unchanged in kind — a member could already rewrite rows one
+    // stats write at a time, and memberIds (authoritative
+    // membership) still cannot be touched by another member.
+    function groupMemberIdsSameSet() {
+      return incoming().memberIds.toSet() == existing().memberIds.toSet() &&
+             incoming().memberIds.size() >= 1 &&
+             incoming().memberIds[0] == existing().memberIds[0];
+    }
+
     function groupMemberStatsUpdate() {
-      // A member refreshes ONLY their own stats entry (the tap-sync path).
+      // A member refreshes their stats entry (the tap-sync path).
       return request.auth.uid in existing().memberIds &&
-             incoming().memberIds == existing().memberIds &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             groupMemberIdsSameSet() &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              groupOwnersHealOnly() &&
-             groupCreatorHealOnly() &&
-             incoming().members.size() == existing().members.size() &&
-             existing().members.toSet().difference(incoming().members.toSet()).size() <= 1 &&
-             incoming().members.toSet().difference(existing().members.toSet()).size() <= 1;
+             groupCreatorHealOnly();
     }
 
     function groupSelfJoin() {
@@ -440,11 +464,13 @@ service cloud.firestore {
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
-             incoming().memberIds == existing().memberIds + [request.auth.uid] &&
-             (incoming().members.size() == existing().members.size() + 1 ||
-              incoming().members.size() == existing().members.size()) &&
-             existing().members.toSet().difference(incoming().members.toSet()).size() <= 1 &&
-             incoming().members.toSet().difference(existing().members.toSet()).size() == 1;
+             // Set form (Round 4 P1): exactly the joiner is added,
+             // nobody else joins/leaves, and the earliest member
+             // stays earliest — a joiner cannot reorder themself
+             // into memberIds[0] for an ownerless/creator heal.
+             incoming().memberIds.toSet().difference(existing().memberIds.toSet()) == [request.auth.uid].toSet() &&
+             existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
+             incoming().memberIds[0] == existing().memberIds[0];
     }
 
     function groupSelfLeave() {
@@ -457,10 +483,16 @@ service cloud.firestore {
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds.size() >= 1 &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             incoming().memberIds == existing().memberIds.removeAll([request.auth.uid]) &&
-             incoming().members.size() == existing().members.size() - 1 &&
-             incoming().members.toSet().difference(existing().members.toSet()).size() == 0 &&
-             existing().members.toSet().difference(incoming().members.toSet()).size() == 1 &&
+             // Set form (Round 4 P1): exactly the leaver goes.
+             // Earliest stays earliest; when the leaver WAS the
+             // earliest, the next member in join order takes the
+             // slot (never a chosen accomplice).
+             existing().memberIds.toSet().difference(incoming().memberIds.toSet()) == [request.auth.uid].toSet() &&
+             incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
+             (incoming().memberIds[0] == existing().memberIds[0] ||
+              (existing().memberIds[0] == request.auth.uid &&
+               existing().memberIds.size() >= 2 &&
+               incoming().memberIds[0] == existing().memberIds[1])) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
@@ -485,9 +517,6 @@ service cloud.firestore {
               (existing().memberIds.size() >= 2 &&
                !(existing().memberIds[0] in incoming().memberIds) &&
                incoming().memberIds[0] == existing().memberIds[1])) &&
-             incoming().members.size() == existing().members.size() - 1 &&
-             incoming().members.toSet().difference(existing().members.toSet()).size() == 0 &&
-             existing().members.toSet().difference(incoming().members.toSet()).size() == 1 &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
@@ -499,14 +528,14 @@ service cloud.firestore {
       // Creator may change ONLY via the heal formula (departed
       // creator -> earliest member). serverTotalCount may ride
       // along (the client recomputes it from members[] on every
-      // full-set write, P2-11) but members/memberIds never change
-      // here. inviteCode may change ONLY here (owner authority) —
+      // full-set write, P2-11). Membership never changes here
+      // (same memberIds set, same earliest); members[] rows may
+      // carry the parse-reconcile heal (Round 4 P1). inviteCode may change ONLY here (owner authority) —
       // the collision-regeneration path (P3-14) mints a fresh code
       // when the stored code's invite doc belongs to another group.
       return isEffectiveGroupOwner() &&
-             incoming().memberIds == existing().memberIds &&
-             incoming().members == existing().members &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis']) &&
+             groupMemberIdsSameSet() &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
              groupCreatorHealOnly();
@@ -652,17 +681,26 @@ service cloud.firestore {
       // doc's creatorUserId is stale (delete rights point at the
       // old creator). The CURRENT group creator may heal it —
       // groupId never changes, incoming creator is themself.
+      // Round 4 Area B P2 (invite squatting, DEPLOY PENDING): the
+      // doc id must BE the group's own inviteCode, on create AND
+      // update. Before, any creator could squat an arbitrary code
+      // pointing at their own group — the legit group's publish
+      // then collided forever (create denied, update groupId-
+      // locked), and joiners holding the real code landed in the
+      // squatter's group or nowhere.
       allow update: if isSignedIn() &&
                        incoming().keys().hasOnly(['groupId', 'creatorUserId']) &&
                        incoming().groupId == resource.data.groupId &&
                        incoming().creatorUserId == request.auth.uid &&
-                       get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid;
+                       get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid &&
+                       get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.inviteCode == code;
       allow create: if isSignedIn() &&
                        code.size() == 6 && code.matches('^[A-Z0-9]{6}$') &&
                        incoming().keys().hasOnly(['groupId', 'creatorUserId']) &&
                        incoming().creatorUserId == request.auth.uid &&
                        incoming().groupId is string && incoming().groupId.size() >= 1 &&
-                       get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.creatorUserId == request.auth.uid;
+                       get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.creatorUserId == request.auth.uid &&
+                       get(/databases/$(database)/documents/groups/$(incoming().groupId)).data.inviteCode == code;
       // Round 3 Area B P1-2: while the group LIVES, only its
       // CURRENT creator may delete the invite — a stale creator
       // (creator slot transferred away) is revoked; the old rule

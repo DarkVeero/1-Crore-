@@ -778,6 +778,15 @@ internal fun MainTabScaffold(
         // retries on the next cold start; it is cleared on success or
         // a definitive invalid code.
         onConsumeInviteCode()
+        // Round 4 P3: re-validate expiry + account binding at join
+        // time — the account that reaches Home may not be the one
+        // the link was tapped under, and the code may have aged
+        // out while setup was pending.
+        val joinUid = runCatching { Firebase.auth.currentUser?.uid }
+            .getOrNull().orEmpty()
+        if (PendingInviteStore.peek(context, userId = joinUid) != code) {
+            return@LaunchedEffect
+        }
         viewModel.onJoinGroupByCode(
             code,
             onJoined = { joined ->

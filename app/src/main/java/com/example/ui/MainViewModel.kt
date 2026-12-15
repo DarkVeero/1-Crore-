@@ -1038,11 +1038,7 @@ class MainViewModel(
                             runCatching {
                                 GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
                             }
-                            // P3-15: server-confirmed look only when
-                            // the refresh read did not fail.
-                            reloadUserGroupsAndCelebrations(
-                                dataFresh = GroupRepository.lastGroupReadError == null
-                            )
+                            reloadUserGroupsAndCelebrations()
                         } else {
                             GroupRepository.flushDirtyGroupsToCloud(appContext, currentUserId)
                         }
@@ -4400,9 +4396,7 @@ class MainViewModel(
             // way the detail screen does (Fix 150), instead of showing
             // the saved copy as if it were fresh.
             GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
-            reloadUserGroupsAndCelebrations(
-                dataFresh = GroupRepository.lastGroupReadError == null
-            )
+            reloadUserGroupsAndCelebrations()
         }
     }
 
@@ -4484,9 +4478,7 @@ class MainViewModel(
                 // presenting stale data as fresh.
                 GroupRepository.lastGroupReadError?.let { statusMessageFlow.value = it }
             }
-            reloadUserGroupsAndCelebrations(
-                dataFresh = GroupRepository.lastGroupReadError == null
-            )
+            reloadUserGroupsAndCelebrations()
         } finally {
             isGroupRefreshingFlow.value = false
         }
@@ -4645,7 +4637,7 @@ class MainViewModel(
         return allPushed
     }
 
-    private fun reloadUserGroupsAndCelebrations(dataFresh: Boolean = false) {
+    private fun reloadUserGroupsAndCelebrations() {
         val groups = GroupRepository.getGroupsForUser(appContext, currentUserId)
         userGroupsFlow.value = groups
         userGroupsLoadedFlow.value = true
@@ -4656,9 +4648,12 @@ class MainViewModel(
             userId = currentUserId,
             groups = groups,
             today = today,
-            // P3-15: only server-confirmed reloads stamp the
-            // week snapshot fresh (see GroupCelebrationStore).
-            dataFresh = dataFresh
+            // Round 4 P2: per-group server-confirmation stamps —
+            // only a group actually read from the server (for this
+            // user) can stamp its week snapshot, at confirmation
+            // time. No global fresh flag.
+            serverConfirmedAtByGroup =
+                GroupRepository.serverConfirmedAtByGroup(currentUserId)
         )
         pendingGroupCelebrationFlow.value = nextCelebration
     }

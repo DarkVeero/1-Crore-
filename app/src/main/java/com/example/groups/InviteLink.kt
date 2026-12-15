@@ -110,16 +110,69 @@ fun shouldClearPendingInvite(error: Throwable?): Boolean =
 object PendingInviteStore {
     private const val PREFS = "pending_invite"
     private const val KEY_CODE = "pending_code"
+    private const val KEY_SAVED_AT_MILLIS = "pending_saved_at_millis"
+    private const val KEY_BOUND_USER_ID = "pending_bound_user_id"
     private const val KEY_DISMISSED_CLIPBOARD_CODE = "dismissed_clipboard_code"
 
-    fun save(context: Context, code: String) {
+    // Round 4 Area B P3: a persisted invite EXPIRES and is
+    // ACCOUNT-BOUND. Before, a link tapped once (signed out, or
+    // by account A with a transient failure) auto-joined whoever
+    // signed in next on this phone, however much later. Seven
+    // days covers install + sign-in + setup with room to spare;
+    // after that the user taps the link again.
+    const val PENDING_INVITE_TTL_MILLIS = 7L * 24L * 60L * 60L * 1000L
+
+    fun save(
+        context: Context,
+        code: String,
+        userId: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_CODE, GroupLogic.normalizeInviteCode(code)).apply()
+            .edit()
+            .putString(KEY_CODE, GroupLogic.normalizeInviteCode(code))
+            .putLong(KEY_SAVED_AT_MILLIS, nowMillis)
+            .putString(KEY_BOUND_USER_ID, userId.trim())
+            .apply()
     }
 
-    fun peek(context: Context): String? =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_CODE, null)?.takeIf { it.isNotBlank() }
+    /**
+     * The pending code for [userId], or null when there is none,
+     * it expired, or it is bound to a different account (kept
+     * until expiry in case that account returns). A code saved
+     * signed-out is claimed by the first account that peeks with
+     * a uid — that is the install/sign-in flow it exists for.
+     * Legacy entries with no save stamp are dropped: their age
+     * is unknowable and they may be months old.
+     */
+    fun peek(
+        context: Context,
+        userId: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ): String? {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val code = prefs.getString(KEY_CODE, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val savedAt = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L)
+        if (savedAt <= 0L || nowMillis - savedAt > PENDING_INVITE_TTL_MILLIS) {
+            prefs.edit()
+                .remove(KEY_CODE)
+                .remove(KEY_SAVED_AT_MILLIS)
+                .remove(KEY_BOUND_USER_ID)
+                .apply()
+            return null
+        }
+        val boundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty()
+        val uid = userId.trim()
+        if (boundUserId.isNotBlank() && uid.isNotBlank() && boundUserId != uid) {
+            return null
+        }
+        if (boundUserId.isBlank() && uid.isNotBlank()) {
+            prefs.edit().putString(KEY_BOUND_USER_ID, uid).apply()
+        }
+        return code
+    }
 
     /**
      * Round 2 Area B P2-8: clear ONLY the code that was actually
@@ -131,7 +184,11 @@ object PendingInviteStore {
     fun clear(context: Context, expectedCode: String) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.getString(KEY_CODE, null) == GroupLogic.normalizeInviteCode(expectedCode)) {
-            prefs.edit().remove(KEY_CODE).apply()
+            prefs.edit()
+                .remove(KEY_CODE)
+                .remove(KEY_SAVED_AT_MILLIS)
+                .remove(KEY_BOUND_USER_ID)
+                .apply()
         }
     }
 

@@ -170,7 +170,10 @@ class GroupWeeklyTop3Worker(
             // rank on the stale registry. Ranking stale data posted
             // a wrong Top 3 and marked the week fired, so the
             // correct one never went out.
-            if (refreshOutcome.isFailure) {
+            // Round 4 Area B (P2): refreshGroupsFromServer returns
+            // false for a failed OR cache-only query (no exception)
+            // — that is not server-confirmed either, same retry.
+            if (refreshOutcome.isFailure || refreshOutcome.getOrDefault(false) != true) {
                 return Result.retry()
             }
         }
