@@ -682,13 +682,21 @@ private fun AddPastDateDialog(
                     // shortening always allowed. A
                     // refused paste keeps the previous
                     // value and its named error state.
+                    // Round 38 Area A F3: touched flips
+                    // only on an ACCEPTED edit (like
+                    // the count field below) — it used
+                    // to flip before the cap, so a
+                    // refused paste was not the
+                    // side-effect-free no-op claimed
+                    // above: it revealed the date
+                    // error on an unchanged value.
                     onValueChange = {
-                        dateTouched = true
                         if (acceptCappedInput(
                                 it, dateInput,
                                 MAX_LOG_DATE_INPUT_CHARS
                             )
                         ) {
+                            dateTouched = true
                             dateInput = GroupLogic
                                 .normalizeDigitInput(it)
                         }

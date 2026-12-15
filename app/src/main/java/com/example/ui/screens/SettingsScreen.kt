@@ -77,7 +77,9 @@ import androidx.core.content.ContextCompat
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
+import com.example.composeCappedWithSuffix
 import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementOwnerConfig
@@ -388,19 +390,39 @@ fun SettingsScreen(
                             is com.example.data.BackupFileWriter
                                 .Outcome.Written ->
                                 "Backup saved successfully."
+                            // Round 38 Area A F2: suffix-
+                            // aware composition — the
+                            // cause detail absorbs the
+                            // cap, so the kept-vs-damaged
+                            // suffix always survives the
+                            // banner's whole-string cap
+                            // (a long cause used to eat
+                            // exactly that distinction).
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousRestored ->
-                                "Backup export failed: " +
-                                    "${settingsErrorDetail(outcome.cause)} " +
-                                    "Your previous backup in " +
-                                    "that file was kept."
+                                composeCappedWithSuffix(
+                                    prefix =
+                                        "Backup export failed: ",
+                                    detail = settingsErrorDetail(
+                                        outcome.cause
+                                    ),
+                                    suffix = " Your previous " +
+                                        "backup in that file " +
+                                        "was kept."
+                                )
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousLost ->
-                                "Backup export failed: " +
-                                    "${settingsErrorDetail(outcome.cause)} " +
-                                    "The file you chose may " +
-                                    "be damaged — please " +
-                                    "export again to a new file."
+                                composeCappedWithSuffix(
+                                    prefix =
+                                        "Backup export failed: ",
+                                    detail = settingsErrorDetail(
+                                        outcome.cause
+                                    ),
+                                    suffix = " The file you " +
+                                        "chose may be damaged " +
+                                        "— please export again " +
+                                        "to a new file."
+                                )
                             // Round 16 Area A P2-4: previous
                             // backup unreadable, or the file
                             // read empty (new file OR picker
@@ -408,13 +430,19 @@ fun SettingsScreen(
                             // backup) — never claim it was kept.
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousUnknown ->
-                                "Backup export failed: " +
-                                    "${settingsErrorDetail(outcome.cause)} " +
-                                    "Your previous backup in " +
-                                    "that file could not be " +
-                                    "checked and may not have " +
-                                    "been kept — please export " +
-                                    "again to a new file."
+                                composeCappedWithSuffix(
+                                    prefix =
+                                        "Backup export failed: ",
+                                    detail = settingsErrorDetail(
+                                        outcome.cause
+                                    ),
+                                    suffix = " Your previous " +
+                                        "backup in that file " +
+                                        "could not be checked " +
+                                        "and may not have been " +
+                                        "kept — please export " +
+                                        "again to a new file."
+                                )
                         }
                     )
                 } catch (e: CancellationException) {
@@ -1721,6 +1749,13 @@ internal enum class ChangePasswordSubmitOutcome {
  * yet) and every other error keep the existing
  * mapping. Pure for tests. (Wording only — the auth
  * calls themselves are untouched.)
+ *
+ * Round 38 Area A F1: capped here, at the Area A
+ * choke point — mapFirebaseAuthError's fallback arm
+ * returns the raw exception message whole, and the
+ * dialog rendered (and TalkBack assertively spoke)
+ * all of it. The mapper itself (sign-in code) is
+ * untouched; only this call site's result is bounded.
  */
 internal fun changePasswordErrorMessage(
     error: Exception,
@@ -1733,7 +1768,7 @@ internal fun changePasswordErrorMessage(
             "password may already have changed — try " +
             "signing in with the new password."
     } else {
-        mapFirebaseAuthError(error)
+        capErrorDetailText(mapFirebaseAuthError(error))
     }
 
 /**
@@ -2926,7 +2961,23 @@ fun DeleteAccountConfirmDialog(
                                         onVerifyAbandoned(claim)
                                     }
                                     verifyClaim = null
-                                    passwordError = err.message ?: "Incorrect password. Please try again."
+                                    // Round 38 Area A F1: cap
+                                    // at this choke point —
+                                    // the Google re-auth path
+                                    // surfaces its raw
+                                    // exception message and
+                                    // the password path a
+                                    // mapped-but-unbounded
+                                    // one; both rendered
+                                    // whole (assertive live
+                                    // region), and a blank
+                                    // message rendered an
+                                    // empty error box.
+                                    passwordError =
+                                        capErrorDetailTextOrNull(
+                                            err.message
+                                        ) ?: "Incorrect password. " +
+                                            "Please try again."
                                 }
                             )
                         }

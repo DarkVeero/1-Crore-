@@ -1,7 +1,9 @@
 package com.example.ui
 
 import com.example.safeGetString
+import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
+import com.example.composeCappedWithSuffix
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -368,7 +370,7 @@ internal fun restoreSuccessMessage(
             "Restored your profile safely " +
                 "(higher local counts preserved)."
     }
-    return base +
+    val head = base +
         (if (restoredGroups > 0) {
             " Includes $restoredGroups " +
                 "group${if (restoredGroups == 1) "" else "s"}."
@@ -387,19 +389,35 @@ internal fun restoreSuccessMessage(
             " $skippedEntries entries skipped."
         } else {
             ""
-        }) +
-        (warning?.let { " $it" } ?: "") +
-        (when {
-            groupRestoreAccountChanged ->
-                " Part of the group backup was not " +
-                    "restored because the account " +
-                    "changed — sign in to the original " +
-                    "account and try restoring again."
-            groupRestoreFailed ->
-                " Groups could not be restored — " +
-                    "try restoring again."
-            else -> ""
         })
+    val tail = when {
+        groupRestoreAccountChanged ->
+            " Part of the group backup was not " +
+                "restored because the account " +
+                "changed — sign in to the original " +
+                "account and try restoring again."
+        groupRestoreFailed ->
+            " Groups could not be restored — " +
+                "try restoring again."
+        else -> ""
+    }
+    // Round 38 Area A F2: suffix-aware composition —
+    // base + includes + skipped + warning + the
+    // group-failure suffix can pass the banner's
+    // 500-char whole-string cap, which cut exactly
+    // that suffix (the partial-restore warning). The
+    // warning segment absorbs the cut instead; with
+    // no warning the composed head+tail is far under
+    // the cap and returned verbatim.
+    return if (warning == null) {
+        head + tail
+    } else {
+        composeCappedWithSuffix(
+            prefix = "$head ",
+            detail = warning,
+            suffix = tail
+        )
+    }
 }
 
 fun resolvePostLoginDestination(
@@ -2974,7 +2992,17 @@ class MainViewModel(
     // ("PERMISSION_DENIED: Missing or insufficient permissions.") means
     // nothing on the phone.
     internal fun mapSyncErrorMessage(error: Throwable?): String {
-        val raw = error?.message.orEmpty()
+        // Round 38 Area A F4: bound the raw message
+        // FIRST (surrogate-safe) — the contains scans
+        // below ran over a possibly mega-string five
+        // times, and the fallback take(80) could split
+        // a surrogate pair. Every real sync message
+        // (incl. the deleted-account line) is far
+        // under the cap, so mapping is unchanged.
+        // (OrNull form: a whitespace mega-message
+        // still reads as blank, not as an ellipsis.)
+        val raw = capErrorDetailTextOrNull(error?.message)
+            .orEmpty()
         return when {
             // Round 2 Area A P3-12: the deleted-account message must
             // survive mapping verbatim — the generic branch prefixed
@@ -2990,7 +3018,8 @@ class MainViewModel(
                 "Sync failed: timed out"
             raw.contains("UNAVAILABLE", ignoreCase = true) ->
                 "Sync failed: server unavailable"
-            raw.isNotBlank() -> "Sync failed: ${raw.take(80)}"
+            raw.isNotBlank() ->
+                "Sync failed: ${capErrorDetailText(raw, 80)}"
             else -> "Sync failed — will retry automatically"
         }
     }

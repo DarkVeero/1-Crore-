@@ -1,5 +1,7 @@
 package com.example.ui
 
+import com.example.capErrorDetailText
+
 import android.app.Application
 import android.widget.Toast
 import androidx.compose.animation.Crossfade
@@ -487,7 +489,14 @@ fun AppNavigation(
             } catch (e: FirebaseAuthActionCodeException) {
                 verificationErrorMessage = mapVerificationActionCodeError(e)
             } catch (e: Exception) {
-                verificationErrorMessage = mapFirebaseAuthError(e)
+                // Round 38 Area A F1: cap at this Area A
+                // choke point — the mapper's fallback arm
+                // returns the raw exception message whole,
+                // and it rendered entire in the snackbar /
+                // auth-screen error. The mapper itself
+                // (sign-in code) is untouched.
+                verificationErrorMessage =
+                    capErrorDetailText(mapFirebaseAuthError(e))
             } finally {
                 if (verified) {
                     verificationErrorMessage = null

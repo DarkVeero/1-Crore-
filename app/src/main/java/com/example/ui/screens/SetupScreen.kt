@@ -319,15 +319,22 @@ fun SetupScreen(
                         // warning below says it must come down to
                         // 60 before Start (no silent truncation).
                         onValueChange = {
-                            nameTouched = true
                             // Round 35 Area A F6: raw-
                             // length cap too (whitespace
                             // paste); shortening always
                             // allowed.
+                            // Round 38 Area A F3: touched
+                            // flips only on an ACCEPTED
+                            // edit (like the numeric
+                            // fields) — a refused blank
+                            // mega-paste left the value
+                            // unchanged but turned the
+                            // untouched blank name red.
                             if (acceptNameInput(
                                     it, nameInput, 60
                                 )
                             ) {
+                                nameTouched = true
                                 nameInput = it
                             }
                         },

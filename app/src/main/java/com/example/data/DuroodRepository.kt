@@ -9,7 +9,9 @@ import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
 import com.example.R
+import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
+import com.example.joinWarningsCapped
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
 import com.example.announcements.MilestoneAnnouncementManager
@@ -2665,7 +2667,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 )
                 syncWarnings.add(
                     "${malformedDayKeys.size} day record(s) in the cloud " +
-                        "are damaged (${malformedDayKeys.take(3).joinToString(", ")}) " +
+                        // Round 38 Area A F2: each shown
+                        // id is bounded (they are 10-char
+                        // validated date keys today, but
+                        // the warning must stay composed-
+                        // length-safe even if that
+                        // validation ever loosens).
+                        "are damaged (${malformedDayKeys.take(3).joinToString(", ") { capErrorDetailText(it, 40) }}) " +
                         "and could not be repaired safely — those days stay " +
                         "pending on this phone. Please contact support."
                 )
@@ -3479,9 +3487,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             // Round 11 Area A P3-2/P3-3: publish (or clear)
             // the partial-sync warning with the result.
+            // Round 38 Area A F2: joined via
+            // joinWarningsCapped — up to seven warnings
+            // (~990 chars) were capped whole at 500 on
+            // persist/read/banner, silently dropping the
+            // later warnings mid-sentence. Whole warnings
+            // that fit are kept, the rest summarized as
+            // "+N more warning(s)".
             setSyncWarning(
                 uid,
-                syncWarnings.joinToString(" ").takeIf { it.isNotBlank() }
+                joinWarningsCapped(syncWarnings)
             )
             Result.success(Unit)
         } catch (e: CancellationException) {

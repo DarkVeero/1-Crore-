@@ -54,3 +54,79 @@ internal fun capErrorDetailTextOrNull(
     if (text.take(maxChars).isBlank()) return null
     return capErrorDetailText(text, maxChars)
 }
+
+/**
+ * Round 38 Area A F2: suffix-aware composition. A
+ * composed message whose DETAIL segment is already
+ * capped at [MAX_ERROR_DETAIL_CHARS] still lost its
+ * trailing safety sentence when the whole string was
+ * capped again at the banner choke point (backup
+ * export: prefix + 500-char cause + "your previous
+ * backup was kept / may be damaged" — the kept-vs-
+ * damaged distinction was cut whenever the cause ran
+ * long; restore success: base + warning + the
+ * group-failure suffix). Here the detail segment
+ * alone absorbs the cut: it is capped to whatever
+ * budget the fixed prefix and suffix leave, so the
+ * suffix always survives whole and the total never
+ * exceeds [maxChars]. Callers pass fixed prefix /
+ * suffix strings far shorter than the cap; the
+ * degenerate no-budget case caps prefix+suffix.
+ * Pure for tests.
+ */
+internal fun composeCappedWithSuffix(
+    prefix: String,
+    detail: String,
+    suffix: String,
+    maxChars: Int = MAX_ERROR_DETAIL_CHARS
+): String {
+    val budget = maxChars - prefix.length - suffix.length
+    if (budget <= 0) {
+        return capErrorDetailText(prefix + suffix, maxChars)
+    }
+    return prefix + capErrorDetailText(detail, budget) + suffix
+}
+
+/**
+ * Round 38 Area A F2: join a list of composed
+ * warnings without truncating mid-list. Up to seven
+ * sync warnings (~990 chars joined) were capped
+ * whole at 500 on persist / read / banner, so the
+ * later warnings vanished mid-sentence with no sign
+ * anything was missing. Whole warnings are kept in
+ * order while they fit beside a "+N more warning(s)"
+ * summary; the summary itself is never cut. A single
+ * warning that alone exceeds the cap (not reachable
+ * from the current composed warnings, whose embedded
+ * doc ids are bounded at the call site) is capped
+ * detail-style with the summary preserved. Blank
+ * entries read as absent. Pure for tests.
+ */
+internal fun joinWarningsCapped(
+    warnings: List<String>,
+    maxChars: Int = MAX_ERROR_DETAIL_CHARS
+): String? {
+    val clean = warnings.filter { it.isNotBlank() }
+    if (clean.isEmpty()) return null
+    val joined = clean.joinToString(" ")
+    if (joined.length <= maxChars) return joined
+    for (keep in clean.size - 1 downTo 1) {
+        val summary = "+${clean.size - keep} more " +
+            "warning(s) — please contact support."
+        val candidate =
+            clean.take(keep).joinToString(" ") + " " + summary
+        if (candidate.length <= maxChars) return candidate
+    }
+    val summary = if (clean.size > 1) {
+        " +${clean.size - 1} more warning(s) — " +
+            "please contact support."
+    } else {
+        ""
+    }
+    return composeCappedWithSuffix(
+        prefix = "",
+        detail = clean.first(),
+        suffix = summary,
+        maxChars = maxChars
+    )
+}

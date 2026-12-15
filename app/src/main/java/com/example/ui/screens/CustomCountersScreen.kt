@@ -786,11 +786,19 @@ private fun CreateOrEditCustomCounterDialog(
                 OutlinedTextField(
                     value = nameInput,
                     onValueChange = {
-                        nameTouched = true
                         // Round 35 Area A F6: raw-length
                         // cap too (whitespace paste);
                         // shortening always allowed.
-                        if (acceptNameInput(it, nameInput, 80)) nameInput = it
+                        // Round 38 Area A F3: touched
+                        // flips only on an ACCEPTED edit
+                        // (like target/count below) — a
+                        // refused blank mega-paste left
+                        // the value unchanged but turned
+                        // the untouched blank name red.
+                        if (acceptNameInput(it, nameInput, 80)) {
+                            nameTouched = true
+                            nameInput = it
+                        }
                     },
                     label = { Text("Counter Name") },
                     // P3-7: blank name explains the
