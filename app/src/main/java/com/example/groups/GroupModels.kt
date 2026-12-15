@@ -87,7 +87,19 @@ data class GroupMemberProgress(
     // beyond a REDUCTION, and a foreign push can be beyond a
     // positive delta that never landed). Written to Firestore
     // inside the member row; old clients ignore the key.
-    val statsPushStamps: List<String> = emptyList()
+    val statsPushStamps: List<String> = emptyList(),
+    // Round 20 Area B P2 (poison row): the VERBATIM cloud
+    // members[] row this parsed row came from, when it came
+    // from a cloud parse. A full-set write re-emits it
+    // byte-identical while the parsed fields are unchanged,
+    // so another member's drifted row (invalid date key,
+    // W99, unchecked stamps, emoji name, +10min stamp) no
+    // longer drifts through this phone's parse-sanitize and
+    // bricks every honest write via the changed-row guard.
+    // Only a row whose fields actually changed (the actor's
+    // own row) is written canonical. Local-only: never
+    // encoded to the registry JSON / backup.
+    val rawFirestoreRow: Map<String, Any?>? = null
 ) {
     fun effectiveTodayCount(currentDateKey: String = LocalDate.now().toString()): Long {
         return if (todayDateKey == currentDateKey) todayCount.coerceAtLeast(0L) else 0L
@@ -174,7 +186,23 @@ data class GroupItem(
     // fresh one in a merge. Never written to Firestore
     // (the rules whitelist would deny it); rides the
     // local registry JSON and the backup encoding only.
-    val fieldUpdatedAtMillis: Map<String, Long> = emptyMap()
+    val fieldUpdatedAtMillis: Map<String, Long> = emptyMap(),
+    // Round 20 Area B P1 (removed-member revocation): uids
+    // an owner REMOVED from this group. Written to Firestore
+    // as removedUserIds; the rules deny a removed uid the
+    // group get (so a regenerated invite code cannot be read
+    // back) and the self-join arm, until an owner clears the
+    // list to re-invite. Self-leave never adds to it. Legacy
+    // docs without the field parse as empty.
+    val removedUserIds: List<String> = emptyList(),
+    // Round 20 Area B P2 (poison row): verbatim cloud
+    // members[] entries the parse reconcile dropped (ghost
+    // rows, duplicate losers, non-map garbage). A full-set
+    // write re-emits them (capacity permitting) instead of
+    // dropping them all at once, so a mass-ghost doc does
+    // not exceed the rules' changed-row diff cap and brick
+    // stats/join/leave/rename/remove. Local-only.
+    val rawExtraMemberRows: List<Any?> = emptyList()
 ) {
     /** Stamp for [field], 0 when never stamped locally. */
     fun fieldStamp(field: String): Long =

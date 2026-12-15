@@ -1443,6 +1443,35 @@ fun GroupDetailScreen(
                 }
             }
 
+            // Round 20 Area B P1: removed members cannot
+            // rejoin until an owner clears the revocation
+            // list — the re-invite escape, owner only.
+            if (isOwner && group.removedUserIds.isNotEmpty()) {
+                WhiteBorderPillButton(
+                    text = "Allow removed members to rejoin",
+                    onClick = {
+                        shareScope.launch {
+                            val cleared = GroupRepository
+                                .clearRemovedMembers(
+                                    context, currentUserId, group.id
+                                )
+                            Toast.makeText(
+                                context,
+                                if (cleared) {
+                                    "Removed members can join again with the invite link or code."
+                                } else {
+                                    "Could not update — check internet and try again."
+                                },
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("group_clear_removed_button")
+                )
+            }
+
             WhiteBorderPillButton(
                 text = "Leave Group",
                 onClick = { showLeaveConfirm = true },

@@ -1120,3 +1120,267 @@ test("Groups R19 P2-3: normalize-valid stored code cannot publish; owner regener
     })
   );
 });
+
+// ---------------------------------------------------------------------------
+// Round 20 Area B: removed-member revocation (P1), poison-row
+// guard bounds/cap (P2), corrupt-scalar heals (P3).
+// ---------------------------------------------------------------------------
+
+test("Groups R20 P1: removed member cannot get or rejoin; owner clear re-invites; non-owner cannot tamper", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const aliceRef = aliceDb.collection("groups").doc(GROUP_ID);
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const carolRef = carolDb.collection("groups").doc(GROUP_ID);
+
+  // Owner removes Bob: the same write records revocation.
+  await seedGroup(twoMemberGroup());
+  // Removing without recording revocation is denied.
+  await assertFails(
+    aliceRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    aliceRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      removedUserIds: [BOB_UID],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Removed Bob cannot read the doc (regenerated code
+  // stays secret) and cannot self-join raw.
+  await assertFails(bobRef.get());
+  await assertFails(
+    bobRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      removedUserIds: [BOB_UID],
+      updatedAtMillis: 3000,
+    })
+  );
+  // Bob also cannot clear his own revocation via join.
+  await assertFails(
+    bobRef.update({
+      memberIds: [ALICE_UID, BOB_UID],
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID)],
+      updatedAtMillis: 3000,
+    })
+  );
+
+  // A never-removed signed-in user still gets by id
+  // (documented groupId-capability residual) and may join
+  // carrying the list unchanged — but cannot tamper it.
+  await assertSucceeds(carolRef.get());
+  await assertFails(
+    carolRef.update({
+      memberIds: [ALICE_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID)],
+      updatedAtMillis: 3000,
+    })
+  );
+  await assertSucceeds(
+    carolRef.update({
+      memberIds: [ALICE_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID)],
+      removedUserIds: [BOB_UID],
+      updatedAtMillis: 3000,
+    })
+  );
+  // Non-owner Carol cannot clear/add revocation on stats.
+  const carolStats = (removedUserIds) =>
+    carolRef.update({
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID, 500)],
+      removedUserIds,
+      serverTotalCount: 500,
+      updatedAtMillis: 4000,
+    });
+  await assertFails(carolStats([]));
+  await assertFails(carolStats([BOB_UID, "dave_uid"]));
+  await assertSucceeds(carolStats([BOB_UID]));
+
+  // Owner clears the list (re-invite); Bob can read and
+  // join again.
+  await assertSucceeds(
+    aliceRef.update({ removedUserIds: [], updatedAtMillis: 5000 })
+  );
+  await assertSucceeds(bobRef.get());
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID, CAROL_UID, BOB_UID],
+      members: [
+        memberRow(ALICE_UID),
+        memberRow(CAROL_UID, 500),
+        memberRow(BOB_UID),
+      ],
+      updatedAtMillis: 6000,
+    })
+  );
+
+  // Self-leave never adds self to the revocation list.
+  await assertFails(
+    bobRef.update({
+      memberIds: [ALICE_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID, 500)],
+      removedUserIds: [BOB_UID],
+      updatedAtMillis: 7000,
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID, 500)],
+      updatedAtMillis: 7000,
+    })
+  );
+});
+
+test("Groups R20 P2: actor row bounds align with parse; ghost cleanup cap raised", async () => {
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  await seedGroup(twoMemberGroup());
+  const write = (row) =>
+    bobRef.update({
+      members: [memberRow(ALICE_UID), row],
+      updatedAtMillis: 2000,
+    });
+  // Invalid calendar date / week keys denied on own row.
+  await assertFails(write({ ...memberRow(BOB_UID), todayDateKey: "2026-99-99" }));
+  await assertFails(write({ ...memberRow(BOB_UID), todayDateKey: "2026-02-31" }));
+  await assertFails(write({ ...memberRow(BOB_UID), weeklyDateKey: "2026-W99" }));
+  await assertFails(write({ ...memberRow(BOB_UID), weeklyDateKey: "2026-W00" }));
+  // Stamp entries shape-checked.
+  await assertFails(write({ ...memberRow(BOB_UID), statsPushStamps: [42] }));
+  await assertFails(write({ ...memberRow(BOB_UID), statsPushStamps: [" padded "] }));
+  await assertFails(
+    write({ ...memberRow(BOB_UID), statsPushStamps: ["x".repeat(65)] })
+  );
+  await assertFails(
+    write({ ...memberRow(BOB_UID), statsPushStamps: ["a", "a"] })
+  );
+  await assertSucceeds(
+    write({ ...memberRow(BOB_UID, 500), statsPushStamps: ["stamp-1"] })
+  );
+
+  // >16 ghost rows clean up in one stats write (cap 32).
+  const ghosts = [];
+  for (let i = 0; i < 24; i++) ghosts.push(memberRow("ghost_" + i, i));
+  await seedGroup(
+    twoMemberGroup({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID), ...ghosts],
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+  // Leave also works over the same ghost mass.
+  await seedGroup(
+    twoMemberGroup({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID), ...ghosts],
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+});
+
+test("Groups R20 P3: corrupt scalars heal canonically; leave escapes padded name", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const statsWrite = (overrides) =>
+    bobRef.set({
+      ...twoMemberGroup(),
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+      ...overrides,
+    });
+
+  // Missing createdAt heals to 0 on a member stats write;
+  // an invented past date does not.
+  const noCreated = twoMemberGroup();
+  delete noCreated.createdAtMillis;
+  await seedGroup(noCreated);
+  await assertFails(statsWrite({ createdAtMillis: 1000 }));
+  await assertSucceeds(statsWrite({ createdAtMillis: 0 }));
+
+  // Negative / non-int createdAt likewise.
+  await seedGroup(twoMemberGroup({ createdAtMillis: -5 }));
+  await assertSucceeds(statsWrite({ createdAtMillis: 0 }));
+  await seedGroup(twoMemberGroup({ createdAtMillis: "yesterday" }));
+  await assertSucceeds(statsWrite({ createdAtMillis: 0 }));
+
+  // Stored id mismatch heals to the doc id.
+  await seedGroup(twoMemberGroup({ id: "grp_other" }));
+  await assertSucceeds(statsWrite({}));
+
+  // All-spaces name heals to the fallback only.
+  await seedGroup(twoMemberGroup({ name: "   " }));
+  await assertFails(statsWrite({ name: "Hijacked" }));
+  await assertSucceeds(statsWrite({ name: "1 Crore Group" }));
+
+  // Capital/padded period kind heals canonically; a real
+  // period change by a non-owner still fails.
+  await seedGroup(
+    twoMemberGroup({
+      targetPeriodKind: " Monthly ",
+      targetPeriodStartDateKey: " 2026-12-01 ",
+      targetPeriodEndDateKey: "2026-12-31",
+    })
+  );
+  await assertFails(
+    statsWrite({
+      targetPeriodKind: "weekly",
+      targetPeriodStartDateKey: "",
+      targetPeriodEndDateKey: "",
+    })
+  );
+  await assertSucceeds(
+    statsWrite({
+      targetPeriodKind: "monthly",
+      targetPeriodStartDateKey: "2026-12-01",
+      targetPeriodEndDateKey: "2026-12-31",
+    })
+  );
+
+  // Corrupt type/targetCount heal to canonical only.
+  await seedGroup(twoMemberGroup({ type: " Custom_Zikr ", zikrName: "Ya Allah" }));
+  await assertFails(statsWrite({ type: "main_durood", zikrName: "" }));
+  await assertSucceeds(statsWrite({ type: "custom_zikr", zikrName: "Ya Allah" }));
+  await seedGroup(twoMemberGroup({ targetCount: "lots" }));
+  await assertFails(statsWrite({ targetCount: 5 }));
+  await assertSucceeds(statsWrite({ targetCount: 10000000 }));
+
+  // Padded-over-80 name: non-owner stats denied (owner
+  // rename escape), but leave always works.
+  const longName = "  " + "H".repeat(90) + "  ";
+  await seedGroup(twoMemberGroup({ name: longName }));
+  await assertFails(statsWrite({ name: "H".repeat(80) }));
+  await assertSucceeds(
+    aliceDb.collection("groups").doc(GROUP_ID)
+      .update({ name: "Halqa", updatedAtMillis: 2000 })
+  );
+  await seedGroup(twoMemberGroup({ name: longName }));
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID)],
+      name: "H".repeat(80),
+      updatedAtMillis: 2000,
+    })
+  );
+});

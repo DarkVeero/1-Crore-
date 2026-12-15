@@ -87,7 +87,11 @@ object GroupCelebrationStore {
     fun markSeen(context: Context, userId: String, celebrationId: String) {
         if (celebrationId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = (prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet())
+        val existing = prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet()
+        // Round 20 Area B P3: already seen — no commit. The
+        // old path re-stamped and commit()ed on every call.
+        if (existing.any { seenIdOf(it) == celebrationId }) return
+        val updated = existing
             .filterNot { seenIdOf(it) == celebrationId }.toMutableSet()
         updated.add("$celebrationId|${System.currentTimeMillis()}")
         // Round 19 Area B P3-4: commit(), not apply() — a
@@ -201,10 +205,18 @@ object GroupCelebrationStore {
         weekTotal: Long,
         nowMillis: Long = System.currentTimeMillis()
     ) {
-        context.applicationContext
+        val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(weekSnapshotKey(userId, groupId), "$weekKey|${weekTotal.coerceAtLeast(0L)}|$nowMillis")
+        val key = weekSnapshotKey(userId, groupId)
+        val value = "$weekKey|${weekTotal.coerceAtLeast(0L)}|$nowMillis"
+        // Round 20 Area B P3: evaluation runs on every
+        // registry write (every tap); commit() only when the
+        // snapshot actually changed — the old path paid a
+        // synchronous prefs commit per evaluation even when
+        // week/total/stamp were identical.
+        if (prefs.getString(key, null) == value) return
+        prefs.edit()
+            .putString(key, value)
             // Round 19 Area B P3-4: commit(), not apply() —
             // losing the snapshot advance re-judged (or lost)
             // the closed week's notice after process death.
@@ -356,7 +368,10 @@ object GroupCelebrationStore {
         val snapshotPrefix = "$KEY_WEEK_SNAPSHOT_PREFIX${userId.trim().ifBlank { "default" }}_"
         prefs.all.keys.filter { it.startsWith(snapshotPrefix) }
             .forEach { editor.remove(it) }
-        editor.apply()
+        // Round 20 Area B P3: commit(), not apply() — a
+        // process death in the apply window resurrected the
+        // cleared user's seen ids / snapshots.
+        editor.commit()
     }
 
     fun resetForTest(context: Context) {
@@ -1132,13 +1147,33 @@ object GroupRepository {
             preserveLocal -> local
             else -> remote
         }
-        return if (winner.statsRowSynthesized &&
-            (winner.lifetimeTotalCount > 0L || winner.todayCount > 0L ||
-                winner.weeklyCount > 0L)
+        // Round 20 Area B P3: a synthesized "Friend" winner
+        // inherits the known name / joinedAt from the other
+        // side — materializing it later must not erase the
+        // member's identity or join date.
+        val loser = if (winner === local) remote else local
+        val identified = winner.copy(
+            displayName = if (
+                (winner.displayName.isBlank() ||
+                    winner.displayName == "Friend") &&
+                loser.displayName.isNotBlank() &&
+                loser.displayName != "Friend"
+            ) {
+                loser.displayName
+            } else {
+                winner.displayName
+            },
+            joinedAtMillis = winner.joinedAtMillis.takeIf { it > 0L }
+                ?: loser.joinedAtMillis
+        )
+        return if (identified.statsRowSynthesized &&
+            (identified.lifetimeTotalCount > 0L ||
+                identified.todayCount > 0L ||
+                identified.weeklyCount > 0L)
         ) {
-            winner.copy(statsRowSynthesized = false)
+            identified.copy(statsRowSynthesized = false)
         } else {
-            winner
+            identified
         }
     }
 
@@ -2608,15 +2643,21 @@ object GroupRepository {
     private fun lastSyncedMemberKey(groupId: String, userId: String): String =
         KEY_LAST_SYNCED_MEMBER_PREFIX + groupId + "|" + userId
 
-    // Stored as "lifetime|todayCount|todayDateKey|weeklyCount|weeklyDateKey|updatedAtMillis".
-    // The displayName is not stored (deltas never use it).
+    // Stored as "lifetime|todayCount|todayDateKey|weeklyCount|
+    // weeklyDateKey|updatedAtMillis|joinedAtMillis|stampsCsv|
+    // displayName" (Round 20 Area B P2: joinedAt/stamps/name
+    // ride the baseline so a forged backdated joinedAt,
+    // forged stamp list or Friend-name materialization is
+    // detectable/restorable; the name is the remainder and
+    // may itself contain '|'). Legacy 6-part rows still read
+    // (joinedAt 0, no stamps, blank name).
     private fun readLastSyncedMember(context: Context, groupId: String, userId: String): GroupMemberProgress? {
         if (groupId.isBlank() || userId.isBlank()) return null
         val raw = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(lastSyncedMemberKey(groupId, userId), null) ?: return null
         val parts = raw.split("|")
-        if (parts.size != 6) return null
+        if (parts.size != 6 && parts.size < 9) return null
         val lifetime = parts[0].toLongOrNull() ?: return null
         val today = parts[1].toLongOrNull() ?: return null
         val weekly = parts[3].toLongOrNull() ?: return null
@@ -2626,14 +2667,82 @@ object GroupRepository {
         // date/week keys or a future stamp into delta math.
         return GroupMemberProgress(
             userId = userId,
-            displayName = "",
+            displayName = if (parts.size >= 9) {
+                parts.drop(8).joinToString("|").trim()
+                    .truncateSurrogateSafe(80).trim()
+            } else {
+                ""
+            },
             todayCount = today.coerceIn(0L, 100_000_000L),
             todayDateKey = boundedDateKey(parts[2]),
             lifetimeTotalCount = lifetime.coerceIn(0L, 1_000_000_000_000L),
             weeklyCount = weekly.coerceIn(0L, 100_000_000L),
             weeklyDateKey = boundedWeeklyKey(parts[4]),
-            updatedAtMillis = boundedTimestamp(updatedAt)
+            updatedAtMillis = boundedTimestamp(updatedAt),
+            joinedAtMillis = if (parts.size >= 9) {
+                boundedTimestamp(parts[6].toLongOrNull() ?: 0L)
+            } else {
+                0L
+            },
+            statsPushStamps = if (parts.size >= 9) {
+                boundedStatsPushStamps(
+                    parts[7].split(",").filter { it.isNotEmpty() }
+                )
+            } else {
+                emptyList()
+            }
         )
+    }
+
+    /**
+     * Round 20 Area B P2: encode a baseline row, preserving
+     * the known joinedAt / stamps / name when [member]'s
+     * stamp has not advanced past [existing] — a baseline
+     * advance must never persist a forged backdated
+     * joinedAt, a forged stamp list, or a synthesized
+     * "Friend" name over the known truth. A stamp-advanced
+     * row (this account's own later push, another device
+     * included) carries its own values.
+     */
+    internal fun encodeLastSyncedMember(
+        member: GroupMemberProgress,
+        stamp: Long,
+        existing: GroupMemberProgress?
+    ): String {
+        val advanced = existing == null ||
+            member.updatedAtMillis > existing.updatedAtMillis
+        val joinedAt = when {
+            advanced && member.joinedAtMillis > 0L ->
+                member.joinedAtMillis
+            existing != null && existing.joinedAtMillis > 0L ->
+                existing.joinedAtMillis
+            else -> member.joinedAtMillis
+        }
+        val stamps = if (advanced) {
+            member.statsPushStamps
+        } else {
+            existing?.statsPushStamps ?: member.statsPushStamps
+        }.filter { stampValue ->
+            stampValue.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+        }
+        val name = when {
+            member.displayName.isNotBlank() &&
+                member.displayName != "Friend" -> member.displayName
+            existing != null && existing.displayName.isNotBlank() ->
+                existing.displayName
+            else -> member.displayName
+        }
+        return listOf(
+            member.lifetimeTotalCount.toString(),
+            member.todayCount.toString(),
+            member.todayDateKey,
+            member.weeklyCount.toString(),
+            member.weeklyDateKey,
+            stamp.toString(),
+            joinedAt.toString(),
+            stamps.joinToString(","),
+            name
+        ).joinToString("|")
     }
 
     // Only ever moves forward in updatedAtMillis: a merge adopting an
@@ -2645,14 +2754,9 @@ object GroupRepository {
         if (groupId.isBlank() || member.userId.isBlank()) return
         val existing = readLastSyncedMember(context, groupId, member.userId)
         if (existing != null && member.updatedAtMillis < existing.updatedAtMillis) return
-        val raw = listOf(
-            member.lifetimeTotalCount.toString(),
-            member.todayCount.toString(),
-            member.todayDateKey,
-            member.weeklyCount.toString(),
-            member.weeklyDateKey,
-            member.updatedAtMillis.toString()
-        ).joinToString("|")
+        val raw = encodeLastSyncedMember(
+            member, member.updatedAtMillis, existing
+        )
         // Round 18 Area B P3-8: commit(), not apply() — a
         // process death in the apply window lost the
         // baseline advance and the next push re-sent the
@@ -2686,14 +2790,7 @@ object GroupRepository {
             member.updatedAtMillis,
             (existing?.updatedAtMillis ?: 0L) + 1L
         )
-        val raw = listOf(
-            member.lifetimeTotalCount.toString(),
-            member.todayCount.toString(),
-            member.todayDateKey,
-            member.weeklyCount.toString(),
-            member.weeklyDateKey,
-            stamp.toString()
-        ).joinToString("|")
+        val raw = encodeLastSyncedMember(member, stamp, existing)
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -2766,7 +2863,15 @@ object GroupRepository {
                 val baseline = readLastSyncedMember(
                     context, groupId, mergedMember.userId
                 )
-                if (!cloudRowRegressedVsBaseline(remoteMember, baseline)) {
+                // Round 20 Area B P2/P3: never advance onto
+                // a forged row (inflation / joinedAt /
+                // stamps / name included) or a synthesized
+                // zero row (absence of data is not a
+                // baseline; it manufactured proven-zero
+                // aggregates for the history mirror).
+                if (!remoteMember.statsRowSynthesized &&
+                    !cloudRowForgedVsBaseline(remoteMember, baseline)
+                ) {
                     writeLastSyncedMemberIfNewer(context, groupId, remoteMember)
                 }
             }
@@ -4468,6 +4573,8 @@ object GroupRepository {
 
         val updatedGroup = targetGroup.copy(
             members = updatedMembers,
+            removedUserIds = targetGroup.removedUserIds
+                .filterNot { it == userId },
             serverTotalCount = updatedMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
             updatedAtMillis = maxOf(targetGroup.updatedAtMillis, nowMillis)
         )
@@ -4494,6 +4601,87 @@ object GroupRepository {
         // and the cloud retry are safe.
         clearRejoinState(context, updatedGroup.id, userId)
         return Result.success(mergedLocalJoin)
+    }
+
+    /**
+     * Round 20 Area B P1: owner re-invite — clear the
+     * removed-member revocation list in one owner-arm
+     * transaction so removed members may join again with
+     * the invite code/link. Returns true when the cloud
+     * list is clear (or already was).
+     */
+    suspend fun clearRemovedMembers(
+        context: Context,
+        ownerUserId: String,
+        groupId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean = groupWriteMutex.withLock {
+        clearRemovedMembersLocked(context, ownerUserId, groupId, nowMillis)
+    }
+
+    private suspend fun clearRemovedMembersLocked(
+        context: Context,
+        ownerUserId: String,
+        groupId: String,
+        nowMillis: Long
+    ): Boolean {
+        if (deletionBlocked(context, ownerUserId)) return false
+        if (!isValidFirestoreId(groupId) || ownerUserId.isBlank()) {
+            return false
+        }
+        val db = firestoreOrNull(context) ?: return false
+        if (!actorStillSignedIn(ownerUserId)) return false
+        cloudGroupWritesForTest.incrementAndGet()
+        val docRef = db.collection("groups").document(groupId)
+        val cleared = runCatchingCancellable {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    if (!actorStillSignedIn(ownerUserId)) {
+                        return@runTransaction null
+                    }
+                    val snap = tx.get(docRef)
+                    if (!snap.exists()) return@runTransaction null
+                    val base = parseFirestoreGroupDoc(snap.id, snap.data)
+                        ?: return@runTransaction null
+                    if (ownerUserId !in base.effectiveOwnerUserIds()) {
+                        return@runTransaction null
+                    }
+                    if (base.removedUserIds.isEmpty()) {
+                        return@runTransaction base
+                    }
+                    val updated = base.copy(
+                        creatorUserId = healedCreatorUserId(base),
+                        ownerUserIds = base.effectiveOwnerUserIds(),
+                        removedUserIds = emptyList(),
+                        updatedAtMillis = maxOf(
+                            base.updatedAtMillis + 1L, nowMillis
+                        )
+                    )
+                    tx.set(docRef, toFirestoreMap(updated))
+                    updated
+                }.await()
+            }
+        }.onFailure { err ->
+            Log.i(
+                LOG_TAG,
+                "Group $groupId clear-removed deferred (${err.message})"
+            )
+        }.getOrNull() ?: return false
+        // Reflect locally at once (merge keeps cloud fields;
+        // the cleared list is the cloud truth now).
+        getGroupById(context, groupId)?.let { local ->
+            putGroupInRegistry(
+                context,
+                local.copy(
+                    removedUserIds = cleared.removedUserIds,
+                    updatedAtMillis = maxOf(
+                        local.updatedAtMillis,
+                        cleared.updatedAtMillis
+                    )
+                )
+            )
+        }
+        return true
     }
 
     suspend fun renameGroup(
@@ -5409,6 +5597,13 @@ object GroupRepository {
             members = remainingMembers,
             creatorUserId = nextCreator,
             ownerUserIds = nextOwners,
+            // Round 20 Area B P1: owner-removal revokes
+            // rejoin until an owner clears the list.
+            removedUserIds = (group.removedUserIds + targetUserId)
+                .distinct(),
+            rawExtraMemberRows = group.rawExtraMemberRows.filterNot {
+                (it as? Map<*, *>)?.get("userId") == targetUserId
+            },
             serverTotalCount = remainingMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
             updatedAtMillis = maxOf(nowMillis, group.updatedAtMillis + 1L)
         )
@@ -6274,7 +6469,27 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) return GroupStatsPushOutcome.FAILED
         return statsPushMutex.withLock {
             val group = getGroupById(context, groupId) ?: return@withLock GroupStatsPushOutcome.SYNCED
-            val member = group.members.firstOrNull { it.userId == userId } ?: return@withLock GroupStatsPushOutcome.SYNCED
+            val storedMember = group.members.firstOrNull { it.userId == userId } ?: return@withLock GroupStatsPushOutcome.SYNCED
+            // Round 20 Area B P3: a synthesized "Friend" row
+            // materializes with the profile's known name,
+            // never the placeholder.
+            val member = if (
+                storedMember.displayName.isBlank() ||
+                storedMember.displayName == "Friend"
+            ) {
+                val profileName = runCatchingCancellable {
+                    DuroodRepository(context.applicationContext)
+                        .getProfileOnce(userId)
+                }.getOrNull()?.displayName
+                    ?.takeIf { it.isNotBlank() && it != "Friend" }
+                if (profileName != null) {
+                    storedMember.copy(displayName = profileName)
+                } else {
+                    storedMember
+                }
+            } else {
+                storedMember
+            }
             when (val result = upsertMemberStatsTransactionBestEffort(context, group.id, member)) {
                 is MemberStatsTxResult.Pushed -> {
                     // Fix 187: only SYNCED when the registry still holds
@@ -6696,8 +6911,15 @@ object GroupRepository {
             // members[] row in the cloud doc) can never confirm
             // the aggregates — confirming against its zeros
             // capped the push to empty and wiped the doc.
-            aggregatesConfirmed = serverConfirmed && refreshedMember != null &&
-                !refreshedMember.statsRowSynthesized && (
+            // Round 20 Area B P3: a zero materialized row
+            // with history days but no baseline on this
+            // phone never confirms (see
+            // historyAggregatesConfirmable).
+            aggregatesConfirmed = serverConfirmed &&
+                historyAggregatesConfirmable(
+                    refreshedMember, docTotal,
+                    readLastSyncedMember(context, groupId, userId) != null
+                ) && refreshedMember != null && (
                 docTotal > refreshedMember.lifetimeTotalCount ||
                     (existingDoc.days[today.toString()] ?: 0L) >
                         refreshedMember.effectiveTodayCount(today.toString()) ||
@@ -6712,6 +6934,11 @@ object GroupRepository {
         }.getOrNull()
         val displayName = profile?.displayName?.takeIf { it.isNotBlank() }
             ?: fallbackDisplayName.takeIf { it.isNotBlank() }
+            // Round 20 Area B P3: a synthesized "Friend" row
+            // must not overwrite the history doc's known name.
+            ?: existingDoc.displayName.takeIf {
+                it.isNotBlank() && it != "Friend"
+            }
             ?: group.members.firstOrNull { it.userId == userId }?.displayName
             ?: "Friend"
         val ledgerDays = readGroupDailyLedgerForGroup(context, groupId, userId)
@@ -9216,6 +9443,17 @@ object GroupRepository {
                     if (base.members.any { it.userId == member.userId }) {
                         return@runTransaction CloudJoinOutcome.Success(base)
                     }
+                    // Round 20 Area B P1: a removed member
+                    // cannot rejoin raw with the group id /
+                    // old code — an owner must clear the
+                    // revocation list first (rules deny the
+                    // self-join arm and the group get too).
+                    if (member.userId in base.removedUserIds) {
+                        return@runTransaction CloudJoinOutcome.Error(
+                            "You were removed from this group. Ask an owner to allow you to rejoin.",
+                            permanent = true
+                        )
+                    }
                     val updatedMembers = base.members.plus(member)
                     val updated = base.copy(
                         // P1-4: tx writes the healed owner/creator
@@ -10517,6 +10755,12 @@ object GroupRepository {
             creatorUserId = creator,
             ownerUserIds = listOf(creator),
             members = listOf(uploadRow),
+            // Round 20 P1/P2: revocation list rides the
+            // create (creator excluded); verbatim extras
+            // never do (create arm: exactly one row).
+            removedUserIds = group.removedUserIds
+                .filterNot { it == creator },
+            rawExtraMemberRows = emptyList(),
             serverTotalCount = uploadRow.lifetimeTotalCount.coerceAtLeast(0L)
         )
     }
@@ -10619,7 +10863,8 @@ object GroupRepository {
                             docRef,
                             toFirestoreMap(
                                 uploadGroup,
-                                includeTargetPeriodKind = includePeriod
+                                includeTargetPeriodKind = includePeriod,
+                                preserveRawRows = false
                             )
                         )
                         true
@@ -11348,6 +11593,9 @@ object GroupRepository {
     /** Round 13 P1: bounded stamp list kept on a member row. */
     internal const val MAX_STATS_PUSH_STAMPS = 8
 
+    /** Round 20 Area B P1: removedUserIds bound (rules mirror). */
+    internal const val MAX_REMOVED_USER_IDS = 1000
+
     /** Stamps from an untrusted source: bounded strings, capped. */
     internal fun boundedStatsPushStamps(raw: List<*>?): List<String> =
         raw.orEmpty()
@@ -11401,6 +11649,54 @@ object GroupRepository {
      * each field restores to at least the baseline truth
      * (today/weekly only within the same period key).
      */
+    /**
+     * Round 20 Area B P2: the cloud row differs from the
+     * last-synced baseline WITHOUT a stamp advance — in
+     * EITHER direction. Round 19 healed only regression
+     * (deflation); an INFLATED row at-or-below the baseline
+     * stamp persisted the same way (delta applied on top,
+     * baseline advanced onto the forged row), as did a
+     * backdated/erased joinedAtMillis, a forged
+     * statsPushStamps list and a forged display name. A
+     * legit push by this account (another device included)
+     * always stamps max(base, local)+1 and appends its push
+     * stamp, so any counted-field / joinedAt / stamps /
+     * name difference at-or-below the baseline stamp cannot
+     * be this account's own write. Legacy baselines without
+     * joinedAt/stamps/name skip those three checks. A
+     * stamp-advanced forge stays indistinguishable from
+     * another device's write — the rules changed-row guard
+     * is the root fix there.
+     */
+    internal fun cloudRowForgedVsBaseline(
+        baseMember: GroupMemberProgress?,
+        baseline: GroupMemberProgress?
+    ): Boolean {
+        if (baseMember == null || baseline == null) return false
+        if (baseMember.statsRowSynthesized) {
+            // Row deleted: synthesized zero against a
+            // baseline that had counts.
+            return baseline.lifetimeTotalCount > 0L ||
+                baseline.todayCount > 0L ||
+                baseline.weeklyCount > 0L
+        }
+        if (baseMember.updatedAtMillis > baseline.updatedAtMillis) {
+            return false
+        }
+        return baseMember.lifetimeTotalCount !=
+                baseline.lifetimeTotalCount ||
+            baseMember.todayCount != baseline.todayCount ||
+            baseMember.todayDateKey != baseline.todayDateKey ||
+            baseMember.weeklyCount != baseline.weeklyCount ||
+            baseMember.weeklyDateKey != baseline.weeklyDateKey ||
+            (baseline.joinedAtMillis > 0L &&
+                baseMember.joinedAtMillis != baseline.joinedAtMillis) ||
+            (baseline.statsPushStamps.isNotEmpty() &&
+                baseMember.statsPushStamps != baseline.statsPushStamps) ||
+            (baseline.displayName.isNotBlank() &&
+                baseMember.displayName != baseline.displayName)
+    }
+
     internal fun forgeHealedMemberCounts(
         local: GroupMemberProgress,
         baseline: GroupMemberProgress
@@ -11412,20 +11708,76 @@ object GroupRepository {
                 local.weeklyCount
             )
         }
+        // Round 20 Area B P2: baseline EXACT, not max — the
+        // local row may have adopted an INFLATED forged row,
+        // and max(local, baseline) persisted the inflation.
+        // A newer period key than the baseline's is this
+        // phone's new day/week (taps the baseline predates);
+        // its count stands, capped by the restored lifetime.
         return Triple(
-            maxOf(local.lifetimeTotalCount, baseline.lifetimeTotalCount),
-            if (local.todayDateKey == baseline.todayDateKey) {
-                maxOf(local.todayCount, baseline.todayCount)
-            } else {
-                local.todayCount
+            baseline.lifetimeTotalCount,
+            when {
+                local.todayDateKey == baseline.todayDateKey ->
+                    baseline.todayCount
+                local.todayDateKey > baseline.todayDateKey ->
+                    minOf(
+                        local.todayCount,
+                        baseline.lifetimeTotalCount
+                    )
+                else -> 0L
             },
-            if (local.weeklyDateKey == baseline.weeklyDateKey) {
-                maxOf(local.weeklyCount, baseline.weeklyCount)
-            } else {
-                local.weeklyCount
+            when {
+                local.weeklyDateKey == baseline.weeklyDateKey ->
+                    baseline.weeklyCount
+                local.weeklyDateKey > baseline.weeklyDateKey ->
+                    minOf(
+                        local.weeklyCount,
+                        baseline.lifetimeTotalCount
+                    )
+                else -> 0L
             }
         )
     }
+
+    /**
+     * Round 20 Area B P3: may the history mirror confirm
+     * aggregates against [member] and cap the history doc
+     * to them? Never from a synthesized row, and never
+     * from a ZERO materialized row when history days exist
+     * but this phone has no baseline proving the zero —
+     * that zero may be a just-materialized absence-of-row
+     * (name "Friend", joinedAt lost) while the doc holds
+     * the member's real days; confirming wiped them.
+     */
+    internal fun historyAggregatesConfirmable(
+        member: GroupMemberProgress?,
+        docTotal: Long,
+        hasBaseline: Boolean
+    ): Boolean =
+        member != null && !member.statsRowSynthesized &&
+            (hasBaseline || member.lifetimeTotalCount > 0L ||
+                docTotal <= 0L)
+
+    /**
+     * Round 20 Area B P3: a synthesized zero base row with
+     * a synthesized zero local row, no baseline, no known
+     * name and no joinedAt must NOT materialize — writing
+     * that "Friend"/0 row manufactures proven-zero
+     * aggregates the mirror then caps history against.
+     * Materialize once identity/counts/baseline exist.
+     */
+    internal fun synthesizedMaterializeSkipped(
+        baseMember: GroupMemberProgress?,
+        member: GroupMemberProgress,
+        hasBaseline: Boolean
+    ): Boolean =
+        baseMember != null && baseMember.statsRowSynthesized &&
+            member.statsRowSynthesized &&
+            member.lifetimeTotalCount <= 0L &&
+            member.todayCount <= 0L && member.weeklyCount <= 0L &&
+            !hasBaseline && member.joinedAtMillis <= 0L &&
+            (member.displayName.isBlank() ||
+                member.displayName == "Friend")
 
     /**
      * Round 19 Area B P3-3: zero-delta verdict for the
@@ -11695,8 +12047,14 @@ object GroupRepository {
                     // stamp advance) — restore absolute
                     // instead of applying the delta onto the
                     // forged base, which persisted it.
+                    // Round 20 Area B P2: forged in EITHER
+                    // direction (inflation included), plus
+                    // joinedAt/stamps/name — restore absolute
+                    // instead of applying the delta onto the
+                    // forged base and advancing the baseline
+                    // onto it.
                     val cloudRowRegressed =
-                        cloudRowRegressedVsBaseline(baseMember, baseline)
+                        cloudRowForgedVsBaseline(baseMember, baseline)
                     if (cloudRowRegressed && baseline != null) {
                         val healed = forgeHealedMemberCounts(
                             member, baseline
@@ -11713,11 +12071,45 @@ object GroupRepository {
                         // in the cloud doc, whatever the local
                         // row's provenance was.
                         statsRowSynthesized = false,
+                        // Round 20 Area B P2/P3: known name
+                        // survives a synthesized "Friend" local
+                        // row / forged name adoption — baseline
+                        // name wins unless this phone's row is
+                        // newer (a real rename intent).
+                        displayName = when {
+                            baseline != null &&
+                                baseline.displayName.isNotBlank() &&
+                                member.updatedAtMillis <=
+                                    baseline.updatedAtMillis ->
+                                baseline.displayName
+                            member.displayName.isNotBlank() &&
+                                member.displayName != "Friend" ->
+                                member.displayName
+                            baseline != null &&
+                                baseline.displayName.isNotBlank() ->
+                                baseline.displayName
+                            baseMember != null &&
+                                baseMember.displayName.isNotBlank() &&
+                                baseMember.displayName != "Friend" ->
+                                baseMember.displayName
+                            else -> member.displayName
+                        },
                         // P2-10: joinedAt survives the stats push —
                         // a local row without it (legacy) must not
                         // erase the cloud row's join date.
-                        joinedAtMillis = member.joinedAtMillis.takeIf { it > 0L }
-                            ?: baseMember?.joinedAtMillis ?: 0L,
+                        // Round 20 P2: a forged backdated/erased
+                        // joinedAt restores the baseline's.
+                        joinedAtMillis = when {
+                            cloudRowRegressed && baseline != null &&
+                                baseline.joinedAtMillis > 0L ->
+                                baseline.joinedAtMillis
+                            member.joinedAtMillis > 0L ->
+                                member.joinedAtMillis
+                            baseMember != null &&
+                                baseMember.joinedAtMillis > 0L ->
+                                baseMember.joinedAtMillis
+                            else -> baseline?.joinedAtMillis ?: 0L
+                        },
                         lifetimeTotalCount = newLifetime,
                         todayCount = newToday,
                         todayDateKey = member.todayDateKey,
@@ -11728,10 +12120,17 @@ object GroupRepository {
                         // to the CLOUD base's list (bounded) —
                         // proof of landing that survives later
                         // foreign pushes appending their own.
+                        // Round 20 P2: a forged stamp list is
+                        // replaced by the baseline's, never
+                        // carried forward.
                         statsPushStamps = (
-                            (baseMember?.statsPushStamps ?: emptyList()) +
-                                pushStamp
-                            ).takeLast(MAX_STATS_PUSH_STAMPS)
+                            (if (cloudRowRegressed && baseline != null) {
+                                baseline.statsPushStamps
+                            } else {
+                                baseMember?.statsPushStamps ?: emptyList()
+                            }) + pushStamp
+                            ).takeLast(MAX_STATS_PUSH_STAMPS),
+                        rawFirestoreRow = null
                     )
                     attemptedMember.set(newMember)
                     // Fix 322 Step 6: zero-delta — the local member
@@ -11748,7 +12147,9 @@ object GroupRepository {
                     // row materializes and a regressed row
                     // restores even at zero delta (see
                     // statsPushNoDelta).
-                    val noDelta = statsPushNoDelta(
+                    val noDelta = synthesizedMaterializeSkipped(
+                        baseMember, member, baseline != null
+                    ) || statsPushNoDelta(
                         baseMember, member,
                         newLifetime, newToday, newWeekly,
                         cloudRowRegressed
@@ -11908,14 +12309,19 @@ object GroupRepository {
                     // Round 12 P2-1: a failure-path verified
                     // server row advances the baseline
                     // unconditionally (stamp guard bypass).
-                    if (verifiedFromFailure) {
-                        writeLastSyncedMemberVerified(
-                            context, groupId, mergedMember
-                        )
-                    } else {
-                        writeLastSyncedMemberIfNewer(
-                            context, groupId, mergedMember
-                        )
+                    // Round 20 Area B P3: never advance the
+                    // baseline onto a synthesized zero row
+                    // (materialize-skip path returns the base).
+                    if (!mergedMember.statsRowSynthesized) {
+                        if (verifiedFromFailure) {
+                            writeLastSyncedMemberVerified(
+                                context, groupId, mergedMember
+                            )
+                        } else {
+                            writeLastSyncedMemberIfNewer(
+                                context, groupId, mergedMember
+                            )
+                        }
                     }
                     // Round 10 Area B P1-1: this merge-back is
                     // NOT a listener merge — the pushed row must
@@ -12091,6 +12497,42 @@ object GroupRepository {
                         ) {
                             tx.delete(historyRef)
                         }
+                        // Round 20 Area B P1: an owner-remove
+                        // retry whose original removal landed
+                        // without recording revocation (old
+                        // client) records it now — owner arm.
+                        // Self-leave never adds self.
+                        if (actorUserId != userId &&
+                            actorUserId in base.effectiveOwnerUserIds() &&
+                            base.members.isNotEmpty() &&
+                            userId !in base.removedUserIds
+                        ) {
+                            tx.set(
+                                docRef,
+                                toFirestoreMap(
+                                    base.copy(
+                                        creatorUserId =
+                                            healedCreatorUserId(base),
+                                        ownerUserIds =
+                                            base.effectiveOwnerUserIds(),
+                                        removedUserIds =
+                                            (base.removedUserIds + userId)
+                                                .distinct(),
+                                        rawExtraMemberRows =
+                                            base.rawExtraMemberRows
+                                                .filterNot {
+                                                    (it as? Map<*, *>)
+                                                        ?.get("userId") ==
+                                                        userId
+                                                },
+                                        updatedAtMillis = maxOf(
+                                            base.updatedAtMillis + 1L,
+                                            nowMillis
+                                        )
+                                    )
+                                )
+                            )
+                        }
                         if (base.members.isEmpty() &&
                             actorUserId == base.creatorUserId
                         ) {
@@ -12142,6 +12584,22 @@ object GroupRepository {
                         members = remaining,
                         ownerUserIds = txOwners,
                         creatorUserId = txCreator,
+                        // Round 20 Area B P1: owner-removal
+                        // adds the target to the revocation
+                        // list; self-leave carries it
+                        // unchanged (never adds self). The
+                        // departing member's verbatim extra
+                        // rows go with them.
+                        removedUserIds = if (actorUserId != userId) {
+                            (base.removedUserIds + userId).distinct()
+                        } else {
+                            base.removedUserIds
+                        },
+                        rawExtraMemberRows = base.rawExtraMemberRows
+                            .filterNot {
+                                (it as? Map<*, *>)?.get("userId") ==
+                                    userId
+                            },
                         serverTotalCount = remaining.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
                         updatedAtMillis = maxOf(base.updatedAtMillis + 1L, nowMillis)
                     )
@@ -12448,16 +12906,139 @@ object GroupRepository {
     // doc on the next tap/join/rename after it finally landed. A
     // WEEK group with no range omits them (missing = WEEK), so old
     // docs and old rules keep working until the rules deploy.
-    private fun toFirestoreMap(group: GroupItem, includeTargetPeriodKind: Boolean? = null): Map<String, Any?> {
+    /**
+     * Round 20 Area B P2: canonical stored name — trim,
+     * truncate, trim AGAIN (truncation can leave a trailing
+     * space at char 80, which the rules' trimmed check
+     * denied on the actor's own row / group name).
+     */
+    internal fun canonicalGroupName(raw: String?, fallback: String): String =
+        raw?.trim()?.truncateSurrogateSafe(80)?.trim()
+            ?.ifBlank { fallback } ?: fallback
+
+    /** Canonical members[] row map for [member] (actor row). */
+    internal fun canonicalMemberRowMap(
+        member: GroupMemberProgress
+    ): Map<String, Any?> {
+        val memberMap = mutableMapOf<String, Any?>(
+            "userId" to member.userId,
+            "displayName" to canonicalGroupName(
+                member.displayName, "Friend"
+            ),
+            "todayCount" to member.todayCount
+                .coerceIn(0L, MAX_GROUP_DAY_COUNT),
+            "todayDateKey" to boundedDateKey(member.todayDateKey),
+            "lifetimeTotalCount" to member.lifetimeTotalCount
+                .coerceIn(0L, MAX_GROUP_LIFETIME_COUNT),
+            "weeklyCount" to member.weeklyCount
+                .coerceIn(0L, MAX_GROUP_DAY_COUNT),
+            "weeklyDateKey" to boundedWeeklyKey(member.weeklyDateKey),
+            "updatedAtMillis" to member.updatedAtMillis
+                .coerceAtLeast(0L)
+        )
+        // P2-9: joinedAtMillis rides only when known (>0).
+        if (member.joinedAtMillis > 0L) {
+            memberMap["joinedAtMillis"] = member.joinedAtMillis
+        }
+        // Round 13 P1: push stamps ride only when present.
+        if (member.statsPushStamps.isNotEmpty()) {
+            memberMap["statsPushStamps"] =
+                boundedStatsPushStamps(member.statsPushStamps)
+        }
+        return memberMap
+    }
+
+    /**
+     * Round 20 Area B P2 (poison row): true when [member]'s
+     * parsed fields are exactly what its verbatim cloud row
+     * parses to — the write then re-emits the raw row
+     * byte-identical, so another member's drifted row never
+     * enters the changed-row diff. Timestamp fields tolerate
+     * the parse clamp (a stored stamp beyond now+5min parses
+     * to the clamp ceiling, which moves with the clock; the
+     * raw value is the truth either way).
+     */
+    internal fun memberRowUnchangedFromRaw(
+        member: GroupMemberProgress
+    ): Boolean {
+        val raw = member.rawFirestoreRow ?: return false
+        val parsed = parseMemberRow(raw) ?: return false
+        fun stampMatches(memberStamp: Long, rawStamp: Long): Boolean =
+            memberStamp == rawStamp ||
+                (rawStamp > memberStamp &&
+                    memberStamp > System.currentTimeMillis())
+        return parsed.userId == member.userId &&
+            parsed.displayName == member.displayName &&
+            parsed.todayCount == member.todayCount &&
+            parsed.todayDateKey == member.todayDateKey &&
+            parsed.lifetimeTotalCount == member.lifetimeTotalCount &&
+            parsed.weeklyCount == member.weeklyCount &&
+            parsed.weeklyDateKey == member.weeklyDateKey &&
+            stampMatches(
+                member.updatedAtMillis, parsed.updatedAtMillis
+            ) &&
+            stampMatches(
+                member.joinedAtMillis, parsed.joinedAtMillis
+            ) &&
+            parsed.statsPushStamps == member.statsPushStamps &&
+            !member.statsRowSynthesized
+    }
+
+    private fun toFirestoreMap(
+        group: GroupItem,
+        includeTargetPeriodKind: Boolean? = null,
+        // Round 20 P2: create writes canonical rows only —
+        // there is no stored row to preserve verbatim, and
+        // the create arm shape-checks the creator row.
+        preserveRawRows: Boolean = true
+    ): Map<String, Any?> {
+        // Round 6 Area B P1 (never write zero row): a
+        // synthesized ZERO row is omitted from members[]
+        // (memberIds still lists the member; rules allow
+        // members.size() <= memberIds.size()).
+        val writtenMembers = group.members.filterNot { member ->
+            member.statsRowSynthesized &&
+                member.lifetimeTotalCount <= 0L &&
+                member.todayCount <= 0L &&
+                member.weeklyCount <= 0L
+        }
+        val memberRows: List<Any?> = writtenMembers.map { member ->
+            // Round 20 Area B P2: unchanged rows ride
+            // verbatim; only a changed (actor) row is
+            // canonicalized.
+            if (preserveRawRows &&
+                memberRowUnchangedFromRaw(member)
+            ) {
+                member.rawFirestoreRow
+            } else {
+                canonicalMemberRowMap(member)
+            }
+        }
+        // Round 20 Area B P2: dropped ghost/duplicate rows
+        // ride verbatim too, up to the members<=memberIds
+        // capacity — dropping them all at once exceeded the
+        // rules' changed-row diff cap. Only the excess over
+        // capacity (at most the rows this write materializes)
+        // is dropped, a small diff the guard allows.
+        val extraCapacity = (group.members.size - memberRows.size)
+            .coerceAtLeast(0)
+        val extraRows = if (preserveRawRows) {
+            group.rawExtraMemberRows.take(extraCapacity)
+        } else {
+            emptyList()
+        }
+        val memberIdSet = group.members.mapTo(mutableSetOf()) {
+            it.userId
+        }
         val map = mutableMapOf<String, Any?>(
             "id" to group.id,
             // Round 19 P3-2: the writer never emits a padded
             // name/zikr/displayName (rules store trimmed).
-            "name" to group.name.trim().truncateSurrogateSafe(80),
+            "name" to canonicalGroupName(group.name, "1 Crore Group"),
             "inviteCode" to GroupLogic.normalizeInviteCode(group.inviteCode),
             "type" to group.type.wireValue,
             "zikrName" to group.zikrName?.trim()
-                ?.truncateSurrogateSafe(80).orEmpty(),
+                ?.truncateSurrogateSafe(80)?.trim().orEmpty(),
             "targetCount" to group.targetCount,
             // Fix 314: 0 = no weekly target (rules validate int 0..100M).
             "weeklyTargetCount" to (group.weeklyTargetCount ?: 0L),
@@ -12467,51 +13048,28 @@ object GroupRepository {
             "ownerUserIds" to group.effectiveOwnerUserIds(),
             "memberIds" to group.members.map { it.userId },
             "serverTotalCount" to group.effectiveGroupTotal,
-            "createdAtMillis" to group.createdAtMillis,
-            "updatedAtMillis" to group.updatedAtMillis,
-            // Round 6 Area B P1 (never write zero row): a
-            // synthesized ZERO row is omitted from members[]
-            // (memberIds still lists the member; rules allow
-            // members.size() <= memberIds.size()). Writing it
-            // made the zero a real, "proven" row and the
-            // mirror then capped the member's history to it.
-            // A synthesized row carrying counts is real data
-            // and writes normally.
-            "members" to group.members.filterNot { member ->
-                member.statsRowSynthesized &&
-                    member.lifetimeTotalCount <= 0L &&
-                    member.todayCount <= 0L &&
-                    member.weeklyCount <= 0L
-            }.map { member ->
-                // P2-9: joinedAtMillis rides only when known (>0).
-                // Legacy members parse as 0 and stay byte-identical,
-                // so the rules' exactly-one-member-changes diff for
-                // stats/join writes is never broken by the new key
-                // appearing on every member at once.
-                val memberMap = mutableMapOf<String, Any?>(
-                    "userId" to member.userId,
-                    "displayName" to member.displayName.trim()
-                        .ifBlank { "Friend" }
-                        .truncateSurrogateSafe(80),
-                    "todayCount" to member.todayCount,
-                    "todayDateKey" to member.todayDateKey,
-                    "lifetimeTotalCount" to member.lifetimeTotalCount,
-                    "weeklyCount" to member.weeklyCount,
-                    "weeklyDateKey" to member.weeklyDateKey,
-                    "updatedAtMillis" to member.updatedAtMillis
-                )
-                if (member.joinedAtMillis > 0L) {
-                    memberMap["joinedAtMillis"] = member.joinedAtMillis
-                }
-                // Round 13 P1: push stamps ride only when
-                // present (legacy rows stay byte-identical).
-                if (member.statsPushStamps.isNotEmpty()) {
-                    memberMap["statsPushStamps"] =
-                        boundedStatsPushStamps(member.statsPushStamps)
-                }
-                memberMap
-            }
+            "createdAtMillis" to group.createdAtMillis
+                .coerceAtLeast(0L),
+            "updatedAtMillis" to group.updatedAtMillis
+                .coerceAtLeast(0L),
+            "members" to memberRows + extraRows
         )
+        // Round 20 Area B P1: removed-member revocation
+        // list, preserved on every full-set write (the
+        // rules pin it per arm: owner-remove adds, owner
+        // update may clear, everyone else carries it
+        // unchanged, self-leave never adds self). Written
+        // only when non-empty: absent reads as empty in the
+        // new rules, and omitting it keeps normal writes
+        // landing on the pre-deploy ruleset (whose
+        // affectedKeys whitelist does not know the key).
+        val removedIds = group.removedUserIds
+            .filter { isValidFirestoreId(it) && it !in memberIdSet }
+            .distinct()
+            .take(MAX_REMOVED_USER_IDS)
+        if (removedIds.isNotEmpty()) {
+            map["removedUserIds"] = removedIds
+        }
         val writePeriod = includeTargetPeriodKind
             ?: (group.targetPeriodKind != GroupPeriodKind.WEEK ||
                 group.targetPeriodStartDateKey.isNotBlank() ||
@@ -12554,15 +13112,46 @@ object GroupRepository {
             }
             val joinedAt = listOf(row.joinedAtMillis, existing?.joinedAtMillis ?: 0L)
                 .filter { it > 0L }.minOrNull() ?: 0L
-            bestRowByUid[row.userId] = winner.copy(
-                joinedAtMillis = joinedAt,
-                // Round 13 P1: stamps from either duplicate
-                // row prove their pushes landed.
-                statsPushStamps = boundedStatsPushStamps(
-                    (existing?.statsPushStamps ?: emptyList()) +
-                        row.statsPushStamps
-                )
-            )
+            // Round 20 Area B P2/P3: a winner carrying its
+            // verbatim cloud row stays EXACTLY as parsed —
+            // merging the loser's joinedAt/stamps/name into
+            // it would drift the row from its raw form and
+            // brick other members' writes via the changed-
+            // row guard (the loser rides verbatim as an
+            // extra row instead). Local/backup rows (no raw)
+            // keep the merge preservation, name included.
+            bestRowByUid[row.userId] =
+                if (winner.rawFirestoreRow != null) {
+                    winner
+                } else {
+                    winner.copy(
+                        displayName = if (
+                            (winner.displayName.isBlank() ||
+                                winner.displayName == "Friend") &&
+                            listOf(row, existing).any {
+                                it != null &&
+                                    it.displayName.isNotBlank() &&
+                                    it.displayName != "Friend"
+                            }
+                        ) {
+                            listOfNotNull(row, existing)
+                                .first {
+                                    it.displayName.isNotBlank() &&
+                                        it.displayName != "Friend"
+                                }.displayName
+                        } else {
+                            winner.displayName
+                        },
+                        joinedAtMillis = joinedAt,
+                        // Round 13 P1: stamps from either
+                        // duplicate row prove their pushes
+                        // landed.
+                        statsPushStamps = boundedStatsPushStamps(
+                            (existing?.statsPushStamps ?: emptyList()) +
+                                row.statsPushStamps
+                        )
+                    )
+                }
         }
         if (memberIds.isEmpty()) return bestRowByUid.values.toList()
         return memberIds.distinct().map { uid ->
@@ -12649,6 +13238,45 @@ object GroupRepository {
         data: Map<String, Any?>?
     ): GroupItem? = parseFirestoreGroupDoc(docId, data)
 
+    /**
+     * Round 20 Area B P2: one members[] row parse, shared by
+     * the group parse and the raw-preservation check. The
+     * verbatim row rides along as rawFirestoreRow.
+     */
+    internal fun parseMemberRow(rawRow: Any?): GroupMemberProgress? {
+        val m = rawRow as? Map<*, *> ?: return null
+        val uid = (m["userId"] as? String)?.trim().orEmpty()
+        if (!isValidFirestoreId(uid)) return null
+        @Suppress("UNCHECKED_CAST")
+        val rawMap = (m as Map<String, Any?>).toMap()
+        return GroupMemberProgress(
+            userId = uid,
+            displayName = canonicalGroupName(
+                m["displayName"] as? String, "Friend"
+            ),
+            todayCount = ((m["todayCount"] as? Number)?.toLong() ?: 0L)
+                .coerceIn(0L, 100_000_000L),
+            todayDateKey = boundedDateKey(m["todayDateKey"] as? String),
+            lifetimeTotalCount = ((m["lifetimeTotalCount"] as? Number)
+                ?.toLong() ?: 0L)
+                .coerceIn(0L, 1_000_000_000_000L),
+            weeklyCount = ((m["weeklyCount"] as? Number)?.toLong() ?: 0L)
+                .coerceIn(0L, 100_000_000L),
+            weeklyDateKey = boundedWeeklyKey(m["weeklyDateKey"] as? String),
+            updatedAtMillis = boundedTimestamp(
+                (m["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+            ),
+            joinedAtMillis = boundedTimestamp(
+                (m["joinedAtMillis"] as? Number)?.toLong() ?: 0L
+            ),
+            // Round 13 P1: landing-proof stamps.
+            statsPushStamps = boundedStatsPushStamps(
+                m["statsPushStamps"] as? List<*>
+            ),
+            rawFirestoreRow = rawMap
+        )
+    }
+
     private fun parseFirestoreGroupDoc(docId: String, data: Map<String, Any?>?): GroupItem? {
         if (data == null) return null
         // Round 16 P2-2: the doc id itself must be a valid
@@ -12665,14 +13293,25 @@ object GroupRepository {
         // rules would deny on the next write, unbounded
         // strings). Non-map rows are skipped; every numeric
         // field is clamped to the shape the rules accept.
-        val name = (data["name"] as? String)?.trim().orEmpty().truncateSurrogateSafe(80)
+        // Round 20 Area B P3: a corrupt name (missing /
+        // non-string / all-spaces / padded over 80) parses to
+        // the canonical fallback/truncation instead of
+        // refusing the whole doc — the old null bricked even
+        // the owner's rename escape. The rules heal arm
+        // accepts exactly this canonical value from a
+        // non-owner when the stored name is corrupt.
+        val name = canonicalGroupName(
+            data["name"] as? String, "1 Crore Group"
+        )
         val inviteCode = GroupLogic.normalizeInviteCode((data["inviteCode"] as? String).orEmpty())
         // Rules only ever write a 6-char code; anything else is
         // a tampered/legacy doc that can never be joined or
         // re-written — refuse it instead of carrying it.
-        if (name.isEmpty() || inviteCode.length != 6) return null
+        if (inviteCode.length != 6) return null
         val type = GroupType.fromWire(data["type"] as? String)
-        val zikrName = (data["zikrName"] as? String)?.trim()?.let { it.truncateSurrogateSafe(80) }?.takeIf { it.isNotEmpty() }
+        val zikrName = (data["zikrName"] as? String)?.trim()
+            ?.truncateSurrogateSafe(80)?.trim()
+            ?.takeIf { it.isNotEmpty() }
         val targetCount = ((data["targetCount"] as? Number)?.toLong()
             ?: DuroodRepository.ONE_CRORE).coerceIn(1L, 100_000_000L)
         // Fix 314: 0 / missing = no weekly target.
@@ -12710,36 +13349,10 @@ object GroupRepository {
         )
         val rawMembers = (data["members"] as? List<*>)?.take(10_000)
             ?: emptyList<Any?>()
-        val parsedMembers = rawMembers.mapNotNull { rawRow ->
-            val m = rawRow as? Map<*, *> ?: return@mapNotNull null
-            val uid = (m["userId"] as? String)?.trim().orEmpty()
-            if (!isValidFirestoreId(uid)) return@mapNotNull null
-            GroupMemberProgress(
-                userId = uid,
-                displayName = (m["displayName"] as? String)?.trim()
-                    ?.ifBlank { "Friend" }
-                    ?.let { it.truncateSurrogateSafe(80) }
-                    ?: "Friend",
-                todayCount = ((m["todayCount"] as? Number)?.toLong() ?: 0L)
-                    .coerceIn(0L, 100_000_000L),
-                todayDateKey = boundedDateKey(m["todayDateKey"] as? String),
-                lifetimeTotalCount = ((m["lifetimeTotalCount"] as? Number)?.toLong() ?: 0L)
-                    .coerceIn(0L, 1_000_000_000_000L),
-                weeklyCount = ((m["weeklyCount"] as? Number)?.toLong() ?: 0L)
-                    .coerceIn(0L, 100_000_000L),
-                weeklyDateKey = boundedWeeklyKey(m["weeklyDateKey"] as? String),
-                updatedAtMillis = boundedTimestamp(
-                    (m["updatedAtMillis"] as? Number)?.toLong() ?: 0L
-                ),
-                joinedAtMillis = boundedTimestamp(
-                    (m["joinedAtMillis"] as? Number)?.toLong() ?: 0L
-                ),
-                // Round 13 P1: landing-proof stamps.
-                statsPushStamps = boundedStatsPushStamps(
-                    m["statsPushStamps"] as? List<*>
-                )
-            )
+        val parsedWithIndex = rawMembers.mapIndexedNotNull { index, rawRow ->
+            parseMemberRow(rawRow)?.let { index to it }
         }
+        val parsedMembers = parsedWithIndex.map { it.second }
         // Round 4 Area B P1: memberIds is the AUTHORITATIVE
         // membership (rules, list query, join/leave arms); members[]
         // is only stats rows. The old parse ignored memberIds, so a
@@ -12762,6 +13375,30 @@ object GroupRepository {
             ?.distinct()
             .orEmpty()
         val members = reconcileMemberRows(memberIds, parsedMembers)
+        // Round 20 Area B P2: verbatim extras — every raw
+        // entry that is not a reconcile winner (ghost rows,
+        // duplicate losers, non-map garbage, invalid uids).
+        // Winner = first row attaining the max
+        // (updatedAtMillis, lifetimeTotalCount) per member
+        // uid, matching reconcileMemberRows exactly.
+        val winnerIndices = parsedWithIndex
+            .filter { (_, row) ->
+                memberIds.isEmpty() || row.userId in memberIds
+            }
+            .groupBy { it.second.userId }
+            .values
+            .map { candidates ->
+                candidates.maxWithOrNull(
+                    compareBy<Pair<Int, GroupMemberProgress>> {
+                        it.second.updatedAtMillis
+                    }.thenBy { it.second.lifetimeTotalCount }
+                        .thenBy { -it.first }
+                )!!.first
+            }
+            .toSet()
+        val rawExtraMemberRows = rawMembers.filterIndexed { index, _ ->
+            index !in winnerIndices
+        }
         // Round 6 P2 (owners filter first): filter to actual
         // members BEFORE distinct/cap — five ghost owners at
         // the head of the list used to crowd out the real
@@ -12771,6 +13408,19 @@ object GroupRepository {
             .filter { it in memberIdSet }
             .distinct()
             .take(MAX_GROUP_OWNERS)
+        // Round 20 Area B P1: removed-member revocation
+        // list. Legacy docs without it parse empty; corrupt
+        // entries drop; a uid that is (again) a member is
+        // not removed.
+        val removedUserIds = (data["removedUserIds"] as? List<*>)
+            ?.take(MAX_REMOVED_USER_IDS)
+            ?.mapNotNull {
+                (it as? String)?.trim()
+                    ?.takeIf { uid -> isValidFirestoreId(uid) }
+            }
+            ?.filter { it !in memberIdSet }
+            ?.distinct()
+            .orEmpty()
         return GroupItem(
             id = docId,
             name = name,
@@ -12787,7 +13437,9 @@ object GroupRepository {
             weeklyTargetCount = weeklyTargetCount,
             targetPeriodKind = targetPeriodKind,
             targetPeriodStartDateKey = targetPeriodStartDateKey,
-            targetPeriodEndDateKey = targetPeriodEndDateKey
+            targetPeriodEndDateKey = targetPeriodEndDateKey,
+            removedUserIds = removedUserIds,
+            rawExtraMemberRows = rawExtraMemberRows
         )
     }
 
@@ -12850,13 +13502,26 @@ object GroupRepository {
             if (stamps.isNotEmpty()) {
                 put("fieldUpdatedAtMillis", JSONObject(stamps))
             }
+            // Round 20 Area B P1: revocation list survives
+            // local storage / backup (raw rows do not — the
+            // next cloud parse restores those).
+            if (group.removedUserIds.isNotEmpty()) {
+                put(
+                    "removedUserIds",
+                    JSONArray(
+                        group.removedUserIds
+                            .distinct()
+                            .take(MAX_REMOVED_USER_IDS)
+                    )
+                )
+            }
             put("members", membersArr)
         }
     }
 
     private fun decodeGroupJson(obj: JSONObject): GroupItem? {
         val id = obj.optString("id", "").trim()
-        val name = obj.optString("name", "").trim().truncateSurrogateSafe(80)
+        val name = canonicalGroupName(obj.optString("name", ""), "")
         val inviteCode = GroupLogic.normalizeInviteCode(obj.optString("inviteCode", ""))
         // Round 15 Area B P3-2: ID SHAPE, not just length.
         // A backup/local id carrying '|' / '/' / whitespace
@@ -12881,9 +13546,10 @@ object GroupRepository {
                 add(
                     GroupMemberProgress(
                         userId = uid,
-                        displayName = m.optString("displayName", "Friend")
-                            .trim().ifBlank { "Friend" }
-                            .truncateSurrogateSafe(80),
+                        displayName = canonicalGroupName(
+                            m.optString("displayName", "Friend"),
+                            "Friend"
+                        ),
                         // Round 5 Area B P1 + Round 6 P2: clamp
                         // local/backup rows the same way as
                         // cloud rows (bounds, date keys, future
@@ -12914,7 +13580,7 @@ object GroupRepository {
                 )
             }
         }
-        val zikrRaw = obj.optString("zikrName", "").trim().truncateSurrogateSafe(80)
+        val zikrRaw = canonicalGroupName(obj.optString("zikrName", ""), "")
             .takeIf { it.isNotEmpty() }
         val serverTotal = if (obj.has("serverTotalCount")) obj.optLong("serverTotalCount", 0L) else null
         val ownersArr = obj.optJSONArray("ownerUserIds") ?: JSONArray()
@@ -12977,7 +13643,23 @@ object GroupRepository {
                         )
                         if (stamp > 0L) field to stamp else null
                     }.toMap()
-                } ?: emptyMap()
+                } ?: emptyMap(),
+            // Round 20 Area B P1: revocation list (see
+            // encodeGroupJson); members are never removed.
+            removedUserIds = obj.optJSONArray("removedUserIds")
+                ?.let { arr ->
+                    (0 until minOf(arr.length(), MAX_REMOVED_USER_IDS))
+                        .mapNotNull {
+                            arr.optString(it, "").trim()
+                                .takeIf { uid ->
+                                    isValidFirestoreId(uid) &&
+                                        members.none { m ->
+                                            m.userId == uid
+                                        }
+                                }
+                        }
+                        .distinct()
+                } ?: emptyList()
         )
     }
 
