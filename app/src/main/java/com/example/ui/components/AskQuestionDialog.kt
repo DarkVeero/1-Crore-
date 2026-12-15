@@ -269,8 +269,33 @@ internal object AskHistoryStore {
         // absent (v1 still migrates) and a corrupt v1
         // as empty, never a ClassCastException.
         val v2 = readHistoryRaw(prefs, KEY_HISTORY)
-        val raw = v2 ?: readHistoryRaw(prefs, KEY_HISTORY_V1)
+        if (v2 != null) {
+            val v2Items = parseHistoryRaw(v2, escaped = true)
+            if (v2Items.isNotEmpty()) return v2Items
+            // Round 39 Area C (F5): a non-blank v2 with
+            // ZERO valid lines (garbage string) shadowed
+            // a real v1 — load returned empty and the
+            // next persist removed v1, losing the
+            // history whole. Zero-valid v2 falls back
+            // to v1 like a blank/corrupt v2, and the
+            // garbage is preserved aside before any
+            // persist overwrites it.
+            val v1 = readHistoryRaw(prefs, KEY_HISTORY_V1)
+            if (v1 != null) {
+                prefs.preserveCorruptRaw(KEY_HISTORY, v2)
+                return parseHistoryRaw(v1, escaped = false)
+            }
+            return v2Items
+        }
+        val raw = readHistoryRaw(prefs, KEY_HISTORY_V1)
             ?: return emptyList()
+        return parseHistoryRaw(raw, escaped = false)
+    }
+
+    private fun parseHistoryRaw(
+        raw: String,
+        escaped: Boolean
+    ): List<AskHistoryItem> {
         // Round 37 Area C (F11a): bounded read — scan
         // line by line and stop at MAX_HISTORY valid
         // items (and a bounded number of lines / line
@@ -301,7 +326,7 @@ internal object AskHistoryStore {
                     else -> null
                 }
                 if (mode != null) {
-                    val query = (if (v2 != null) {
+                    val query = (if (escaped) {
                         decodeQuery(parts[1])
                     } else {
                         parts[1]

@@ -6956,10 +6956,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // waits for its owner. stampStoreOwner adopts unstamped
         // legacy work only when no other account's work is
         // preserved.
-        val legacyPendingOwner = com.example.announcements.AnnouncementScheduleStore
-            .pendingOwnerUserId(appContext)
         com.example.announcements.AnnouncementScheduleStore
             .stampStoreOwner(appContext, retryUid)
+        // Round 39 Area C (F2): read the legacy pending
+        // owner AFTER stamping. The pre-stamp read was
+        // null exactly in the corrupt-store case, so
+        // the partition below treated the previous
+        // account's unstamped work as this account's
+        // (pendingOwnerOf null) and replayed/published
+        // it under the wrong uid even though adoption
+        // was blocked. The post-stamp stamp (this uid,
+        // the previous owner, or the corrupt sentinel)
+        // is the partition truth.
+        val legacyPendingOwner = com.example.announcements.AnnouncementScheduleStore
+            .pendingOwnerUserId(appContext)
         // Only THIS account's window-passed items are reported —
         // another account's preserved work must not toast here.
         val ownWindowPassedUnpublished = windowPassedUnpublished.filter { item ->

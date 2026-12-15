@@ -100,6 +100,23 @@ internal object OrderedIdListStore {
                 clean.endsWith("__"))
     }
 
+    // Round 39 Area C (F3): the entry-point form.
+    // isValidAnnouncementId judges the TRIMMED id
+    // (tap/fetch callers pass a cleaned id), but the
+    // store entries keep the id VERBATIM — a padded
+    // " abc " stored under its spaces never meets the
+    // trimmed tap/fetch identity. Every entry that
+    // stores, queues, tombstones or posts an id
+    // (parser, FCM retract, addPendingDelete,
+    // saveAnnouncement, history tombstone/record,
+    // dispatched guard, frequency, retry alarm,
+    // pending-delete owners) rejects an invalid-form
+    // id whole: "a/b", ".", "__x__" used to pass the
+    // length-only checks, store/post with a dead tap,
+    // and replay document("a/b") threw forever.
+    internal fun isStorableAnnouncementId(id: String): Boolean =
+        id == id.trim() && isValidAnnouncementId(id)
+
     fun read(
         prefs: SharedPreferences,
         key: String,
@@ -946,7 +963,56 @@ data class AnnouncementItem(
             // (expiry-pruned, deletable, never completed). The next
             // store write persists the canonical form.
             val id = MilestoneAnnouncementManager.canonicalMilestoneId(rawId) ?: rawId
-            val cloudPublished = obj.optBoolean("cloudPublished", true)
+            // Round 39 Area C (F4): strict booleans on
+            // stored reload, like `active` below.
+            // optBoolean read cloudPublished="yes"/0 as
+            // its default TRUE — a malformed unpublished
+            // copy reloaded dispatchable-as-published —
+            // and needsRepush="yes" as false, losing the
+            // owed re-push. A present non-boolean fails
+            // toward pending work: cloudPublished=false,
+            // needsRepush=true (the work is preserved
+            // and re-pushed, never silently published).
+            // Absent keeps the legacy defaults.
+            val rawCloudPublished = obj.opt("cloudPublished")
+            val cloudPublishedMalformed =
+                obj.has("cloudPublished") &&
+                    !obj.isNull("cloudPublished") &&
+                    rawCloudPublished !is Boolean
+            val cloudPublished = when {
+                cloudPublishedMalformed -> false
+                rawCloudPublished is Boolean -> rawCloudPublished
+                else -> true
+            }
+            val rawNeedsRepush = obj.opt("needsRepush")
+            val needsRepush = when {
+                cloudPublishedMalformed -> true
+                rawNeedsRepush is Boolean -> rawNeedsRepush
+                obj.has("needsRepush") &&
+                    !obj.isNull("needsRepush") -> true
+                else -> false
+            }
+            // Round 39 Area C (F4): the pending owner is
+            // a genuine String of uid length or nobody.
+            // optString invented "123" from a numeric
+            // owner, and truncate(512) cut an overlong
+            // owner into a DIFFERENT identity that could
+            // equal another account. Malformed reads as
+            // the corrupt sentinel: the pending work is
+            // preserved but dispatch/replay/adoption all
+            // fail closed, exactly like a corrupt stamp.
+            val rawPendingOwner = obj.opt("pendingOwnerUserId")
+            val pendingOwnerUserId = when {
+                !obj.has("pendingOwnerUserId") ||
+                    obj.isNull("pendingOwnerUserId") -> ""
+                rawPendingOwner is String &&
+                    rawPendingOwner.isBlank() -> ""
+                rawPendingOwner is String &&
+                    rawPendingOwner.length <= 512 ->
+                    rawPendingOwner
+                else ->
+                    AnnouncementScheduleStore.CORRUPT_OWNER_STAMP
+            }
             val dataMap = mutableMapOf<String, Any?>(
                 "title" to str("title"),
                 "body" to str("body"),
@@ -985,9 +1051,8 @@ data class AnnouncementItem(
             ) ?: return null
             return item.copy(
                 cloudPublished = cloudPublished,
-                needsRepush = obj.optBoolean("needsRepush", false),
-                pendingOwnerUserId = str("pendingOwnerUserId")
-                    .truncateSurrogateSafe(512)
+                needsRepush = needsRepush,
+                pendingOwnerUserId = pendingOwnerUserId
             )
         }
     }
@@ -1153,8 +1218,9 @@ object AnnouncementParser {
         // whole at parse — stored, Firestore and FCM
         // copies all land here, so nothing longer than
         // a tombstone can hold ever shows or stores.
-        if (id.isBlank() ||
-            id.length > OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS ||
+        // Round 39 Area C (F3): invalid FORM too
+        // ("a/b" / "." / "__x__"), not just length.
+        if (!OrderedIdListStore.isStorableAnnouncementId(id) ||
             data == null || data.isEmpty()
         ) return null
 
@@ -1766,7 +1832,11 @@ object AnnouncementScheduleStore {
     // no real uid equals: adoption, dispatch and replay
     // of unstamped work all fail closed, while work
     // carrying its own per-item stamp is unaffected.
-    // The sentinel itself is never written as a stamp.
+    // The sentinel is never stamped onto an ITEM or a
+    // delete owner; Round 39 (F2) writes it as the
+    // pending-owner stamp itself when unstamped work's
+    // owner is unprovable (corrupt store stamp), so the
+    // partition survives the store stamp's removal.
     internal const val CORRUPT_OWNER_STAMP =
         "\u0000corrupt-owner-stamp"
 
@@ -1947,9 +2017,8 @@ object AnnouncementScheduleStore {
             val entries = buildList {
                 obj.keys().forEach { id ->
                     val uid = obj.opt(id) as? String
-                    if (id.isNotEmpty() &&
-                        id.length <=
-                        OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS &&
+                    if (OrderedIdListStore
+                            .isStorableAnnouncementId(id) &&
                         !uid.isNullOrBlank() && uid.length <= 512
                     ) {
                         add(id to uid)
@@ -1997,9 +2066,8 @@ object AnnouncementScheduleStore {
         val obj = JSONObject()
         owners.entries
             .filter {
-                it.key.isNotEmpty() &&
-                    it.key.length <=
-                    OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS &&
+                OrderedIdListStore
+                    .isStorableAnnouncementId(it.key) &&
                     it.value.isNotBlank() &&
                     it.value.length <= 512
             }
@@ -2029,9 +2097,8 @@ object AnnouncementScheduleStore {
         // Round 37 Area C (F4): an id past the uniform
         // bound names no real doc — queueing its delete
         // would replay an invalid Firestore id forever.
-        if (announcementId.isBlank() ||
-            announcementId.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcementId)
         ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — eviction drops
@@ -2126,9 +2193,8 @@ object AnnouncementScheduleStore {
         // Round 37 Area C (F4): never store what the
         // parser would reject on reload / a tombstone
         // cannot hold (see OrderedIdListStore bounds).
-        if (item.id.isBlank() ||
-            item.id.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(item.id)
         ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val nowMillis = System.currentTimeMillis()
@@ -2520,9 +2586,8 @@ object AnnouncementScheduleStore {
         // no length bound at all — an over-bound id
         // (never shown/stored, see the parser) must not
         // land a mega entry here either.
-        if (announcementId.isBlank() ||
-            announcementId.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcementId)
         ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guardId = canonicalGuardId(announcementId)
@@ -2804,12 +2869,68 @@ object AnnouncementScheduleStore {
             // the pending-stamp write and the adoption
             // below — the previous account's unstamped
             // work is never re-attributed by a guess.
-            readOwnerStamp(prefs, KEY_STORE_OWNER_USER_ID)
+            // Round 39 Area C (F2): a corrupt STORE stamp
+            // alone did not block adoption. Unstamped
+            // pending work + corrupt store + absent
+            // pending stamp: the sign-out clear removed
+            // the store stamp, then this stamp adopted
+            // the previous account's pending items and
+            // deletes for the new account (and replay
+            // deleted under the wrong account). Adoption
+            // now requires the previous store stamp to
+            // be genuinely absent/blank or this same
+            // user (or the pending stamp to already name
+            // this user); a corrupt or different previous
+            // store stamp with unstamped pending work
+            // blocks adoption exactly like a corrupt
+            // pending stamp, and the pending stamp is
+            // written as the sentinel (corrupt previous)
+            // or the previous owner (different previous)
+            // so dispatch/replay stay partitioned.
+            val previousStoreOwner = readOwnerStamp(
+                prefs, KEY_STORE_OWNER_USER_ID
+            )
+            val allBefore = getAllAnnouncements(context)
+            val liveDeleteIdsBefore = OrderedIdListStore.read(
+                prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+            )
+            val deleteOwnersBefore = readPendingDeleteOwners(prefs)
+            val hasUnstampedPending =
+                allBefore.any {
+                    it.isPendingWork &&
+                        it.pendingOwnerUserId.isBlank()
+                } || liveDeleteIdsBefore.any {
+                    it !in deleteOwnersBefore
+                }
+            val storeAllowsAdoption =
+                previousStoreOwner == null ||
+                    previousStoreOwner == userId ||
+                    legacyPendingOwner == userId ||
+                    !hasUnstampedPending
             val editor = prefs.edit().putString(KEY_STORE_OWNER_USER_ID, userId)
             if (legacyPendingOwner == null) {
-                editor.putString(KEY_PENDING_OWNER_USER_ID, userId)
+                when {
+                    storeAllowsAdoption ->
+                        editor.putString(
+                            KEY_PENDING_OWNER_USER_ID, userId
+                        )
+                    previousStoreOwner ==
+                        CORRUPT_OWNER_STAMP ->
+                        editor.putString(
+                            KEY_PENDING_OWNER_USER_ID,
+                            CORRUPT_OWNER_STAMP
+                        )
+                    previousStoreOwner != null ->
+                        editor.putString(
+                            KEY_PENDING_OWNER_USER_ID,
+                            previousStoreOwner
+                        )
+                }
             }
-            if (legacyPendingOwner == null || legacyPendingOwner == userId) {
+            if (storeAllowsAdoption &&
+                (legacyPendingOwner == null ||
+                    legacyPendingOwner == userId)
+            ) {
                 val all = getAllAnnouncements(context)
                 if (all.any { it.isPendingWork && it.pendingOwnerUserId.isBlank() }) {
                     putItems(
@@ -2960,8 +3081,40 @@ object AnnouncementScheduleStore {
             val hasPendingWork = kept.isNotEmpty() || liveDeleteIds.isNotEmpty()
             if (hasPendingWork) {
                 if (legacyPendingOwner == null) {
-                    unstampedOwner?.let {
-                        editor.putString(KEY_PENDING_OWNER_USER_ID, it)
+                    // Round 39 Area C (F2): unstamped work
+                    // whose owner is unprovable (corrupt
+                    // stamp, unstampedOwner null) keeps a
+                    // sentinel pending stamp across the
+                    // clear — removing the store stamp and
+                    // leaving the pending stamp absent let
+                    // the next account's stampStoreOwner
+                    // adopt the work whole.
+                    val hasUnstampedPending =
+                        kept.any {
+                            it.pendingOwnerUserId.isBlank()
+                        } || liveDeleteIds.any {
+                            it !in deleteOwners
+                        }
+                    when {
+                        unstampedOwner != null ->
+                            editor.putString(
+                                KEY_PENDING_OWNER_USER_ID,
+                                unstampedOwner
+                            )
+                        // Only a CORRUPT stamp poisons the
+                        // partition; genuinely absent stamps
+                        // stay absent, so legacy ownerless
+                        // work still adopts at the next
+                        // stamp (the F2 absent/blank rule).
+                        hasUnstampedPending &&
+                            (storeOwner ==
+                                CORRUPT_OWNER_STAMP ||
+                                legacyPendingOwner ==
+                                CORRUPT_OWNER_STAMP) ->
+                            editor.putString(
+                                KEY_PENDING_OWNER_USER_ID,
+                                CORRUPT_OWNER_STAMP
+                            )
                     }
                 }
             } else {
@@ -3381,9 +3534,8 @@ object AnnouncementFrequencyStore {
         // be tombstoned — a directly-constructed item
         // past the uniform id bound (the parser already
         // rejects it) is eligible for nothing.
-        if (announcement.id.isBlank() ||
-            announcement.id.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcement.id)
         ) {
             return false
         }
@@ -4151,8 +4303,8 @@ object AnnouncementFrequencyStore {
     private fun readRecord(context: Context, userId: String, announcementId: String): StoredRecord {
         // Round 37 Area C (F4): no frequency slot for
         // an id past the uniform bound (mega prefs key).
-        if (announcementId.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcementId)
         ) return StoredRecord()
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val obj = readFrequencyObject(
@@ -4205,8 +4357,8 @@ object AnnouncementFrequencyStore {
         announcementId: String,
         record: StoredRecord
     ) {
-        if (announcementId.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcementId)
         ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()

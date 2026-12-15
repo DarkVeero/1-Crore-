@@ -743,9 +743,8 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ) {
         AnnouncementStoreLock.withLock {
-        if (announcementId.isBlank() ||
-            announcementId.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcementId)
         ) return
         val appContext = context.applicationContext
         // Round 7 Area C (P2): no retry alarm signed out — the

@@ -38,7 +38,10 @@ internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
     firstNonBlankString(
         data["announcementId"], data["id"], data["announcement_id"]
     )?.takeIf {
-        it.length <= OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        // Round 39 Area C (F3): invalid-form ids
+        // ("a/b" / "." / "__x__") retract nothing —
+        // they were never storable/showable.
+        OrderedIdListStore.isStorableAnnouncementId(it)
     }.orEmpty()
 
 /**

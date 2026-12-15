@@ -315,9 +315,8 @@ object AnnouncementHistoryStore {
         // Round 37 Area C (F4): an id past the uniform
         // bound was never shown/stored (parser rejects
         // it), so no tombstone is owed for it.
-        if (announcementId.isBlank() ||
-            announcementId.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcementId)
         ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — past the cap the
@@ -351,9 +350,8 @@ object AnnouncementHistoryStore {
         recordedAtMillis: Long = System.currentTimeMillis()
     ) {
         AnnouncementStoreLock.withLock {
-        if (announcement.id.isBlank() ||
-            announcement.id.length >
-            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        if (!OrderedIdListStore
+                .isStorableAnnouncementId(announcement.id)
         ) return
         // Fix 147 (Round 9 L4-P1-4): never re-record a tombstoned id —
         // a late FCM/scheduled delivery of a deleted announcement must

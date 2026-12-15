@@ -149,6 +149,12 @@ internal fun trimLinkifiedUrl(rawUrl: String): String {
     while (end > 0) {
         when (rawUrl[end - 1]) {
             '.', ',', ';', '!', '?', ':', '\'', '"', '`',
+            // Round 39 Area C (F10): trailing markdown
+            // emphasis — "**https://…**" opened
+            // "https://…**", "_url_" / "~url~" alike.
+            // Trailing only: the loop never touches a
+            // leading or inner *, _ or ~.
+            '*', '_', '~',
             '،', '؟', '۔', '؛', '“', '”', '‘', '’', '«', '»' ->
                 end--
             ')' -> if (closes > opens) {

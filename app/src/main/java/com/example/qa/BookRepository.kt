@@ -7,6 +7,8 @@ import com.example.data.local.BOOK_VOLUME_ORDINAL_WORD_SET
 import com.example.data.local.combinedLikePhraseBody
 import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_WORD_PATTERN
+import com.example.data.local.BOOK_VOLUME_REVERSED_SINGULAR_PATTERN
+import com.example.data.local.BOOK_VOLUME_WORD_NUMBER_GAP
 import com.example.data.local.combinedBookVolumeNumbers
 import com.example.data.local.isCombinedLikeBookVolume
 import com.example.data.local.titleHasCombinedLikeBookVolume
@@ -250,6 +252,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // rode into the fetch as name tokens and
             // poisoned the AND stage.
             "sab", "sabhi", "mukammal", "complete", "set",
+            // Round 39 Area C (F7): the plural set noun
+            // describes the WANT like the singular —
+            // "bahar 3 sets" kept "sets" as a name token.
+            "sets",
             // Round 33 Area C (P3-3): hissa/part set words
             // describe the WANT like jild does — "tamam
             // hissay" kept hissay as a name token and the
@@ -279,6 +285,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "المجلد", "مجلد", "الجزء", "جزء", "الجز", "جز"
         // Round 24 Area C (P2): folded form, like the tokens
         // judged against this set (كتاب -> کتاب is dropped).
+        ).map { stripArabicDiacritics(it) }.toSet()
+
+        // Round 39 Area C (F8): the set want-words.
+        // They are stopwords only beside real content:
+        // مکمل is in 71 shipped titles and the exact
+        // phrase query "مکمل سیٹ" (عربی کا معلم چار حصے
+        // مکمل سیٹ) tokenized to NOTHING and answered
+        // "not available" — the want-words were the
+        // whole query. tokenize keeps them as fetch
+        // tokens when no content token remains; beside
+        // a book name they still drop (the set itself
+        // is detected by isSetRequest). Roman twins
+        // sab/sabhi/mukammal/complete/set(s) alike.
+        private val SET_WANT_WORDS = setOf(
+            "sab", "sabhi", "mukammal", "complete",
+            "set", "sets", "سب", "کل", "مکمل", "سیٹ"
         ).map { stripArabicDiacritics(it) }.toSet()
 
         private const val MAX_QUERY_TOKENS = 10
@@ -331,6 +353,115 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // (with سال) means the 3rd year. The darja ordinals
         // (اولیٰ/ثانیہ/ثالثہ/...) never denote a volume, so bare use
         // of the safe ones is fine.
+        // Round 39 Area C (F1): the SHIPPED non-standard
+        // stages (starter-v12 census, exact stored label
+        // text). تخصص فی الحدیث (5) / التفسیر (4) /
+        // العلوم العربیۃ (3) / التوقیت (3) / الفقہ
+        // والاقتصاد الاسلامی (3) / الاقتصاد الاسلامی (1) /
+        // الاقتصادیات (1) beside الفقہ (12); متوسطہ سال
+        // اول (17) / دوم (18); دورۃ التجوید والقراۃ سال
+        // اول / دوم (3+3, +1 bare); ابتدائیہ (20),
+        // کلیۃ الشریعہ (6), دورہ حدیث (2). None of these
+        // is عامہ/تخصص فی الفقہ, yet the bare تخصص and
+        // سال اول/دوم triggers below claimed every one
+        // of them. These phrases are judged FIRST (see
+        // parseDarja), longest تخصص phrase first so
+        // الفقہ والاقتصاد الاسلامی never reads as plain
+        // الفقہ. Roman forms are the shipped keywords'
+        // own spellings (takhassus fil hadith,
+        // mutawassita, ibtidaiya/ibtedaiya,
+        // kulliyatush shariah, dawra hadith, dora
+        // tajweed). The bare دورۃ التجوید والقراۃ label
+        // (1 row) is canonical stored text but carries
+        // no query trigger: a bare query names the whole
+        // course, not that one row.
+        private val DARJA_SPECIFIC_TRIGGERS: List<Pair<String, List<String>>> = listOf(
+            "تخصص فی الفقہ والاقتصاد الاسلامی" to listOf(
+                "تخصص فی الفقہ والاقتصاد الاسلامی",
+                "تخصص فی الفقه والاقتصاد الاسلامی",
+                "takhassus fil fiqh wal iqtisad",
+                "specialization in fiqh and islamic economics"
+            ),
+            "تخصص فی الحدیث" to listOf(
+                "تخصص فی الحدیث", "takhassus fil hadith",
+                "takhassus fil hadeeth",
+                "specialization in hadith",
+                "specialisation in hadith"
+            ),
+            "تخصص فی التفسیر" to listOf(
+                "تخصص فی التفسیر", "takhassus fit tafseer",
+                "takhassus fil tafseer",
+                "specialization in tafseer",
+                "specialization in tafsir"
+            ),
+            "تخصص فی العلوم العربیۃ" to listOf(
+                "تخصص فی العلوم العربیۃ",
+                "تخصص فی العلوم العربیه",
+                "takhassus fil uloom ul arabiya",
+                "specialization in arabic sciences"
+            ),
+            "تخصص فی التوقیت" to listOf(
+                "تخصص فی التوقیت", "takhassus fit tauqeet",
+                "takhassus fil tauqeet",
+                "specialization in tauqeet"
+            ),
+            "تخصص فی الاقتصاد الاسلامی" to listOf(
+                "تخصص فی الاقتصاد الاسلامی",
+                "takhassus fil iqtisad",
+                "specialization in islamic economics",
+                "specialization in islamic economy"
+            ),
+            "تخصص فی الاقتصادیات" to listOf(
+                "تخصص فی الاقتصادیات",
+                "takhassus fil iqtisadiyat",
+                "specialization in economics"
+            ),
+            "تخصص فی الفقہ" to listOf(
+                "تخصص فی الفقہ", "تخصص فی الفقه",
+                "takhassus fil fiqh",
+                "specialization in fiqh",
+                "specialisation in fiqh"
+            ),
+            "متوسطہ سال اول" to listOf(
+                "متوسطہ سال اول", "متوسطہ اول",
+                "mutawassita awwal", "mutawassita awal",
+                "mutawassita first"
+            ),
+            "متوسطہ سال دوم" to listOf(
+                "متوسطہ سال دوم", "متوسطہ دوم",
+                "mutawassita doum", "mutawassita dom",
+                "mutawassita second"
+            ),
+            "دورۃ التجوید والقراۃ سال اول" to listOf(
+                "دورۃ التجوید والقراۃ سال اول",
+                "دورۃ التجوید سال اول",
+                "تجوید سال اول",
+                "dora tajweed first", "dora tajweed 1",
+                "tajweed first year"
+            ),
+            "دورۃ التجوید والقراۃ سال دوم" to listOf(
+                "دورۃ التجوید والقراۃ سال دوم",
+                "دورۃ التجوید سال دوم",
+                "تجوید سال دوم",
+                "dora tajweed second", "dora tajweed 2",
+                "tajweed second year"
+            ),
+            "ابتدائیہ" to listOf(
+                "ابتدائیہ", "ibtidaiya", "ibtedaiya",
+                "ibtidaia"
+            ),
+            "کلیۃ الشریعہ" to listOf(
+                "کلیۃ الشریعہ", "کلیة الشريعة",
+                "kulliyatush shariah",
+                "kulliyat us shariah",
+                "kulyatush shariah"
+            ),
+            "دورہ حدیث" to listOf(
+                "دورہ حدیث", "دورۃ الحدیث",
+                "dawra hadith", "dora hadith",
+                "daura hadith"
+            )
+        )
         private val DARJA_ALWAYS_TRIGGERS: List<Pair<String, List<String>>> = listOf(
             // Fix 298: the colloquial ordinal forms ("پہلے سال",
             // "تیسرے سال" ...) were all missing — only "سال اول/دوم/..."
@@ -390,7 +521,44 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "عالیہ دوم" to ("aaliya" to listOf("doum", "dom")),
             "عالمیہ اول" to ("aalmiya" to listOf("awwal", "awal")),
             "عالمیہ دوم" to ("aalmiya" to listOf("doum", "dom")),
-            "تخصص فی الفقہ" to ("takhassus" to emptyList())
+            "تخصص فی الفقہ" to ("takhassus" to emptyList()),
+            // Round 39 Area C (F1): the shipped specific
+            // stages are canonical labels too — a stored
+            // darja naming one decides outright in
+            // entryDarjaMatches (its year field still says
+            // "First year" on متوسطہ/تخصص rows, which
+            // used to accept them under عامہ اول). The
+            // Roman pair is the title/keyword fallback:
+            // stage word + the subject word the shipped
+            // keywords carry.
+            "تخصص فی الحدیث" to
+                ("takhassus" to listOf("hadith", "hadeeth")),
+            "تخصص فی التفسیر" to
+                ("takhassus" to listOf("tafseer", "tafsir")),
+            "تخصص فی العلوم العربیۃ" to
+                ("takhassus" to listOf("arabiya", "arabic")),
+            "تخصص فی التوقیت" to
+                ("takhassus" to listOf("tauqeet", "tawqeet")),
+            "تخصص فی الفقہ والاقتصاد الاسلامی" to
+                ("takhassus" to listOf("iqtisad", "economics")),
+            "تخصص فی الاقتصاد الاسلامی" to
+                ("takhassus" to listOf("iqtisad", "economics")),
+            "تخصص فی الاقتصادیات" to
+                ("takhassus" to listOf("iqtisadiyat", "economics")),
+            "متوسطہ سال اول" to
+                ("mutawassita" to listOf("awwal", "awal", "first")),
+            "متوسطہ سال دوم" to
+                ("mutawassita" to listOf("doum", "dom", "second")),
+            "دورۃ التجوید والقراۃ سال اول" to
+                ("tajweed" to listOf("first", "awwal", "awal")),
+            "دورۃ التجوید والقراۃ سال دوم" to
+                ("tajweed" to listOf("second", "doum", "dom")),
+            "دورۃ التجوید والقراۃ" to
+                ("tajweed" to emptyList()),
+            "ابتدائیہ" to ("ibtidaiya" to emptyList()),
+            "کلیۃ الشریعہ" to
+                ("kulliyatush" to listOf("shariah", "sharia")),
+            "دورہ حدیث" to ("dawra" to listOf("hadith", "hadeeth"))
         )
 
         // Words that name a TYPE (not a book) — dropped from the
@@ -418,7 +586,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "سادسہ", "سابعہ", "ثامنہ", "عامہ", "خاصہ", "عالیہ",
             "عالمیہ", "اول", "دوم", "سوم", "aama", "khasa", "aaliya",
             "aalmiya", "awwal", "awal", "doum", "dom", "takhassus",
-            "takhasus", "specialization", "specialisation", "تخصص"
+            "takhasus", "specialization", "specialisation", "تخصص",
+            // Round 39 Area C (F1): the specific-stage
+            // words are darja words, not book words —
+            // left in bookTokens they gated every
+            // متوسطہ/ابتدائیہ result on a name match.
+            // حدیث/تجوید stay content words (hadith /
+            // tajweed books are searched by them).
+            "متوسطہ", "mutawassita", "ابتدائیہ",
+            "ibtidaiya", "ibtedaiya", "کلیۃ", "الشریعہ"
         // Round 24 Area C (P2): folded form (اولیٰ -> اولی,
         // matching the stripped/folded query token).
         ).map { stripArabicDiacritics(it) }.toSet()
@@ -549,29 +725,65 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // exact phrase, never as a standalone word.
         val dropNumberWords =
             firstNumberWordCount(query) != null
+        // Round 39 Area C (F7): the digit of a reversed
+        // set count ("bahar 3 set" / "۳ سیٹ") describes
+        // the WANT like pehli teen does — left in, "3"
+        // rode into the fetch as a name token and
+        // crowded/poisoned it. Dropped only as that
+        // count; a bare trailing volume digit stays.
+        val setCountDigit = reversedSetCount(query)
+            ?.toString()
         // Round 19 Area C (P3-4): airaab folds before the
         // split (Mn marks shatter a vocalised word).
         // Round 19 Area C (P3-5): a year glued to an Urdu
         // word (پیپر2023) splits at the digit boundary, so
         // the year token and the type word both reach the
         // filters/fetch as themselves.
-        return stripArabicDiacritics(
+        val rawTokens = stripArabicDiacritics(
             normalizeUrduDigits(query.lowercase())
         ).split(Regex("[^\\p{L}\\p{N}]+"))
             .flatMap { splitGluedCalendarYear(it) }
-            // Round 16 Area C (P3-3): a bare single digit IS a
-            // volume ("Bahar-e-Shariat 2") — the length>=2 rule
-            // dropped it, so every volume came back. Urdu
-            // digits fold to ASCII above, so "۲" meets "2".
             .filter {
                 it.isNotEmpty() &&
-                    (it.length >= 2 || it.all { c -> c.isDigit() }) &&
-                    it !in STOPWORDS &&
-                    !(dropNumberWords &&
-                        it in FIRST_N_NUMBER_WORDS)
+                    (it.length >= 2 || it.all { c -> c.isDigit() })
             }
-            .distinct()
-            .take(MAX_QUERY_TOKENS)
+        // Round 16 Area C (P3-3): a bare single digit IS a
+        // volume ("Bahar-e-Shariat 2") — the length>=2 rule
+        // dropped it, so every volume came back. Urdu
+        // digits fold to ASCII above, so "۲" meets "2".
+        val content = rawTokens.filter {
+            it !in STOPWORDS &&
+                !(dropNumberWords &&
+                    it in FIRST_N_NUMBER_WORDS) &&
+                it != setCountDigit
+        }
+        // Round 39 Area C (F8): want-words drop only
+        // when other content remains. A query of ONLY
+        // want-words ("مکمل سیٹ" / "mukammal set") is
+        // an exact-phrase title search — keep them as
+        // the fetch tokens instead of tokenizing to
+        // empty. (A digit beside them is content and
+        // already kept above, so this fires only when
+        // nothing else survived.)
+        val tokens = content.ifEmpty {
+            rawTokens.filter { it in SET_WANT_WORDS }
+        }
+        return tokens.distinct().take(MAX_QUERY_TOKENS)
+    }
+
+    // Round 39 Area C (F7): the reversed set count —
+    // a digit directly before the set noun ("3 set" /
+    // "3 sets" / "۳ سیٹ"), or null. The set noun is
+    // what makes it a count: a bare "3" is a volume,
+    // and a bare "set" alone forms no set (see
+    // isSetRequest). Bounded like every volume count.
+    internal fun reversedSetCount(query: String): Int? {
+        val normalized = normalizeUrduDigits(query)
+        val match = Regex(
+            "(?i)(\\d+(?:\\.\\d+)?)\\s*(sets|set|سیٹ)" +
+                "(?![a-z\\u0600-\\u06FF])"
+        ).find(normalized) ?: return null
+        return parseQueryVolumeMatch(match)
     }
 
     private fun requestedType(query: String): String? {
@@ -655,6 +867,67 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // normalised first, so "درجہ ۳" parses like "darja 3".
     internal fun parseDarja(query: String): String? {
         val normalized = normalizeDigits(query).lowercase()
+        // Round 39 Area C (F1): a shipped specific stage
+        // phrase decides FIRST. تخصص فی الحدیث parsed
+        // تخصص فی الفقہ (bare تخصص below) and متوسطہ
+        // سال اول / دورۃ التجوید والقراۃ سال اول
+        // parsed عامہ اول (سال اول below); a
+        // specialization query carrying "first year"
+        // parsed عامہ اول through the English regex.
+        for ((label, triggers) in DARJA_SPECIFIC_TRIGGERS) {
+            if (triggers.any {
+                    containsWordTrigger(normalized, it)
+                }
+            ) return label
+        }
+        // A specific-stage CONTEXT with no shipped
+        // phrase matched (تخصص فی النحو, "specialization
+        // in nahw first year", متوسطہ with no year):
+        // the generic سال اول/دوم, English-year and
+        // bare-تخصص triggers must not claim it for
+        // عامہ/الفقہ — it names some other stage, so
+        // no darja filter is the honest parse.
+        val specificStageContext =
+            containsWordTrigger(normalized, "تخصص") ||
+                containsWordTrigger(normalized, "takhassus") ||
+                containsWordTrigger(normalized, "takhasus") ||
+                containsWordTrigger(normalized, "specialization") ||
+                containsWordTrigger(normalized, "specialisation") ||
+                containsWordTrigger(normalized, "متوسطہ") ||
+                containsWordTrigger(normalized, "mutawassita") ||
+                containsWordTrigger(normalized, "التجوید") ||
+                containsWordTrigger(normalized, "tajweed")
+        if (specificStageContext) {
+            // Bare تخصص with NO subject named is still
+            // the shipped الفقہ shorthand ("takhassus
+            // ki kitab"); تخصص فی <subject> /
+            // "specialization in <subject>" naming an
+            // unshipped subject is not.
+            val namesSubject =
+                Regex("تخصص\\s+فی\\s+\\S+")
+                    .containsMatchIn(
+                        stripArabicDiacritics(normalized)
+                    ) ||
+                    Regex(
+                        "(?i)\\b(?:takhassus|takhasus)\\s+" +
+                            "(?:fil|fit|fi)\\s+\\S+"
+                    ).containsMatchIn(normalized) ||
+                    Regex(
+                        "(?i)\\bspeciali[sz]ation\\s+in\\s+\\S+"
+                    ).containsMatchIn(normalized)
+            if (!namesSubject &&
+                (containsWordTrigger(normalized, "تخصص") ||
+                    containsWordTrigger(normalized, "takhassus") ||
+                    containsWordTrigger(normalized, "takhasus") ||
+                    containsWordTrigger(
+                        normalized, "specialization"
+                    ) ||
+                    containsWordTrigger(
+                        normalized, "specialisation"
+                    ))
+            ) return "تخصص فی الفقہ"
+            return null
+        }
         ENGLISH_YEAR_REGEX.find(normalized)?.let {
             return ENGLISH_ORDINAL_TO_LABEL[it.groupValues[1]]
         }
@@ -824,20 +1097,38 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             storedDarja in DARJA_ROMAN_WORDS
         ) return storedDarja == label
         if (storedDarja == label) return true
-        if (!entry.yearUr.isNullOrBlank() && entry.yearUr.trim() == label) return true
         // Round 35 Area C (F5): the stored darja/yearUr
         // TEXT itself parses as a fallback source — a
         // non-canonical "Sadisa" / "Aama Awwal" /
         // "عامه اول" with a blank year and no darja words
         // in title/keywords matched no darja filter at
-        // all. True-only, like the title fallback: a
-        // stored text naming a DIFFERENT stage still
-        // falls through (Round 31), and a canonical
-        // stored darja above still decides outright.
-        if (parseDarja(storedDarja) == label) return true
-        if (!entry.yearUr.isNullOrBlank() &&
-            parseDarja(entry.yearUr) == label
-        ) return true
+        // all.
+        // Round 39 Area C (F1): a non-canonical stored
+        // darja/yearUr naming a DIFFERENT known stage
+        // decides outright — it no longer falls
+        // through to the year field. Shipped متوسطہ /
+        // تخصص rows carry year="First year" beside
+        // their real stage, so the fallthrough accepted
+        // them under عامہ اول (and a تخصص فی الحدیث
+        // row under الفقہ). Supersedes the Round 31/35
+        // true-only fallthrough for stage-naming text;
+        // text naming no stage ("عامہ", "خاصہ") still
+        // falls through exactly as before.
+        if (storedDarja.isNotEmpty()) {
+            parseDarja(storedDarja)?.let {
+                return it == label
+            }
+        }
+        val storedYearUr = entry.yearUr?.trim().orEmpty()
+        if (storedYearUr.isNotEmpty() &&
+            storedYearUr in DARJA_ROMAN_WORDS
+        ) return storedYearUr == label
+        if (storedYearUr == label) return true
+        if (storedYearUr.isNotEmpty()) {
+            parseDarja(storedYearUr)?.let {
+                return it == label
+            }
+        }
         darjaLabelForYear(entry.year)?.let { return it == label }
         val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
         val urduWords = label.split(" ")
@@ -860,7 +1151,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // word ("اول"/"awwal") is deliberately left out: it matches every
     // first-part darja and would only widen the OR-fetch.
     internal fun darjaFetchTokens(label: String): List<String> {
-        val urduStage = if (label == "تخصص فی الفقہ") "تخصص" else label.split(" ").first()
+        // Round 39 Area C (F1): every تخصص label fetches
+        // on تخصص (the shipped keywords carry it), and
+        // دورۃ التجوید on تجوید — دورۃ alone is in
+        // every course title and discriminates nothing.
+        val urduStage = when {
+            label.startsWith("تخصص") -> "تخصص"
+            label.contains("التجوید") -> "تجوید"
+            else -> label.split(" ").first()
+        }
         val romanStage = DARJA_ROMAN_WORDS[label]?.first.orEmpty()
         return listOf(urduStage, romanStage).filter { it.isNotEmpty() }
     }
@@ -1654,9 +1953,38 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 35 Area C (F3): المجلد/الجزء strip
             // like جلد (shared pattern, folded forms
             // included for this folded base).
-            Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
+            // Round 39 Area C (F6): the نمبر/number and
+            // parenthesized forms strip whole too —
+            // "کتاب جلد (2)" / "کتاب جلد نمبر 2" kept
+            // their stranded paren/نمبر/2 in the base
+            // and never met the جلد 2 twin. The closing
+            // paren is consumed only with its opener.
+            Regex(
+                "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+                    BOOK_VOLUME_WORD_NUMBER_GAP +
+                    "(?:\\(\\s*\\d+(?:\\.\\d+)?\\s*\\)" +
+                    "|\\d+(?:\\.\\d+)?)"
+            ),
             ""
         )
+        // Round 39 Area C (F6): the reversed single
+        // strips whole too ("کتاب (2) جلد" / "کتاب
+        // 2: جلد"), gated on a parsed volume like the
+        // trailing-number strip below and singular-
+        // only with the tail guard, so a count phrase
+        // ("3 جلدیں" in a title) never strips.
+        if (parsedVolume != null) {
+            base = base.replace(
+                Regex(
+                    "(?i)(?:\\(\\s*\\d+(?:\\.\\d+)?\\s*\\)" +
+                        "|(?<![\\d.])\\d+(?:\\.\\d+)?)" +
+                        "[\\s\\-_:]*" +
+                        "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
+                        "(?![a-z\\u0600-\\u06FF])"
+                ),
+                ""
+            )
+        }
         // Round 33 Area C (P4-1): an ordinal-word volume
         // strips like its digits — "رسائل رضویہ جلد اول"
         // and "رسائل رضویہ جلد 1" share one dedup key
@@ -1806,8 +2134,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 35 Area C (F3): المجلد/الجزء/جزء ask for
         // a volume like جلد — only beside a number (the
         // generic-جزء guard), reversed forms included.
-        val match = Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*(\\d+(?:\\.\\d+)?)").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)[\\s\\-_]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+        // Round 39 Area C (F6): the single-volume
+        // colon/paren/نمبر forms — "2: jild" (reversed
+        // colon, the combined twin), جلد (2) / "jild
+        // (2)", "(2) جلد" / "(2)جلد", جلد نمبر 2 /
+        // "jild number 2" / "jild no 2" — parsed no
+        // volume while جلد 2 / "2 jild" did. Word-first
+        // takes the shared gap + optional paren;
+        // reversed takes the colon separator and the
+        // parenthesized number, singular words only
+        // with the plural/tail guard ("(2) جلدیں" is a
+        // count, never volume 2).
+        val match = Regex(
+            "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+                "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
+                "(\\d+(?:\\.\\d+)?)"
+        ).find(normalized)
+            ?: Regex(
+                "(?i)\\(\\s*(\\d+(?:\\.\\d+)?)\\s*\\)" +
+                    "[\\s\\-_:]*" +
+                    "($BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
+                    "(?![a-zےیوں])"
+            ).find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             ?: Regex("(?i)(\\d+(?:\\.\\d+)?)(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
@@ -1992,8 +2341,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // the volumes. Still gated by a quantifier
             // below, so a bare "set" is no set request.
             containsWordTrigger(query, "set") ||
+            containsWordTrigger(query, "sets") ||
             "سیٹ" in foldedQueryTokens(query)
         if (!hasVolumeWord) return false
+        // Round 39 Area C (F7): a digit before the set
+        // noun forms the set by itself — "bahar 3 set"
+        // / "3 sets" / "۳ سیٹ" read no set and no
+        // count (top-10 unordered) while "3 jild" /
+        // "pehli 3 jild" did. The digit is the
+        // quantifier; a bare "set" alone still forms
+        // nothing (no digit, no quantifier below).
+        if (reversedSetCount(query) != null) return true
         // Round 38 Area C (NEW-5): sab/sabhi/mukammal/
         // complete and سب/کل/مکمل are set quantifiers
         // like tamam — but ONLY beside a volume/set
@@ -2037,7 +2395,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "jild", "jilden", "jildain", "jildon",
             "jildoun", "volume", "volumes", "hissa",
             "hissay", "hissain", "hisse", "hisson",
-            "hissoun", "part", "parts", "set",
+            "hissoun", "part", "parts", "set", "sets",
             "جلد", "جلدیں", "جلدوں", "حصہ", "حصے",
             "حصوں", "سیٹ", "المجلد", "مجلد", "الجز", "جز"
         )
@@ -2082,7 +2440,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // count. The Arabic-letter lookahead keeps
             // جز inside جزیرہ (and جلد inside جلدی) from
             // counting; Latin glued forms are unchanged.
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts)(?![\\u0600-\\u06FF])").find(normalized)
+            // Round 39 Area C (F7): the set noun in the
+            // reversed count too — "3 set" / "3 sets" /
+            // "۳ سیٹ" read no count while "3 jild" did.
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -2178,8 +2539,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     // that falls through to a title number.
                     // Round 35 Area C (F3): المجلد/الجزء
                     // guard like جلد.
+                    // Round 39 Area C (F6): the نمبر/paren
+                    // gap guards too — "جلد نمبر 9999" /
+                    // "جلد (9999)" fell through to a title
+                    // number its field never carried.
                     Regex(
-                        "(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*-?\\d"
+                        "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+                            "$BOOK_VOLUME_WORD_NUMBER_GAP" +
+                            "\\(?\\s*-?\\d"
                     ).containsMatchIn(normalizedVolume)
             if (invalidNumeric) return null
         }
@@ -2215,10 +2582,34 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // "… Part 2" carries its volume like "… Jild 2".
         // Round 35 Area C (F3): a title المجلد 2 / الجزء 2
         // carries its volume like جلد 2.
+        // Round 39 Area C (F6): title twins of the
+        // query forms — جلد (2) / جلد نمبر 2 /
+        // "jild number 2" word-first, and the reversed
+        // "(2) جلد" / "2: jild" / "2 جلد" (a reversed
+        // single title read unnumbered while its
+        // combined twin parsed). Singular + tail
+        // guard on the reversed side, as in the query.
         val match = Regex(
-            "(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)"
+            "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+                "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
+                "(-?\\d+(?:\\.\\d+)?)"
         ).find(normalized)
+            ?: Regex(
+                "(?i)\\(\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\)" +
+                    "[\\s\\-_:]*" +
+                    "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
+                    "(?![a-z\\u0600-\\u06FF])"
+            ).find(normalized)
+            ?: Regex(
+                "(?i)(?<![\\d.])(-?\\d+(?:\\.\\d+)?)" +
+                    "[\\s\\-_:]+" +
+                    "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
+                    "(?![a-z\\u0600-\\u06FF])"
+            ).find(normalized)
         val prefixed = match?.groupValues?.getOrNull(2)
+            ?.takeIf { group ->
+                group.any { it.isDigit() }
+            } ?: match?.groupValues?.getOrNull(1)
         val number = prefixed?.toLongOrNull() ?: prefixed?.toDoubleOrNull()
             ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
             ?.toLong()
@@ -2268,7 +2659,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     Regex("-?\\d+(\\.\\d+)?")
                 ) || Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "\\s*-?\\s*-?\\d"
+                        "$BOOK_VOLUME_WORD_NUMBER_GAP" +
+                        "\\(?\\s*-?\\d"
                 ).containsMatchIn(normalizedField)
             if (blocksTitle) return emptySet()
         }

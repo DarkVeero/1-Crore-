@@ -195,6 +195,29 @@ object LocalDataSync {
     internal const val MAX_IMPORT_REFERENCE_CHARS = 4_096
     internal const val MAX_IMPORT_SHORT_FIELD_CHARS = 512
 
+    // Round 39 Area C (F9): row-count precheck BEFORE
+    // parsing. The count check ran after parse*Array
+    // had materialized every row (entities + derived
+    // norm keywords), so a manifest claiming 2,220
+    // Q&As beside a 1M-row array paid the whole parse
+    // before rejecting. array.length() is O(1): judge
+    // it against the manifest count (when stated) and
+    // an absolute per-array cap first. The cap is far
+    // above the shipped arrays (qa 2,220 / notes
+    // 1,553 / books 4,260 / durood 136) with growth
+    // headroom; the parse functions enforce it too,
+    // so no caller can materialize past it.
+    internal const val MAX_IMPORT_ROWS = 100_000
+
+    internal fun importArrayLengthAcceptable(
+        array: JSONArray?,
+        expectedCount: Int
+    ): Boolean {
+        val length = array?.length() ?: 0
+        if (length > MAX_IMPORT_ROWS) return false
+        return expectedCount <= 0 || length == expectedCount
+    }
+
     // An optional trimmed field within [max] chars, or
     // "" when over. The raw length is judged first
     // (with a padding allowance) so a mega value is
@@ -875,6 +898,19 @@ object LocalDataSync {
         file: ManifestFile
     ): Boolean {
         val root = JSONObject(jsonText)
+        // Round 39 Area C (F9): length precheck before
+        // any row materializes (see MAX_IMPORT_ROWS).
+        if (!importArrayLengthAcceptable(
+                root.optJSONArray("qa"), file.qaCount
+            ) || !importArrayLengthAcceptable(
+                root.optJSONArray("notes"), file.notesCount
+            ) || !importArrayLengthAcceptable(
+                root.optJSONArray("books"), file.booksCount
+            )
+        ) {
+            Log.w(TAG, "Starter import rejected: array length precheck")
+            return false
+        }
         val qa = parseQaArray(root.optJSONArray("qa"))
         val notes = parseBookArray(root.optJSONArray("notes"))
         val books = parseBookArray(root.optJSONArray("books"))
@@ -1024,6 +1060,13 @@ object LocalDataSync {
         file: ManifestFile
     ): Boolean {
         val root = JSONObject(jsonText)
+        if (!importArrayLengthAcceptable(
+                root.optJSONArray("books"), file.booksCount
+            )
+        ) {
+            Log.w(TAG, "Books import rejected: array length precheck")
+            return false
+        }
         val books = parseBookArray(root.optJSONArray("books"))
         if (file.booksCount > 0 && books.size != file.booksCount) {
             Log.w(TAG, "Books count mismatch: ${books.size} != ${file.booksCount}")
@@ -1078,6 +1121,13 @@ object LocalDataSync {
         file: ManifestFile
     ): Boolean {
         val root = JSONObject(jsonText)
+        if (!importArrayLengthAcceptable(
+                root.optJSONArray("durood"), file.duroodCount
+            )
+        ) {
+            Log.w(TAG, "Durood import rejected: array length precheck")
+            return false
+        }
         val durood = parseDuroodArray(root.optJSONArray("durood"))
         if (file.duroodCount > 0 && durood.size != file.duroodCount) {
             Log.w(TAG, "Durood count mismatch: ${durood.size} != ${file.duroodCount}")
@@ -1111,6 +1161,11 @@ object LocalDataSync {
 
     internal fun parseDuroodArray(array: JSONArray?): List<LocalQaEntity> {
         if (array == null) return emptyList()
+        // Round 39 Area C (F9): absolute row cap at the
+        // parse entry too — an over-cap array rejects
+        // whole (the count check then refuses the
+        // file) instead of materializing every row.
+        if (array.length() > MAX_IMPORT_ROWS) return emptyList()
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
@@ -1754,6 +1809,11 @@ object LocalDataSync {
 
     internal fun parseQaArray(array: JSONArray?): List<LocalQaEntity> {
         if (array == null) return emptyList()
+        // Round 39 Area C (F9): absolute row cap at the
+        // parse entry too — an over-cap array rejects
+        // whole (the count check then refuses the
+        // file) instead of materializing every row.
+        if (array.length() > MAX_IMPORT_ROWS) return emptyList()
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
@@ -1886,6 +1946,11 @@ object LocalDataSync {
 
     internal fun parseBookArray(array: JSONArray?): List<LocalBookEntity> {
         if (array == null) return emptyList()
+        // Round 39 Area C (F9): absolute row cap at the
+        // parse entry too — an over-cap array rejects
+        // whole (the count check then refuses the
+        // file) instead of materializing every row.
+        if (array.length() > MAX_IMPORT_ROWS) return emptyList()
         val out = ArrayList<LocalBookEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue

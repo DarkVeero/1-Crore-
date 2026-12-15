@@ -54,11 +54,24 @@ import org.json.JSONArray
 internal const val MAX_KEYWORDS = 192
 internal const val MAX_KEYWORD_CHARS = 128
 
+// Round 39 Area C (F9): elements SCANNED are capped,
+// not just survivors. distinct().take(192) walked a
+// hostile row's millions of duplicate keywords whole
+// (x3 per row: keywords + keywordsNorm + derived)
+// before 192 distinct ever filled. Shipped rows carry
+// at most 137 raw keywords, so scanning 2,048 elements
+// is generous headroom; past it the rest of the list
+// is simply not read (the survivors already found
+// stand, exactly like the take() cap).
+internal const val MAX_KEYWORD_SCAN_ELEMENTS = 2_048
+
 internal fun normalizeKeywords(
     keywords: Iterable<String>,
     maxCount: Int = MAX_KEYWORDS
 ): List<String> =
-    keywords.asSequence().mapNotNull { raw ->
+    keywords.asSequence()
+        .take(MAX_KEYWORD_SCAN_ELEMENTS)
+        .mapNotNull { raw ->
         // Round 38 Area C (minor): judge length BEFORE
         // the copying folds — trim/lowercase/digit-fold
         // each copied a mega keyword whole before the
@@ -727,8 +740,53 @@ internal const val BOOK_VOLUME_REVERSED_WORD_PATTERN =
         "hissay|hissain|hisson|hissoun|hisse|hissa|" +
         "حصے|حصوں|حصہ|parts|part|الجزء|جزء|الجز|جز"
 
+// Round 39 Area C (F6): what may stand between a
+// volume word and its number. The single-volume
+// forms جلد نمبر 2 / "jild number 2" / "jild no 2"
+// and the parenthesized جلد (2) / "jild (2)" parsed
+// no volume in query, title or field, while their
+// combined twins (جلد نمبر 3/4 aside, جلد-(3/4))
+// did. The gap is separators plus an OPTIONAL
+// نمبر/number/no word (longest first, so "number"
+// wins over "no"; the digit that must follow keeps
+// "jild note 2" / "jild normal 2" from matching —
+// after "no" the next chars are letters, not a
+// separator or digit). Callers add the optional
+// opening paren for single numbers; the combined
+// extractor keeps the paren inside its capture.
+internal const val BOOK_VOLUME_WORD_NUMBER_GAP =
+    "[\\s\\-:_]*(?:(?:نمبر|number|no)\\.?[\\s\\-:_]*)?"
+
+// Round 39 Area C (F6): the reversed single-volume
+// phrase — number before the word, colon-joined
+// ("2: jild", the combined "3/4: jild" twin) or
+// parenthesized ("(2) جلد" / "(2)جلد" / "(2) jild").
+// Singular words only with the plural/tail guard:
+// "(2) جلدیں" / "2 jilden" is a COUNT of volumes,
+// never volume 2 (the Round 32 rule).
+internal const val BOOK_VOLUME_REVERSED_SINGULAR_PATTERN =
+    "jild|المجلد|مجلد|جلد|volume|vol\\.?|hissa|حصہ|part|" +
+        "الجزء|جزء|الجز|جز"
+
 private val BOOK_VOLUME_PREFIX =
-    Regex("(?i)($BOOK_VOLUME_WORD_PATTERN)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
+    Regex(
+        "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+            "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
+            "(-?\\d+(?:\\.\\d+)?)"
+    )
+
+// Round 39 Area C (F6): reversed single in a FIELD
+// ("2 جلد" / "2: jild" / "(2)جلد") — the field twin
+// of the query reversed forms. Anchored to the
+// whole field (separators aside) so a label merely
+// mentioning a number and a volume word in prose
+// never mints a volume.
+private val BOOK_VOLUME_REVERSED_FIELD = Regex(
+    "(?i)^[\\s\\-:_]*\\(?\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\)?" +
+        "[\\s\\-_:]*" +
+        "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
+        "(?![a-z\\u0600-\\u06FF])[\\s\\-:_]*$"
+)
 
 // Round 33 Area C (P4-1): an ordinal WORD names the
 // volume too — رسائل رضویہ جلد اول / جلد دوم carry the
@@ -891,7 +949,12 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 // decimals, out-of-range) is an unnumbered label.
 private fun combinedVolumeBody(clean: String): String {
     var body = clean.replace(
-        Regex("(?i)^(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*"),
+        // Round 39 Area C (F6): جلد نمبر 3/4 strips
+        // its word + نمبر like جلد 3/4 does.
+        Regex(
+            "(?i)^(?:$BOOK_VOLUME_WORD_PATTERN)" +
+                BOOK_VOLUME_WORD_NUMBER_GAP
+        ),
         ""
     ).trim()
     // Round 36 Area C (C4): real titles/fields wrap
@@ -1025,7 +1088,10 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     val body = "-?\\d+(?:\\.\\d+)?" +
         "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
     Regex(
-        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
+        // Round 39 Area C (F6): جلد نمبر 3/4 extracts
+        // like جلد 3/4 (paren stays in the capture).
+        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)" +
+            BOOK_VOLUME_WORD_NUMBER_GAP +
             "(\\(?\\s*(?:$body)\\s*\\)?)"
     ).find(normalized)?.let {
         return it.groupValues.getOrNull(1)?.trim()
@@ -1107,6 +1173,16 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
                     ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
                     ?.toLong()
             }
+        // Round 39 Area C (F6): the reversed field
+        // forms ("2 جلد" / "2: jild" / "(2)جلد"),
+        // judged whole like the prefix form.
+        ?: BOOK_VOLUME_REVERSED_FIELD.find(normalized)
+            ?.groupValues?.getOrNull(1)
+            ?.let { reversed ->
+                reversed.toLongOrNull() ?: reversed.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
+                    ?.toLong()
+            }
         // Round 33 Area C (P4-1): no digits — an ordinal
         // word beside the volume word ("جلد اول") is
         // that volume, exactly as "جلد 1" is.
@@ -1152,7 +1228,12 @@ internal fun normalizeBookVolume(raw: String?): String? {
     val normalized = normalizeUrduDigits(clean)
     val looksNumeric = normalized.toLongOrNull() != null ||
         normalized.matches(Regex("-?\\d+(\\.\\d+)?")) ||
-        BOOK_VOLUME_PREFIX.containsMatchIn(normalized)
+        BOOK_VOLUME_PREFIX.containsMatchIn(normalized) ||
+        // Round 39 Area C (F6): an out-of-range
+        // reversed field ("9999 جلد" / "(9999) jild")
+        // is numeric too — it survived as a display
+        // label while its word-first twin dropped.
+        BOOK_VOLUME_REVERSED_FIELD.containsMatchIn(normalized)
     if (looksNumeric) return null
     return clean.takeIf { it.length <= 32 }
 }
