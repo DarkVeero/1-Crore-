@@ -1438,6 +1438,11 @@ private const val AK_QURBAT_ORDER_URL =
     // Same pre-filled greeting.
     "https://wa.me/923188366035?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
 
+// Owner order 15 Dec 2026: second order number 0327-7375491 also shown
+// at the order place, below the primary 0318-8366035. Same greeting.
+private const val AK_QURBAT_ORDER_URL_2 =
+    "https://wa.me/923277375491?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
+
 // Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats
 // grid and above the counter buttons. Black + gold (brand identity), exact
 // transparent gold monogram — the logo file is used as-is, no changes.
@@ -1641,7 +1646,7 @@ private fun AkQurbatBrandCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             BlackPillButton(
-                text = "Order Now",
+                text = "Order Now \u00b7 0318-8366035",
                 onClick = {
                     runCatching {
                         context.startActivity(
@@ -1660,6 +1665,28 @@ private fun AkQurbatBrandCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("home_ak_qurbat_order_button")
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            BlackPillButton(
+                text = "Order Now \u00b7 0327-7375491",
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse(AK_QURBAT_ORDER_URL_2)
+                            ).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }
+                },
+                reduceMotion = reduceMotion,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                maxLines = 1,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_ak_qurbat_order_button_2")
             )
         }
     }
