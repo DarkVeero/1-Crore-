@@ -38,9 +38,37 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
         // to ASCII on the STORED side too — query tokens fold
         // (Round 16), so a stored keyword "۵" never met the
         // query "5" in the fetch text or the scorer.
-        normalizeUrduDigits(raw.trim().lowercase())
-            .takeIf { it.isNotEmpty() && it != "null" }
+        // Round 19 Area C (P3-4): Arabic airaab folds too —
+        // a stored "دُرُود" must meet the query "درود" in the
+        // fetch text exactly as in the scorer.
+        stripArabicDiacritics(
+            normalizeUrduDigits(raw.trim().lowercase())
+        ).takeIf { it.isNotEmpty() && it != "null" }
     }.distinct()
+
+/**
+ * Round 19 Area C (P3-4): strip Arabic vocalisation marks
+ * (airaab) for SEARCH matching only — display text is never
+ * touched. The marks are Unicode category Mn, so every
+ * tokenizer splitting on [^\p{L}\p{N}]+ shattered "دُرُود"
+ * into single letters (د / ر / و / د), all dropped by the
+ * length floor: a vocalised query found nothing and a
+ * vocalised stored keyword/title never matched. Folding
+ * both sides to the bare letters makes درود find دُرُود
+ * and دُرُود find درود. Covers the harakat/tanwin/shadda
+ * block, superscript alef, tatweel, and the Quranic
+ * annotation marks.
+ */
+internal fun stripArabicDiacritics(text: String): String =
+    text.filterNot { ch ->
+        ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
+            ch.code == 0x0670 || // superscript alef
+            ch.code == 0x0640 || // tatweel (kashida)
+            ch.code in 0x06D6..0x06DC || // Quranic marks
+            ch.code in 0x06DF..0x06E4 ||
+            ch.code in 0x06E7..0x06E8 ||
+            ch.code in 0x06EA..0x06ED
+    }
 
 // Round 17 Area C (P3): the ONE search-token skeleton, shared
 // by the query side (QaRepository.normalizeToken) and the
@@ -62,7 +90,13 @@ internal val SEARCH_NUMBER_WORDS = mapOf(
 )
 
 internal fun normalizeSearchToken(token: String): String {
-    val lower = normalizeUrduDigits(token.lowercase())
+    // Round 19 Area C (P3-4): airaab folds on the shared
+    // skeleton too, so a token that reaches here still
+    // vocalised (a direct caller, a stored phrase) meets
+    // its bare form.
+    val lower = stripArabicDiacritics(
+        normalizeUrduDigits(token.lowercase())
+    )
     SEARCH_NUMBER_WORDS[lower]?.let { return it }
     if (!lower.matches(Regex("^[a-z0-9\\- ]+$"))) return lower
     var stripped = lower.replace(Regex("[aeiou]"), "")
@@ -74,7 +108,13 @@ internal fun normalizeSearchToken(token: String): String {
 internal const val MAX_KEYWORDS_NORM = 192
 
 private fun normSingles(texts: List<String>): List<String> =
-    texts.flatMap { it.lowercase().split(Regex("[^\\p{L}\\p{N}]+")) }
+    // Round 19 Area C (P3-4): strip airaab BEFORE the split —
+    // the marks are Mn, so splitting first shatters a
+    // vocalised word into single letters.
+    texts.flatMap {
+        stripArabicDiacritics(it.lowercase())
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+    }
         .filter {
             it.length >= 2 ||
                 (it.isNotEmpty() && it.all { c -> c.isDigit() })
@@ -108,15 +148,44 @@ internal fun expandKeywordsNorm(keywordsNorm: List<String>): List<String> =
  * word (khwab / shifa / rizq) never reached the fetch. The
  * old 64 cap also cut the merged tail; see MAX_KEYWORDS_NORM.
  */
+/**
+ * Round 19 Area C (P3-6): fair (round-robin) merge under a
+ * cap. The old stored-first concatenation let one long
+ * source consume the whole 192 cap and cut the other
+ * source's tail entirely — a Durood whose stored
+ * keywordsNorm expanded past the cap lost every derived
+ * fazilat word, and a keyword-heavy entry lost its
+ * title/fazilat derivation. Interleaving keeps the head of
+ * BOTH sources (each list is roughly importance-ordered);
+ * when one source runs out, the other fills the rest.
+ */
+internal fun fairMergeKeywordsNorm(
+    first: List<String>,
+    second: List<String>,
+    cap: Int = MAX_KEYWORDS_NORM
+): List<String> {
+    val out = ArrayList<String>(minOf(cap, first.size + second.size))
+    val seen = HashSet<String>()
+    var i = 0
+    while (out.size < cap && (i < first.size || i < second.size)) {
+        if (i < first.size && seen.add(first[i])) out.add(first[i])
+        if (out.size < cap && i < second.size && seen.add(second[i])) {
+            out.add(second[i])
+        }
+        i++
+    }
+    return out
+}
+
 internal fun deriveKeywordsNorm(
     keywords: List<String>,
     fallbackTexts: List<String> = emptyList()
 ): List<String> {
     val fromKeywords = normSingles(normalizeKeywords(keywords))
     val fromFallback = normSingles(fallbackTexts)
-    return (fromKeywords + fromFallback)
-        .distinct()
-        .take(MAX_KEYWORDS_NORM)
+    // Round 19 Area C (P3-6): fair merge — keywords first
+    // used to cut the title/fazilat fallback tail.
+    return fairMergeKeywordsNorm(fromKeywords, fromFallback)
 }
 
 /**
@@ -131,10 +200,13 @@ internal fun mergeKeywordsNorm(
     keywords: List<String>,
     fallbackTexts: List<String> = emptyList()
 ): List<String> =
-    (expandKeywordsNorm(storedNorm) +
-        deriveKeywordsNorm(keywords, fallbackTexts))
-        .distinct()
-        .take(MAX_KEYWORDS_NORM)
+    // Round 19 Area C (P3-6): fair merge — the stored
+    // expansion first used to consume the cap and cut the
+    // derivation (title/question/fazilat words) entirely.
+    fairMergeKeywordsNorm(
+        expandKeywordsNorm(storedNorm),
+        deriveKeywordsNorm(keywords, fallbackTexts)
+    )
 
 internal fun keywordsToText(keywords: List<String>): String =
     normalizeKeywords(keywords).joinToString(" ")

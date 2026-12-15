@@ -1136,7 +1136,12 @@ object AnnouncementParser {
         messageId: String?,
         notificationTitle: String?,
         notificationBody: String?,
-        data: Map<String, String>
+        data: Map<String, String>,
+        // Round 19 Area C (P3-3): the FCM sent time, when
+        // the caller has it (RemoteMessage.sentTime). It
+        // buckets the deterministic no-id seed by day (see
+        // below); 0 = unknown, the old content-only seed.
+        sentTimeMillis: Long = 0L
     ): AnnouncementItem? {
         // Round 16 Area C (P3-5): a blank announcementId must
         // not shadow a real id alias (or the message id).
@@ -1164,18 +1169,48 @@ object AnnouncementParser {
         // could not either. The id is now a deterministic
         // content hash: the same push redelivered is the
         // same announcement.
+        // Round 19 Area C (P3-3): the seed omitted the
+        // distinguishing fields — buttonAction, audience,
+        // showOnce, urgent, caps, priority, active,
+        // updatedAt and every alias form — so two DIFFERENT
+        // no-id pushes differing only in those collided into
+        // one identity and the second was deduped away. The
+        // seed is now the whole data map (sorted, id aliases
+        // excluded — blank in this branch by construction),
+        // so any field the parser can read distinguishes.
+        // The sent-day bucket balances the other side: an
+        // identical no-time resend next week is a legitimate
+        // new announcement, not a redelivery, and the
+        // content-only seed blocked it forever. A redelivery
+        // carries the SAME sentTime, so it keeps the same
+        // bucket and dedups; a resend on a later day mints a
+        // new id. Same-day identical resends still dedup
+        // (the caps/showOnce semantics treat them as one).
+        // No sentTime (0) keeps the content-only seed —
+        // residual: identical resends then still collide.
         val effectiveId = id.ifEmpty {
-            val seed = listOf(
-                title, body,
-                data["imageUrl"].orEmpty(), data["image_url"].orEmpty(),
-                data["buttonText"].orEmpty(), data["button_text"].orEmpty(),
-                data["buttonUrl"].orEmpty(), data["linkUrl"].orEmpty(),
-                data["url"].orEmpty(), data["link"].orEmpty(),
-                data["startAt"].orEmpty(), data["startAtMillis"].orEmpty(),
-                data["scheduledAt"].orEmpty(),
-                data["scheduledAtMillis"].orEmpty(),
-                data["endAt"].orEmpty(), data["endAtMillis"].orEmpty()
-            ).joinToString("\u0000")
+            val sentDayBucket = if (sentTimeMillis > 0L) {
+                (sentTimeMillis / 86_400_000L).toString()
+            } else {
+                ""
+            }
+            val seed = buildString {
+                append(title).append('\u0000')
+                append(body).append('\u0000')
+                append(sentDayBucket)
+                data.entries
+                    .filter { (key, _) ->
+                        key !in setOf(
+                            "announcementId", "id",
+                            "announcement_id"
+                        )
+                    }
+                    .sortedBy { it.key }
+                    .forEach { (key, value) ->
+                        append('\u0000').append(key)
+                            .append('=').append(value)
+                    }
+            }
             val digest = java.security.MessageDigest
                 .getInstance("SHA-256")
                 .digest(seed.toByteArray(Charsets.UTF_8))

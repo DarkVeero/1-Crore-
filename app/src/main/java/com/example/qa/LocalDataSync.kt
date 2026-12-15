@@ -302,7 +302,17 @@ object LocalDataSync {
             // so search works from the first second even offline.
             // A missing/corrupt asset only logs; the remote manifest
             // below can still provide the starter.
-            if (!isStarterReady(db)) {
+            // Round 19 Area C (P3-8): the bundled starter is
+            // offered on EVERY sync, not only when the phone
+            // is not ready. An APK update carrying starter
+            // v13 over a ready v12 phone that stays offline
+            // never imported it — the newer data sat in the
+            // APK while search served v12 until the manifest
+            // fetch succeeded. importBundledStarter itself
+            // decides (newer-than-local, or not ready) and
+            // returns before reading the asset when the
+            // bundled copy is not newer.
+            run {
                 runCatching { importBundledStarter(appContext, db) }
                     .onFailure { e ->
                         // Round 4 Area C (P3): never swallow cancellation.
@@ -515,9 +525,9 @@ object LocalDataSync {
     }
 
     // The bundled File A: read the asset, verify it, then import
-    // through the same path as a download. Runs only when no starter
-    // is on the phone yet (fresh install or upgrade from a pre-303
-    // build).
+    // through the same path as a download. Offered on every sync;
+    // imports when no starter is ready yet, or when the bundled
+    // version is newer than the ready local one (Round 19 P3-8).
     // NOTE (verified on the code-124 APK): the asset is RAW JSON
     // (starter-v1.json), NOT the .gz — AAPT2 decompresses .gz assets
     // at packaging time, so the file lands in the APK as raw JSON
@@ -542,6 +552,24 @@ object LocalDataSync {
             duroodCount = 0
         )
 
+    /**
+     * Round 19 Area C (P3-8): import the bundled starter
+     * when the phone is not ready (fresh install / wiped
+     * tables — old data beats no data, whatever its
+     * version), or when the bundled version is NEWER than
+     * the ready local one (APK update, still offline).
+     * Same-or-older over a ready phone never imports: a
+     * same-version bundled copy must not overwrite a
+     * same-version remote re-export the phone downloaded.
+     */
+    internal fun shouldImportBundledStarter(
+        localVersion: Int?,
+        starterReady: Boolean,
+        bundledVersion: Int
+    ): Boolean =
+        !starterReady || localVersion == null ||
+            bundledVersion > localVersion
+
     private suspend fun importBundledStarter(context: Context, db: AppDatabase) {
         val manifestText = context.assets.open(BUNDLED_MANIFEST_ASSET)
             .bufferedReader(Charsets.UTF_8).readText()
@@ -551,6 +579,19 @@ object LocalDataSync {
         }
         val file = manifest.starter ?: run {
             Log.w(TAG, "Bundled manifest has no starter file")
+            return
+        }
+        // Round 19 Area C (P3-8): decide from the small
+        // bundled manifest + local meta BEFORE reading the
+        // multi-MB asset, so the every-sync offer above
+        // costs nothing on a current phone.
+        val localVersion = db.localDataMetaDao()
+            .getMeta(KEY_STARTER)?.version
+        val starterReady = isStarterReady(db)
+        if (!shouldImportBundledStarter(
+                localVersion, starterReady, file.version
+            )
+        ) {
             return
         }
         // Fix 306: the asset name carries the version — derive it
@@ -581,6 +622,21 @@ object LocalDataSync {
             bundledFallbackFile(file)
         } else {
             file
+        }
+        // Round 19 Area C (P3-8): the v1 fallback must never
+        // downgrade a READY phone — the decision above was
+        // made on the manifest's newer version, but the
+        // asset actually present is v1.
+        if (fellBackToV1 && starterReady &&
+            localVersion != null &&
+            effectiveFile.version <= localVersion
+        ) {
+            Log.w(
+                TAG,
+                "Bundled starter fell back to v1; keeping " +
+                    "ready local v$localVersion"
+            )
+            return
         }
         val imported = importStarterData(db, jsonText, effectiveFile)
         if (imported) {

@@ -5720,8 +5720,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val equalTo: Any? = null,
         // Round 18 Area C (P3-2): <= bound for the
         // open-ended-by-malformation forms (null/bool/<=0).
-        val upperBoundInclusive: Any? = null
+        val upperBoundInclusive: Any? = null,
+        // Round 19 Area C (P3-7): per-query read cap for the
+        // scopes that never expire out of the query
+        // (tombstones, malformed/open-ended ends). Null =
+        // unbounded (the live scopes, which expire
+        // naturally and must never miss a live doc).
+        val limit: Long? = null
     )
+
+    // Round 19 Area C (P3-7): cap for the never-expiring
+    // scopes. Tombstones are hard-deleted by the poller
+    // after 30 days and deletes are rare; malformed docs
+    // are rarer still. 200 is far above either population
+    // in practice, and bounds the per-poll quota cost if
+    // they ever accumulate (a broken writer, a stuck
+    // poller): before, every poll re-read ALL of them,
+    // forever. Residual, documented: past the cap the
+    // returned subset is Firestore's default order
+    // (document id — an orderBy on updatedAt/deletedAtMillis
+    // beside these filters would need a composite index
+    // this project does not deploy), so a tombstone purge
+    // or a malformed-but-live doc beyond the cap can be
+    // missed until the population drops back under it.
+    // The live scopes stay unbounded: missing a live
+    // announcement is worse than the reads, and live docs
+    // leave the scope when they expire.
+    internal val ANNOUNCEMENT_SCOPE_QUERY_LIMIT = 200L
 
     internal fun announcementScopeQueries(
         nowMillis: Long
@@ -5758,22 +5783,41 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 lowerBound = nowSeconds,
                 upperBoundExclusive = numericCeiling
             ),
-            AnnouncementScopeQuery("endAt", lowerBound = ""),
-            AnnouncementScopeQuery("end_at", lowerBound = ""),
+            // Round 19 Area C (P3-7): string/map ends never
+            // expire out of this scope — capped.
+            AnnouncementScopeQuery(
+                "endAt", lowerBound = "",
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
+            ),
+            AnnouncementScopeQuery(
+                "end_at", lowerBound = "",
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
+            ),
             // Round 18 Area C (P3-2): open-ended malformed
             // ends (0 / negative / bool / explicit null).
+            // Round 19 Area C (P3-7): capped, same reason.
             AnnouncementScopeQuery(
-                "endAtMillis", upperBoundInclusive = 0L
+                "endAtMillis", upperBoundInclusive = 0L,
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
             ),
             AnnouncementScopeQuery(
-                "endAt", upperBoundInclusive = 0L
+                "endAt", upperBoundInclusive = 0L,
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
             ),
             AnnouncementScopeQuery(
-                "end_at", upperBoundInclusive = 0L
+                "end_at", upperBoundInclusive = 0L,
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
             ),
-            AnnouncementScopeQuery("deleted", equalTo = true),
+            // Round 19 Area C (P3-7): tombstones capped —
+            // only recent deletes need purging, and the
+            // poller hard-deletes them after 30 days.
             AnnouncementScopeQuery(
-                "deleted", lowerBound = true, lowerExclusive = true
+                "deleted", equalTo = true,
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
+            ),
+            AnnouncementScopeQuery(
+                "deleted", lowerBound = true, lowerExclusive = true,
+                limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
             )
         )
     }
@@ -5806,6 +5850,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 query = query.whereLessThanOrEqualTo(
                     spec.field, spec.upperBoundInclusive
                 )
+            }
+            if (spec.limit != null) {
+                query = query.limit(spec.limit)
             }
             query
         }
@@ -6043,7 +6090,67 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // version (written before the poller change) keep the old behaviour.
     // DELETED means the doc was tombstoned while the edit was offline —
     // the edit is dead and the caller must say so (A-P3-6).
-    private enum class PushMarkerClearResult { CLEARED, NO_MARKER, FAILED, DELETED }
+    internal enum class PushMarkerClearResult { CLEARED, NO_MARKER, FAILED, DELETED }
+
+    /**
+     * Round 19 Area C (P3-8): the pure marker-clear decision
+     * for one doc snapshot, judged inside the transaction
+     * below so the snapshot it decides on is the one the
+     * delete commits against.
+     * - Tombstone -> DELETED (the edit is dead).
+     * - No marker field -> NO_MARKER.
+     * - Marker version >= doc version -> NO_MARKER (this
+     *   exact version was already pushed; clearing would
+     *   duplicate it).
+     * - Marker with NO version field at all (pre-version
+     *   poller) -> CLEARED, the legacy behaviour.
+     * - Marker whose version is present but malformed / 0,
+     *   or a doc with no readable version: the marker
+     *   cannot be proven older than the doc, so it is NOT
+     *   cleared (NO_MARKER). The old code cleared it — if
+     *   that marker was the current version's, everyone
+     *   got a duplicate push. Not clearing at worst skips
+     *   one re-push of an edit whose content still landed.
+     * - Marker version < doc version -> CLEARED.
+     */
+    internal fun pushMarkerClearDecision(
+        data: Map<String, Any?>?
+    ): PushMarkerClearResult {
+        if (data == null) return PushMarkerClearResult.NO_MARKER
+        if (AnnouncementParser.isDeletedDocument(data)) {
+            return PushMarkerClearResult.DELETED
+        }
+        // Round 18 Area C (P2-3): type-safe marker reads —
+        // a present non-null marker field IS a marker
+        // whatever its type, and versions parse through the
+        // announcement timestamp parser.
+        if (data["pushSentAtMillis"] == null) {
+            return PushMarkerClearResult.NO_MARKER
+        }
+        if (!data.containsKey("pushSentVersion") ||
+            data["pushSentVersion"] == null
+        ) {
+            return PushMarkerClearResult.CLEARED
+        }
+        val markerVersion = AnnouncementParser.parseTimestampMillis(
+            data["pushSentVersion"], defaultMillis = 0L
+        )
+        val docVersion = AnnouncementParser.parseTimestampAlias(
+            listOf(
+                data["updatedAt"], data["updatedAtMillis"],
+                data["updated_at"]
+            ),
+            defaultMillis = 0L
+        )
+        if (markerVersion <= 0L || docVersion <= 0L) {
+            return PushMarkerClearResult.NO_MARKER
+        }
+        return if (markerVersion >= docVersion) {
+            PushMarkerClearResult.NO_MARKER
+        } else {
+            PushMarkerClearResult.CLEARED
+        }
+    }
 
     // Round 9 Area C (P2-4): auth identity for announcement
     // writes. A publish/retry/delete captures the uid at entry
@@ -6061,6 +6168,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private fun authStillCurrent(expectedUid: String?): Boolean =
         expectedUid != null && currentAuthUid() == expectedUid
 
+    /**
+     * Round 19 Area C (P2-1): the retry first-publish gate
+     * for the doc the exists-read found. A tombstone is
+     * DELETED — the retry must not merge over it, must not
+     * mark the item published, and must not resurrect it
+     * (toFirestoreMap's alias deletes omit deleted /
+     * deletedAtMillis, so a merge leaves the tombstone
+     * standing and the announcement silently dead). No doc
+     * is WRITE_NEW (stamp the version); a live doc is
+     * WRITE_EXISTING (the timed-out first write landed —
+     * no re-stamp, Fix 119).
+     */
+    internal enum class RetryFirstPublishGate {
+        WRITE_NEW, WRITE_EXISTING, DELETED
+    }
+
+    internal fun retryFirstPublishGate(
+        exists: Boolean,
+        data: Map<String, Any?>?
+    ): RetryFirstPublishGate = when {
+        exists && AnnouncementParser.isDeletedDocument(data) ->
+            RetryFirstPublishGate.DELETED
+        exists -> RetryFirstPublishGate.WRITE_EXISTING
+        else -> RetryFirstPublishGate.WRITE_NEW
+    }
+
     private suspend fun clearPushMarkerIfPresent(
         announcementId: String,
         expectedUid: String? = null
@@ -6070,74 +6203,52 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (expectedUid != null && !authStillCurrent(expectedUid)) {
             return PushMarkerClearResult.FAILED
         }
-        // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
-        // cache — a stale cached doc must never decide a re-push).
-        // Round 16 Area C (P1): timeoutMs was unresolved here
-        // (no such parameter) — the 4s budget every sibling
-        // announcement write uses. P3-11: runCatchingCancellable
-        // so a cancelled caller stops instead of reading a
-        // cancellation as FAILED and continuing.
-        val snap = runCatchingCancellable {
+        // Round 19 Area C (P3-8): read-decide-delete in ONE
+        // transaction. The old read-then-merge-delete raced
+        // the poller: a fresh marker (the edited version
+        // pushed, marker written) landing between the read
+        // and the delete was deleted by the stale decision,
+        // and the poller pushed the same version again to
+        // everyone. Inside a transaction the decision
+        // re-runs on the freshest doc — contention retries
+        // the function, the fresh marker's version compares
+        // >= the doc version, and it is left alone. The
+        // decision itself (incl. malformed-version handling)
+        // is pushMarkerClearDecision above.
+        val docRef = firestore.collection("announcements")
+            .document(announcementId)
+        val result = runCatchingCancellable {
             withTimeoutOrNull(4_000L) {
-                firestore.collection("announcements")
-                    .document(announcementId)
-                    .get(Source.SERVER).await()
+                firestore.runTransaction { transaction ->
+                    val snap = transaction.get(docRef)
+                    if (!snap.exists()) {
+                        PushMarkerClearResult.NO_MARKER
+                    } else {
+                        when (val decision =
+                            pushMarkerClearDecision(snap.data)) {
+                            PushMarkerClearResult.CLEARED -> {
+                                transaction.update(
+                                    docRef,
+                                    "pushSentAtMillis",
+                                    FieldValue.delete()
+                                )
+                                decision
+                            }
+                            else -> decision
+                        }
+                    }
+                }.await()
             }
-        }.getOrNull() ?: return PushMarkerClearResult.FAILED
-        if (snap == null || !snap.exists()) return PushMarkerClearResult.NO_MARKER
-        // Fix R5-A-P3-6 (Round 5): the doc was deleted while the edit was
-        // offline — the edit can never land.
-        // P3-9 twin: truthy tombstone forms (1 / "yes") count,
-        // not only boolean true.
-        if (AnnouncementParser.isDeletedDocument(snap.data)) {
-            return PushMarkerClearResult.DELETED
-        }
-        // Round 18 Area C (P2-3): type-safe marker reads.
-        // getLong/getTimestamp THROW on a wrong-typed field
-        // (a console edit storing pushSentAtMillis as a
-        // string/Timestamp), outside every catch — the
-        // publish threw AFTER its write landed, and every
-        // retry died at the same item, starving the queue
-        // behind it. Read the raw map parser-tolerantly: a
-        // present non-null marker field IS a marker whatever
-        // its type (clearing it is the point), and versions
-        // parse through the announcement timestamp parser
-        // (number / numeric string / Timestamp / map).
-        val data = snap.data ?: return PushMarkerClearResult.NO_MARKER
-        if (data["pushSentAtMillis"] == null) {
-            return PushMarkerClearResult.NO_MARKER
-        }
-        val markerVersion = AnnouncementParser.parseTimestampMillis(
-            data["pushSentVersion"], defaultMillis = 0L
-        )
-        val docVersion = AnnouncementParser.parseTimestampAlias(
-            listOf(
-                data["updatedAt"], data["updatedAtMillis"],
-                data["updated_at"]
-            ),
-            defaultMillis = 0L
-        )
-        if (markerVersion > 0L && docVersion > 0L && markerVersion >= docVersion) {
-            // The poller already sent this exact version — leave the
-            // marker alone, or it would re-push a duplicate.
-            return PushMarkerClearResult.NO_MARKER
-        }
-        if (expectedUid != null && !authStillCurrent(expectedUid)) {
+        }.getOrNull()
+        if (result == null) {
+            Log.i(
+                ANNOUNCEMENT_LOG_TAG,
+                "edit re-push marker clear failed for " +
+                    "$announcementId, will retry"
+            )
             return PushMarkerClearResult.FAILED
         }
-        val cleared = runCatchingCancellable {
-            withTimeoutOrNull(4_000L) {
-                firestore.collection("announcements")
-                    .document(announcementId)
-                    .set(mapOf("pushSentAtMillis" to FieldValue.delete()), SetOptions.merge())
-                    .await()
-                Unit
-            }
-        }.getOrNull() != null
-        if (!cleared) {
-            Log.i(ANNOUNCEMENT_LOG_TAG, "edit re-push marker clear failed for $announcementId, will retry")
-        }
-        return if (cleared) PushMarkerClearResult.CLEARED else PushMarkerClearResult.FAILED
+        return result
     }
 
     suspend fun scheduleOrPublishAnnouncement(
@@ -6252,14 +6363,52 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // edit was offline — the edit can never land.
                 PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
             }
+        } else if (success) {
+            // Round 19 Area C (P2-1): a FIRST publish over a
+            // tombstone (id reused after a delete, or the
+            // delete landed while this create was offline)
+            // merge-writes the content but never clears
+            // deleted:true — the alias-delete list in
+            // toFirestoreMap deliberately omits deleted /
+            // deletedAtMillis, so the announcement stays
+            // deleted. The old code checked the tombstone
+            // only on the needsRepush arm, marked this
+            // published, dispatched it locally, and it
+            // silently never reached anyone. Read the doc
+            // back from the server: deleted means NOT
+            // published and the failure surfaces below
+            // ("This announcement was deleted"), exactly like
+            // the edit arm. The tombstone is never
+            // resurrected. An unreadable doc keeps the item
+            // pending (needsRepush) so the retry loop's
+            // marker check re-judges it instead of guessing.
+            val deletedCheck = runCatchingCancellable {
+                withTimeoutOrNull(4_000L) {
+                    firestore.collection("announcements")
+                        .document(authoredItem.id)
+                        .get(Source.SERVER).await()
+                }
+            }.getOrNull()
+            when {
+                deletedCheck == null -> resolvedNeedsRepush = true
+                deletedCheck.exists() &&
+                    AnnouncementParser.isDeletedDocument(
+                        deletedCheck.data
+                    ) -> editOfDeletedDoc = true
+            }
         }
         // Round 8 Area C (P2): stamp the pending owner at birth —
         // an unpublished / re-push-owed item belongs to the
         // signed-in author; a fully published one carries none.
         val finalItem = authoredItem.copy(
-            cloudPublished = success,
+            // Round 19 Area C (P2-1): over a tombstone the
+            // write landed on a deleted doc — that is not
+            // published, whatever the merge returned.
+            cloudPublished = success && !editOfDeletedDoc,
             needsRepush = resolvedNeedsRepush,
-            pendingOwnerUserId = if (!success || resolvedNeedsRepush) {
+            pendingOwnerUserId = if (!success || editOfDeletedDoc ||
+                resolvedNeedsRepush
+            ) {
                 // Round 9 Area C (P2-4): the AUTHOR captured at
                 // entry, never whoever is signed in at the end
                 // (a mid-flight switch stamped A's pending work
@@ -6487,6 +6636,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     continue
                 }
                 var published = item.cloudPublished
+                // Round 19 Area C (P2-1): set when the retry
+                // first-publish meets a tombstone (below) —
+                // the same dead-end the edit arm reports.
+                var retryOverTombstone = false
                 if (!published) {
                     // Fix 119 (Round 7 A-P2-4): the first write may have
                     // landed server-side while the await timed out — re-stamping
@@ -6495,12 +6648,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // If the doc already exists, re-write WITHOUT stamping so
                     // the landed version stands; stamp only a genuinely new
                     // doc. A failed read falls back to stamping (old behaviour).
-                    val alreadyExists = runCatchingCancellable {
+                    val existingSnap = runCatchingCancellable {
                         withTimeoutOrNull(4_000L) {
                             firestore.collection("announcements").document(item.id)
                                 .get(Source.SERVER).await()
-                        }?.exists() == true
-                    }.getOrDefault(false)
+                        }
+                    }.getOrNull()
+                    val alreadyExists = existingSnap?.exists() == true
+                    // Round 19 Area C (P2-1): the exists-read
+                    // is also the tombstone check. A first
+                    // publish (needsRepush=false) over a
+                    // tombstone used to merge, mark published
+                    // and silently die — the deleted check
+                    // only ran on the needsRepush arm below.
+                    // Now the write is skipped entirely, the
+                    // item is NOT marked published, and the
+                    // dead local copy is dropped below with a
+                    // log, exactly like an edit of a deleted
+                    // doc. Residual: a FAILED exists-read
+                    // (existingSnap null) keeps the old
+                    // write-and-stamp fallback — the direct
+                    // publish path's post-write check is the
+                    // backstop when the phone publishes online.
+                    retryOverTombstone =
+                        retryFirstPublishGate(
+                            alreadyExists, existingSnap?.data
+                        ) == RetryFirstPublishGate.DELETED
                     // Fix 146 (Round 9 L4-P1-2): stamp the version when the
                     // item carries an offline edit (needsRepush). Fix 119's
                     // no-re-stamp rule stays for a plain timed-out first
@@ -6512,7 +6685,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // re-pushes and users keep seeing the old text.
                     // Round 9 Area C (P2-4): re-check after the
                     // exists-read, before the write itself.
-                    val cloudWrite = if (!authStillCurrent(retryUid)) {
+                    val cloudWrite = if (retryOverTombstone) {
+                        // No write over a tombstone — see above.
+                        Result.failure<Unit?>(
+                            IllegalStateException(
+                                "This announcement was deleted"
+                            )
+                        )
+                    } else if (!authStillCurrent(retryUid)) {
                         Result.failure<Unit?>(
                             IllegalStateException("Account changed during announcement retry")
                         )
@@ -6551,7 +6731,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     recordMissedWindowAnnouncement(appContext, item.id)
                 }
                 var stillNeedsRepush = item.needsRepush
-                var editOfDeletedDoc = false
+                var editOfDeletedDoc = retryOverTombstone
                 if (published && stillNeedsRepush) {
                     when (clearPushMarkerIfPresent(item.id, retryUid)) {
                         PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> {
@@ -6572,7 +6752,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // judged by its own path, not deleted here.
                     val removed = com.example.announcements.AnnouncementScheduleStore
                         .removeAnnouncementIfStoreUnchanged(appContext, item)
-                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id} removed=$removed")
+                    if (removed) {
+                        com.example.announcements.AnnouncementScheduledDispatcher
+                            .cancelAlarmOnly(appContext, item.id)
+                    }
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement over a deleted doc dropped on retry (not published): ${item.id} removed=$removed")
                 } else if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
                     // Round 4 Area C (P1): version-checked outcome save
                     // — a concurrent edit/pause/delete during the retry

@@ -7,6 +7,7 @@ import com.example.data.local.buildTokenQuery
 import com.example.data.local.expandKeywordsNorm
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeSearchToken
+import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
@@ -183,6 +184,25 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // (SEARCH_NUMBER_WORDS / normalizeSearchToken, Round 17
         // Area C) so query and stored sides share one form.
 
+        // Round 19 Area C (P3-2): generic name/title tokens.
+        // Every Durood entry carries durood/fazilat/salat in
+        // its keywords by construction (name derivation), so
+        // a one-word "durood" / "fazilat" query matched all
+        // 136 entries through the single-match floor and
+        // flooded the results. These tokens carry no
+        // discriminating signal and never count toward the
+        // floor (a distinctive fazilat word — khwab / shifa /
+        // rizq — still does). Stored normalized, like the
+        // query tokens they are compared against.
+        private val GENERIC_MATCH_TOKENS = listOf(
+            "durood", "darood", "dorood", "fazilat", "fazeelat",
+            "fazail", "sharif", "shareef", "pak", "salat",
+            "salaat", "salawat", "salam", "salaam", "virtue",
+            "blessing", "blessings",
+            "درود", "فضیلت", "فضائل", "شریف", "پاک",
+            "صلوٰة", "صلوۃ", "صلاۃ", "سلام"
+        ).map { normalizeSearchToken(it) }.toSet()
+
         // array-contains-any accepts at most 10 values.
         private const val MAX_QUERY_TOKENS = 10
         // Fix 277 (B-NEW-11): raised from 10 to 30 — the old unordered
@@ -197,7 +217,11 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     }
 
     internal fun tokenize(question: String): List<String> {
-        return question.lowercase()
+        // Round 19 Area C (P3-4): strip airaab BEFORE the
+        // split — the marks are Mn and shatter a vocalised
+        // word (دُرُود) into single letters the length
+        // floor then drops.
+        return stripArabicDiacritics(question.lowercase())
             .split(Regex("[^\\p{L}\\p{N}]+"))
             // Fix 312: a lone digit IS a token ("5" in "5 Nehry") —
             // the old length>=2 rule dropped every numeral, so the
@@ -277,8 +301,14 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                         entry.titleEn + " " + entry.questionEn
                 ).toList()
             }
-            val matched = normKeywords.count { it in tokens }
-            if (matched <= 0) return@mapNotNull null
+            val matchedTokens = normKeywords.filter { it in tokens }
+            if (matchedTokens.isEmpty()) return@mapNotNull null
+            // Round 19 Area C (P3-2): generic tokens do not
+            // inflate the matched count either — it feeds the
+            // decisive gate (matched >= 4 / 2x) and the sort.
+            val matched = matchedTokens.count {
+                it !in GENERIC_MATCH_TOKENS
+            }
             // Fix 306 (exact answer first, owner 5 Dec 2026): the
             // keyword count alone puts a SPECIFIC question on top of
             // the GENERAL one it was asked about ("Jumma ke din
@@ -308,8 +338,27 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val coverage = if (qWords.isEmpty()) 0.0 else qHits.toDouble() / qWords.size
             val bWords = storedScorerWords(entry.bookName)
             val bHits = tokens.count { it in bWords }
+            // Round 19 Area C (P3-2): keyword and title
+            // signals are separate. keywordsNorm merges
+            // derived title/question words (Round 18), so a
+            // title word counted as a "keyword" hit and two
+            // shared title words passed the keyword floor
+            // even when the entry's real keywords matched
+            // nothing. keywordSignal counts matched tokens
+            // that are neither generic nor title/question
+            // words (real keywords + a Durood's fazilat
+            // derivation); qSignalHits is the title/question
+            // signal with generic tokens removed.
+            val keywordSignal = matchedTokens.count {
+                it !in GENERIC_MATCH_TOKENS && it !in qWords
+            }
+            val qSignalHits = tokens.count {
+                it in qWords && it !in GENERIC_MATCH_TOKENS
+            }
             Quad(
                 entry, matched, qHits, bHits, coverage,
+                keywordSignal = keywordSignal,
+                qSignalHits = qSignalHits,
                 isDurood = entry.category.equals(
                     LocalDataSync.DUROOD_CATEGORY, ignoreCase = true
                 )
@@ -333,9 +382,16 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // not carry the fazilat word, so qHits stays 0
             // and the old floor dropped it. Ordinary Q&A
             // keeps the two-signal floor (no flooding).
-            quad.qHits >= minOf(2, tokens.size) ||
-                quad.matched >= 2 ||
-                (quad.isDurood && quad.matched >= 1)
+            // Round 19 Area C (P3-2): the floor judges the
+            // separated signals, generic tokens excluded —
+            // "durood" / "fazilat" alone (or together, unless
+            // the title is exactly that phrase) no longer
+            // floods every Durood entry, while one distinctive
+            // fazilat keyword still returns its entry.
+            quad.qSignalHits >= minOf(2, tokens.size) ||
+                (quad.qHits >= 2 && quad.qHits == tokens.size) ||
+                quad.qSignalHits + quad.keywordSignal >= 2 ||
+                (quad.isDurood && quad.keywordSignal >= 1)
         }.sortedWith(
             compareByDescending<Quad> { it.bHits }
                 .thenByDescending { it.qHits }
@@ -352,6 +408,8 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         val qHits: Int,
         val bHits: Int,
         val coverage: Double,
+        val keywordSignal: Int = 0,
+        val qSignalHits: Int = 0,
         val isDurood: Boolean = false
     )
 
@@ -662,7 +720,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // it and the entry lost its qHits/bHits/topic credit. A
     // single LETTER still drops (stopword noise), as before.
     internal fun storedScorerWords(text: String): Set<String> =
-        text.lowercase()
+        // Round 19 Area C (P3-4): stored side folds airaab
+        // the same way (see tokenize).
+        stripArabicDiacritics(text.lowercase())
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter {
                 it.isNotEmpty() &&

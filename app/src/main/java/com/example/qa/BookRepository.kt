@@ -7,6 +7,7 @@ import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeUrduDigits
+import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -442,8 +443,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     internal fun tokenize(query: String): List<String> {
-        return normalizeUrduDigits(query.lowercase())
-            .split(Regex("[^\\p{L}\\p{N}]+"))
+        // Round 19 Area C (P3-4): airaab folds before the
+        // split (Mn marks shatter a vocalised word).
+        // Round 19 Area C (P3-5): a year glued to an Urdu
+        // word (پیپر2023) splits at the digit boundary, so
+        // the year token and the type word both reach the
+        // filters/fetch as themselves.
+        return stripArabicDiacritics(
+            normalizeUrduDigits(query.lowercase())
+        ).split(Regex("[^\\p{L}\\p{N}]+"))
+            .flatMap { splitGluedCalendarYear(it) }
             // Round 16 Area C (P3-3): a bare single digit IS a
             // volume ("Bahar-e-Shariat 2") — the length>=2 rule
             // dropped it, so every volume came back. Urdu
@@ -586,12 +595,62 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // COURSE year ("Fourth year", ...); the calendar year lives in
     // the title and the keywords ("قطبی پیپر-2019"), so the matcher
     // below checks title + keywords, never entry.year.
+    // Round 19 Area C (P3-5): ONE calendar-year token rule
+    // for the query parser, the tokenizer and the stored
+    // matcher — they used to disagree (parseCalendarYear's
+    // \\b accepted پیپر2023, containsCalendarYear's whole
+    // token rejected it, so the filter parsed a year no
+    // entry could ever match). The rule: a token carries a
+    // year when it IS the year, or the year is glued to a
+    // NON-LATIN word at a digit boundary (پیپر2023 /
+    // 2023پیپر — Urdu titles glue the year on with no
+    // space). Latin-glued (paper2023, paper2023x) and
+    // longer numbers (12023, 20230) never carry a year:
+    // a Latin word+digits is a code/name, not a year, and
+    // accepting it would resurrect the Round 18 substring
+    // bug.
+    internal fun calendarYearInToken(token: String): Int? {
+        val parts = splitGluedCalendarYear(token)
+        if (parts.size == 1) {
+            return token.takeIf { isCalendarYearToken(it) }
+                ?.toIntOrNull()
+        }
+        return parts.firstOrNull { isCalendarYearToken(it) }
+            ?.toIntOrNull()
+    }
+
+    /** Split پیپر2023 / 2023پیپر at the digit boundary;
+     * every other token passes through whole. */
+    internal fun splitGluedCalendarYear(token: String): List<String> {
+        val prefixGlued = Regex(
+            "^([^\\d\\x00-\\x7F]+)((?:19|20)\\d\\d)$"
+        ).matchEntire(token)
+        if (prefixGlued != null) {
+            return listOf(
+                prefixGlued.groupValues[1],
+                prefixGlued.groupValues[2]
+            )
+        }
+        val suffixGlued = Regex(
+            "^((?:19|20)\\d\\d)([^\\d\\x00-\\x7F]+)$"
+        ).matchEntire(token)
+        if (suffixGlued != null) {
+            return listOf(
+                suffixGlued.groupValues[1],
+                suffixGlued.groupValues[2]
+            )
+        }
+        return listOf(token)
+    }
+
     internal fun parseCalendarYear(query: String): Int? {
-        val normalized = normalizeDigits(query)
-        val match = Regex("\\b((?:19|20)\\d\\d)\\b").find(normalized)
-            ?: return null
-        val year = match.groupValues[1].toIntOrNull() ?: return null
-        return if (year in 1900..2099) year else null
+        val normalized = stripArabicDiacritics(
+            normalizeDigits(query).lowercase()
+        )
+        return normalized
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .firstNotNullOfOrNull { calendarYearInToken(it) }
+            ?.takeIf { it in 1900..2099 }
     }
 
     internal fun isCalendarYearToken(token: String): Boolean =
@@ -600,11 +659,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Round 18 Area C (P3-7): the year as a whole token
     // ("paper-2023", "پیپر ۲۰۲۳" after digit folding), never
     // a substring of a longer number/word.
+    // Round 19 Area C (P3-5): plus the glued-Urdu form
+    // above, judged by the same rule as the query parser.
     internal fun containsCalendarYear(text: String, year: Int): Boolean {
-        val y = year.toString()
-        return normalizeDigits(text)
+        return stripArabicDiacritics(normalizeDigits(text))
             .split(Regex("[^\\p{L}\\p{N}]+"))
-            .any { it == y }
+            .any { calendarYearInToken(it) == year }
     }
 
     // Fix 295: boys / girls from the query, or null. Urdu: لڑکوں /
@@ -742,8 +802,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
         }
         if (filters.requestedType != null && filters.bookTokens.isNotEmpty() && !filters.skipBookGate) {
-            val haystack = (entry.bookName + " " + entry.title + " " + entry.keywords.joinToString(" "))
-                .lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+            val haystack = stripArabicDiacritics(
+                (entry.bookName + " " + entry.title + " " +
+                    entry.keywords.joinToString(" ")).lowercase()
+            ).split(Regex("[^\\p{L}\\p{N}]+"))
+                .flatMap { splitGluedCalendarYear(it) }
+                .filter { it.isNotEmpty() }
             if (!filters.bookTokens.all { tok ->
                     haystack.any { w -> bookKeywordMatches(w, tok) }
                 }) return false
@@ -1692,7 +1756,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // never count as name words.
     private fun nameWordCount(entry: BookEntry): Int {
         val name = entry.bookName.ifBlank { entry.title }
-        return name.lowercase()
+        return stripArabicDiacritics(name.lowercase())
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.isNotEmpty() && it !in TYPE_WORDS &&
                 it !in AUDIENCE_WORDS && it !in DARJA_TOKEN_WORDS &&

@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 data class AnnouncementLaunchRequest(
     val announcementId: String,
@@ -524,7 +525,13 @@ object AnnouncementNotificationHelper {
         // before notify() — expiry / show-once / audience /
         // tombstone judged at entry can all go stale in that
         // window. False = do not post.
-        prePostGate: (() -> Boolean)? = null
+        // Round 19 Area C (P3-1): the gate is suspending so
+        // it can RE-RESOLVE the audience from the database
+        // at post time instead of judging against the
+        // pre-download snapshot. This function is already
+        // blocking (banner download), so the gate runs in
+        // runBlocking; its reads are short Room aggregates.
+        prePostGate: (suspend () -> Boolean)? = null
     ): Boolean {
         // Snapshot the active account when the caller did not
         // name one, so a switch during the banner download is
@@ -615,7 +622,8 @@ object AnnouncementNotificationHelper {
         // after the download, at the post itself. A gate
         // that throws fails closed.
         if (prePostGate != null &&
-            !runCatching { prePostGate() }.getOrDefault(false)
+            !runCatching { runBlocking { prePostGate() } }
+                .getOrDefault(false)
         ) {
             return false
         }

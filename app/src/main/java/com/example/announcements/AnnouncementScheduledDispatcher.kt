@@ -1112,8 +1112,24 @@ object AnnouncementScheduledDispatcher {
                     )
                     val current = AnnouncementScheduleStore
                         .getAnnouncementById(appContext, item.id)
+                    // Round 19 Area C (P3-1): re-resolve the
+                    // audience HERE, after the banner
+                    // download. The gate used the pre-download
+                    // snapshot, so a user who completed the
+                    // daily target (or went inactive/active)
+                    // during the download was judged on stale
+                    // counts. A resolved user other than this
+                    // dispatch's user fails the gate outright.
+                    val (postUserId, postAudienceContext) =
+                        resolveAudienceContextFromDatabase(
+                            context = appContext,
+                            db = db,
+                            userIdOverride = userId,
+                            nowMillis = postNowMillis
+                        )
                     current != null &&
                         current == item &&
+                        postUserId == userId &&
                         postNowMillis in
                             current.effectiveStartAtMillis..
                             current.endAtMillis &&
@@ -1135,7 +1151,7 @@ object AnnouncementScheduledDispatcher {
                             userId = userId,
                             announcement = current,
                             nowMillis = postNowMillis,
-                            audienceContext = audienceContext
+                            audienceContext = postAudienceContext
                         )
                 }
             )

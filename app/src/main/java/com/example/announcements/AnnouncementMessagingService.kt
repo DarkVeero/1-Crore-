@@ -263,7 +263,11 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             messageId = message.messageId,
             notificationTitle = message.notification?.title,
             notificationBody = message.notification?.body,
-            data = message.data
+            data = message.data,
+            // Round 19 Area C (P3-3): sent time buckets the
+            // deterministic no-id seed by day — redelivery
+            // dedups, a later-day identical resend does not.
+            sentTimeMillis = message.sentTime
         ) ?: return
 
         // Round 4 Area C (P3): tombstone check before anything is
