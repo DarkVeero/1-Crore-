@@ -1,8 +1,8 @@
 package com.example.groups
 
 import android.content.Context
-import com.example.corruptRawKey
 import com.example.rawPrefValue
+import com.example.removeCorruptRaw
 import com.example.safeGetLongPreserving
 import com.example.safeGetStringPreserving
 import com.example.safeGetStringSetPreserving
@@ -256,6 +256,43 @@ fun shouldSavePendingInvite(
 }
 
 /**
+ * Round 35 Area B F2: an unrecoverable pending-invite
+ * slot must be reapable, or it bricks the slot
+ * forever — peek returned null before any expiry
+ * judgement and save treated the slot as another
+ * account's bound invite permanently, so every
+ * future tap was KEPT_OTHER_ACCOUNT with a manual
+ * toast. Expiry is judged from the stamp even when
+ * the code itself is unreadable: a stamp proving
+ * expiry (past TTL, or future/skewed) reaps any
+ * slot, corrupt binding included; an unrecoverable
+ * code whose stamp is absent/unreadable (reads
+ * <= 0) reaps at once, since no join can ever
+ * execute from it. A recoverable code with an
+ * unreadable stamp is NOT reapable here — peek
+ * re-stamps it and the TTL runs from there — and a
+ * fresh-stamped unrecoverable code keeps the
+ * other-account protection until its TTL ends.
+ * Pure for tests.
+ */
+fun pendingInviteSlotReapable(
+    existingCode: String?,
+    codePresent: Boolean,
+    existingSavedAtMillis: Long,
+    nowMillis: Long
+): Boolean {
+    val stampProvesExpired = existingSavedAtMillis > 0L &&
+        (existingSavedAtMillis > nowMillis ||
+            nowMillis - existingSavedAtMillis >
+            PendingInviteStore.PENDING_INVITE_TTL_MILLIS)
+    if (stampProvesExpired) return true
+    val codeUnrecoverable = codePresent &&
+        (existingCode.isNullOrBlank() ||
+            !InviteLink.isValidInviteCode(existingCode))
+    return codeUnrecoverable && existingSavedAtMillis <= 0L
+}
+
+/**
  * Round 6 Area B P3: clipboard-dismissal entries are per user
  * and expire. Entry shape "CODE|userId|dismissedAtMillis";
  * a dismissal by account A never suppresses the prompt for
@@ -336,20 +373,37 @@ object PendingInviteStore {
     }
 
     private fun readKeptNotices(
-        prefs: android.content.SharedPreferences
+        prefs: android.content.SharedPreferences,
+        nowMillis: Long = System.currentTimeMillis()
     ): MutableList<KeptNotice> {
         val notices = mutableListOf<KeptNotice>()
         // Round 34 Area B F1: corrupt-typed stores read
         // recovered-or-absent (raw preserved aside),
         // never crash; the next writeKeptNotices would
         // otherwise silently drop the owed notices.
+        // Round 35 Area B F4: a corrupt/unreadable
+        // notice stamp must not silently drop the
+        // notice — it read as epoch 0 (or the entry
+        // was skipped) and the next write erased it
+        // as expired. An unparseable / non-positive /
+        // future stamp is treated as fresh (now); the
+        // next writeKeptNotices persists that stamp,
+        // so the TTL runs from the first readable
+        // touch instead of the notice dying unseen.
         prefs.safeGetStringSetPreserving(KEY_KEPT_NOTICE_ENTRIES)
             .forEach { entry ->
                 val parts = entry.split("|")
                 if (parts.size != 3) return@forEach
-                val at = parts[2].toLongOrNull() ?: return@forEach
                 if (!InviteLink.isValidInviteCode(parts[0])) {
                     return@forEach
+                }
+                val parsedAt = parts[2].toLongOrNull()
+                val at = if (parsedAt == null ||
+                    parsedAt <= 0L || parsedAt > nowMillis
+                ) {
+                    nowMillis
+                } else {
+                    parsedAt
                 }
                 notices += KeptNotice(parts[0], parts[1].trim(), at)
             }
@@ -358,14 +412,32 @@ object PendingInviteStore {
         if (legacyCode != null &&
             InviteLink.isValidInviteCode(legacyCode)
         ) {
-            val legacyOwner = prefs
+            val recoveredOwner = prefs
                 .safeGetStringPreserving(KEY_KEPT_NOTICE_USER_ID, "").orEmpty().trim()
+            // Round 35 Area B F4: a present-but-corrupt
+            // owner is not a signed-out (unbound) notice
+            // the next account may claim — hide it
+            // behind a sentinel owner until it expires,
+            // like the pending-invite binding.
+            val rawOwner = prefs.rawPrefValue(KEY_KEPT_NOTICE_USER_ID)
+            val legacyOwner = if (rawOwner != null &&
+                rawOwner !is String && recoveredOwner.isBlank()
+            ) {
+                " corrupt-owner"
+            } else {
+                recoveredOwner
+            }
             if (notices.none { it.owner == legacyOwner }) {
-                notices += KeptNotice(
-                    legacyCode,
-                    legacyOwner,
-                    prefs.safeGetLongPreserving(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
-                )
+                val recoveredAt = prefs
+                    .safeGetLongPreserving(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
+                val at = if (recoveredAt <= 0L ||
+                    recoveredAt > nowMillis
+                ) {
+                    nowMillis
+                } else {
+                    recoveredAt
+                }
+                notices += KeptNotice(legacyCode, legacyOwner, at)
             }
         }
         return notices
@@ -387,6 +459,20 @@ object PendingInviteStore {
             )
         }
         return editor
+    }
+
+    /** Clears the pending-invite slot and its preserved raws. */
+    private fun clearPendingInviteSlot(
+        prefs: android.content.SharedPreferences
+    ) {
+        prefs.edit()
+            .remove(KEY_CODE)
+            .remove(KEY_SAVED_AT_MILLIS)
+            .remove(KEY_BOUND_USER_ID)
+            .removeCorruptRaw(KEY_CODE)
+            .removeCorruptRaw(KEY_SAVED_AT_MILLIS)
+            .removeCorruptRaw(KEY_BOUND_USER_ID)
+            .commit()
     }
     private const val KEY_DISMISSED_CLIPBOARD_CODE = "dismissed_clipboard_code"
     // Round 6 P3: per-user, expiring dismissals (see
@@ -435,6 +521,11 @@ object PendingInviteStore {
         // unbound — it is treated as another account's
         // bound invite (kept-notice path below) instead
         // of being clobbered on a default read.
+        // Round 35 Area B F2: that protection is bounded
+        // by the stamp (pendingInviteSlotReapable) — a
+        // slot proven expired, or an unrecoverable code
+        // with no readable stamp, is reaped by this save
+        // instead of bricking every future tap forever.
         val existingCode =
             prefs.safeGetStringPreserving(KEY_CODE, null)
         val existingSavedAtMillis =
@@ -453,13 +544,20 @@ object PendingInviteStore {
                         (prefs.rawPrefValue(KEY_BOUND_USER_ID)
                             ?.let { it !is String } == true &&
                             existingBoundUserId.isBlank())))
-        if (existingUnrecoverable || !shouldSavePendingInvite(
-                existingCode = existingCode,
-                existingSavedAtMillis = existingSavedAtMillis,
-                existingBoundUserId = existingBoundUserId,
-                newUserId = userId,
-                nowMillis = nowMillis
-            )
+        val slotReapable = pendingInviteSlotReapable(
+            existingCode = existingCode,
+            codePresent = rawCode != null,
+            existingSavedAtMillis = existingSavedAtMillis,
+            nowMillis = nowMillis
+        )
+        if (!slotReapable && (existingUnrecoverable ||
+                !shouldSavePendingInvite(
+                    existingCode = existingCode,
+                    existingSavedAtMillis = existingSavedAtMillis,
+                    existingBoundUserId = existingBoundUserId,
+                    newUserId = userId,
+                    nowMillis = nowMillis
+                ))
         ) {
             // Round 13 P3: explicit feedback path — the bound
             // invite stays, and the tapped code is stored as a
@@ -468,7 +566,7 @@ object PendingInviteStore {
             // enter the code manually. Never silent.
             // Per-account: replace only this account's own
             // notice; other accounts' notices survive.
-            val notices = readKeptNotices(prefs)
+            val notices = readKeptNotices(prefs, nowMillis)
             notices.removeAll { it.owner == userId.trim() }
             notices += KeptNotice(normalized, userId.trim(), nowMillis)
             writeKeptNotices(prefs.edit(), notices).commit()
@@ -477,7 +575,7 @@ object PendingInviteStore {
         // Round 14 P3-4: a successful save clears only the
         // saver's own (or an unbound) notice for THIS code —
         // never another account's notice.
-        val notices = readKeptNotices(prefs)
+        val notices = readKeptNotices(prefs, nowMillis)
         notices.removeAll {
             it.code == normalized &&
                 (it.owner == userId.trim() || it.owner.isEmpty())
@@ -508,7 +606,7 @@ object PendingInviteStore {
     ): String? {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val notices = readKeptNotices(prefs)
+        val notices = readKeptNotices(prefs, nowMillis)
         if (notices.isEmpty()) return null
         // Expired notices (same TTL as the invite itself)
         // drop silently — per entry, so one account's
@@ -582,20 +680,39 @@ object PendingInviteStore {
         // (MainActivity.onCreate) — a corrupt-typed
         // pending invite must read recovered-or-absent
         // (raw preserved aside), never crash the launch.
-        val code = prefs.safeGetStringPreserving(KEY_CODE, null)?.takeIf { it.isNotBlank() }
-            ?: return null
+        val recoveredCode = prefs
+            .safeGetStringPreserving(KEY_CODE, null)
+            ?.takeIf { it.isNotBlank() }
+        if (recoveredCode == null) {
+            // Round 35 Area B F2: a present-but-
+            // unrecoverable code used to return null
+            // here before any expiry judgement, so the
+            // slot was never reaped and blocked every
+            // future save forever. Judge expiry from
+            // the stamp even though the code is
+            // unreadable; reap when reapable, keep the
+            // bounded protection window otherwise.
+            val rawCode = prefs.rawPrefValue(KEY_CODE)
+            if (rawCode != null && pendingInviteSlotReapable(
+                    existingCode = null,
+                    codePresent = true,
+                    existingSavedAtMillis = prefs
+                        .safeGetLongPreserving(
+                            KEY_SAVED_AT_MILLIS, 0L
+                        ),
+                    nowMillis = nowMillis
+                )
+            ) {
+                clearPendingInviteSlot(prefs)
+            }
+            return null
+        }
+        val code = recoveredCode
         // Round 6 P2: a malformed stored code (legacy save,
         // tampered prefs) can never join — drop it instead of
         // retrying it on every cold start forever.
         if (!InviteLink.isValidInviteCode(code)) {
-            prefs.edit()
-                .remove(KEY_CODE)
-                .remove(KEY_SAVED_AT_MILLIS)
-                .remove(KEY_BOUND_USER_ID)
-                .remove(corruptRawKey(KEY_CODE))
-                .remove(corruptRawKey(KEY_SAVED_AT_MILLIS))
-                .remove(corruptRawKey(KEY_BOUND_USER_ID))
-                .commit()
+            clearPendingInviteSlot(prefs)
             return null
         }
         var savedAt = prefs.safeGetLongPreserving(KEY_SAVED_AT_MILLIS, 0L)
@@ -635,14 +752,7 @@ object PendingInviteStore {
             pendingInvitePeekDecision(savedAt, boundForDecision, userId, nowMillis)
         ) {
             PendingInvitePeekDecision.DROP_EXPIRED -> {
-                prefs.edit()
-                    .remove(KEY_CODE)
-                    .remove(KEY_SAVED_AT_MILLIS)
-                    .remove(KEY_BOUND_USER_ID)
-                    .remove(corruptRawKey(KEY_CODE))
-                    .remove(corruptRawKey(KEY_SAVED_AT_MILLIS))
-                    .remove(corruptRawKey(KEY_BOUND_USER_ID))
-                    .commit()
+                clearPendingInviteSlot(prefs)
                 null
             }
             PendingInvitePeekDecision.KEEP_HIDDEN -> null
@@ -679,14 +789,7 @@ object PendingInviteStore {
                 expectedCode, boundUserId, userId
             )
         ) {
-            prefs.edit()
-                .remove(KEY_CODE)
-                .remove(KEY_SAVED_AT_MILLIS)
-                .remove(KEY_BOUND_USER_ID)
-                .remove(corruptRawKey(KEY_CODE))
-                .remove(corruptRawKey(KEY_SAVED_AT_MILLIS))
-                .remove(corruptRawKey(KEY_BOUND_USER_ID))
-                .commit()
+            clearPendingInviteSlot(prefs)
         }
     }
 

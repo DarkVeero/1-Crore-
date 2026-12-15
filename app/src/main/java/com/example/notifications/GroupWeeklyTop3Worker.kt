@@ -19,6 +19,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.example.R
+import com.example.CORRUPT_RAW_SUFFIX
+import com.example.preserveCorruptRaw
+import com.example.rawPrefValue
 import com.example.safeGetBooleanPreserving
 import com.example.safeGetIntPreserving
 import com.example.groups.GroupItem
@@ -875,6 +878,63 @@ class GroupWeeklyTop3Worker(
 
         private val notificationIdLock = Any()
 
+        // Round 35 Area B F5: allocated ids live in
+        // (TOP3_ID_BASE, Int.MAX_VALUE]; the offset is
+        // bounded so a corrupt counter at Int.MAX_VALUE
+        // can never overflow the next id negative.
+        internal const val TOP3_ID_BASE = 0x60000000
+        internal const val TOP3_MAX_OFFSET =
+            Int.MAX_VALUE - TOP3_ID_BASE
+
+        /** A mapping value recovered from its raw form. */
+        internal fun recoveredTop3MappingId(raw: Any?): Int? =
+            when (raw) {
+                is Int -> raw
+                is Long -> raw
+                    .takeIf {
+                        it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()
+                    }?.toInt()
+                is String -> raw.trim().toIntOrNull()
+                else -> null
+            }
+
+        /**
+         * Round 35 Area B F5: an existing mapping is
+         * only honoured inside the allocated range and
+         * not colliding with another live mapping — a
+         * corrupt-but-recovered negative/duplicate id
+         * returned as-is replaced another tray item.
+         */
+        internal fun isValidTop3AllocatedId(
+            id: Int,
+            otherIds: Collection<Int>
+        ): Boolean =
+            id > TOP3_ID_BASE && id !in otherIds
+
+        /**
+         * Round 35 Area B F5: next offset, bounded.
+         * Normally max(counter, highest live) + 1; a
+         * corrupt counter at/over the ceiling wraps to
+         * the smallest unused positive offset instead
+         * of overflowing negative. Never returns an
+         * offset a live mapping holds. Pure for tests.
+         */
+        internal fun nextTop3NotificationOffset(
+            counter: Int,
+            liveOffsets: Set<Int>
+        ): Int {
+            val candidate = maxOf(
+                counter.toLong(),
+                (liveOffsets.maxOrNull() ?: 0).toLong()
+            ) + 1L
+            if (candidate in 1L..TOP3_MAX_OFFSET.toLong()) {
+                return candidate.toInt()
+            }
+            var offset = 1
+            while (offset in liveOffsets) offset++
+            return offset
+        }
+
         /**
          * Round 14 P3-9: STABLE persisted id mapping per
          * user+group+week — allocated once from a counter
@@ -903,19 +963,48 @@ class GroupWeeklyTop3Worker(
             // mappings already hold and replace their
             // tray items, so allocation floors at the
             // highest offset any live mapping holds.
+            // Round 35 Area B F5: the existing mapping
+            // is validated (allocated range, no collision
+            // with another live mapping — corrupt-typed
+            // mappings count via their recovered form)
+            // and the counter is bounded/wrapped, so a
+            // corrupt counter at Int.MAX_VALUE or a
+            // negative/duplicate mapping can never hand
+            // out a negative or another item's id.
+            val otherIds = prefs.all.entries
+                .filter { (k, _) ->
+                    k.startsWith("group_top3_notification_id_") &&
+                        k != key &&
+                        // Preserved corrupt copies of a
+                        // mapping are not live mappings.
+                        CORRUPT_RAW_SUFFIX !in k
+                }
+                .mapNotNull { (_, v) ->
+                    recoveredTop3MappingId(v)
+                }
+            val existingRaw = prefs.rawPrefValue(key)
             val existing = prefs.safeGetIntPreserving(key, 0)
-            if (existing != 0) return@synchronized existing
+            if (isValidTop3AllocatedId(existing, otherIds)) {
+                if (existingRaw !is Int) {
+                    // Heal a recovered mapping to the Int
+                    // form the cancel paths read.
+                    prefs.edit().putInt(key, existing).commit()
+                }
+                return@synchronized existing
+            }
+            if (existingRaw != null) {
+                prefs.preserveCorruptRaw(key, existingRaw)
+            }
             val counterKey = "group_top3_notification_counter"
             val counter = prefs.safeGetIntPreserving(counterKey, 0)
-            val highestAllocatedOffset = prefs.all.entries
-                .filter { (k, v) ->
-                    k.startsWith("group_top3_notification_id_") &&
-                        v is Int && v > 0x60000000
-                }
-                .maxOfOrNull { (_, v) -> (v as Int) - 0x60000000 }
-                ?: 0
-            val next = maxOf(counter, highestAllocatedOffset) + 1
-            val allocated = 0x60000000 + next
+            val liveOffsets = otherIds
+                .filter { it > TOP3_ID_BASE }
+                .map { it - TOP3_ID_BASE }
+                .toSet()
+            val next = nextTop3NotificationOffset(
+                counter, liveOffsets
+            )
+            val allocated = TOP3_ID_BASE + next
             val committed = prefs.edit()
                 .putInt(key, allocated)
                 .putInt(counterKey, next)

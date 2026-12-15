@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.example.R
-import com.example.corruptRawKey
+import com.example.removeCorruptRaw
 import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
 import com.example.safeGetLongPreserving
@@ -373,7 +373,7 @@ object GroupCelebrationStore {
         val editor = prefs.edit().remove(seenKey(userId))
             // Round 34 Area B F1: the preserved corrupt
             // copy of the seen set goes with it.
-            .remove(corruptRawKey(seenKey(userId)))
+            .removeCorruptRaw(seenKey(userId))
         val snapshotPrefix = "$KEY_WEEK_SNAPSHOT_PREFIX${userId.trim().ifBlank { "default" }}_"
         prefs.all.keys.filter { it.startsWith(snapshotPrefix) }
             .forEach { editor.remove(it) }
@@ -2799,7 +2799,13 @@ object GroupRepository {
             editor.remove(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId))
             if (clearLegacy) editor.remove(KEY_PENDING_DELETE_KIND_PREFIX + groupId)
         } else {
-            editor.putString(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId), kind)
+            // Round 35 Area B F1: only an explicit valid
+            // "delete" is ever stored as delete; anything
+            // else stores as the non-destructive "leave".
+            editor.putString(
+                pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId),
+                normalizedPendingDeleteKind(kind)
+            )
         }
         editor.commit()
     }
@@ -2823,6 +2829,24 @@ object GroupRepository {
             ""
         }
     }
+
+    /**
+     * Round 35 Area B F1: a pending-delete kind judges
+     * as LEAVE unless it is the explicit valid
+     * "delete". A present-but-corrupt kind read as ""
+     * (or invented "true" before the strict string
+     * recovery) used to fall into the owner-delete
+     * arm — a last-member leave whose kind corrupted,
+     * with others joined meanwhile and the actor an
+     * owner, deleted the whole group for everyone.
+     * Unknown intent must never destroy: only an
+     * explicit "delete" may delete. Pure for tests.
+     */
+    internal fun pendingDeleteIsLeaveKind(kind: String): Boolean =
+        kind.trim() != "delete"
+
+    internal fun normalizedPendingDeleteKind(kind: String): String =
+        if (pendingDeleteIsLeaveKind(kind)) "leave" else "delete"
 
     internal fun getPendingDeleteSyncIdsForTest(context: Context): Set<String> =
         readStringSet(context, KEY_PENDING_DELETE_SYNC_IDS)
@@ -2947,10 +2971,36 @@ object GroupRepository {
         allowLegacy: Boolean = false
     ): String? {
         if (groupId.isBlank()) return null
+        // Round 35 Area B F4: a non-String stored value
+        // reads absent here (strict recovery, raw
+        // preserved aside) — a Boolean/Number pending
+        // rename no longer replays as the group name
+        // "true"/"123" over the cloud name. The retry
+        // reconstructs from the optimistic local name.
         return readPendingValue(
             context, KEY_PENDING_RENAME_NAME_PREFIX, groupId, userId,
             allowLegacy
         )
+    }
+
+    /**
+     * Round 35 Area B F4: sane-name validation for a
+     * stored pending rename before it replays.
+     * renameGroup stores trim().truncate(60), so a
+     * stored value that is blank, over 60 chars, or
+     * carries ISO control characters was never a
+     * legitimate rename — it is corrupt and must not
+     * overwrite the cloud name. Null = corrupt/absent;
+     * the retry reconstructs from the optimistic
+     * local name instead. Pure for tests.
+     */
+    internal fun pendingRenameReplayName(
+        storedName: String?
+    ): String? {
+        val clean = storedName?.trim().orEmpty()
+        if (clean.isEmpty() || clean.length > 60) return null
+        if (clean.any { it.isISOControl() }) return null
+        return clean
     }
 
     // P1-2: clear a pending rename only when its value is still the
@@ -2963,8 +3013,9 @@ object GroupRepository {
         landedName: String,
         allowLegacy: Boolean = false
     ) {
-        if (readPendingRenameName(context, groupId, userId, allowLegacy) ==
-            landedName
+        if (pendingRenameReplayName(
+                readPendingRenameName(context, groupId, userId, allowLegacy)
+            ) == landedName
         ) {
             markPendingRenameSync(
                 context, groupId, null, pending = false, userId = userId,
@@ -3583,7 +3634,15 @@ object GroupRepository {
             else -> listOf(rawValue.toString())
         }
         val raw = (rawValue as? String).orEmpty()
-        if (raw.isBlank() && corruptTypedEntries.isEmpty()) {
+        // Round 35 Area B F3: a blank registry must not
+        // skip preserved-store reconciliation — the old
+        // early return left decodable preserved groups
+        // invisible until some unrelated write re-emitted
+        // them, and never deduped/expanded the store.
+        val existingPreserved = readPreservedRawEntries(context)
+        if (raw.isBlank() && corruptTypedEntries.isEmpty() &&
+            existingPreserved.isEmpty()
+        ) {
             return linkedMapOf()
         }
         // Round 6 P2: only a BARE (legacy/global) deleted
@@ -3626,6 +3685,27 @@ object GroupRepository {
             if (raw.isNotBlank()) unparseable.add(raw)
             Log.w(LOG_TAG, "Groups registry JSON is corrupt; preserving it verbatim instead of dropping all groups.", err)
         }
+        // Round 35 Area B F3: a preserved entry that NOW
+        // decodes (written by a version that could not, or
+        // stranded by a blank/corrupt registry) is a real
+        // group — surface it on this read instead of
+        // waiting for a write to re-emit it into the
+        // registry array. Live registry copies and bare
+        // deleted markers still win; the reconciliation
+        // below then drops it from the preserved store.
+        // Whole-array preserved strings expand first so
+        // their decodable groups surface on this read too.
+        val expandedPreserved = dedupePreservedRegistryEntries(
+            existingPreserved, result.keys
+        )
+        for (entry in expandedPreserved) {
+            val obj = runCatching { JSONObject(entry) }
+                .getOrNull() ?: continue
+            val group = decodeGroupJson(obj) ?: continue
+            if (group.id !in deleted && group.id !in result) {
+                result[group.id] = group
+            }
+        }
         // Round 14 Area B P2-5: reconcile the preserved store
         // on every read — dedupe by group id (live copy wins,
         // so a preserved duplicate can neither overwrite nor
@@ -3633,7 +3713,6 @@ object GroupRepository {
         // expand a whole-array preserved string into its
         // entries (the old write path JSONObject()-parsed it,
         // failed, and silently dropped every group in it).
-        val existingPreserved = readPreservedRawEntries(context)
         if (existingPreserved.isNotEmpty() || unparseable.isNotEmpty()) {
             val merged = dedupePreservedRegistryEntries(
                 existingPreserved + unparseable, result.keys
@@ -3733,6 +3812,17 @@ object GroupRepository {
             }
         }
         val raw = rawValue
+        if (raw.isBlank()) return emptyList()
+        // Round 35 Area B F3: a preserved store holding
+        // invalid JSON (a String, so the corrupt-typed
+        // arm above missed it) read as EMPTY, and the
+        // next writeAllGroups removed the key —
+        // destroying the preserved groups it exists to
+        // keep. The whole raw string returns as one
+        // preserved entry instead: dedupe keeps it
+        // verbatim (or expands it if it is a decodable
+        // array/object), and every write re-emits it
+        // under the preserved key, never silently drops.
         return runCatching {
             val arr = JSONArray(raw)
             buildList {
@@ -3740,7 +3830,7 @@ object GroupRepository {
                     arr.optString(i)?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(listOf(raw))
     }
 
     private fun writeAllGroups(context: Context, groups: Map<String, GroupItem>) {
@@ -5953,6 +6043,12 @@ object GroupRepository {
         // last-member leave (see KEY_PENDING_DELETE_KIND_PREFIX).
         pendingDeleteKind: String = "delete"
     ): Boolean {
+        // Round 35 Area B F1: unknown kind = leave (see
+        // pendingDeleteIsLeaveKind); the explicit
+        // owner-delete caller passes the default
+        // "delete" and is unaffected.
+        val effectiveDeleteKind =
+            normalizedPendingDeleteKind(pendingDeleteKind)
         val allGroups = readAllGroups(context)
         val inviteCode = allGroups[groupId]?.inviteCode.orEmpty()
         // Fix 315: capture the member list BEFORE the local removal.
@@ -5963,11 +6059,12 @@ object GroupRepository {
         // whenever the cloud delete failed or was void.
         val outcome = deleteGroupInFirestoreBestEffort(
             context, groupId, actorUserId, memberUserIds,
-            requireSoleMember = pendingDeleteKind == "leave"
+            requireSoleMember = pendingDeleteIsLeaveKind(effectiveDeleteKind)
         )
         val cloudDeleted = outcome == GroupDeleteOutcome.Deleted
         if (outcome is GroupDeleteOutcome.NotOwnerInCloud &&
-            pendingDeleteKind == "leave" && !explicitOwnerDelete
+            pendingDeleteIsLeaveKind(effectiveDeleteKind) &&
+            !explicitOwnerDelete
         ) {
             // Round 7 P2: last-member leave, cloud says the
             // actor is a plain member among others (or already
@@ -6053,7 +6150,7 @@ object GroupRepository {
         if (requireCloudDelete && !cloudDeleted) return false
         markGroupDeletedLocally(context, groupId, actorUserId)
         markPendingDeleteSync(context, groupId, pending = !cloudDeleted, userId = actorUserId)
-        markPendingDeleteKind(context, groupId, if (cloudDeleted) "" else pendingDeleteKind, actorUserId)
+        markPendingDeleteKind(context, groupId, if (cloudDeleted) "" else effectiveDeleteKind, actorUserId)
         // Fix 322 Step 11: persist the member list (and now the
         // invite code, P2-7) with the pending flag — the retry
         // cannot re-read them once the group is gone locally.
@@ -6084,7 +6181,7 @@ object GroupRepository {
             // removeGroupLocally preserves the pending delete;
             // re-assert kind/members/invite it may have pruned.
             markPendingDeleteSync(context, groupId, pending = true, userId = actorUserId)
-            markPendingDeleteKind(context, groupId, pendingDeleteKind, actorUserId)
+            markPendingDeleteKind(context, groupId, effectiveDeleteKind, actorUserId)
             markPendingDeleteMembers(context, groupId, memberUserIds, actorUserId)
             markPendingDeleteInvite(context, groupId, inviteCode, actorUserId)
         }
@@ -9484,11 +9581,14 @@ object GroupRepository {
             // Round 6 P1: a "leave"-kind pending delete only
             // removes the actor; the group dies only if the
             // transaction confirms they were truly last.
+            // Round 35 Area B F1: a corrupt/unknown kind
+            // judges as leave too — only an explicit
+            // valid "delete" may delete for everyone.
             val deleteKind = readPendingDeleteKind(context, pendingId, userId, allowLegacy = entryOwner == null)
             when (val outcome = deleteGroupInFirestoreBestEffort(
                 context, pendingId, userId,
                 readPendingDeleteMembers(context, pendingId, userId, allowLegacy = entryOwner == null),
-                requireSoleMember = deleteKind == "leave"
+                requireSoleMember = pendingDeleteIsLeaveKind(deleteKind)
             )) {
                 GroupDeleteOutcome.Deleted -> {
                     val inviteCode = readPendingDeleteInvite(context, pendingId, userId, allowLegacy = entryOwner == null)
@@ -9506,7 +9606,7 @@ object GroupRepository {
                     markPendingDeleteMembers(context, pendingId, emptyList(), userId, clearLegacy = entryOwner == null)
                     markPendingDeleteInvite(context, pendingId, "", userId, clearLegacy = entryOwner == null)
                     markPendingDeleteKind(context, pendingId, "", userId, clearLegacy = entryOwner == null)
-                    if (deleteKind == "leave") {
+                    if (pendingDeleteIsLeaveKind(deleteKind)) {
                         // Round 7 P2: this was a last-member
                         // LEAVE, not an owner delete — NotOwner
                         // (plain member, others present, or
@@ -9584,9 +9684,16 @@ object GroupRepository {
             // classification itself is unchanged; it
             // just runs when due.
             if (!isPendingOpDue(context, "rename|$pendingId|$userId")) continue
-            val storedName = readPendingRenameName(
-                context, pendingId, userId, entryOwner == null
-            )?.takeIf { it.isNotBlank() }
+            // Round 35 Area B F4: validate the stored
+            // name against the sane rename shape; a
+            // corrupt value reconstructs from the
+            // optimistic local name below, never
+            // replays as invented intent.
+            val storedName = pendingRenameReplayName(
+                readPendingRenameName(
+                    context, pendingId, userId, entryOwner == null
+                )
+            )
             val pendingName = storedName ?: pendingGroup.name
             if (storedName == null) {
                 // Round 14 P2-7: entry outlived its value —
@@ -9630,7 +9737,9 @@ object GroupRepository {
                     mergeOutcomePreservingLocalIntent(
                         context, outcome.group, userId,
                         preserveName =
-                            readPendingRenameName(context, pendingId, userId, entryOwner == null) != pendingName
+                            pendingRenameReplayName(
+                                readPendingRenameName(context, pendingId, userId, entryOwner == null)
+                            ) != pendingName
                     )
                     clearPendingRenameIfUnchanged(context, pendingId, userId, pendingName, entryOwner == null)
                     clearPendingOpBackoff(context, "rename|$pendingId|$userId")

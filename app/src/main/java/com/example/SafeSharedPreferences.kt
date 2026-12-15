@@ -65,7 +65,14 @@ internal fun SharedPreferences.safeGetFloat(
 // lossless raw recovery through prefs.all (a set
 // stored as one String is that one entry; a Long
 // stored as an Int / numeric String is that Long);
-// when the raw value cannot be recovered they
+// Round 35 Area B F4: a Number/Boolean where a
+// String belongs is NOT recovered as its string
+// form — "true"/"123" invented a pending rename /
+// invite code / delete kind that replayed as real
+// intent. Only a genuine String (or a one-element
+// set holding one) reads back; anything else is
+// corrupt. When the raw value cannot be recovered
+// they
 // preserve it verbatim aside under
 // "<key>#corrupt_raw" (appended, bounded, never
 // silently replaced) before returning the default,
@@ -90,6 +97,52 @@ internal fun SharedPreferences.rawPrefValue(
     key: String
 ): Any? = runCatching { all[key] }.getOrNull()
 
+// Round 35 Area B F6: the preserved copy is chunked
+// across aside keys ("<key>#corrupt_raw", then
+// "#corrupt_raw#2" .. "#8") instead of one value
+// truncated at 262_144 chars — the old .take() cut
+// the TAIL, so the newly appended raw (the one this
+// call exists to save) was silently lost once the
+// preserved copy neared the cap, and a single
+// >256KB raw was preserved incomplete. Policy,
+// explicit and bounded: at most
+// CORRUPT_RAW_MAX_CHUNKS chunks of
+// CORRUPT_RAW_CHUNK_CHARS (2M chars per key); when
+// appending would exceed that, the OLDEST preserved
+// entries drop first and the newest raw stays
+// intact; only a single raw larger than the whole
+// budget is head-kept at the budget (it already
+// occupied that much prefs space in its own slot).
+internal const val CORRUPT_RAW_CHUNK_CHARS = 262_144
+internal const val CORRUPT_RAW_MAX_CHUNKS = 8
+
+internal fun corruptRawChunkKey(key: String, index: Int): String =
+    if (index == 0) {
+        corruptRawKey(key)
+    } else {
+        corruptRawKey(key) + "#" + (index + 1)
+    }
+
+/** The whole preserved copy for [key], chunks rejoined. */
+internal fun SharedPreferences.readPreservedCorruptRaw(
+    key: String
+): String? {
+    val parts = (0 until CORRUPT_RAW_MAX_CHUNKS).mapNotNull {
+        safeGetString(corruptRawChunkKey(key, it), null)
+    }
+    return if (parts.isEmpty()) null else parts.joinToString("")
+}
+
+/** Removes every preserved chunk for [key]. */
+internal fun SharedPreferences.Editor.removeCorruptRaw(
+    key: String
+): SharedPreferences.Editor {
+    for (index in 0 until CORRUPT_RAW_MAX_CHUNKS) {
+        remove(corruptRawChunkKey(key, index))
+    }
+    return this
+}
+
 internal fun SharedPreferences.preserveCorruptRaw(
     key: String,
     raw: Any?
@@ -102,21 +155,46 @@ internal fun SharedPreferences.preserveCorruptRaw(
             else -> raw.toString()
         }
         if (repr.isBlank()) return@runCatching
-        val preservedKey = corruptRawKey(key)
-        val existing = safeGetString(preservedKey, null)
+        val existing = readPreservedCorruptRaw(key)
         val alreadyPreserved = existing != null &&
             (existing == repr ||
                 existing.startsWith(repr + "\n") ||
                 existing.endsWith("\n" + repr) ||
                 ("\n" + repr + "\n") in existing)
-        val merged = when {
+        if (alreadyPreserved) return@runCatching
+        val maxChars = CORRUPT_RAW_CHUNK_CHARS *
+            CORRUPT_RAW_MAX_CHUNKS
+        var merged = when {
             existing.isNullOrBlank() -> repr
-            alreadyPreserved -> existing
             else -> existing + "\n" + repr
-        }.take(262_144)
-        if (merged != existing) {
-            edit().putString(preservedKey, merged).apply()
         }
+        if (merged.length > maxChars) {
+            merged = if (repr.length >= maxChars) {
+                // Single raw over the whole budget:
+                // head-kept at the bound (see policy).
+                repr.take(maxChars)
+            } else {
+                // Drop oldest entries first; the newest
+                // raw at the tail stays verbatim.
+                val excess = merged.length - maxChars
+                val cut = merged.indexOf('\n', excess)
+                if (cut in 0 until merged.length - repr.length) {
+                    merged.substring(cut + 1)
+                } else {
+                    repr
+                }
+            }
+        }
+        if (merged == existing) return@runCatching
+        val chunks = merged.chunked(CORRUPT_RAW_CHUNK_CHARS)
+        val editor = edit()
+        chunks.forEachIndexed { index, chunk ->
+            editor.putString(corruptRawChunkKey(key, index), chunk)
+        }
+        for (index in chunks.size until CORRUPT_RAW_MAX_CHUNKS) {
+            editor.remove(corruptRawChunkKey(key, index))
+        }
+        editor.apply()
     }
 }
 
@@ -155,19 +233,39 @@ internal fun SharedPreferences.safeGetStringPreserving(
     runCatching { getString(key, default) }
         .onSuccess { return it }
     val raw = rawPrefValue(key) ?: return default
-    return when (raw) {
-        is Number, is Boolean -> raw.toString()
-        is Set<*> -> raw.singleOrNull()?.toString()
-            ?: run {
-                preserveCorruptRaw(key, raw)
-                default
-            }
-        else -> {
-            preserveCorruptRaw(key, raw)
-            default
-        }
-    }
+    // Round 35 Area B F4: never invent a String from a
+    // Number/Boolean ("true"/"123" replayed as a
+    // pending rename, invite code or delete kind).
+    // Only a one-element set holding a genuine String
+    // recovers; everything else is preserved aside
+    // and reads as the default.
+    val recovered = (raw as? Set<*>)
+        ?.singleOrNull() as? String
+    if (recovered == null) preserveCorruptRaw(key, raw)
+    return recovered ?: default
 }
+
+/**
+ * Round 35 Area B F6: Float/Double recover as Long
+ * only when integral and in range — 1.9 truncated
+ * to 1 invented a stamp/counter that was never
+ * stored. Integral types always recover exactly.
+ */
+internal fun Number.toLongLosslessOrNull(): Long? =
+    when (this) {
+        is Float, is Double -> {
+            val value = toDouble()
+            if (value.isFinite() && value % 1.0 == 0.0 &&
+                value >= Long.MIN_VALUE.toDouble() &&
+                value < 9223372036854775808.0
+            ) {
+                value.toLong()
+            } else {
+                null
+            }
+        }
+        else -> toLong()
+    }
 
 internal fun SharedPreferences.safeGetLongPreserving(
     key: String,
@@ -177,7 +275,7 @@ internal fun SharedPreferences.safeGetLongPreserving(
         .onSuccess { return it }
     val raw = rawPrefValue(key) ?: return default
     val recovered = when (raw) {
-        is Number -> raw.toLong()
+        is Number -> raw.toLongLosslessOrNull()
         is String -> raw.trim().toLongOrNull()
         else -> null
     }
@@ -193,8 +291,8 @@ internal fun SharedPreferences.safeGetIntPreserving(
         .onSuccess { return it }
     val raw = rawPrefValue(key) ?: return default
     val recovered = when (raw) {
-        is Number -> raw.toLong()
-            .takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }
+        is Number -> raw.toLongLosslessOrNull()
+            ?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }
             ?.toInt()
         is String -> raw.trim().toIntOrNull()
         else -> null
