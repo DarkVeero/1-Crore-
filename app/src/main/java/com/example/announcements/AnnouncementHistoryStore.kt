@@ -162,7 +162,14 @@ object AnnouncementHistoryStore {
      * expired copy — Round 6 Area C P3). */
     fun getTombstonedIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId), MAX_TOMBSTONES))
+        // Round 41 Area C (NEW6): versioned read —
+        // corrupt entries filter before the cap.
+        return LinkedHashSet(
+            OrderedIdListStore.read(
+                prefs, tombstoneKey(userId), MAX_TOMBSTONES,
+                versionedAnnouncementIds = true
+            )
+        )
     }
 
     // Round 13 Area C (P3-11): last-colon parse — an id with
@@ -263,7 +270,12 @@ object AnnouncementHistoryStore {
                     }
                 }
                 key.startsWith("history_tombstones_") ->
-                    runCatching { OrderedIdListStore.read(prefs, key, MAX_TOMBSTONES) }
+                    runCatching {
+                        OrderedIdListStore.read(
+                            prefs, key, MAX_TOMBSTONES,
+                            versionedAnnouncementIds = true
+                        )
+                    }
                         .getOrDefault(emptyList())
                         .map { tombstoneEntryId(it) }
                         .filter { it.isNotBlank() }
@@ -337,7 +349,8 @@ object AnnouncementHistoryStore {
             encodeVersionedIdEntry(announcementId, null)
         }
         OrderedIdListStore.addBounded(
-            prefs, tombstoneKey(userId), entry, MAX_TOMBSTONES
+            prefs, tombstoneKey(userId), entry, MAX_TOMBSTONES,
+            versionedAnnouncementIds = true
         )
         }
     }

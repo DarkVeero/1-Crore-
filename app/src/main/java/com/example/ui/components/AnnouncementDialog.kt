@@ -131,8 +131,17 @@ import com.example.ui.theme.PureBlack
 // Wikipedia-style URL at its first '('
 // (…/X_(disambiguation) linked as …/X_ — a wrong
 // path), and the trimEnd(')') entry was dead code.
+// Round 41 Area C (NEW5): the bidi embedding/
+// override (U+202A-U+202E) and isolate
+// (U+2066-U+2069) controls, U+180E and the
+// interlinear annotation anchors U+FFF9-U+FFFB
+// rode inside the match and reordered the
+// DISPLAYED link text — spoofable. They stop the
+// match like the older format ranges, and both
+// https validators reject them outright
+// (containsUrlBidiControl).
 private val URL_REGEX = Regex(
-    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044]+""",
+    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\uFFF9-\uFFFB]+""",
     RegexOption.IGNORE_CASE
 )
 

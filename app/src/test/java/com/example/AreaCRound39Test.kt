@@ -470,8 +470,11 @@ class AreaCRound39Test {
         assertEquals(
             listOf("bahar"), books.tokenize("bahar mukammal set")
         )
+        // Round 41 Area C (NEW2): چار حصے is a
+        // reversed set count now, so چار drops
+        // like its digit twin.
         assertEquals(
-            listOf("عربی", "معلم", "چار"),
+            listOf("عربی", "معلم"),
             books.tokenize("عربی کا معلم چار حصے مکمل سیٹ")
         )
     }

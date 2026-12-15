@@ -211,8 +211,10 @@ class AreaCRound40Test {
             assertNull(raw, boundedBookVolumeNumber(raw))
             assertEquals(raw, normalizeBookVolume(raw))
         }
+        // Round 41 Area C (NEW8): the key normalizes
+        // ، to , so the ASCII twin meets it.
         assertEquals(
-            "3،4", unsafeCombinedBookVolumeKey("جلد-3،4")
+            "3,4", unsafeCombinedBookVolumeKey("جلد-3،4")
         )
         // All-equal Arabic-comma form is that volume,
         // like 3,3.
@@ -244,7 +246,7 @@ class AreaCRound40Test {
         // Dedup: whole phrase strips, key carries it,
         // distinct from جلد-3 and جلد-3،5.
         val key = books.bookDedupKey(shipped)
-        assertTrue(key, key.endsWith("|3،4"))
+        assertTrue(key, key.endsWith("|3,4"))
         assertEquals(
             key,
             books.bookDedupKey(

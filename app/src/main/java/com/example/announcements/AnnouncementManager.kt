@@ -129,11 +129,30 @@ internal object OrderedIdListStore {
     // reads filter invalid ids BEFORE the cap (the
     // slot frees) and quarantine the raw aside;
     // the next write persists only valid ids.
+    // Round 41 Area C (NEW6): [versionedAnnouncementIds]
+    // lists hold tombstone entries (escaped
+    // id[:version]) — the same filter-before-cap +
+    // quarantine pattern, judged by
+    // isValidVersionedAnnouncementEntry (storable id,
+    // bounded version), so a corrupt entry never
+    // holds a cap slot or evicts a real tombstone.
+    private fun isAcceptableEntry(
+        entry: String,
+        plainAnnouncementIds: Boolean,
+        versionedAnnouncementIds: Boolean
+    ): Boolean =
+        entry.isNotEmpty() && entry.length <= MAX_ID_CHARS &&
+            (!plainAnnouncementIds ||
+                isStorableAnnouncementId(entry)) &&
+            (!versionedAnnouncementIds ||
+                isValidVersionedAnnouncementEntry(entry))
+
     fun read(
         prefs: SharedPreferences,
         key: String,
         maxSize: Int = DEFAULT_MAX_IDS,
-        plainAnnouncementIds: Boolean = false
+        plainAnnouncementIds: Boolean = false,
+        versionedAnnouncementIds: Boolean = false
     ): List<String> {
         val cap = maxSize.coerceAtLeast(0)
         val raw = runCatching { prefs.all[key] }.getOrNull()
@@ -175,17 +194,23 @@ internal object OrderedIdListStore {
             prefs.preserveCorruptRaw(key, raw)
             return emptyList()
         }
-        if (plainAnnouncementIds && parsed.any {
+        if ((plainAnnouncementIds ||
+                versionedAnnouncementIds) &&
+            parsed.any {
                 it.isNotEmpty() &&
-                    !isStorableAnnouncementId(it)
+                    !isAcceptableEntry(
+                        it, plainAnnouncementIds,
+                        versionedAnnouncementIds
+                    )
             }
         ) {
             prefs.preserveCorruptRaw(key, raw)
         }
         val bounded = parsed.filter {
-            it.isNotEmpty() && it.length <= MAX_ID_CHARS &&
-                (!plainAnnouncementIds ||
-                    isStorableAnnouncementId(it))
+            isAcceptableEntry(
+                it, plainAnnouncementIds,
+                versionedAnnouncementIds
+            )
         }
         // Dedupe keeping the newest position.
         val seen = HashSet<String>()
@@ -203,12 +228,14 @@ internal object OrderedIdListStore {
         key: String,
         ids: List<String>,
         maxSize: Int = DEFAULT_MAX_IDS,
-        plainAnnouncementIds: Boolean = false
+        plainAnnouncementIds: Boolean = false,
+        versionedAnnouncementIds: Boolean = false
     ) {
         val bounded = ids.filter {
-            it.isNotEmpty() && it.length <= MAX_ID_CHARS &&
-                (!plainAnnouncementIds ||
-                    isStorableAnnouncementId(it))
+            isAcceptableEntry(
+                it, plainAnnouncementIds,
+                versionedAnnouncementIds
+            )
         }
         val seen = HashSet<String>()
         val deduped = bounded.asReversed()
@@ -226,14 +253,17 @@ internal object OrderedIdListStore {
         id: String,
         maxSize: Int,
         syncCommit: Boolean = false,
-        plainAnnouncementIds: Boolean = false
+        plainAnnouncementIds: Boolean = false,
+        versionedAnnouncementIds: Boolean = false
     ): List<String> {
         val current = read(
-            prefs, key, maxSize, plainAnnouncementIds
+            prefs, key, maxSize, plainAnnouncementIds,
+            versionedAnnouncementIds
         ).toMutableList()
-        if (id.isNotEmpty() && id.length <= MAX_ID_CHARS &&
-            (!plainAnnouncementIds ||
-                isStorableAnnouncementId(id)) &&
+        if (isAcceptableEntry(
+                id, plainAnnouncementIds,
+                versionedAnnouncementIds
+            ) &&
             id !in current
         ) {
             current.add(id)
@@ -242,7 +272,8 @@ internal object OrderedIdListStore {
         val editor = prefs.edit()
         write(
             editor, key, current, maxSize,
-            plainAnnouncementIds
+            plainAnnouncementIds,
+            versionedAnnouncementIds
         )
         if (syncCommit) editor.commit() else editor.apply()
         return current
@@ -444,6 +475,30 @@ internal fun percentEncodeNonAsciiUrlSuffix(
     return out.toString()
 }
 
+/**
+ * Round 41 Area C (NEW5): bidi embedding/override
+ * (U+202A-U+202E) and isolate (U+2066-U+2069)
+ * controls, the Mongolian vowel separator
+ * (U+180E) and interlinear annotation anchors
+ * (U+FFF9-U+FFFB) reorder or hide the DISPLAYED
+ * URL text — a button/banner link can read as a
+ * trusted host while opening another path. The
+ * linkify stop class excluded the older format
+ * ranges (U+200B-U+200F, U+2060-U+2064,
+ * U+206A-U+206F) but not these, and both https
+ * validators percent-encoded them into the path
+ * and accepted. Both validators reject them
+ * outright now; the linkify match stops before
+ * them too.
+ */
+internal fun containsUrlBidiControl(url: String): Boolean =
+    url.any { ch ->
+        ch.code == 0x180E ||
+            ch.code in 0x202A..0x202E ||
+            ch.code in 0x2066..0x2069 ||
+            ch.code in 0xFFF9..0xFFFB
+    }
+
 /** The encoded form to actually open/load, or null
  * when [url] is not a valid https link. */
 internal fun httpsUrlForOpening(url: String): String? =
@@ -479,6 +534,11 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
     val clean = url.trim()
     if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
     if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
+    // Round 41 Area C (NEW5): bidi controls spoof
+    // the displayed destination (see
+    // containsUrlBidiControl) — button/banner/body
+    // links carrying one never open.
+    if (containsUrlBidiControl(clean)) return false
     if (!clean.startsWith("https://", ignoreCase = true)) return false
     // Round 33 Area C (P4-5): no backslash anywhere,
     // like the Ask validator — browsers treat it as a
@@ -599,6 +659,31 @@ internal fun firstStorableAnnouncementId(
     }
 
 /**
+ * Round 41 Area C (NEW7): the first RECOGNISED
+ * button-action alias. firstNonBlankString let a
+ * bogus primary ("action": "bogus") shadow a real
+ * alias ("buttonAction": "link") — fromString read
+ * NONE and the button vanished whole. An explicit
+ * "none" IS recognised and wins (the owner turned
+ * the button off; a stale link alias beside it
+ * must not resurrect it). No recognised alias
+ * reads absent, so the url inference below stands
+ * exactly as for a blank action.
+ */
+internal fun firstRecognisedButtonAction(
+    vararg values: Any?
+): String? =
+    values.firstNotNullOfOrNull {
+        (it as? String)?.trim()?.lowercase(Locale.US)
+            ?.takeIf { v ->
+                v in setOf(
+                    "none", "update", "share",
+                    "link", "url"
+                )
+            }
+    }
+
+/**
  * Round 16 Area C (P3-5): the first alias that is a VALID
  * announcement URL — a blank or invalid primary (http,
  * userinfo, no host) no longer shadows a good alias.
@@ -707,10 +792,18 @@ internal fun unescapeVersionedId(raw: String): String {
 }
 
 /** Structured write form: escaped id, plus ":version" when
- * [version] is non-null (0 is a real versioned entry). */
+ * [version] is non-null (0 is a real versioned entry).
+ * Round 41 Area C (NEW6): the version clamps to the
+ * parser's timestamp bound — a version past 2100 is
+ * corrupt, and writing it whole minted an entry the
+ * bounded read below would drop (resurrect/repost). */
 internal fun encodeVersionedIdEntry(id: String, version: Long?): String =
     if (version == null) escapeVersionedId(id)
-    else "${escapeVersionedId(id)}:${version.coerceAtLeast(0L)}"
+    else "${escapeVersionedId(id)}:${
+        version.coerceIn(
+            0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
+        )
+    }"
 
 internal fun parseVersionedIdEntry(entry: String): Pair<String, Long?> {
     // Last UNESCAPED colon separates the version; escaped
@@ -736,6 +829,58 @@ internal fun parseVersionedIdEntry(entry: String): Pair<String, Long?> {
     val version = tail.toLongOrNull()
         ?: return unescapeVersionedId(entry) to null
     return unescapeVersionedId(entry.substring(0, idx)) to version
+}
+
+/**
+ * Round 41 Area C (NEW6): is a stored tombstone /
+ * dispatched-guard entry one this build could have
+ * written? The cap-200 reads judged blank/length
+ * only, so a corrupt entry ("a/b:<huge version>")
+ * held a cap slot, sorted newest in the dispatched
+ * prune, evicted a REAL tombstone/guard, and the
+ * next write persisted the corrupt entry while the
+ * evicted announcement resurrected/re-posted. The
+ * id must be storable and a digit version tail
+ * must parse inside the parser's timestamp bound
+ * (0..2100) — an overflowing tail is corrupt, not
+ * a bare id (parseVersionedIdEntry reads it bare).
+ * Bare entries (permanent tombstone / version-less
+ * guard, escaped colon included) judge by id alone.
+ */
+internal fun isValidVersionedAnnouncementEntry(
+    entry: String
+): Boolean {
+    if (entry.isEmpty() ||
+        entry.length > OrderedIdListStore.MAX_ID_CHARS
+    ) return false
+    var idx = -1
+    var i = 0
+    while (i < entry.length) {
+        when {
+            entry[i] == '\\' && i + 1 < entry.length &&
+                (entry[i + 1] == '\\' ||
+                    entry[i + 1] == ':') -> i += 2
+            entry[i] == ':' -> { idx = i; i++ }
+            else -> i++
+        }
+    }
+    if (idx > 0 && idx < entry.lastIndex) {
+        val tail = entry.substring(idx + 1)
+        if (tail.all { it.isDigit() }) {
+            val version = tail.toLongOrNull()
+                ?: return false
+            return version in
+                0L..AnnouncementParser.MAX_TIMESTAMP_MILLIS &&
+                OrderedIdListStore.isStorableAnnouncementId(
+                    unescapeVersionedId(
+                        entry.substring(0, idx)
+                    )
+                )
+        }
+    }
+    return OrderedIdListStore.isStorableAnnouncementId(
+        unescapeVersionedId(entry)
+    )
 }
 
 data class AnnouncementItem(
@@ -1384,7 +1529,9 @@ object AnnouncementParser {
             data["buttonText"], data["button_text"]
         )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
 
-        val rawButtonAction = firstNonBlankString(
+        // Round 41 Area C (NEW7): first recognised
+        // alias wins; explicit "none" is recognised.
+        val rawButtonAction = firstRecognisedButtonAction(
             buttonMap?.get("action"), buttonMap?.get("type"),
             data["buttonAction"], data["button_action"],
             data["action"]
@@ -2020,8 +2167,14 @@ object AnnouncementScheduleStore {
         }
         val kept = raw.filterIsInstance<String>()
             .filter {
-                it.isNotBlank() &&
-                    it.length <= OrderedIdListStore.MAX_ID_CHARS
+                // Round 41 Area C (NEW6): storable id
+                // + bounded version, not blank/length
+                // only — a corrupt "a/b:<huge>" entry
+                // held a cap slot and sorted newest
+                // in the prune, evicting a real guard
+                // (repost). The raw preserves aside
+                // below, like the plain-id pattern.
+                isValidVersionedAnnouncementEntry(it)
             }.toSet()
         if (kept.size != raw.size) {
             prefs.preserveCorruptRaw(
@@ -2045,14 +2198,23 @@ object AnnouncementScheduleStore {
         protectedEntry: String? = null,
         maxEntries: Int = MAX_DISPATCHED_GUARD_ENTRIES
     ): Set<String> {
-        if (current.size <= maxEntries) return current
-        val live = current.filter {
+        // Round 41 Area C (NEW6): corrupt entries
+        // leave before the cap judges — a huge-
+        // version corrupt entry sorted newest and
+        // evicted a real guard. The just-marked
+        // protected entry always stands.
+        val valid = current.filter {
+            it == protectedEntry ||
+                isValidVersionedAnnouncementEntry(it)
+        }.toSet()
+        if (valid.size <= maxEntries) return valid
+        val live = valid.filter {
             it == protectedEntry ||
                 canonicalGuardId(dispatchedEntryId(it)) in liveIds
         }
         val slots = (maxEntries - live.size)
             .coerceAtLeast(0)
-        val newestNonLive = (current - live.toSet())
+        val newestNonLive = (valid - live.toSet())
             .sortedWith(
                 compareByDescending<String> {
                     dispatchedEntryVersion(it)

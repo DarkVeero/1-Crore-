@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.example.announcements.containsUrlBidiControl
 import com.example.announcements.hasValidHttpsHostLabels
 import com.example.announcements.percentEncodeNonAsciiUrlSuffix
 import com.example.data.local.boundedBookVolumeNumber
@@ -455,6 +456,10 @@ internal fun isAllowedAskLink(url: String): Boolean {
     ) {
         return false
     }
+    // Round 41 Area C (NEW5): bidi controls spoof
+    // the displayed destination, like the
+    // announcement validator (containsUrlBidiControl).
+    if (containsUrlBidiControl(clean)) return false
     // Round 4 Area C (P3): strict host parse. The old substring
     // host check passed userinfo spoofs
     // (https://dawateislami.net@evil.example), bad ports,

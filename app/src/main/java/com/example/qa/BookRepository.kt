@@ -310,7 +310,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // carries beside a set/volume count digit.
         private val SET_FETCH_WANT_WORDS = SET_WANT_WORDS +
             setOf(
-                "tamam", "saari", "sari", "poori", "puri",
+                // Round 41 Area C (NEW3): "kul" — the
+                // one STOPWORDS quantifier missing
+                // here (tamam/saari/sari/poori/puri/
+                // sab/sabhi/mukammal/complete and
+                // تمام/ساری/پوری/سب/کل/مکمل audited
+                // present): "kul 5 jilden" fetched on
+                // [jilden] alone, the quantifier the
+                // user typed never reached the fetch.
+                "tamam", "saari", "sari", "kul",
+                "poori", "puri",
                 "all", "pehli", "first",
                 "تمام", "ساری", "پوری", "پہلی",
                 "jild", "jilden", "jildain", "jildon",
@@ -867,13 +876,28 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
 
     // Round 40 Area C (NEW5): the number word of a
     // reversed set count, or null (see above).
+    // Round 41 Area C (NEW2): the plural volume
+    // nouns count like the set noun — "bahar teen
+    // jilden" / بہار تین جلدیں / "bahar three
+    // volumes" formed no set and no count while
+    // the digit twins ("bahar 3 jilden", via
+    // firstVolumesCount's reversed regex) did, and
+    // "teen" rode into the fetch as a name token
+    // and poisoned it. tokenize drops the word
+    // through this same reader, like the set form.
     internal fun reversedSetCountWord(
         query: String
     ): String? {
         val words = foldedQueryTokens(query)
         for (i in 0 until words.size - 1) {
             if (words[i] in FIRST_N_NUMBER_WORDS &&
-                words[i + 1] in setOf("set", "sets", "سیٹ")
+                words[i + 1] in setOf(
+                    "set", "sets", "سیٹ",
+                    "jilden", "jildain",
+                    "hissay", "hisse",
+                    "parts", "volumes",
+                    "جلدیں", "حصے"
+                )
             ) return words[i]
         }
         return null
@@ -1679,25 +1703,65 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // falls back to the darja stage token
                 // itself (both scripts), and the union
                 // dedups by id exactly as before.
+                // Round 41 Area C (NEW1): an AUDIENCE
+                // filter unions too, even at a full
+                // cap. The equality DAO has no
+                // audience scope: عالمیہ دوم holds
+                // 362 rows (347 girls, 15 boys), so a
+                // boys query fetched the 30 newest —
+                // all girls — and the audience filter
+                // starved to empty while 15 boys rows
+                // existed. The union tokens carry the
+                // audience word (below), so the
+                // keyword fetch reaches the boys rows
+                // the equality cap crowded out.
                 if (darjaEntries.size < MAX_SET_RESULTS ||
                     filters.bookTokens.isNotEmpty() ||
-                    filters.calendarYear != null
+                    filters.calendarYear != null ||
+                    filters.audience != null
                 ) {
+                    val audienceTokens =
+                        if (filters.audience == null) {
+                            emptyList()
+                        } else {
+                            tokens.filter {
+                                it in AUDIENCE_WORDS
+                            }.ifEmpty {
+                                listOfNotNull(filters.audience)
+                            }
+                        }
                     val unionTokens = fetchTokensFor(filters, tokens)
                         .filter { it !in darjaFetchTokens(filters.darjaLabel) }
-                        .ifEmpty {
-                            // The darja stage token, plus
-                            // any audience word the query
-                            // named — "girls takhassus"
-                            // fetches girls+takhassus, not
-                            // the first 30 takhassus rows
-                            // for the audience filter to
-                            // starve on.
-                            (darjaFetchTokens(
-                                filters.darjaLabel
-                            ) + tokens.filter {
-                                it in AUDIENCE_WORDS
-                            }).distinct()
+                        .let { discriminating ->
+                            when {
+                                discriminating.isEmpty() ->
+                                    // The darja stage token,
+                                    // plus any audience word
+                                    // the query named —
+                                    // "girls takhassus"
+                                    // fetches girls+takhassus,
+                                    // not the first 30
+                                    // takhassus rows for the
+                                    // audience filter to
+                                    // starve on.
+                                    (darjaFetchTokens(
+                                        filters.darjaLabel
+                                    ) + audienceTokens)
+                                        .distinct()
+                                audienceTokens.isEmpty() ->
+                                    discriminating
+                                // Round 41 Area C (NEW1):
+                                // beside a named book/year
+                                // the audience word rides
+                                // too — fetchTokensFor
+                                // drops it, so the union
+                                // filled its cap with the
+                                // other audience's rows.
+                                else ->
+                                    (discriminating +
+                                        audienceTokens)
+                                        .distinct()
+                            }
                         }
                     val keywordEntries = runCatchingCancellable {
                         fetchBooks(
@@ -2088,7 +2152,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                         "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                        "\\s+و\\s+" +
+                        // Round 41 Area C (NEW4): the و
+                        // is optional — حصہ اول دوم
+                        // strips whole like حصہ اول و
+                        // دوم, else دوم stranded in the
+                        // base and the pair never met
+                        // its twin.
+                        "\\s+(?:و\\s+)?" +
                         "(?:$BOOK_VOLUME_ORDINAL_PATTERN)"
                 ),
                 ""
@@ -3022,6 +3092,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             .filter { it.isNotEmpty() && it !in TYPE_WORDS &&
                 it !in AUDIENCE_WORDS && it !in DARJA_TOKEN_WORDS &&
                 it !in STOPWORDS &&
+                // Round 41 Area C (NEW9): a single
+                // letter is izafat, not a name word —
+                // "Bahar-e-Shariat" / بہار و شریعت
+                // counted e/و and lost the exact-name
+                // tie-break to a plainer spelling of
+                // the same book. Set want-words are
+                // the WANT, not the name — مکمل/سیٹ/
+                // تمام/set (already stopwords) and
+                // پوری/all (not) penalised the exact
+                // set row the same way.
+                it.length > 1 &&
+                it !in SET_FETCH_WANT_WORDS &&
                 // Round 37 Area C (F8): every folded
                 // ordinal word (bare ثاني/ثالث, Urdu
                 // چہارم..دہم, Roman soum/chaharam) is a

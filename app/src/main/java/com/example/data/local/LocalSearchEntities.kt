@@ -806,7 +806,11 @@ private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
     // Round 35 Area C (F6): "dom" — the accepted doum
     // spelling at every darja site — was missing here,
     // so "jild dom" / a bare "dom" field read no volume.
-    "doum" to 2, "dowm" to 2, "dom" to 2,
+    // Round 41 Area C (NEW4): "doam" likewise — the
+    // shipped darja synonym spelling (aamma doam)
+    // read no volume, so "bahar jild doam" matched
+    // no row among the 52 doam-keyword rows.
+    "doum" to 2, "dowm" to 2, "dom" to 2, "doam" to 2,
     "سوم" to 3, "سوئم" to 3, "الثالث" to 3, "ثالث" to 3,
     "soum" to 3, "soom" to 3,
     "چہارم" to 4, "الرابع" to 4, "رابع" to 4,
@@ -910,6 +914,11 @@ internal fun ordinalBookVolumeNumber(raw: String?): Int? {
  * An all-equal pair (حصہ اول و اول) is that single
  * volume, like the all-equal digit form — this
  * returns empty and the single parse stands.
+ * Round 41 Area C (NEW4): the و is optional —
+ * shipped تعلیمات قرآن حصہ اول دوم (no و) read
+ * volume {1} alone. The volume word is still
+ * required, so a bare اول دوم / darja pair names
+ * no volume.
  */
 internal fun ordinalPairBookVolumeNumbers(
     raw: String?
@@ -920,14 +929,20 @@ internal fun ordinalPairBookVolumeNumbers(
         normalizeUrduDigits(clean.lowercase())
     ).split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
-    for (i in 0 until words.size - 3) {
+    for (i in 0 until words.size - 2) {
         if (words[i] !in BOOK_VOLUME_WORDS) continue
         val first = BOOK_VOLUME_ORDINAL_WORDS[words[i + 1]]
             ?: continue
-        if (words[i + 2] != "و") continue
-        val second = BOOK_VOLUME_ORDINAL_WORDS[words[i + 3]]
-            ?: continue
-        if (first == second) return emptySet()
+        val secondIndex = if (words[i + 2] == "و") {
+            i + 3
+        } else {
+            i + 2
+        }
+        if (secondIndex >= words.size) continue
+        val second =
+            BOOK_VOLUME_ORDINAL_WORDS[words[secondIndex]]
+                ?: continue
+        if (first == second) continue
         return setOf(first, second)
     }
     return emptySet()
@@ -1108,6 +1123,12 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
     return combinedVolumeBody(normalizeUrduDigits(clean))
         .replace(Regex("\\s+"), "")
+        // Round 41 Area C (NEW8): the Arabic comma
+        // keys as the ASCII comma — جلد-3،4 and
+        // جلد 3,4 are one unsafe label, but their
+        // keys ("3،4" vs "3,4") never met, so the
+        // twin rows never deduped.
+        .replace('،', ',')
         .takeIf { it.isNotEmpty() }
 }
 
