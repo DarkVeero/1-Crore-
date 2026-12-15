@@ -405,6 +405,44 @@ object GroupRepository {
         IllegalStateException("Account deletion in progress — please wait.")
     private val groupWriteMutex = Mutex()
 
+    // Round 18 Area A P2-1: bounded group-write lock wait
+    // for the floating group pill. The pill tap holds
+    // deletionWriteMutex across its adjust (Round 17), and
+    // the adjust queues on groupWriteMutex — which slow
+    // group ops hold across network calls (e.g. remove-
+    // owner refresh). A >5s group op plus a pill tap plus
+    // a delete confirm froze the UI in beginAccountDeletion's
+    // 5s runBlocking wait and failed the delete. The pill
+    // now waits at most this long for the group lock and
+    // REFUSES the tap (accepted=false, no pulse) instead
+    // of queueing unboundedly under the deletion mutex:
+    // the tap either commits wholly before the deletion
+    // guard or is refused, never counts into the deleted
+    // account/group (the Round 17 guarantee stands).
+    internal const val FLOATING_TAP_GROUP_LOCK_WAIT_MILLIS = 750L
+
+    /**
+     * Run [block] under [mutex], waiting at most
+     * [waitMillis] to ACQUIRE it. Null = not acquired in
+     * time (block never ran). The bound covers acquisition
+     * only — once acquired, [block] runs to completion,
+     * so a local write is never cancelled half-way.
+     */
+    internal suspend fun <T> withMutexBoundedWait(
+        mutex: Mutex,
+        waitMillis: Long,
+        block: suspend () -> T
+    ): T? {
+        withTimeoutOrNull(waitMillis.coerceAtLeast(0L)) {
+            mutex.lock()
+        } ?: return null
+        try {
+            return block()
+        } finally {
+            mutex.unlock()
+        }
+    }
+
     // Adversarial trace fix (15 Dec 2026): taps hold groupWriteMutex,
     // but the refresh merge, the single-group listener upsert and the
     // ledger seed did their registry/ledger read-modify-write WITHOUT
@@ -6888,7 +6926,11 @@ object GroupRepository {
         delta: Long,
         todayDateKey: String = LocalDate.now().toString(),
         nowMillis: Long = System.currentTimeMillis(),
-        pushToCloud: Boolean = false
+        pushToCloud: Boolean = false,
+        // Round 18 Area A P2-1: bounded group-lock wait
+        // (floating pill, see FLOATING_TAP_GROUP_LOCK_WAIT_MILLIS).
+        // Null = wait unboundedly (in-app callers).
+        lockWaitMillis: Long? = null
     ): Result<GroupItem> {
         // Fix 322 Step 6: group taps used to do the full-registry JSON
         // parse + serialize, the ledger read/write and the dirty-flag
@@ -6896,7 +6938,7 @@ object GroupRepository {
         // so every tap did disk I/O on the UI thread. Move all of it to
         // IO; the mutex still serialises taps.
         return withContext(Dispatchers.IO) {
-            groupWriteMutex.withLock {
+            val locked: suspend () -> Result<GroupItem> = {
                 adjustMainGroupCountLocked(
                     context = context,
                     userId = userId,
@@ -6906,6 +6948,17 @@ object GroupRepository {
                     todayDateKey = todayDateKey,
                     nowMillis = nowMillis,
                     pushToCloud = pushToCloud
+                )
+            }
+            if (lockWaitMillis == null) {
+                groupWriteMutex.withLock { locked() }
+            } else {
+                withMutexBoundedWait(
+                    groupWriteMutex, lockWaitMillis, locked
+                ) ?: Result.failure(
+                    IllegalStateException(
+                        "Group is busy — please tap again."
+                    )
                 )
             }
         }
@@ -7112,12 +7165,15 @@ object GroupRepository {
         delta: Long,
         todayDateKey: String = LocalDate.now().toString(),
         nowMillis: Long = System.currentTimeMillis(),
-        pushToCloud: Boolean = false
+        pushToCloud: Boolean = false,
+        // Round 18 Area A P2-1: bounded group-lock wait
+        // (floating pill twin of adjustMainGroupCount).
+        lockWaitMillis: Long? = null
     ): Result<GroupItem> {
         // Fix 322 Step 6: same Main-thread I/O as adjustMainGroupCount
         // — the custom-zikr tap handler also runs on Main. Move it to IO.
         return withContext(Dispatchers.IO) {
-            groupWriteMutex.withLock {
+            val locked: suspend () -> Result<GroupItem> = {
                 incrementCustomZikrGroupLocked(
                     context = context,
                     userId = userId,
@@ -7127,6 +7183,17 @@ object GroupRepository {
                     todayDateKey = todayDateKey,
                     nowMillis = nowMillis,
                     pushToCloud = pushToCloud
+                )
+            }
+            if (lockWaitMillis == null) {
+                groupWriteMutex.withLock { locked() }
+            } else {
+                withMutexBoundedWait(
+                    groupWriteMutex, lockWaitMillis, locked
+                ) ?: Result.failure(
+                    IllegalStateException(
+                        "Group is busy — please tap again."
+                    )
                 )
             }
         }

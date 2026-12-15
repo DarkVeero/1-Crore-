@@ -1000,13 +1000,39 @@ class MainViewModel(
         WidgetAndFloatingBridge.getUnsyncedTapCount(appContext).toInt().coerceAtLeast(0)
 
     // Round 13 Area A P3-2: main taps go through the
-    // bridge's atomic recordUnsyncedTap (Round 12 P3-9) —
-    // the VM's own unlocked prefs read-modify-write lost
+    // bridge's atomic record (Round 12 P3-9) — the VM's
+    // own unlocked prefs read-modify-write lost
     // increments racing widget/floating taps and could
-    // resurrect the count after a threshold reset. True =
-    // batch threshold reached (counter already reset).
-    private fun recordPersistedUnsyncedTap(): Boolean =
-        WidgetAndFloatingBridge.recordUnsyncedTap(appContext)
+    // resurrect the count after a threshold reset.
+    // Round 18 Area A P3-2: the record is uid/epoch-bound
+    // like the widget twin (recordUnsyncedTapForUser,
+    // Round 17 P3-2). The unbound record credited the
+    // NEXT account when a switch landed between the
+    // increment and the record — its batch threshold
+    // fired early and a threshold reset could clear taps
+    // that were never its own. Callers capture the epoch
+    // BEFORE the increment and record only after it
+    // succeeds. True = batch threshold reached (counter
+    // already reset) for THIS account.
+    private fun recordPersistedUnsyncedTap(
+        userId: String,
+        expectedEpoch: Long
+    ): Boolean =
+        WidgetAndFloatingBridge.recordUnsyncedTapForUser(
+            appContext, userId, expectedEpoch
+        )
+
+    /** Threshold sync only while [userId] is still the
+     *  active account (widget twin's re-check). */
+    private fun triggerBatchSyncIfStillActive(userId: String) {
+        if (NetworkMonitor.isCurrentlyOnline(appContext) &&
+            !WidgetAndFloatingBridge.isSignedOut(appContext) &&
+            WidgetAndFloatingBridge
+                .getStoredActiveUserId(appContext) == userId
+        ) {
+            triggerSync(silent = true)
+        }
+    }
 
     private var initialLoadJob: Job? = null
     private var globalStatsRefreshJob: Job? = null
@@ -1971,17 +1997,26 @@ class MainViewModel(
         }
         launchSafe(onRejected = ::rollbackOptimisticTap) {
             val activeDateKey = refreshCurrentDate().toString()
+            val tapUserId = currentUserId
+            // Round 18 Area A P3-2: epoch captured before
+            // the increment; the batch record below is
+            // bound to this uid+epoch and runs only on a
+            // successful increment.
+            val tapEpoch = WidgetAndFloatingBridge
+                .unsyncedTapSnapshot(appContext).epoch
+            var incremented = false
             try {
-            repository.incrementCount(currentUserId, activeDateKey, 1L)
-        } finally {
-            rollbackOptimisticTap()
-        }
-             
+                repository.incrementCount(
+                    tapUserId, activeDateKey, 1L
+                )
+                incremented = true
+            } finally {
+                rollbackOptimisticTap()
+            }
+            if (!incremented) return@launchSafe
             SyncWorker.enqueueWhenOnline(appContext)
-            if (recordPersistedUnsyncedTap()) {
-                if (NetworkMonitor.isCurrentlyOnline(appContext)) {
-                    triggerSync(silent = true)
-                }
+            if (recordPersistedUnsyncedTap(tapUserId, tapEpoch)) {
+                triggerBatchSyncIfStillActive(tapUserId)
             }
         }
     }
@@ -2045,12 +2080,18 @@ class MainViewModel(
 
     fun onTapCustomCounterPlusOne(counterId: String) {
         launchSafe {
-            repository.incrementCustomCounter(currentUserId, counterId, 1L)
+            val tapUserId = currentUserId
+            // Round 18 Area A P3-2: uid/epoch-bound batch
+            // record, only on a successful increment
+            // (see onTapPlusOne).
+            val tapEpoch = WidgetAndFloatingBridge
+                .unsyncedTapSnapshot(appContext).epoch
+            repository.incrementCustomCounter(
+                tapUserId, counterId, 1L
+            )
             SyncWorker.enqueueWhenOnline(appContext)
-            if (recordPersistedUnsyncedTap()) {
-                if (NetworkMonitor.isCurrentlyOnline(appContext)) {
-                    triggerSync(silent = true)
-                }
+            if (recordPersistedUnsyncedTap(tapUserId, tapEpoch)) {
+                triggerBatchSyncIfStillActive(tapUserId)
             }
         }
     }

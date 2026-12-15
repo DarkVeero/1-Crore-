@@ -669,22 +669,70 @@ object FloatingCounterManager {
         }
     }
 
+    /**
+     * Round 18 Area A P3-4: a check-then-stop helper may
+     * stop ONLY the pill it checked. The helpers below
+     * read _state outside the lock, then stopped
+     * unconditionally — a different pill (another group,
+     * or Main) started in between was stopped by a check
+     * that never saw it. Identity = mode + group + the
+     * generation captured at check time, re-verified
+     * inside the deletion-guard lock (the lock start/stop
+     * take) before stopping.
+     */
+    internal fun shouldStopGroupPill(
+        state: FloatingBubbleUiState,
+        expectedGroupId: String?,
+        expectedGeneration: Long,
+        currentGeneration: Long
+    ): Boolean =
+        state.isRunning &&
+            state.mode == FloatingTargetMode.GROUP &&
+            state.activeGroupId == expectedGroupId &&
+            expectedGeneration == currentGeneration
+
     fun stopGroupFloatingButtonIfActive(context: Context) {
-        val current = _state.value
-        if (current.isRunning && current.mode == FloatingTargetMode.GROUP) {
-            stopFloatingButton(context)
+        val checked = _state.value
+        val checkedGeneration = generation
+        if (!checked.isRunning ||
+            checked.mode != FloatingTargetMode.GROUP
+        ) {
+            return
+        }
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (shouldStopGroupPill(
+                    _state.value, checked.activeGroupId,
+                    checkedGeneration, generation
+                )
+            ) {
+                stopFloatingButton(context)
+            }
         }
     }
 
     fun onGroupRemovedOrLeft(context: Context, groupId: String) {
-        val current = _state.value
-        if (current.isRunning && current.mode == FloatingTargetMode.GROUP && current.activeGroupId == groupId) {
-            stopFloatingButton(context)
+        val checked = _state.value
+        val checkedGeneration = generation
+        if (!checked.isRunning ||
+            checked.mode != FloatingTargetMode.GROUP ||
+            checked.activeGroupId != groupId
+        ) {
+            return
+        }
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (shouldStopGroupPill(
+                    _state.value, groupId,
+                    checkedGeneration, generation
+                )
+            ) {
+                stopFloatingButton(context)
+            }
         }
     }
 
     fun syncActiveGroupState(context: Context, currentUserId: String? = null) {
         val current = _state.value
+        val checkedGeneration = generation
         if (!current.isRunning || current.mode != FloatingTargetMode.GROUP) return
         val groupId = current.activeGroupId ?: return
         val appContext = context.applicationContext
@@ -692,7 +740,19 @@ object FloatingCounterManager {
         val isMember = currentUserId.isNullOrBlank() ||
             group?.members?.any { it.userId == currentUserId } == true
         if (group == null || !isMember) {
-            stopFloatingButton(appContext)
+            // P3-4: re-verify identity inside the lock —
+            // the registry read above is outside it, and a
+            // newly started different pill must not be
+            // stopped for this group's removal.
+            WidgetAndFloatingBridge.withDeletionGuardLock {
+                if (shouldStopGroupPill(
+                        _state.value, groupId,
+                        checkedGeneration, generation
+                    )
+                ) {
+                    stopFloatingButton(appContext)
+                }
+            }
             return
         }
         val latestTotal = group.effectiveGroupTotal
@@ -815,6 +875,14 @@ object FloatingCounterManager {
             // sees it and refuses. Identity is re-verified
             // inside too — a sign-out/switch while queued
             // must not write under the old uid.
+            // Round 18 Area A P2-1: the adjust's wait for
+            // groupWriteMutex is BOUNDED (lockWaitMillis) —
+            // slow group ops hold that mutex across network
+            // calls, and queueing unboundedly here held
+            // deletionWriteMutex with them, freezing
+            // beginAccountDeletion's bounded wait on the
+            // main thread and failing the delete. A busy
+            // group refuses this tap instead.
             var batchThresholdReached = false
             val adjustResult =
                 WidgetAndFloatingBridge.deletionWriteMutex.withLock {
@@ -858,7 +926,18 @@ object FloatingCounterManager {
                                         groupId = groupId,
                                         delta = 1L,
                                         todayDateKey = todayKey,
-                                        pushToCloud = false
+                                        pushToCloud = false,
+                                        // Round 18 Area A P2-1:
+                                        // bounded group-lock
+                                        // wait under the
+                                        // deletion mutex — a
+                                        // slow group op must
+                                        // not wedge account
+                                        // deletion behind
+                                        // this tap.
+                                        lockWaitMillis =
+                                            GroupRepository
+                                                .FLOATING_TAP_GROUP_LOCK_WAIT_MILLIS
                                     )
                             } else {
                                 GroupRepository.adjustMainGroupCount(
@@ -868,7 +947,14 @@ object FloatingCounterManager {
                                     groupId = groupId,
                                     delta = 1L,
                                     todayDateKey = todayKey,
-                                    pushToCloud = false
+                                    pushToCloud = false,
+                                    // Round 18 Area A P2-1:
+                                    // bounded group-lock wait
+                                    // (see the custom-zikr
+                                    // twin above).
+                                    lockWaitMillis =
+                                        GroupRepository
+                                            .FLOATING_TAP_GROUP_LOCK_WAIT_MILLIS
                                 )
                             }
                         if (result.isSuccess) {

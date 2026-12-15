@@ -56,9 +56,29 @@ object GlobalStatsCache {
     // drove the subtitle age and the server-updated bound, and
     // getCached happily returned it on every cold start.
     internal const val MIN_PLAUSIBLE_FETCHED_AT_MILLIS = 946_684_800_000L
+    // Round 18 Area A P3-3: fetchedAt also has an UPPER
+    // bound. A phone clock set into the future cached a
+    // future fetchedAt; once the clock was corrected,
+    // shouldAcceptStats rejected every real fetch as
+    // "older" until that future stamp arrived — the
+    // global total froze. A fetch stamp is this phone's
+    // own clock at fetch time, so only a small skew
+    // (clock nudged mid-fetch) is plausible.
+    internal const val MAX_FETCHED_AT_AHEAD_MILLIS = 5L * 60L * 1000L
 
-    internal fun isPlausibleFetchedAt(millis: Long): Boolean =
-        millis >= MIN_PLAUSIBLE_FETCHED_AT_MILLIS
+    internal fun isPlausibleFetchedAt(
+        millis: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean =
+        millis >= MIN_PLAUSIBLE_FETCHED_AT_MILLIS &&
+            millis <= nowMillis + MAX_FETCHED_AT_AHEAD_MILLIS
+
+    /** A fetchedAt beyond the skew bound: clock-poisoned. */
+    internal fun isFutureFetchedAt(
+        millis: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean =
+        millis > nowMillis + MAX_FETCHED_AT_AHEAD_MILLIS
 
     internal fun boundedServerUpdatedAtMillis(
         rawMillis: Long,
@@ -230,9 +250,25 @@ object GlobalStatsCache {
      */
     internal fun shouldAcceptStats(
         current: GlobalCounterStats?,
-        incoming: GlobalCounterStats
+        incoming: GlobalCounterStats,
+        nowMillis: Long = System.currentTimeMillis()
     ): Boolean {
+        // Round 18 Area A P3-3: a future-stamped incoming
+        // copy never enters (it would poison acceptance
+        // for every real fetch after the clock corrects),
+        // and a future-stamped CURRENT copy is poisoned,
+        // not authoritative — any non-future incoming
+        // copy heals it, whatever the server versions say
+        // (the poisoned copy's server stamp was bounded
+        // against its future fetchedAt, so it cannot be
+        // trusted either).
+        if (isFutureFetchedAt(incoming.fetchedAtMillis, nowMillis)) {
+            return false
+        }
         if (current == null) return true
+        if (isFutureFetchedAt(current.fetchedAtMillis, nowMillis)) {
+            return true
+        }
         // Round 15 Area A P3-4: the SERVER version is
         // monotonic regardless of fetchedAt. A fetch that
         // completed later but read an older doc (cache /
@@ -271,6 +307,14 @@ object GlobalStatsCache {
         val total = prefs.getLong(KEY_TOTAL_COUNT, 0L)
         val users = prefs.getLong(KEY_USER_COUNT, 0L)
         val fetchedAt = prefs.getLong(KEY_FETCHED_AT_MILLIS, 0L)
+        if (isFutureFetchedAt(fetchedAt)) {
+            // Round 18 Area A P3-3: heal a clock-poisoned
+            // cache — drop it whole so the next real fetch
+            // saves cleanly instead of being judged
+            // against a future stamp on every cold start.
+            prefs.edit().clear().apply()
+            return null
+        }
         if (total !in 0L..MAX_GLOBAL_TOTAL_COUNT ||
             users !in 0L..MAX_GLOBAL_USER_COUNT ||
             !isPlausibleFetchedAt(fetchedAt)

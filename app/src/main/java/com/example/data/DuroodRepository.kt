@@ -238,10 +238,24 @@ class DuroodRepository(
             .replace("-", "").take(16)
         // Commit: a regenerated key after process death
         // would orphan the stamp this device already wrote.
-        prefs.edit().putString(KEY_DELTA_DEVICE, generated)
+        // Round 18 Area A P3-6: the commit result was
+        // ignored — on failure the generated key was used
+        // anyway, process death minted a NEW key, and the
+        // stamp written under the old one was orphaned
+        // (landing-unknown retry double-counted). Refuse
+        // the push like the claim path does, unless a
+        // racing writer committed a key meanwhile.
+        val committed = prefs.edit()
+            .putString(KEY_DELTA_DEVICE, generated)
             .commit()
-        return prefs.getString(KEY_DELTA_DEVICE, null)
-            ?.takeIf { it.isNotBlank() } ?: generated
+        val stored = prefs.getString(KEY_DELTA_DEVICE, null)
+            ?.takeIf { it.isNotBlank() }
+        if (!committed && stored == null) {
+            throw IllegalStateException(
+                "Could not record the sync push — please try again."
+            )
+        }
+        return stored ?: generated
     }
 
     private fun pendingDeltaKey(
@@ -283,8 +297,10 @@ class DuroodRepository(
             }
         }
         val claimed = PendingDeltaPush(
-            pushId = UUID.randomUUID().toString()
-                .replace("-", "").take(24),
+            // Round 18 Area A P3-5: the pushId carries its
+            // claim time so stamp eviction can drop the
+            // OLDEST stamp first (see mergedDeltaStamps).
+            pushId = newDeltaPushId(),
             snapshotCount = snapshotCount.coerceIn(0L, MAX_COUNT),
             snapshotUpdatedAtMillis = snapshotUpdatedAtMillis,
             baseline = baseline
@@ -308,23 +324,43 @@ class DuroodRepository(
         return claimed
     }
 
+    // Round 18 Area A P2-2: clears COMMIT, like the
+    // claim and the device key. With apply(), process
+    // death could resurrect a spent record: baseline
+    // 100, count 110, another phone lowers the cloud to
+    // 50, the push lands 60 and rebases to 60, the clear
+    // is lost, taps reach 65 — the resurrected record
+    // reuses its pushId, the stamp is present, and the
+    // landed-already reconcile from the stale snapshot
+    // (110) rebases 65 back to 60. Taps eaten. One retry
+    // on commit failure (endAccountDeletion's pattern);
+    // a still-failing clear leaves the record for the
+    // claim path's spent-record check.
     private fun clearPendingDeltaPush(
         userId: String, kind: String, id: String
     ) {
-        pendingDeltaPrefs()?.edit()
-            ?.remove(pendingDeltaKey(userId, kind, id))
-            ?.apply()
+        val prefs = pendingDeltaPrefs() ?: return
+        fun clearOnce(): Boolean = prefs.edit()
+            .remove(pendingDeltaKey(userId, kind, id))
+            .commit()
+        if (!clearOnce()) clearOnce()
     }
 
     /** Restore/delete: no stamp from before may skip a
      *  delta the restored/recreated rows still owe. */
     internal fun clearPendingDeltaPushesForUser(userId: String) {
         val prefs = pendingDeltaPrefs() ?: return
-        val editor = prefs.edit()
-        for (key in prefs.all.keys) {
-            if (key.startsWith("$userId|")) editor.remove(key)
+        fun clearOnce(): Boolean {
+            val editor = prefs.edit()
+            for (key in prefs.all.keys) {
+                if (key.startsWith("$userId|")) {
+                    editor.remove(key)
+                }
+            }
+            // P2-2: commit (see clearPendingDeltaPush).
+            return editor.commit()
         }
-        editor.apply()
+        if (!clearOnce()) clearOnce()
     }
 
     // Round 11 Area A P3-2/P3-3: a sync that succeeds overall
@@ -854,6 +890,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Round 11 Area A P2-1: deleting a restored counter
         // ends its re-creation protection.
         clearRecreatedCounter(userId, counterId)
+        // Round 18 Area A P3-6: a deleted counter's pending
+        // delta record must not outlive it — a recreated
+        // counter reusing the id would inherit the stamp
+        // skip and eat its first delta.
+        clearPendingDeltaPush(userId, DELTA_KIND_COUNTER, counterId)
     }
 
     suspend fun exportBackupJson(
@@ -3777,7 +3818,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             } else if (pendingPushByKey[day.dateKey]?.let { pending ->
                                     deltaStampAlreadyLanded(
                                         parseDeltaStamps(
-                                            snap.get("deltaPushIds")
+                                            snap.get("deltaPushIds"),
+                                            deviceKey
                                         ),
                                         deviceKey, pending.pushId
                                     )
@@ -3845,7 +3887,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                         updatePayload["deltaPushIds"] =
                                             mergedDeltaStamps(
                                                 parseDeltaStamps(
-                                                    snap.get("deltaPushIds")
+                                                    snap.get("deltaPushIds"),
+                                                    deviceKey
                                                 ),
                                                 deviceKey, pending.pushId
                                             )
@@ -4223,7 +4266,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     } else if (pendingPush != null &&
                         deltaStampAlreadyLanded(
                             parseDeltaStamps(
-                                snap.get("deltaPushIds")
+                                snap.get("deltaPushIds"),
+                                deviceKey
                             ),
                             deviceKey, pendingPush.pushId
                         )
@@ -4274,7 +4318,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 updatePayload["deltaPushIds"] =
                                     mergedDeltaStamps(
                                         parseDeltaStamps(
-                                            snap.get("deltaPushIds")
+                                            snap.get("deltaPushIds"),
+                                            deviceKey
                                         ),
                                         deviceKey, pending.pushId
                                     )
@@ -4348,7 +4393,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // the delta already landed in the cloud but the baseline never
     // moved, so the next sync re-sent the same delta and
     // double-counted those taps.
-    private suspend fun reconcilePushedCounter(
+    // Internal as a test seam (Round 18 Area A P3-1).
+    internal suspend fun reconcilePushedCounter(
         rawSnapshot: CustomCounterEntity,
         rawFinalCount: Long,
         // Round 17 Area A P1: set when the delta stamp was
@@ -4358,19 +4404,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         landedAlready: PendingDeltaPush? = null,
         deltaClaimed: Boolean = false
     ) = withContext(NonCancellable) {
-        try {
-            reconcilePushedCounterLocked(
-                rawSnapshot, rawFinalCount, landedAlready,
-                deltaClaimed
-            )
-        } finally {
-            // The push was acked (applied or already
-            // landed): the pending record is spent.
-            clearPendingDeltaPush(
-                rawSnapshot.userId, DELTA_KIND_COUNTER,
-                rawSnapshot.id
-            )
-        }
+        reconcilePushedCounterLocked(
+            rawSnapshot, rawFinalCount, landedAlready,
+            deltaClaimed
+        )
+        // Round 18 Area A P3-1: clear ONLY after a
+        // successful rebase, matching the day twin. The
+        // old finally{} cleared even when the rebase
+        // threw — baseline stayed stale, the record was
+        // gone, and the next sync claimed a FRESH pushId
+        // and re-sent the landed delta (double-count).
+        // A throw now keeps the record, so the retry
+        // reuses the pushId and reconciles as
+        // landed-already.
+        clearPendingDeltaPush(
+            rawSnapshot.userId, DELTA_KIND_COUNTER,
+            rawSnapshot.id
+        )
     }
 
     private suspend fun reconcilePushedCounterLocked(
@@ -6959,20 +7009,103 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
         }
 
-        /** Bounded parse of a cloud doc's deltaPushIds. */
+        // Round 18 Area A P3-5: raw stamp-map iteration
+        // cap. Rules cap the stored map at MAX_DELTA_STAMPS,
+        // but a crafted/admin-written doc must not make
+        // the phone walk an unbounded map on every push.
+        internal const val MAX_RAW_DELTA_STAMP_ENTRIES = 64
+
+        /**
+         * A fresh pushId carrying its claim time:
+         * "t<base36 millis>-<random hex>". The stamp map
+         * stores only device -> pushId, so the claim time
+         * rides in the id itself — eviction can then drop
+         * the OLDEST stamp first instead of an arbitrary
+         * (alphabetical) one. Legacy ids (plain hex, no
+         * prefix) parse as claimed-at 0 = oldest.
+         */
+        internal fun newDeltaPushId(
+            nowMillis: Long = System.currentTimeMillis()
+        ): String {
+            val random = UUID.randomUUID().toString()
+                .replace("-", "").take(16)
+            return "t" + nowMillis.coerceAtLeast(0L)
+                .toString(36) + "-" + random
+        }
+
+        /** Claim time embedded in a pushId; 0 = legacy /
+         *  unparseable (treated as oldest for eviction). */
+        internal fun deltaPushIdClaimedAtMillis(
+            pushId: String
+        ): Long {
+            if (!pushId.startsWith("t")) return 0L
+            val stamp = pushId.substring(1)
+                .substringBefore('-', "")
+            if (stamp.isEmpty() || stamp.length > 12) return 0L
+            val millis = stamp.toLongOrNull(36) ?: return 0L
+            // Plausible claim window (2000..2100); anything
+            // else is crafted and must not win eviction
+            // forever by claiming the far future.
+            return millis.takeIf {
+                it in 946_684_800_000L..4_102_444_800_000L
+            } ?: 0L
+        }
+
+        /**
+         * Bounded parse of a cloud doc's deltaPushIds.
+         * Iteration is capped; [ownDeviceKey] is ALSO
+         * looked up directly, so this device's stamp is
+         * found even in an oversized crafted map where
+         * the bounded walk never reaches it. The result
+         * is capped at [MAX_DELTA_STAMPS] (own entry plus
+         * the newest others), so a heal rewrite of a
+         * crafted oversized map stays inside the rules.
+         */
         internal fun parseDeltaStamps(
-            raw: Any?
+            raw: Any?,
+            ownDeviceKey: String? = null
         ): Map<String, String> {
             val map = raw as? Map<*, *> ?: return emptyMap()
-            return map.entries.mapNotNull { (k, v) ->
+            fun validPair(k: Any?, v: Any?): Pair<String, String>? {
                 val key = (k as? String)?.takeIf {
                     it.isNotBlank() && it.length <= 64
-                } ?: return@mapNotNull null
+                } ?: return null
                 val value = (v as? String)?.takeIf {
                     it.isNotBlank() && it.length <= 64
-                } ?: return@mapNotNull null
-                key to value
-            }.toMap()
+                } ?: return null
+                return key to value
+            }
+            val parsed = LinkedHashMap<String, String>()
+            for ((k, v) in map.entries
+                .take(MAX_RAW_DELTA_STAMP_ENTRIES)) {
+                validPair(k, v)?.let { (key, value) ->
+                    parsed[key] = value
+                }
+            }
+            if (!ownDeviceKey.isNullOrBlank() &&
+                ownDeviceKey !in parsed
+            ) {
+                validPair(ownDeviceKey, map[ownDeviceKey])
+                    ?.let { (key, value) -> parsed[key] = value }
+            }
+            if (parsed.size <= MAX_DELTA_STAMPS) return parsed
+            val own = ownDeviceKey?.let { key ->
+                parsed[key]?.let { key to it }
+            }
+            val newestOthers = parsed.entries
+                .filter { it.key != ownDeviceKey }
+                .sortedWith(
+                    compareByDescending<Map.Entry<String, String>> {
+                        deltaPushIdClaimedAtMillis(it.value)
+                    }.thenBy { it.key }
+                )
+                .take(MAX_DELTA_STAMPS - if (own != null) 1 else 0)
+                .associate { it.key to it.value }
+            return if (own != null) {
+                newestOthers + own
+            } else {
+                newestOthers
+            }
         }
 
         /** True when this device's stamp already landed. */
@@ -6988,6 +7121,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
          * other devices' stamps survive a normal
          * multi-phone account, so their retries stay
          * idempotent too).
+         *
+         * Round 18 Area A P3-5 bound, honestly: the rules
+         * cap the map at 16 devices. With more than 16
+         * devices pushing the same doc, the OLDEST stamp
+         * (by embedded claim time; legacy ids oldest) is
+         * evicted — if that device then retries a
+         * landing-unknown delta after eviction, its stamp
+         * is absent and the delta can double-count. That
+         * needs >16 devices on one account AND a retry
+         * delayed past 16 other devices' pushes of the
+         * same day/counter; least-recent-first eviction
+         * makes the evicted retry the least likely one.
+         * Raising the cap needs a rules change + deploy.
          */
         internal fun mergedDeltaStamps(
             stamps: Map<String, String>,
@@ -6995,7 +7141,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             pushId: String
         ): Map<String, String> {
             val others = stamps.filterKeys { it != deviceKey }
-                .entries.sortedBy { it.key }
+                .entries
+                .sortedWith(
+                    compareByDescending<Map.Entry<String, String>> {
+                        deltaPushIdClaimedAtMillis(it.value)
+                    }.thenBy { it.key }
+                )
                 .take(MAX_DELTA_STAMPS - 1)
                 .associate { it.key to it.value }
             return others + (deviceKey to pushId)
