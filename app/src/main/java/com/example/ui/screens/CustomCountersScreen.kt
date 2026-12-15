@@ -241,8 +241,18 @@ fun CustomCountersScreen(
             initialName = boundedNameForDisplay(
                 toEdit.name, "Counter"
             ),
-            initialTarget = toEdit.targetCount.toString(),
-            initialCount = toEdit.currentCount,
+            // Round 42 Area A F1: seed target/count
+            // clamped like every display — a corrupt
+            // negative count / Long.MAX target seeded
+            // raw, Save stayed disabled with no error
+            // (untouched fields show none), and the
+            // field disagreed with the clamped card.
+            initialTarget = boundedDisplayCustomTarget(
+                toEdit.targetCount
+            ).toString(),
+            initialCount = boundedDisplayCount(
+                toEdit.currentCount
+            ),
             onDismiss = { editingCounter = null },
             onSave = { name, target, count ->
                 // R3-P2-35: toEdit is the snapshot captured when the dialog
@@ -250,7 +260,15 @@ fun CustomCountersScreen(
                 // measured against.
                 // Round 32 Area A F10: refusal keeps
                 // the dialog (and typed input) open.
-                val accepted = onUpdateCounter(toEdit.id, name, target, count ?: toEdit.currentCount, toEdit.currentCount)
+                // F1: the dialog-open baseline is the
+                // SAME clamped count the field seeded
+                // from — an unchanged Save measures a
+                // zero delta, never a huge corrupt-row
+                // jump in onUpdateCustomCounter.
+                val openCount = boundedDisplayCount(
+                    toEdit.currentCount
+                )
+                val accepted = onUpdateCounter(toEdit.id, name, target, count ?: openCount, openCount)
                 if (accepted) editingCounter = null
                 accepted
             }
@@ -740,14 +758,21 @@ fun CustomCounterDetailScreen(
         // landing while typing re-initialised those fields (remember
         // is keyed on the initial values) and wiped the user's edit.
         val openCounter = remember { counter }
-        val openCount = openCounter.currentCount
+        // Round 42 Area A F1: clamped seed AND the
+        // same clamped baseline (see list edit) —
+        // unchanged Save = zero delta.
+        val openCount = boundedDisplayCount(
+            openCounter.currentCount
+        )
         CreateOrEditCustomCounterDialog(
             title = "Edit Counter",
             confirmLabel = "Save",
             initialName = boundedNameForDisplay(
                 openCounter.name, "Counter"
             ),
-            initialTarget = openCounter.targetCount.toString(),
+            initialTarget = boundedDisplayCustomTarget(
+                openCounter.targetCount
+            ).toString(),
             initialCount = openCount,
             onDismiss = { showEditDialog = false },
             onSave = { name, target, count ->

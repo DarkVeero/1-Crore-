@@ -37,6 +37,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.capErrorDetailText
 import com.example.boundedDisplayCount
+import com.example.parseDateKeyOrNull
 import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupLogic
 import com.example.ui.MainUiState
@@ -98,11 +99,10 @@ internal fun logDateError(
     val trimmed = GroupLogic.normalizeDigitInput(dateInput)
         .trim()
     if (trimmed.isEmpty()) return "Enter a date as YYYY-MM-DD."
-    val date = try {
-        LocalDate.parse(trimmed)
-    } catch (_: Exception) {
-        return "Enter a valid date as YYYY-MM-DD."
-    }
+    // Round 42 Area A F3: length-10 judge before
+    // parse (shared parseDateKeyOrNull).
+    val date = parseDateKeyOrNull(trimmed)
+        ?: return "Enter a valid date as YYYY-MM-DD."
     return when {
         date.isAfter(today) ->
             "Date cannot be in the future."
@@ -346,13 +346,14 @@ fun HistoryScreen(
     // year so the row is visible instead of landing silently inside a
     // collapsed group. A no-op when the groups are already open.
     fun revealDate(dateKey: String) {
-        try {
-            val date = LocalDate.parse(dateKey)
-            val month = YearMonth.from(date)
-            expandedMonths = expandedMonths + month
-            expandedWeeks = expandedWeeks + HistoryWeekKey(month, weekOfMonth(date))
-            if (month.year != uiState.currentDate.year) expandedYears = expandedYears + month.year
-        } catch (_: Exception) { /* unparseable: renders in the trailing flat rows */ }
+        // Round 42 Area A F3: a mega key is judged by
+        // length, never parsed whole; unparseable
+        // still renders in the trailing flat rows.
+        val date = parseDateKeyOrNull(dateKey) ?: return
+        val month = YearMonth.from(date)
+        expandedMonths = expandedMonths + month
+        expandedWeeks = expandedWeeks + HistoryWeekKey(month, weekOfMonth(date))
+        if (month.year != uiState.currentDate.year) expandedYears = expandedYears + month.year
     }
     if (activeEditKey != null) {
         EditDayCountDialog(
@@ -826,15 +827,17 @@ private fun AddPastDateDialog(
 }
 
 fun formatDateLabel(dateKey: String, today: LocalDate = LocalDate.now()): String {
-    return try {
-        val date = LocalDate.parse(dateKey)
+    // Round 42 Area A F3: length-10 judge before
+    // parse — a mega key never reaches the parser.
+    val date = parseDateKeyOrNull(dateKey)
+    return if (date != null) {
         val formatted = date.format(DATE_LABEL_FORMATTER)
         when (date) {
             today -> "Today · $formatted"
             today.minusDays(1) -> "Yesterday · $formatted"
             else -> formatted
         }
-    } catch (_: Exception) {
+    } else {
         // Round 39 Area A F1: a corrupt (legacy /
         // salvaged) dateKey rendered WHOLE here —
         // the day row, its TalkBack edit label, the

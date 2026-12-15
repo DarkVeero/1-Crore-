@@ -89,6 +89,22 @@ object FloatingCounterManager {
     private const val MODE_MAIN_WIRE = "main"
     private const val MODE_GROUP_WIRE = "group"
 
+    /**
+     * Round 42 Area A F5: persisted group-id judge.
+     * Length (writer cap 128) is checked BEFORE any
+     * blank scan — a corrupt mega id was blank-
+     * scanned whole and handed to getGroupById on
+     * every resume. Over-cap / blank reads absent;
+     * a within-cap id is kept verbatim (identity).
+     * Pure for tests.
+     */
+    internal fun boundedFloatingGroupIdOrNull(
+        raw: String?
+    ): String? {
+        if (raw == null || raw.length > 128) return null
+        return raw.takeIf { it.isNotBlank() }
+    }
+
     private val groupSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Fix 242 (2 Dec 2026): floating taps used to reach the cloud only every
@@ -359,15 +375,20 @@ object FloatingCounterManager {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (isPendingStartAfterPermission(appContext)) {
             val pendingMode = prefs.safeGetString(KEY_PENDING_MODE, MODE_MAIN_WIRE)
-            val pendingGroupId = prefs.safeGetString(KEY_PENDING_GROUP_ID, null)
+            // F5: length-judged before blank/lookup.
+            val pendingGroupId = boundedFloatingGroupIdOrNull(
+                prefs.safeGetString(KEY_PENDING_GROUP_ID, null)
+            )
             setPendingStartAfterPermission(appContext, false)
             if (canDrawOverlays(appContext)) {
-                if (pendingMode == MODE_GROUP_WIRE && !pendingGroupId.isNullOrBlank()) {
-                    val targetGroup = GroupRepository.getGroupById(appContext, pendingGroupId)
-                    if (targetGroup != null) {
-                        return startGroupFloatingButton(appContext, targetGroup)
-                    }
-                    return false
+                if (pendingMode == MODE_GROUP_WIRE) {
+                    // F5: an absent (over-cap/blank) group
+                    // id starts NOTHING — never the Main
+                    // pill in its place.
+                    val targetGroup = pendingGroupId?.let {
+                        GroupRepository.getGroupById(appContext, it)
+                    } ?: return false
+                    return startGroupFloatingButton(appContext, targetGroup)
                 }
                 return startFloatingButton(appContext)
             }
@@ -697,9 +718,16 @@ object FloatingCounterManager {
             return false
         }
         val savedMode = prefs.safeGetString(KEY_TARGET_MODE, MODE_MAIN_WIRE)
-        val savedGroupId = prefs.safeGetString(KEY_TARGET_GROUP_ID, null)
-        if (savedMode == MODE_GROUP_WIRE && !savedGroupId.isNullOrBlank()) {
-            val group = GroupRepository.getGroupById(appContext, savedGroupId)
+        // F5: length-judged before blank/lookup.
+        val savedGroupId = boundedFloatingGroupIdOrNull(
+            prefs.safeGetString(KEY_TARGET_GROUP_ID, null)
+        )
+        if (savedMode == MODE_GROUP_WIRE) {
+            val group = savedGroupId?.let {
+                GroupRepository.getGroupById(appContext, it)
+            }
+            // F5: absent id (over-cap/blank) falls into
+            // the group-null stop below — never Main.
             // R3-P2-24: the group merely existing locally is not enough — the
             // user may have left on another device, or the group was deleted
             // server-side with a stale local copy. Only restore the pill for

@@ -2,6 +2,7 @@ package com.example.qa
 
 import android.content.Context
 import com.example.R
+import com.example.data.BackupCodec
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -212,9 +213,29 @@ internal fun remainingTimeoutMillis(
     return minOf(capMillis.toLong(), remaining).coerceAtLeast(1L).toInt()
 }
 
+/**
+ * Round 42 Area A F6: shared span judge for every
+ * cloud string in this file (footer text/URL and
+ * the Ask strings alike). trim() copied/scanned a
+ * mega cloud value whole before the 40 / 2,048 /
+ * instruction bound ever rejected it. The trimmed
+ * span is judged without copying
+ * (BackupCodec.boundedTrimmedSpan): a padded-but-
+ * valid value keeps its span, a span past the cap
+ * (or blank) reads absent and the caller takes its
+ * default. Pure for tests.
+ */
+internal fun boundedConfigSpanOrNull(
+    raw: String?,
+    maxLength: Int
+): String? = raw?.let {
+    BackupCodec.boundedTrimmedSpan(it, maxLength)
+}?.takeIf { it.isNotEmpty() }
+
 internal fun boundedWebsiteButtonText(raw: String?): String =
-    raw?.trim()?.truncateSurrogateSafe(MAX_WEBSITE_BUTTON_TEXT_LENGTH)
-        ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_BUTTON_TEXT
+    boundedConfigSpanOrNull(
+        raw, MAX_WEBSITE_BUTTON_TEXT_LENGTH
+    ) ?: DEFAULT_WEBSITE_BUTTON_TEXT
 
 // Round 13 Area C (P3-2): every cloud string is bounded — a
 // hostile/accidental mega-value in qa_config must not be held
@@ -233,11 +254,16 @@ internal fun boundedConfigString(raw: String?, default: String, maxLength: Int):
     // Round 31 Area C (P4): trim at parse, like the
     // website text/URL beside it — a padded cloud
     // instruction/label rendered/sent with its padding.
-    raw?.trim()?.takeIf { it.isNotEmpty() }
-        ?.truncateSurrogateSafe(maxLength) ?: default
+    // Round 42 Area A F6: span-judged (see
+    // boundedConfigSpanOrNull) — padded-valid kept,
+    // mega span takes the default, never a mega trim.
+    boundedConfigSpanOrNull(raw, maxLength) ?: default
 
 internal fun boundedConfigUrl(raw: String?, default: String): String =
-    raw?.trim()?.takeIf { it.isNotBlank() && it.length <= MAX_CONFIG_URL_LENGTH }
+    // F6: span-judged before the 2,048 reject; an
+    // over-long URL still drops to the default,
+    // never truncated into a different link.
+    boundedConfigSpanOrNull(raw, MAX_CONFIG_URL_LENGTH)
         ?: default
 
 object QaConfigStore {
@@ -335,8 +361,14 @@ object QaConfigStore {
                         ),
                         languages = (data["languages"] as? List<*>)
                             ?.mapNotNull { it as? String }
-                            ?.map { it.trim().truncateSurrogateSafe(MAX_CONFIG_LANGUAGE_LENGTH) }
-                            ?.filter { it.isNotBlank() }
+                            // F6: span-judged like every
+                            // other cloud string here.
+                            ?.mapNotNull {
+                                boundedConfigSpanOrNull(
+                                    it,
+                                    MAX_CONFIG_LANGUAGE_LENGTH
+                                )
+                            }
                             ?.take(MAX_CONFIG_LANGUAGES)
                             ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar"),
                         websiteButtonText = boundedWebsiteButtonText(

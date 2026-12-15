@@ -296,6 +296,22 @@ object ReminderScheduler {
             .setTimeoutAfter(millisUntilMidnight(now))
             .build()
 
+    /**
+     * Round 42 Area A F2: one coercion for a raw
+     * profile/saved reminder time. computeNextTrigger
+     * and the saved config already clamped 99:99 to
+     * 23:59 at fire/store time, but the duplicate
+     * guards compared the RAW pair — r1 99:99 + r2
+     * 23:59 both fired 23:59 (two tray items, quota
+     * spent twice) where Settings promises one.
+     * Pure for tests.
+     */
+    internal fun coercedReminderTime(
+        hour: Int,
+        minute: Int
+    ): Pair<Int, Int> =
+        hour.coerceIn(0, 23) to minute.coerceIn(0, 59)
+
     fun computeNextTrigger(
         now: ZonedDateTime,
         hour: Int,
@@ -431,6 +447,15 @@ object ReminderScheduler {
         minAdvanceSecondsSlot2: Long = 0L,
         now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault())
     ) {
+        // Round 42 Area A F2: coerce at this choke —
+        // save, arming, sameSlotTime and due-marker
+        // keeping all judge the clamped pair, so a
+        // raw 99:99 slot duplicates a real 23:59 slot
+        // no longer (slot 2 stands down / never arms).
+        val (safeR1Hour, safeR1Minute) =
+            coercedReminderTime(r1Hour, r1Minute)
+        val (safeR2Hour, safeR2Minute) =
+            coercedReminderTime(r2Hour, r2Minute)
         val appContext = context.applicationContext
         // Round 6 Area A P1: scheduling refuses during account
         // deletion — a sync/profile path landing mid-delete used
@@ -455,10 +480,10 @@ object ReminderScheduler {
             context = appContext,
             userId = userId,
             enabled = enabled,
-            r1Hour = r1Hour,
-            r1Minute = r1Minute,
-            r2Hour = r2Hour,
-            r2Minute = r2Minute
+            r1Hour = safeR1Hour,
+            r1Minute = safeR1Minute,
+            r2Hour = safeR2Hour,
+            r2Minute = safeR2Minute
         )
 
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -494,8 +519,8 @@ object ReminderScheduler {
             context = appContext,
             alarmManager = alarmManager,
             slot = 1,
-            hour = r1Hour,
-            minute = r1Minute,
+            hour = safeR1Hour,
+            minute = safeR1Minute,
             requestCode = REQUEST_CODE_SLOT_1,
             minAdvanceSeconds = minAdvanceSecondsSlot1,
             now = now
@@ -504,13 +529,14 @@ object ReminderScheduler {
         // slot 2 as well only wastes an alarm + a WorkManager backup —
         // slot 1 already rings at that time (and the evaluate-time
         // stand-down used to be the only guard). Skip it entirely.
-        val sameSlotTime = r1Hour == r2Hour && r1Minute == r2Minute
+        val sameSlotTime = safeR1Hour == safeR2Hour &&
+            safeR1Minute == safeR2Minute
         val trigger2Millis = if (sameSlotTime) 0L else scheduleSlot(
             context = appContext,
             alarmManager = alarmManager,
             slot = 2,
-            hour = r2Hour,
-            minute = r2Minute,
+            hour = safeR2Hour,
+            minute = safeR2Minute,
             requestCode = REQUEST_CODE_SLOT_2,
             minAdvanceSeconds = minAdvanceSecondsSlot2,
             now = now
@@ -527,8 +553,8 @@ object ReminderScheduler {
         // the slot LATER today, the new trigger is still today and
         // the stale earlier marker made catch-up fire at once for a
         // time the user had just moved away from.
-        val keepPrev1 = shouldKeepDueMarker(prevDue1, trigger1Millis, r1Hour, r1Minute, now)
-        val keepPrev2 = shouldKeepDueMarker(prevDue2, trigger2Millis, r2Hour, r2Minute, now)
+        val keepPrev1 = shouldKeepDueMarker(prevDue1, trigger1Millis, safeR1Hour, safeR1Minute, now)
+        val keepPrev2 = shouldKeepDueMarker(prevDue2, trigger2Millis, safeR2Hour, safeR2Minute, now)
 
         schedPrefs.edit()
             .putLong(KEY_DUE_SLOT_1_MILLIS, if (keepPrev1 && minAdvanceSecondsSlot1 == 0L) prevDue1 else trigger1Millis)
@@ -964,10 +990,18 @@ object ReminderScheduler {
             savedConfigUserId = savedCfg?.userId,
             uid = uid
         )
-        val r1H = profile?.reminder1Hour ?: savedCfg?.r1Hour ?: 18
-        val r1M = profile?.reminder1Minute ?: savedCfg?.r1Minute ?: 0
-        val r2H = profile?.reminder2Hour ?: savedCfg?.r2Hour ?: 21
-        val r2M = profile?.reminder2Minute ?: savedCfg?.r2Minute ?: 0
+        // Round 42 Area A F2: coerce the raw profile
+        // pair BEFORE the reschedule and the slot-2
+        // stand-down below — 99:99 vs 23:59 is the
+        // same 23:59 slot, one tray item / quota.
+        val (r1H, r1M) = coercedReminderTime(
+            profile?.reminder1Hour ?: savedCfg?.r1Hour ?: 18,
+            profile?.reminder1Minute ?: savedCfg?.r1Minute ?: 0
+        )
+        val (r2H, r2M) = coercedReminderTime(
+            profile?.reminder2Hour ?: savedCfg?.r2Hour ?: 21,
+            profile?.reminder2Minute ?: savedCfg?.r2Minute ?: 0
+        )
         // Round 41 Area A F4: tray target clamped
         // to 1..ONE_CRORE (was Int.MAX/day raw).
         val dailyTarget = boundedDisplayDailyTarget(

@@ -151,6 +151,11 @@ class AreaCRound12Test {
         assertEquals("Coming Soon", boundedWebsiteButtonText(null))
         assertEquals("Coming Soon", boundedWebsiteButtonText("   "))
         assertEquals("Visit akqurbat.com", boundedWebsiteButtonText("  Visit akqurbat.com  "))
-        assertEquals(40, boundedWebsiteButtonText("x".repeat(100)).length)
+        // Round 42 Area A F6: span past 40 reads
+        // absent (default), never a mega trim+cut.
+        assertEquals(
+            "Coming Soon",
+            boundedWebsiteButtonText("x".repeat(100))
+        )
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import com.example.boundedDisplayCount
 import com.example.boundedDisplayDailyTarget
 import com.example.boundedDisplayTotal
+import com.example.parseDateKeyOrNull
 import com.example.data.local.DailyCountEntity
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
@@ -74,11 +75,10 @@ fun groupHistoryDays(
     val months = linkedMapOf<YearMonth, MutableList<DailyCountEntity>>()
     val ungrouped = mutableListOf<DailyCountEntity>()
     for (day in days) {
-        val yearMonth = try {
-            YearMonth.from(LocalDate.parse(day.dateKey))
-        } catch (_: Exception) {
-            null
-        }
+        // Round 42 Area A F3: length-10 judge before
+        // parse; mega keys fall to the flat rows.
+        val yearMonth = parseDateKeyOrNull(day.dateKey)
+            ?.let { YearMonth.from(it) }
         if (yearMonth == null) ungrouped.add(day)
         else months.getOrPut(yearMonth) { mutableListOf() }.add(day)
     }
@@ -145,11 +145,10 @@ private fun MutableList<HistoryListItem>.addMonth(
     if (!expanded) return
     // Weeks newest-first, like months and days: week 5 (29–31) on top.
     val weeksDesc = days.groupBy { day ->
-        try {
-            weekOfMonth(LocalDate.parse(day.dateKey))
-        } catch (_: Exception) {
-            0
-        }
+        // F3: same length-judged parse; week 0 keeps
+        // the existing flat-row fallback.
+        parseDateKeyOrNull(day.dateKey)
+            ?.let { weekOfMonth(it) } ?: 0
     }.toSortedMap(compareByDescending { it })
     for ((week, weekDays) in weeksDesc) {
         if (week == 0) {

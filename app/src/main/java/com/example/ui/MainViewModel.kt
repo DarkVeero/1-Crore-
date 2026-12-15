@@ -501,14 +501,21 @@ private fun computeCurrentStreak(
             ?: profileTarget
     var cursor = currentDate
     val todayEntry = byDate[cursor.toString()]
-    val todayDone = (todayEntry?.count ?: 0L) >= targetFor(todayEntry)
+    // Round 42 Area A F4: streak judges the clamped
+    // count every display shows, never the raw row.
+    val todayDone = boundedDisplayCount(
+        todayEntry?.count ?: 0L
+    ) >= targetFor(todayEntry)
     if (!todayDone) {
         cursor = cursor.minusDays(1)
     }
     var streak = 0
     while (true) {
         val entry = byDate[cursor.toString()]
-        if (entry != null && entry.count >= targetFor(entry)) {
+        if (entry != null &&
+            boundedDisplayCount(entry.count) >=
+            targetFor(entry)
+        ) {
             streak++
             cursor = cursor.minusDays(1)
         } else {
@@ -658,9 +665,16 @@ data class MainUiState(
     // list automatically — withAllDays() below is now just that copy
     // (R5-U-P2-1's full-history fix still holds: the values follow
     // allDays, whatever window it carries).
-    val activeDaysCount: Int by lazy { allDays.count { it.count > 0L } }
+    // Round 42 Area A F4: active/best judge the
+    // clamped count — a raw Long.MAX (future/mega
+    // key) day outranked every real day, then
+    // displayed clamped beside its nonsense date.
+    val activeDaysCount: Int by lazy {
+        allDays.count { boundedDisplayCount(it.count) > 0L }
+    }
     val bestDay: DailyCountEntity? by lazy {
-        allDays.filter { it.count > 0L }.maxByOrNull { it.count }
+        allDays.filter { boundedDisplayCount(it.count) > 0L }
+            .maxByOrNull { boundedDisplayCount(it.count) }
     }
     // Fix 322 Step 12: round instead of truncating — 101 over 3 days is
     // 34 a day, not 33. (Exact averages are unchanged.)

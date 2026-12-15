@@ -1,5 +1,7 @@
 package com.example
 
+import java.time.LocalDate
+
 /**
  * Round 37 Area A F1: one cap for user-facing error /
  * status detail text. Raw exception messages (SAF /
@@ -210,3 +212,21 @@ internal fun boundedDisplayDailyTarget(raw: Int): Int =
 /** Custom-counter target: 1..MAX_COUNT. */
 internal fun boundedDisplayCustomTarget(raw: Long): Long =
     raw.coerceIn(1L, MAX_DISPLAY_COUNT)
+
+/**
+ * Round 42 Area A F3: length-judged dateKey parse.
+ * A corrupt mega dateKey was handed whole to
+ * LocalDate.parse on every History label / grouping
+ * / reveal. Real keys are exactly 10 chars
+ * (YYYY-MM-DD); anything else reads unparseable
+ * (null) and each caller keeps its existing
+ * fallback. Pure for tests.
+ */
+internal fun parseDateKeyOrNull(raw: String?): LocalDate? {
+    if (raw == null || raw.length != 10) return null
+    return try {
+        LocalDate.parse(raw)
+    } catch (_: Exception) {
+        null
+    }
+}

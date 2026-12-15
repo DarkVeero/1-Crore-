@@ -96,19 +96,26 @@ class AreaCRound13Test {
         assertFalse(cut.last().isHighSurrogate())
         assertEquals("short", "short".truncateSurrogateSafe(40))
         assertEquals("", "abc".truncateSurrogateSafe(0))
-        // The website pill bound inherits the safety.
-        assertEquals(39, boundedWebsiteButtonText(emoji).length)
+        // Round 42 Area A F6: the pill span-judges —
+        // past 40 reads absent (default), so no cut
+        // can split the pair either.
+        assertEquals(
+            "Coming Soon", boundedWebsiteButtonText(emoji)
+        )
     }
 
     // P3-2: QaConfig strings are bounded; an over-long URL is
     // dropped to the default, never truncated into a new link.
     @Test
     fun qaConfigStringsBounded() {
+        // Round 42 Area A F6: a mega span takes the
+        // default (span-judged, never trim+truncate
+        // a mega cloud value whole).
         assertEquals(
-            MAX_CONFIG_INSTRUCTION_LENGTH,
+            "d",
             boundedConfigString(
                 "x".repeat(50_000), "d", MAX_CONFIG_INSTRUCTION_LENGTH
-            ).length
+            )
         )
         assertEquals("d", boundedConfigString("  ", "d", 10))
         assertEquals("d", boundedConfigString(null, "d", 10))
