@@ -301,6 +301,16 @@ class AnnouncementFcmRetryWorker(
 
     override suspend fun doWork(): Result {
         return runCatching {
+            // Round 7 Area C (P2): a retry enqueued before sign-out
+            // must not dispatch (or arm the midnight retry) signed
+            // out or into the next account. The dispatch guard
+            // would block the post, but the midnight arm below ran
+            // regardless — tear down and finish instead.
+            if (WidgetAndFloatingBridge.isSignedOut(applicationContext)) {
+                AnnouncementScheduledDispatcher
+                    .clearScheduledAnnouncementsForSignOut(applicationContext)
+                return@runCatching Result.success()
+            }
             // Round 1 Area C: the retry is per announcement id (see
             // enqueue) — dispatch that one; a legacy work item with
             // no id still sweeps everything due.
@@ -330,6 +340,9 @@ class AnnouncementFcmRetryWorker(
     // smaller, and it only arms when a cap suppression actually happened.
     private suspend fun scheduleMidnightRetryIfCapBlocked(context: Context) {
         val appContext = context.applicationContext
+        // Round 7 Area C (P2): never arm the midnight retry signed
+        // out — it would fire into the next account's session.
+        if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
         val now = System.currentTimeMillis()
         val retryId = inputData.getString(KEY_ANNOUNCEMENT_ID)
         val stillDue = AnnouncementScheduleStore.getAllAnnouncements(appContext).any { item ->
@@ -394,6 +407,28 @@ class AnnouncementFcmRetryWorker(
                         ExistingWorkPolicy.REPLACE,
                         builder.build()
                     )
+            } catch (_: IllegalStateException) {
+                // Ignored in test environments where WorkManager is intentionally uninitialized
+            }
+        }
+
+        // Round 7 Area C (P2): sign-out / account-switch teardown
+        // — cancel the base works and every per-id variant for the
+        // ids that were in the store. A work item for an id no
+        // longer stored can survive this, but its doWork guard
+        // (signed-out marker / dispatch owner check) stops it
+        // posting or re-arming.
+        fun cancelAll(context: Context, announcementIds: Collection<String>) {
+            val appContext = context.applicationContext
+            try {
+                val wm = WorkManager.getInstance(appContext)
+                wm.cancelUniqueWork(UNIQUE_FCM_RETRY_WORK)
+                wm.cancelUniqueWork(UNIQUE_FCM_MIDNIGHT_RETRY_WORK)
+                for (id in announcementIds) {
+                    if (id.isBlank()) continue
+                    wm.cancelUniqueWork("${UNIQUE_FCM_RETRY_WORK}_$id")
+                    wm.cancelUniqueWork("${UNIQUE_FCM_MIDNIGHT_RETRY_WORK}_$id")
+                }
             } catch (_: IllegalStateException) {
                 // Ignored in test environments where WorkManager is intentionally uninitialized
             }

@@ -189,6 +189,17 @@ object WidgetAndFloatingBridge {
         return prefs.getString(KEY_ACTIVE_USER_ID, null)?.takeIf { it.isNotBlank() }
     }
 
+    // Round 7 Area C (P2): the explicit signed-out marker
+    // setActiveUserId(null) writes — distinct from "Firebase auth
+    // not restored yet at boot" (currentUser null, flag unset,
+    // stored uid present). Scheduled-announcement dispatch/clear
+    // decisions key off this flag so a boot-time transient never
+    // wipes a signed-in user's schedule.
+    fun isSignedOut(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SIGNED_OUT, false)
+
     fun getUnsyncedTapCount(context: Context): Long {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L).coerceAtLeast(0L)

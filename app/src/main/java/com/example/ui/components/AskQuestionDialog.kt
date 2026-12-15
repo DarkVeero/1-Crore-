@@ -759,6 +759,27 @@ fun AskQuestionDialog(
         return ref.substringBefore(sep).trim().ifBlank { entry.bookName }
     }
 
+    // Round 7 Area C (P3): leaving a topic view supersedes ALL
+    // in-flight Ask work — bump the shared token AND reset every
+    // loading flag. The QA topic Back reset only topicEntryLoading
+    // (a topic load still in flight left topicLoading stuck true,
+    // and openTopic's early return made the topic button dead for
+    // the rest of the popup; a Durood load from the topic entry
+    // stuck duroodLoading the same way), and the book topic Back
+    // bumped nothing at all — its in-flight load landed after
+    // Back, and once a newer search bumped the token its
+    // token-guarded finally never cleared bookTopicLoading, so
+    // book topics were dead too. Same reset the Change button
+    // already did (Round 6).
+    fun supersedeInFlightAskWork() {
+        searchToken += 1
+        isSearching = false
+        topicLoading = false
+        topicEntryLoading = false
+        bookTopicLoading = false
+        duroodLoading = false
+    }
+
     fun openTopic(entry: QaEntry) {
         if (entry.bookName.isBlank() || topicLoading) return
         topicBookName = entry.bookName
@@ -1570,11 +1591,12 @@ fun AskQuestionDialog(
                                 )
                                 TextButton(
                                     onClick = {
-                                        // Round 6 Area C (P3): Back
-                                        // supersedes an in-flight
-                                        // topic-entry load.
-                                        searchToken += 1
-                                        topicEntryLoading = false
+                                        // Round 7 Area C (P3): Back
+                                        // supersedes every in-flight
+                                        // load and resets every
+                                        // loading flag (see
+                                        // supersedeInFlightAskWork).
+                                        supersedeInFlightAskWork()
                                         topicBookName = null
                                         topicHeading = ""
                                         topicRows = emptyList()
@@ -1633,7 +1655,16 @@ fun AskQuestionDialog(
                                     }
                                 )
                                 TextButton(
-                                    onClick = { topicEntry = null },
+                                    onClick = {
+                                        // Round 7 Area C (P3): back to
+                                        // the question list also
+                                        // supersedes a Durood load
+                                        // started from this entry —
+                                        // it must not pop over the
+                                        // list or stick duroodLoading.
+                                        supersedeInFlightAskWork()
+                                        topicEntry = null
+                                    },
                                     modifier = Modifier.testTag("ask_topic_entry_back_button")
                                 ) {
                                     Text(text = "← Back to questions", color = palette.onCardSubtext)
@@ -1739,6 +1770,15 @@ fun AskQuestionDialog(
                                 )
                                 TextButton(
                                     onClick = {
+                                        // Round 7 Area C (P3): book
+                                        // topic Back supersedes its
+                                        // in-flight load/rerank and
+                                        // resets every loading flag —
+                                        // it bumped no token before,
+                                        // so the load landed after
+                                        // Back and bookTopicLoading
+                                        // could stick true forever.
+                                        supersedeInFlightAskWork()
                                         bookTopicQuery = null
                                         bookTopicHeading = ""
                                         bookTopicResults = emptyList()

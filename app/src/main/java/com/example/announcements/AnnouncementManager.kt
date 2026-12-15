@@ -792,6 +792,18 @@ object AnnouncementScheduleStore {
     // grew forever when deletes kept failing offline. Oldest
     // entries drop first; the newest delete always lands.
     internal const val MAX_PENDING_DELETES = 100
+    // Round 7 Area C (P2): whose announcements these are. The store
+    // was account-blind — items received under account A kept
+    // dispatching after sign-out (audience/history resolved to the
+    // fallback user) and after an account switch (posted to B,
+    // counted against B's caps/history). KEY_STORE_OWNER_USER_ID
+    // stamps the account the dispatchable copies belong to;
+    // KEY_PENDING_OWNER_USER_ID stamps the account that owns the
+    // preserved pending work (unpublished edits + queued deletes)
+    // across a sign-out/switch clear, so only that account can
+    // dispatch or publish it when it returns.
+    private const val KEY_STORE_OWNER_USER_ID = "scheduled_store_owner_user_id"
+    private const val KEY_PENDING_OWNER_USER_ID = "scheduled_pending_owner_user_id"
 
     private fun writeItems(prefs: SharedPreferences, items: List<AnnouncementItem>) {
         val arr = JSONArray()
@@ -1188,6 +1200,97 @@ object AnnouncementScheduleStore {
             canonicalGuardId(dispatchedEntryId(it)) == canonicalGuardId(announcementId)
         }?.let { dispatchedEntryVersion(it) } ?: 0L
     }
+
+    // Round 7 Area C (P2): owner stamps (see KEY_STORE_OWNER_USER_ID).
+    fun storeOwnerUserId(context: Context): String? =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+
+    fun pendingOwnerUserId(context: Context): String? =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+
+    /** Stamp [userId] as store owner; a blank pending-owner adopts
+     *  it too (legacy pending work predates the stamps). */
+    fun stampStoreOwner(context: Context, userId: String) {
+        if (userId.isBlank()) return
+        AnnouncementStoreLock.withLock {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val editor = prefs.edit().putString(KEY_STORE_OWNER_USER_ID, userId)
+            if (prefs.getString(KEY_PENDING_OWNER_USER_ID, null).isNullOrBlank()) {
+                editor.putString(KEY_PENDING_OWNER_USER_ID, userId)
+            }
+            editor.apply()
+        }
+    }
+
+    /**
+     * Round 7 Area C (P2): may [item] dispatch for [currentUserId]?
+     * A pending item (unpublished edit / re-push owed) belongs to
+     * the pending owner; a published copy belongs to the store
+     * owner. A blank stamp is legacy data from before the stamps
+     * existed and adopts the current account (the sign-out clear
+     * is the defence from this build on). No current user = never.
+     */
+    fun isItemDispatchableForUser(
+        item: AnnouncementItem,
+        currentUserId: String?,
+        storeOwnerUserId: String?,
+        pendingOwnerUserId: String?
+    ): Boolean {
+        val uid = currentUserId?.takeIf { it.isNotBlank() } ?: return false
+        val owner = if (!item.cloudPublished || item.needsRepush) {
+            pendingOwnerUserId
+        } else {
+            storeOwnerUserId
+        }
+        return owner.isNullOrBlank() || owner == uid
+    }
+
+    /**
+     * Round 7 Area C (P2): sign-out / account-switch clear.
+     * Dispatchable copies (fully published, nothing owed) are
+     * removed with their dispatched guards, and the store-owner
+     * stamp is dropped — the next account starts clean and its
+     * own copies re-sync from cloud/FCM. Pending work is the
+     * owner's local data ("your local data stays safe on this
+     * phone"): unpublished edits and queued deletes survive,
+     * stamped with their owner, and stay dispatch/publish-blocked
+     * for every other account (isItemDispatchableForUser + the
+     * retry guard). Returns the removed ids so the caller can
+     * cancel their alarms/worker/tray copies.
+     */
+    fun clearForSignOutOrAccountSwitch(context: Context): List<String> =
+        AnnouncementStoreLock.withLock {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val all = getAllAnnouncements(context)
+            val (kept, removed) = all.partition { !it.cloudPublished || it.needsRepush }
+            val removedIds = removed.map { it.id }
+            // Commit, not apply: the clear must survive the process
+            // death that can follow a sign-out at once.
+            val arr = JSONArray()
+            kept.forEach { arr.put(it.toJsonObject()) }
+            prefs.edit().putString(KEY_ITEMS, arr.toString()).commit()
+            pruneDispatchedIds(prefs, kept.map { it.id }.toSet())
+            val editor = prefs.edit().remove(KEY_STORE_OWNER_USER_ID)
+            val hasPendingWork = kept.isNotEmpty() ||
+                OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS).isNotEmpty()
+            if (hasPendingWork) {
+                if (prefs.getString(KEY_PENDING_OWNER_USER_ID, null).isNullOrBlank()) {
+                    prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { editor.putString(KEY_PENDING_OWNER_USER_ID, it) }
+                }
+            } else {
+                editor.remove(KEY_PENDING_OWNER_USER_ID)
+            }
+            editor.commit()
+            removedIds
+        }
 
     fun resetForTest(context: Context) {
         context.applicationContext

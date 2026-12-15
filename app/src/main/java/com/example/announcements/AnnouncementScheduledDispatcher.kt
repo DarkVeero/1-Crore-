@@ -9,6 +9,8 @@ import android.os.Build
 import com.example.data.DuroodRepository
 import com.example.data.local.AppDatabase
 import com.example.widget.WidgetAndFloatingBridge
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -80,6 +82,107 @@ object AnnouncementScheduledDispatcher {
     private val _dueAnnouncementEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val dueAnnouncementEvents: SharedFlow<String> = _dueAnnouncementEvents.asSharedFlow()
 
+    // Round 7 Area C (P2): scheduled announcements must never
+    // dispatch signed out or into a different account. The FCM
+    // service already refused pushes with no signed-in user, but
+    // the alarm/worker/reschedule paths had no guard at all:
+    // sign-out left the store, alarms and retry worker armed, the
+    // alarm fired into resolveUserId's fallback user, and an
+    // account switch inherited the previous account's copies
+    // (posted to the new user, counted against their caps and
+    // history). Every entry point now runs ensureStoreOwner first.
+    internal sealed interface StoreOwnerCheck {
+        /** Proceed; [userId] is the account items must belong to,
+         *  or null when identity is not yet known (auth not
+         *  initialized — arming/saving only, dispatch re-checks). */
+        data class Allowed(val userId: String?) : StoreOwnerCheck
+        object Blocked : StoreOwnerCheck
+    }
+
+    /**
+     * Round 7 Area C (P2): the account guard for every scheduled-
+     * announcement entry point.
+     * - Explicit signed-out marker: clear alarms/worker/store and
+     *   block. (During account deletion the marker is also set —
+     *   block, but do NOT clear: a failed delete restores the
+     *   session and the schedule must survive it; signOutUser
+     *   clears on success.)
+     * - Signed-in uid differs from the store owner stamp: account
+     *   switch — clear the previous account's copies, stamp the
+     *   new account, proceed. Preserved pending work stays
+     *   blocked for the new account (pending-owner stamp).
+     * - No uid with auth available: dispatch defers (signed out
+     *   without the marker, or auth not yet restored at boot —
+     *   the reminder precedent: never fire until identity is
+     *   proven; app-open reschedule catches up). Arming/saving
+     *   still proceeds; the fire-time dispatch decides.
+     * [uidOverride] is the test seam (production callers pass
+     * nothing): the caller asserts the identity.
+     */
+    internal fun ensureStoreOwner(
+        context: Context,
+        forDispatch: Boolean,
+        uidOverride: String? = null
+    ): StoreOwnerCheck {
+        val appContext = context.applicationContext
+        val override = uidOverride?.takeIf { it.isNotBlank() }
+        if (override == null && WidgetAndFloatingBridge.isSignedOut(appContext)) {
+            if (!WidgetAndFloatingBridge.isDeletionInProgress(appContext)) {
+                clearScheduledAnnouncementsForSignOut(appContext)
+            }
+            return StoreOwnerCheck.Blocked
+        }
+        var authAvailable = true
+        val uid = override ?: try {
+            Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            authAvailable = false
+            null
+        }
+        if (uid == null) {
+            return if (authAvailable && forDispatch) {
+                StoreOwnerCheck.Blocked
+            } else {
+                StoreOwnerCheck.Allowed(null)
+            }
+        }
+        val owner = AnnouncementScheduleStore.storeOwnerUserId(appContext)
+        if (owner != null && owner != uid) {
+            clearScheduledAnnouncementsForSignOut(appContext)
+        }
+        if (AnnouncementScheduleStore.storeOwnerUserId(appContext) != uid) {
+            AnnouncementScheduleStore.stampStoreOwner(appContext, uid)
+        }
+        return StoreOwnerCheck.Allowed(uid)
+    }
+
+    /**
+     * Round 7 Area C (P2): sign-out / account-switch teardown —
+     * every alarm cancelled (kept pending items included: nothing
+     * may fire until its owner returns and reschedule re-arms
+     * it), the FCM retry worker cancelled, retry attempts wiped,
+     * dispatchable store copies removed (pending owner work
+     * preserved under its owner stamp), and removed copies'
+     * tray notifications cancelled. Idempotent; signOutUser
+     * calls it and ensureStoreOwner re-runs it if a path was
+     * missed.
+     */
+    fun clearScheduledAnnouncementsForSignOut(context: Context) {
+        val appContext = context.applicationContext
+        val allIds = AnnouncementScheduleStore.getAllAnnouncements(appContext).map { it.id }
+        val removedIds = AnnouncementScheduleStore.clearForSignOutOrAccountSwitch(appContext)
+        allIds.forEach { cancelAlarmOnly(appContext, it) }
+        clearAllRetryAttempts(appContext)
+        AnnouncementFcmRetryWorker.cancelAll(appContext, allIds)
+        if (removedIds.isNotEmpty()) {
+            runCatching {
+                val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE)
+                    as? android.app.NotificationManager
+                removedIds.forEach { nm?.cancel(it.hashCode() + 4000) }
+            }
+        }
+    }
+
     fun scheduleOrDispatchAnnouncement(
         context: Context,
         item: AnnouncementItem,
@@ -99,9 +202,25 @@ object AnnouncementScheduledDispatcher {
             pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
             return
         }
+        // Round 7 Area C (P2): never save/arm signed out, and a
+        // switch clears the previous account's copies first.
+        val ownerCheck = ensureStoreOwner(appContext, forDispatch = false)
+        if (ownerCheck is StoreOwnerCheck.Blocked) return
         // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
         // local edit of the same announcement.
         AnnouncementScheduleStore.saveAnnouncement(appContext, item, preservePendingLocalEdit = true)
+        // Round 7 Area C (P2): a preserved pending edit belonging
+        // to another account is saved (never lost) but not armed
+        // or dispatched until its owner returns.
+        val ownerUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+        if (ownerUid != null && !AnnouncementScheduleStore.isItemDispatchableForUser(
+                item, ownerUid,
+                AnnouncementScheduleStore.storeOwnerUserId(appContext),
+                AnnouncementScheduleStore.pendingOwnerUserId(appContext)
+            )
+        ) {
+            return
+        }
         val triggerAt = item.effectiveStartAtMillis
         if (triggerAt <= nowMillis) {
             scope.launch {
@@ -124,12 +243,27 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ) {
         val appContext = context.applicationContext
+        // Round 7 Area C (P2): boot/app-open reschedule must not
+        // re-arm (or dispatch) signed out or for the previous
+        // account — the clear in ensureStoreOwner is the teardown
+        // sign-out may have missed.
+        val ownerCheck = ensureStoreOwner(appContext, forDispatch = false)
+        if (ownerCheck is StoreOwnerCheck.Blocked) return
+        val ownerUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+        val storeOwner = AnnouncementScheduleStore.storeOwnerUserId(appContext)
+        val pendingOwner = AnnouncementScheduleStore.pendingOwnerUserId(appContext)
         // R3-P2-44: drop announcements whose window already ended, so the
         // store does not keep dead items across restarts.
         AnnouncementScheduleStore.deleteExpiredAnnouncements(appContext, nowMillis)
         val all = AnnouncementScheduleStore.getAllAnnouncements(appContext)
         var hasDue = false
         for (item in all) {
+            // Round 7 Area C (P2): another account's preserved
+            // pending work is never armed for this account.
+            if (ownerUid != null && !AnnouncementScheduleStore.isItemDispatchableForUser(
+                    item, ownerUid, storeOwner, pendingOwner
+                )
+            ) continue
             // Fix 113 (Round 6 P2-1): never re-arm an alarm for a paused
             // announcement — a reload must not resurrect its push.
             if (!item.active) continue
@@ -297,6 +431,11 @@ object AnnouncementScheduledDispatcher {
         AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         val appContext = context.applicationContext
+        // Round 7 Area C (P2): no retry alarm signed out — the
+        // receiver's failure path and the dispatch loop both land
+        // here, and a surviving retry would fire into the
+        // signed-out guard (or the next account) for nothing.
+        if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
         val prefs = appContext.getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
         val key = "retry_${announcementId}_$versionMillis"
         val attempt = prefs.getInt(key, 0)
@@ -339,6 +478,17 @@ object AnnouncementScheduledDispatcher {
             OrderedIdListStore.read(prefs, KEY_RETRY_ORDER).filter { it !in removed }
         )
         editor.apply()
+        }
+    }
+
+    // Round 7 Area C (P2): wipe every retry attempt (sign-out /
+    // account-switch teardown) — a kept attempt count would eat
+    // the next account's bounded retries for the same id.
+    private fun clearAllRetryAttempts(context: Context) {
+        AnnouncementStoreLock.withLock {
+            context.applicationContext
+                .getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().clear().commit()
         }
     }
 
@@ -459,9 +609,27 @@ object AnnouncementScheduledDispatcher {
         // One mutex serializes all runs. (The body keeps its original
         // indentation inside this block.)
         val appContext = context.applicationContext
+        // Round 7 Area C (P2): the dispatch guard — signed out (or
+        // identity unproven) posts nothing and clears the armed
+        // state; an account switch clears the previous account's
+        // copies before anything can post to the new user. Before
+        // this, a signed-out alarm resolved the fallback user and
+        // posted anyway.
+        val ownerCheck = ensureStoreOwner(
+            appContext, forDispatch = true, uidOverride = userIdOverride
+        )
+        if (ownerCheck is StoreOwnerCheck.Blocked) return@withLock 0
+        val ownerUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+        val storeOwner = AnnouncementScheduleStore.storeOwnerUserId(appContext)
+        val pendingOwner = AnnouncementScheduleStore.pendingOwnerUserId(appContext)
         val all = AnnouncementScheduleStore.getAllAnnouncements(appContext)
         val dueCandidates = all.filter { item ->
             (specificAnnouncementId == null || item.id == specificAnnouncementId) &&
+                // Round 7 Area C (P2): another account's preserved
+                // pending work never dispatches for this account.
+                (ownerUid == null || AnnouncementScheduleStore.isItemDispatchableForUser(
+                    item, ownerUid, storeOwner, pendingOwner
+                )) &&
                 // Fix 119 (Round 7 A-P2-1): version-aware — a re-push of a
                 // newer version must flow; only the same version is blocked.
                 !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis) &&
@@ -494,6 +662,19 @@ object AnnouncementScheduledDispatcher {
                 .thenByDescending { it.effectiveStartAtMillis }
                 .thenBy { it.id }
         )) {
+            // Round 7 Area C (P2): sign-out / account switch
+            // mid-loop stops the remaining posts — the teardown
+            // clear runs concurrently and the rest of this run
+            // belongs to an account that is no longer signed in.
+            if (userIdOverride.isNullOrBlank() &&
+                (WidgetAndFloatingBridge.isSignedOut(appContext) ||
+                    (ownerUid != null &&
+                        runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { it != ownerUid } == true))
+            ) {
+                return@withLock dispatchedCount
+            }
             if (!AnnouncementFrequencyStore.isEligibleForPush(
                     context = appContext,
                     userId = userId,

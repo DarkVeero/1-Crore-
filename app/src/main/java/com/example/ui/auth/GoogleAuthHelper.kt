@@ -603,6 +603,13 @@ fun signOutUser(
                 // (delete-account reaches here via onSuccess). Each step is
                 // guarded so a cleanup failure can never block sign-out.
                 runCatching { com.example.announcements.AnnouncementNotificationHelper.unsubscribeFromAnnouncementsTopic(context) }
+                // Round 7 Area C (P2): tear down scheduled
+                // announcements — alarms, FCM retry worker, retry
+                // attempts and dispatchable store copies. They
+                // survived sign-out before and fired into the
+                // signed-out session / the next account. Pending
+                // owner work is preserved under its owner stamp.
+                runCatching { com.example.announcements.AnnouncementScheduledDispatcher.clearScheduledAnnouncementsForSignOut(context) }
                 // Fix 324 Item 1: drop this user's group ledgers on
                 // sign-out, so the next sign-in starts with a clean
                 // per-user ledger (the self view falls back to the

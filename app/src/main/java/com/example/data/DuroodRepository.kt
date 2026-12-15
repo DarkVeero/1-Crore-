@@ -4007,6 +4007,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // failed) — the callers' "Could not send — announcement
         // expired" toast keeps its meaning for those.
         val windowPassedUnpublished = all.filter { !it.cloudPublished && nowMillis > it.endAtMillis }
+        // Round 7 Area C (P2): pending announcement work belongs
+        // to the account that created it. Signed out, the retry
+        // only burned failed writes; after an account switch it
+        // would publish (or replay deletes for) the previous
+        // owner's announcements under the new account. No signed-in
+        // user, or a pending-owner stamp naming someone else, and
+        // the queue waits for its owner to return.
+        val retryUid = runCatching { auth.currentUser?.uid }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: return windowPassedUnpublished
+        // Account switch that reached the retry before any
+        // dispatcher entry point: clear the previous account's
+        // dispatchable copies rather than adopting them by stamp.
+        // The clear stamps preserved pending work with its owner,
+        // so the pending-owner check runs after it.
+        val storeOwner = com.example.announcements.AnnouncementScheduleStore
+            .storeOwnerUserId(appContext)
+        if (storeOwner != null && storeOwner != retryUid) {
+            com.example.announcements.AnnouncementScheduledDispatcher
+                .clearScheduledAnnouncementsForSignOut(appContext)
+        }
+        val pendingOwner = com.example.announcements.AnnouncementScheduleStore
+            .pendingOwnerUserId(appContext)
+        if (pendingOwner != null && pendingOwner != retryUid) {
+            return windowPassedUnpublished
+        }
+        com.example.announcements.AnnouncementScheduleStore
+            .stampStoreOwner(appContext, retryUid)
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
         if (!isOnline) return windowPassedUnpublished
         // Fix 166 (Round 10 L4-P2-2): the pending filter no longer
