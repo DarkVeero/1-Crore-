@@ -361,8 +361,11 @@ service cloud.firestore {
              data.memberIds is list && data.memberIds.size() >= 1 &&
              // Round 4 Area B P1: incoming memberIds are deduped
              // (the client reconciles members[] against memberIds
-             // on parse); an existing doc with duplicates heals on
-             // its next write instead of denying it forever.
+             // on parse). Round 5 P1: the update arms additionally
+             // pin the existing relative order (see
+             // groupMemberIdsSameOrder), so a dedupe heal only
+             // lands when it removes copies of the departing
+             // member — never as a reorder.
              data.memberIds.toSet().size() == data.memberIds.size() &&
              data.members is list &&
              data.memberIds.size() == data.members.size() &&
@@ -428,29 +431,33 @@ service cloud.firestore {
                request.auth.uid == existing().memberIds[0]));
     }
 
-    // Round 4 Area B P1: memberIds order is NOT exact-matched any
-    // more. The client reconciles members[] against memberIds on
-    // parse (order by memberIds, dedupe, drop non-member rows,
-    // synthesize missing rows), so a healed write legitimately
-    // reorders/dedupes memberIds and changes several members[]
-    // rows at once — the old exact-order + one-row-diff arms
-    // denied that heal forever. Membership stays strict as a SET
-    // (plus memberIds[0], the earliest member the heal formulas
-    // install, can never be swapped by a reorder). members[] row
-    // diffs are unbounded for the same reason; the residual is
-    // unchanged in kind — a member could already rewrite rows one
-    // stats write at a time, and memberIds (authoritative
-    // membership) still cannot be touched by another member.
-    function groupMemberIdsSameSet() {
-      return incoming().memberIds.toSet() == existing().memberIds.toSet() &&
-             incoming().memberIds.size() >= 1 &&
-             incoming().memberIds[0] == existing().memberIds[0];
+    // Round 5 Area B P1: the RELATIVE ORDER of existing
+    // memberIds is preserved on EVERY update arm. Round 4
+    // loosened this to set equality + memberIds[0] so a
+    // parse-reconcile heal could land — but any member could
+    // then reorder the REST of the list in a stats write and
+    // choose who becomes "earliest" (owner/creator heal,
+    // delete rights) when memberIds[0] later leaves. The
+    // reconcile heal still lands: members[] rows may change
+    // freely (ghost rows dropped, missing rows synthesized,
+    // duplicate rows deduped) as long as memberIds itself is
+    // the existing list with only the arm's own joiner added
+    // (appended) or leaver/removed member taken out, in
+    // place. A doc whose memberIds already contains
+    // duplicates of a REMAINING member cannot heal its
+    // memberIds via update (rules cannot verify first-
+    // occurrence order of a dedupe); duplicate copies of the
+    // DEPARTING member are fine — removeAll takes every copy
+    // out and the next distinct member is earliest (Round 5
+    // P2 duplicate-earliest leave/remove heal).
+    function groupMemberIdsSameOrder() {
+      return incoming().memberIds == existing().memberIds;
     }
 
     function groupMemberStatsUpdate() {
       // A member refreshes their stats entry (the tap-sync path).
       return request.auth.uid in existing().memberIds &&
-             groupMemberIdsSameSet() &&
+             groupMemberIdsSameOrder() &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
@@ -458,65 +465,55 @@ service cloud.firestore {
 
     function groupSelfJoin() {
       // A non-member joins with ONLY their own uid + entry, APPENDED
-      // (order preserved, so a joiner cannot make themself the
-      // "earliest member" for an ownerless/creator heal).
+      // (existing relative order preserved, so a joiner cannot
+      // make themself the "earliest member" for an
+      // ownerless/creator heal, nor reorder anyone else).
       return !(request.auth.uid in existing().memberIds) &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
-             // Set form (Round 4 P1): exactly the joiner is added,
-             // nobody else joins/leaves, and the earliest member
-             // stays earliest — a joiner cannot reorder themself
-             // into memberIds[0] for an ownerless/creator heal.
-             incoming().memberIds.toSet().difference(existing().memberIds.toSet()) == [request.auth.uid].toSet() &&
-             existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             incoming().memberIds[0] == existing().memberIds[0];
+             incoming().memberIds == existing().memberIds + [request.auth.uid];
     }
 
     function groupSelfLeave() {
       // A member leaves; only their own uid + entry go, order
-      // preserved. P1-2: the leaver cannot strip the remaining
-      // owners or install an accomplice — owners/creator follow
-      // the heal formulas exactly (remaining owners stay; if the
-      // leaver was the last owner / the creator, the earliest
-      // remaining member takes over).
+      // preserved. removeAll also takes out duplicate copies
+      // of the leaver, so a duplicated earliest member can
+      // still leave and the next distinct member in join
+      // order becomes earliest — never a chosen accomplice.
+      // P1-2: the leaver cannot strip the remaining owners or
+      // install an accomplice — owners/creator follow the
+      // heal formulas exactly.
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds.size() >= 1 &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             // Set form (Round 4 P1): exactly the leaver goes.
-             // Earliest stays earliest; when the leaver WAS the
-             // earliest, the next member in join order takes the
-             // slot (never a chosen accomplice).
-             existing().memberIds.toSet().difference(incoming().memberIds.toSet()) == [request.auth.uid].toSet() &&
-             incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
-             (incoming().memberIds[0] == existing().memberIds[0] ||
-              (existing().memberIds[0] == request.auth.uid &&
-               existing().memberIds.size() >= 2 &&
-               incoming().memberIds[0] == existing().memberIds[1])) &&
+             incoming().memberIds ==
+               existing().memberIds.removeAll([request.auth.uid]) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
 
     function groupOwnerRemoveMember() {
       // Fix 244 (2 Dec 2026, owner order): an owner removes ANOTHER
-      // member — the old no-kick rule is lifted for owners only. Exactly
-      // one member goes (never the requester — self-removal is
-      // groupSelfLeave), their group data goes with them; ownership
-      // hands over if the removed member held the creator slot.
-      // P1-2: same heal formulas as self-leave — a removal cannot
-      // strip other owners or install an accomplice, and the
-      // earliest remaining member stays earliest (no reorder to
-      // smuggle a chosen successor into memberIds[0]).
+      // member — exactly one distinct member goes (never the
+      // requester — self-removal is groupSelfLeave), their
+      // group data goes with them; ownership hands over if
+      // the removed member held the creator slot.
+      // Relative order: incoming must be the existing list
+      // with every copy of the one removed member taken out
+      // (the removed list is whatever existing has that
+      // incoming lacks; re-applying that removal to existing
+      // must reproduce incoming exactly, so no remaining
+      // member can be reordered into the earliest slot).
       return isEffectiveGroupOwner() &&
              incoming().memberIds.size() >= 1 &&
              incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
-             existing().memberIds.toSet().difference(incoming().memberIds.toSet()).size() == 1 &&
-             incoming().memberIds.toSet().difference(existing().memberIds.toSet()).size() == 0 &&
-             !(request.auth.uid in existing().memberIds.toSet().difference(incoming().memberIds.toSet())) &&
-             (incoming().memberIds[0] == existing().memberIds[0] ||
-              (existing().memberIds.size() >= 2 &&
-               !(existing().memberIds[0] in incoming().memberIds) &&
-               incoming().memberIds[0] == existing().memberIds[1])) &&
+             existing().memberIds.removeAll(incoming().memberIds).toSet().size() == 1 &&
+             !(request.auth.uid in
+                 existing().memberIds.removeAll(incoming().memberIds)) &&
+             incoming().memberIds ==
+               existing().memberIds.removeAll(
+                 existing().memberIds.removeAll(incoming().memberIds)) &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
@@ -529,12 +526,13 @@ service cloud.firestore {
       // creator -> earliest member). serverTotalCount may ride
       // along (the client recomputes it from members[] on every
       // full-set write, P2-11). Membership never changes here
-      // (same memberIds set, same earliest); members[] rows may
-      // carry the parse-reconcile heal (Round 4 P1). inviteCode may change ONLY here (owner authority) —
-      // the collision-regeneration path (P3-14) mints a fresh code
-      // when the stored code's invite doc belongs to another group.
+      // (same memberIds, same order); members[] rows may carry
+      // the parse-reconcile heal. inviteCode may change ONLY
+      // here (owner authority) — the collision-regeneration
+      // path (P3-14) mints a fresh code when the stored code's
+      // invite doc belongs to another group.
       return isEffectiveGroupOwner() &&
-             groupMemberIdsSameSet() &&
+             groupMemberIdsSameOrder() &&
              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&

@@ -57,7 +57,16 @@ data class GroupMemberProgress(
     // history — the mirror push and the displays filter on it, so a
     // polluted member_history doc cleans itself on the next push.
     // Appended last so positional constructions keep compiling.
-    val joinedAtMillis: Long = 0L
+    val joinedAtMillis: Long = 0L,
+    // Round 5 Area B P1: true when this row was SYNTHESIZED by
+    // the parse reconcile (uid in memberIds, no members[] row
+    // in the doc) — its zero counts are absence of data, not
+    // proof the member read nothing. The history mirror must
+    // never treat it as server-confirmed aggregates and cap
+    // (wipe) the member's member_history doc to zero. Local
+    // only: never written to Firestore; a real row written by
+    // a stats/join push clears it.
+    val statsRowSynthesized: Boolean = false
 ) {
     fun effectiveTodayCount(currentDateKey: String = LocalDate.now().toString()): Long {
         return if (todayDateKey == currentDateKey) todayCount.coerceAtLeast(0L) else 0L

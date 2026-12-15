@@ -99,6 +99,63 @@ fun shouldClearPendingInvite(error: Throwable?): Boolean =
                 error.kind == GroupJoinFailureKind.PERMANENT))
 
 /**
+ * Round 5 Area B P3: pending-invite decisions, pure for tests.
+ * Peek/expiry/clear are all ACCOUNT-BOUND: a code bound to
+ * account A is invisible to account B and to a signed-out peek
+ * (the old peek returned it to a blank uid, handing A's code
+ * to whoever reached the join effect next), expiry drops
+ * only a code that is actually dead (legacy unstamped, past
+ * TTL, or stamped in the future by a skewed clock — the old
+ * age check let a future stamp live forever), and clear only
+ * removes the code for the account it is bound to (A's join
+ * callback could clear the same code B had just re-saved).
+ */
+enum class PendingInvitePeekDecision {
+    RETURN, CLAIM_AND_RETURN, KEEP_HIDDEN, DROP_EXPIRED
+}
+
+fun pendingInvitePeekDecision(
+    savedAtMillis: Long,
+    boundUserId: String,
+    peekUserId: String,
+    nowMillis: Long
+): PendingInvitePeekDecision {
+    if (savedAtMillis <= 0L ||
+        savedAtMillis > nowMillis ||
+        nowMillis - savedAtMillis > PendingInviteStore.PENDING_INVITE_TTL_MILLIS
+    ) {
+        return PendingInvitePeekDecision.DROP_EXPIRED
+    }
+    val bound = boundUserId.trim()
+    val uid = peekUserId.trim()
+    return when {
+        bound.isNotEmpty() && bound != uid ->
+            PendingInvitePeekDecision.KEEP_HIDDEN
+        bound.isEmpty() && uid.isNotEmpty() ->
+            PendingInvitePeekDecision.CLAIM_AND_RETURN
+        else -> PendingInvitePeekDecision.RETURN
+    }
+}
+
+fun shouldClearPendingInviteForAccount(
+    storedCode: String?,
+    expectedCode: String,
+    boundUserId: String,
+    clearUserId: String
+): Boolean {
+    if (storedCode == null ||
+        storedCode != GroupLogic.normalizeInviteCode(expectedCode)
+    ) {
+        return false
+    }
+    val bound = boundUserId.trim()
+    // Unbound (saved signed-out, never claimed) clears for
+    // whoever completed the join; bound clears only for its
+    // own account.
+    return bound.isEmpty() || bound == clearUserId.trim()
+}
+
+/**
  * Persists a pending invite code across sign-in / setup / process
  * death: a link tapped while signed out (or before setup finishes)
  * must still join once the user reaches Home. Cleared only after the
@@ -143,7 +200,10 @@ object PendingInviteStore {
      * signed-out is claimed by the first account that peeks with
      * a uid — that is the install/sign-in flow it exists for.
      * Legacy entries with no save stamp are dropped: their age
-     * is unknowable and they may be months old.
+     * is unknowable and they may be months old. Round 5 P3:
+     * see [pendingInvitePeekDecision] — a bound code is hidden
+     * from a signed-out peek too, and a future save stamp
+     * (skewed clock) expires instead of living forever.
      */
     fun peek(
         context: Context,
@@ -155,23 +215,25 @@ object PendingInviteStore {
         val code = prefs.getString(KEY_CODE, null)?.takeIf { it.isNotBlank() }
             ?: return null
         val savedAt = prefs.getLong(KEY_SAVED_AT_MILLIS, 0L)
-        if (savedAt <= 0L || nowMillis - savedAt > PENDING_INVITE_TTL_MILLIS) {
-            prefs.edit()
-                .remove(KEY_CODE)
-                .remove(KEY_SAVED_AT_MILLIS)
-                .remove(KEY_BOUND_USER_ID)
-                .apply()
-            return null
-        }
         val boundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty()
-        val uid = userId.trim()
-        if (boundUserId.isNotBlank() && uid.isNotBlank() && boundUserId != uid) {
-            return null
+        return when (
+            pendingInvitePeekDecision(savedAt, boundUserId, userId, nowMillis)
+        ) {
+            PendingInvitePeekDecision.DROP_EXPIRED -> {
+                prefs.edit()
+                    .remove(KEY_CODE)
+                    .remove(KEY_SAVED_AT_MILLIS)
+                    .remove(KEY_BOUND_USER_ID)
+                    .apply()
+                null
+            }
+            PendingInvitePeekDecision.KEEP_HIDDEN -> null
+            PendingInvitePeekDecision.CLAIM_AND_RETURN -> {
+                prefs.edit().putString(KEY_BOUND_USER_ID, userId.trim()).apply()
+                code
+            }
+            PendingInvitePeekDecision.RETURN -> code
         }
-        if (boundUserId.isBlank() && uid.isNotBlank()) {
-            prefs.edit().putString(KEY_BOUND_USER_ID, uid).apply()
-        }
-        return code
     }
 
     /**
@@ -180,10 +242,18 @@ object PendingInviteStore {
      * older join was still in flight overwrites the persisted code;
      * the older join's callback clearing unconditionally destroyed
      * the newer code before it ever ran.
+     * Round 5 Area B P3: also account-bound — [userId] must be
+     * the account the code is bound to (or the code unbound),
+     * so one account's join callback cannot clear the same
+     * code another account just re-saved for itself.
      */
-    fun clear(context: Context, expectedCode: String) {
+    fun clear(context: Context, expectedCode: String, userId: String = "") {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getString(KEY_CODE, null) == GroupLogic.normalizeInviteCode(expectedCode)) {
+        val boundUserId = prefs.getString(KEY_BOUND_USER_ID, "").orEmpty()
+        if (shouldClearPendingInviteForAccount(
+                prefs.getString(KEY_CODE, null), expectedCode, boundUserId, userId
+            )
+        ) {
             prefs.edit()
                 .remove(KEY_CODE)
                 .remove(KEY_SAVED_AT_MILLIS)

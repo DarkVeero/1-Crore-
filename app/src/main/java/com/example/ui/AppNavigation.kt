@@ -790,12 +790,12 @@ internal fun MainTabScaffold(
         viewModel.onJoinGroupByCode(
             code,
             onJoined = { joined ->
-                PendingInviteStore.clear(context, code)
+                PendingInviteStore.clear(context, code, userId = joinUid)
                 navController.navigate("group_detail/${joined.id}")
             },
             onJoinFailed = { err ->
                 if (shouldClearPendingInvite(err)) {
-                    PendingInviteStore.clear(context, code)
+                    PendingInviteStore.clear(context, code, userId = joinUid)
                 }
             }
         )

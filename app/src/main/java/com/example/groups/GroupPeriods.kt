@@ -267,7 +267,12 @@ fun mergeMemberHistoryDaysForPush(
     val docImpliedToday = cleanDocDays[today.toString()] ?: 0L
     val docImpliedWeekly = sumDaysInRange(cleanDocDays, weekStart, weekEnd)
     val docImpliedLifetime = cleanDocDays.values.sum()
-    val capMember = if (aggregatesConfirmed) {
+    // Round 5 Area B P1: a synthesized zero row (memberIds
+    // without a members[] row) proves nothing about the
+    // member's real aggregates — confirming against it capped
+    // the push to zero and wiped the history doc. It can
+    // never confirm; the max(local, doc-implied) cap stands.
+    val capMember = if (aggregatesConfirmed && !member.statsRowSynthesized) {
         member.copy(
             todayCount = member.effectiveTodayCount(today.toString()),
             todayDateKey = today.toString(),

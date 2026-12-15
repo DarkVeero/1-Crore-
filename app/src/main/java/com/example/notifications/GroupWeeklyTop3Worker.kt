@@ -177,11 +177,30 @@ class GroupWeeklyTop3Worker(
                 return Result.retry()
             }
         }
-        val groups = top3EligibleGroups(
+        // Round 5 Area B P2: exclude groups with a pending
+        // create/join/delete/leave/removal for this user —
+        // ranking them read history docs the rules deny (join
+        // not landed) or notified for a group on its way out,
+        // and the permanent-denial path marked the week fired
+        // so the real Top 3 never went out after the join
+        // landed. Excluded groups are NOT marked fired; the
+        // run retries so a landed join ranks promptly.
+        val pendingExcludedIds = GroupRepository
+            .top3ExcludedPendingGroupIds(context, currentUser.uid)
+        val eligibleGroups = top3EligibleGroups(
             GroupRepository.getAllGroups(context),
             currentUser.uid
         )
-        var anyRetry = false
+        val groups = eligibleGroups.filterNot { it.id in pendingExcludedIds }
+        var anyRetry = eligibleGroups.any { group ->
+            group.id in pendingExcludedIds &&
+                closedWeeks.any { (closedWeekKey, _) ->
+                    !isFired(
+                        context,
+                        "group_top3_notified_${currentUser.uid}_${group.id}_$closedWeekKey"
+                    )
+                }
+        }
         for (group in groups) {
             for ((closedWeekKey, weekRange) in closedWeeks) {
                 val (weekStart, weekEnd) = weekRange
@@ -255,8 +274,14 @@ class GroupWeeklyTop3Worker(
                 // the week fired.
                 val ledgerDays = GroupRepository
                     .readGroupDailyLedgerForGroup(context, group.id, currentUserId)
+                // Round 5 Area B P2: server-confirmed only — a
+                // cache hit ranked stale days and marked the
+                // week fired.
                 val docDays = GroupRepository
-                    .fetchMemberHistory(context, group.id, currentUserId)
+                    .fetchMemberHistory(
+                        context, group.id, currentUserId,
+                        requireServerConfirmed = true
+                    )
                     .getOrThrow().days
                 filterDaysFromGroupAndJoin(
                     mergeSelfGroupDays(ledgerDays, docDays),
@@ -266,7 +291,10 @@ class GroupWeeklyTop3Worker(
                 // A missing doc is SUCCESS with empty days (the
                 // empty-success contract), so that member is 0. A real
                 // failure throws (getOrThrow) and the caller retries.
-                val doc = GroupRepository.fetchMemberHistory(context, group.id, member.userId).getOrThrow()
+                val doc = GroupRepository.fetchMemberHistory(
+                    context, group.id, member.userId,
+                    requireServerConfirmed = true
+                ).getOrThrow()
                 filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, member.joinedAtMillis)
             }
             totals += member.displayName to sumDaysInRange(sanitizeGroupMemberDays(days, member), weekStart, weekEnd)
