@@ -487,10 +487,20 @@ class AreaCRound42Test {
             AnnouncementAction.SHARE,
             AnnouncementAction.fromString("share-app")
         )
+        // Round 43 Area C: dismiss IS recognised
+        // (explicit none wins over a stale link
+        // alias); the helper takes vararg values,
+        // and fromString maps it to NONE.
+        assertEquals(
+            "dismiss",
+            firstRecognisedButtonAction("dismiss", "link")
+        )
         assertEquals(
             AnnouncementAction.NONE,
-            firstRecognisedButtonAction(
-                listOf("dismiss", "link")
+            AnnouncementAction.fromString(
+                firstRecognisedButtonAction(
+                    "dismiss", "link"
+                )
             )
         )
     }

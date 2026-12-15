@@ -506,11 +506,22 @@ class AreaCRound31Test {
                 "entries":{"qa":1}}}}""",
             requireHttpsUrls = true
         )
-        assertTrue(
+        // Round 43 Area C: qa-only entries mean zero
+        // notes/books counts — the starter rejects
+        // (R42 F4); full counts parse as before.
+        assertNull(
             manifest(
                 "https://raw.githubusercontent.com/x/y.json.gz"
-            )?.starter != null
+            )?.starter
         )
+        val fullCounts = LocalDataSync.parseManifest(
+            """{"version":13,"files":{"starter":{
+                "url":"https://raw.githubusercontent.com/x/y.json.gz",
+                "sha256":"${"a".repeat(64)}","bytes":100,
+                "entries":{"qa":1,"notes":1,"books":1}}}}""",
+            requireHttpsUrls = true
+        )
+        assertTrue(fullCounts?.starter != null)
         for (bad in listOf(
             "https://trusted@evil.example/x.json.gz",
             "https:///x.json.gz",

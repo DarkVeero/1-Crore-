@@ -263,6 +263,91 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "talibaat", "ladki", "larkiyan", "larki"
         )
 
+        // Round 43 Area C: audience words match
+        // LONGEST-first, never bare substring.
+        // طالب substring-matches طالبہ/طالبات, so
+        // a girls query/book read boys && girls and
+        // the audience filter vanished whole (21
+        // shipped rows carry طالبات keywords).
+        // An occurrence contained in a LONGER
+        // audience word (either gender) never
+        // counts for the shorter word; a glued
+        // prefix counts only for the Arabic
+        // article/preposition forms shipped
+        // keywords carry (للطالبین, الطالبات),
+        // never مطالبہ. Audit of the rest of the
+        // table: لڑکا/لڑکی share no substring,
+        // لڑکی inside لڑکیوں is same-gender, and
+        // boy/boys + male/female are Latin, where
+        // containsWordTrigger's letter boundary
+        // already refuses the shorter form.
+        internal fun audienceWordsMatch(
+            text: String,
+            words: List<String>
+        ): Boolean {
+            val folded = stripArabicDiacritics(
+                text.lowercase()
+            )
+            val allWords = (
+                BOYS_AUDIENCE_WORDS +
+                    GIRLS_AUDIENCE_WORDS
+                ).map {
+                    stripArabicDiacritics(it.lowercase())
+                }.filter { w -> w.any { it.code > 127 } }
+            fun occurrences(
+                needle: String
+            ): List<IntRange> {
+                val out = mutableListOf<IntRange>()
+                var from = 0
+                while (true) {
+                    val at = folded.indexOf(needle, from)
+                    if (at < 0) break
+                    out.add(at until at + needle.length)
+                    from = at + 1
+                }
+                return out
+            }
+            val longerSpans = allWords.flatMap {
+                occurrences(it)
+            }
+            return words.any { rawWord ->
+                val word = stripArabicDiacritics(
+                    rawWord.lowercase()
+                )
+                if (word.all { it.code <= 127 }) {
+                    containsWordTrigger(text, rawWord)
+                } else {
+                    occurrences(word).any { span ->
+                        val contained = longerSpans.any {
+                            it.first <= span.first &&
+                                it.last >= span.last &&
+                                (it.last - it.first) >
+                                (span.last - span.first)
+                        }
+                        if (contained) {
+                            false
+                        } else {
+                            var segStart = span.first
+                            while (segStart > 0 &&
+                                (folded[segStart - 1]
+                                    .isLetterOrDigit())
+                            ) {
+                                segStart--
+                            }
+                            val prefix = folded.substring(
+                                segStart, span.first
+                            )
+                            prefix.isEmpty() || prefix in
+                                setOf(
+                                    "ال", "لل", "ل", "و",
+                                    "بال", "وال", "فال"
+                                )
+                        }
+                    }
+                }
+            }
+        }
+
         // Same stopwords as QaRepository, plus words that carry no meaning
         // for a book search — "pdf" / "book" / "kitab" describe the WANT,
         // not the book, so they are dropped before the query.
@@ -1249,12 +1334,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // table — singular, طالب/طالبہ, بنات/بنین,
         // خواتین, Roman ladke/ladki/larkay/
         // larkiyan and male/female parse too.
-        val boys = BOYS_AUDIENCE_WORDS.any {
-            containsWordTrigger(query, it)
-        }
-        val girls = GIRLS_AUDIENCE_WORDS.any {
-            containsWordTrigger(query, it)
-        }
+        // Round 43 Area C: longest-match audience
+        // words — طالبہ/طالبات are girls only,
+        // طالب boys only (see audienceWordsMatch).
+        val boys = audienceWordsMatch(
+            query, BOYS_AUDIENCE_WORDS
+        )
+        val girls = audienceWordsMatch(
+            query, GIRLS_AUDIENCE_WORDS
+        )
         return when {
             boys && girls -> null
             boys -> "boys"
@@ -1436,7 +1524,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 val hits = if (aud == "boys") {
                     BOYS_AUDIENCE_WORDS
                 } else GIRLS_AUDIENCE_WORDS
-                if (hits.none { containsWordTrigger(haystack, it) }) return false
+                // Round 43 Area C: same longest-match
+                // rule — a blank-audience طالبات book
+                // no longer passes the boys fallback
+                // through the طالب substring.
+                if (!audienceWordsMatch(haystack, hits)) {
+                    return false
+                }
             }
         }
         if (filters.requestedType != null && filters.bookTokens.isNotEmpty() && !filters.skipBookGate) {

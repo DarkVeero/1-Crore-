@@ -194,7 +194,16 @@ object AnnouncementHistoryStore {
         }
         // Merge both (write-first paths may have
         // created the new key before migration).
-        val merged = (current + legacy).distinct()
+        // Round 43 Area C: legacy is OLDER, current
+        // newer — (current + legacy).takeLast kept
+        // the legacy tail and evicted the newest
+        // current tombstones past the cap, so a
+        // just-deleted announcement resurrected.
+        // Oldest-first order, cap drops oldest.
+        // An entry in both keeps its CURRENT
+        // (newer) position — last occurrence wins.
+        val merged = (legacy + current)
+            .asReversed().distinct().asReversed()
             .takeLast(MAX_TOMBSTONES)
         val editor = prefs.edit()
         OrderedIdListStore.write(
@@ -238,15 +247,26 @@ object AnnouncementHistoryStore {
         entries: Set<String>,
         announcementId: String,
         versionMillis: Long
-    ): Boolean = entries.asSequence().take(1_000)
-        .any { entry ->
-        if (tombstoneEntryId(entry) != announcementId) {
-            false
-        } else {
-            val tombstoneVersion = tombstoneEntryVersion(entry)
-            tombstoneVersion < 0L || versionMillis <= tombstoneVersion
+    ): Boolean = entries.asSequence()
+        // Round 43 Area C: matching entries first,
+        // wherever they sit — take(1_000) on set
+        // order missed a tombstone past it and the
+        // deleted announcement resurrected. Only
+        // length-plausible entries parse (escaped
+        // id at most doubles, plus ":version").
+        .filter {
+            it.length <= announcementId.length * 2 + 24
         }
-    }
+        .any { entry ->
+            if (tombstoneEntryId(entry) != announcementId) {
+                false
+            } else {
+                val tombstoneVersion =
+                    tombstoneEntryVersion(entry)
+                tombstoneVersion < 0L ||
+                    versionMillis <= tombstoneVersion
+            }
+        }
 
     /**
      * Round 30 Area C (P3): every announcement id this
@@ -270,7 +290,17 @@ object AnnouncementHistoryStore {
         // was cancelled. Corrupt = empty for that key
         // only; every other key still derives its ids.
         val keys = runCatching { prefs.all.keys }.getOrDefault(emptySet())
-        for (key in keys.take(200)) {
+        // Round 43 Area C: relevant slots first,
+        // deterministic order, then the cap —
+        // keys.take(200) in map order let unrelated
+        // keys crowd out the history/tombstone
+        // slots the sweep exists to read.
+        val relevantKeys = keys.filter { key ->
+            CORRUPT_RAW_SUFFIX !in key &&
+                (key.startsWith("history_items_") ||
+                    key.startsWith("history_tombstones_"))
+        }.sorted().take(200)
+        for (key in relevantKeys) {
             // Round 37 Area C (F3): a preserved corrupt
             // copy is never a source. The prefix scan
             // matched history_items_<uid>#corrupt_raw
@@ -293,9 +323,22 @@ object AnnouncementHistoryStore {
                     }
                     try {
                         val arr = JSONArray(raw)
-                        for (i in 0 until minOf(
-                            arr.length(), 500
-                        )) {
+                        // Round 43 Area C: newest-first
+                        // candidate indices (bounded
+                        // stamp scan), never the head.
+                        val examined = minOf(
+                            arr.length(), 5_000
+                        )
+                        val indices = (0 until examined)
+                            .sortedByDescending { i ->
+                                arr.optJSONObject(i)
+                                    ?.optLong(
+                                        "recordedAtMillis",
+                                        0L
+                                    ) ?: 0L
+                            }
+                            .take(500)
+                        for (i in indices) {
                             val annObj = arr.optJSONObject(i)
                                 ?.optJSONObject("announcement")
                                 ?: continue
@@ -538,40 +581,19 @@ object AnnouncementHistoryStore {
         }
     }
 
-    fun getHistoryNewestFirst(
-        context: Context,
-        userId: String
+    // Round 43 Area C: parse one history slot with
+    // a PRIORITY scan — past 500 stored entries the
+    // arbitrary head was parsed and the newest
+    // entries sitting past it never read. Stamp/id
+    // reads are cheap: examine a bounded window,
+    // keep the newest copy per id, full-parse only
+    // the newest 500 candidates.
+    private fun parseHistorySlot(
+        prefs: android.content.SharedPreferences,
+        key: String,
+        rawValue: Any?,
+        nowMillis: Long
     ): List<AnnouncementHistoryEntry> {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        // Round 31 Area C (P3-4): getString itself throws
-        // ClassCastException on a corrupt-typed value —
-        // guard the read, not only the parse below.
-        // Round 36 Area C (C6): absent vs present-corrupt
-        // distinguished and the corrupt raw preserved
-        // aside before any later overwrite; the read is
-        // capped at MAX_HISTORY_ITEMS like the write (an
-        // oversized stored list returned whole and
-        // re-serialized on every read-modify-write), and
-        // recordedAtMillis/status are validated (a
-        // future/Long.MAX stamp pinned its entry on top
-        // forever; a huge status rode every write).
-        val key = historyKey(userId)
-        var rawValue = runCatching { prefs.all[key] }
-            .getOrNull()
-        if (rawValue == null) {
-            val legacyKey = legacyHistoryKey(userId)
-            rawValue = runCatching { prefs.all[legacyKey] }
-                .getOrNull()
-            if (rawValue != null) {
-                if (rawValue !is String) {
-                    prefs.preserveCorruptRaw(key, rawValue)
-                    prefs.edit().remove(legacyKey).apply()
-                    return emptyList()
-                }
-                prefs.edit().putString(key, rawValue)
-                    .remove(legacyKey).apply()
-            }
-        }
         if (rawValue == null) return emptyList()
         val raw = rawValue as? String
         if (raw == null) {
@@ -583,17 +605,40 @@ object AnnouncementHistoryStore {
             prefs.preserveCorruptRaw(key, raw)
             return emptyList()
         }
-        val nowMillis = System.currentTimeMillis()
         return try {
             val arr = JSONArray(raw)
             if (arr.length() > 500) {
                 prefs.preserveCorruptRaw(key, raw)
             }
+            val examined = minOf(arr.length(), 5_000)
+            val bestIndexById = mutableMapOf<String, Int>()
+            val bestStampById = mutableMapOf<String, Long>()
+            for (i in 0 until examined) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optJSONObject("announcement")
+                    ?.opt("id") as? String ?: continue
+                if (id.isBlank()) continue
+                val stamp = boundedRecordedAtMillis(
+                    obj.optLong("recordedAtMillis", 0L),
+                    nowMillis
+                )
+                if (stamp >= (bestStampById[id] ?: -1L)) {
+                    bestStampById[id] = stamp
+                    bestIndexById[id] = i
+                }
+            }
+            val candidateIndices = bestIndexById.entries
+                .sortedByDescending { bestStampById[it.key] }
+                .take(500)
+                .map { it.value }
             buildList {
-                for (i in 0 until minOf(arr.length(), 500)) {
+                for (i in candidateIndices) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val annObj = obj.optJSONObject("announcement") ?: continue
-                    val item = AnnouncementItem.fromJsonObject(annObj) ?: continue
+                    val annObj = obj.optJSONObject(
+                        "announcement"
+                    ) ?: continue
+                    val item = AnnouncementItem
+                        .fromJsonObject(annObj) ?: continue
                     add(
                         AnnouncementHistoryEntry(
                             announcement = item,
@@ -616,16 +661,7 @@ object AnnouncementHistoryStore {
                         )
                     )
                 }
-            }.sortedWith(
-                compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
-                    .thenBy { it.announcement.id }
-            )
-                // Round 18 Area C (P3-6): a corrupted persisted
-                // list can carry the same id twice — the
-                // history LazyColumn keys by id and crashes on
-                // duplicate keys. Newest copy wins.
-                .distinctBy { it.announcement.id }
-                .take(MAX_HISTORY_ITEMS)
+            }
         } catch (_: Exception) {
             prefs.preserveCorruptRaw(key, raw)
             emptyList()
@@ -633,6 +669,78 @@ object AnnouncementHistoryStore {
             prefs.preserveCorruptRaw(key, raw)
             emptyList()
         }
+    }
+
+    fun getHistoryNewestFirst(
+        context: Context,
+        userId: String
+    ): List<AnnouncementHistoryEntry> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Round 31 Area C (P3-4): getString itself throws
+        // ClassCastException on a corrupt-typed value —
+        // guard the read, not only the parse below.
+        // Round 36 Area C (C6): absent vs present-corrupt
+        // distinguished and the corrupt raw preserved
+        // aside before any later overwrite; the read is
+        // capped at MAX_HISTORY_ITEMS like the write (an
+        // oversized stored list returned whole and
+        // re-serialized on every read-modify-write), and
+        // recordedAtMillis/status are validated (a
+        // future/Long.MAX stamp pinned its entry on top
+        // forever; a huge status rode every write).
+        val key = historyKey(userId)
+        val legacyKey = legacyHistoryKey(userId)
+        val nowMillis = System.currentTimeMillis()
+        val current = parseHistorySlot(
+            prefs, key,
+            runCatching { prefs.all[key] }.getOrNull(),
+            nowMillis
+        )
+        val legacyRaw = if (legacyKey == key) {
+            null
+        } else {
+            runCatching { prefs.all[legacyKey] }
+                .getOrNull()
+        }
+        // Round 43 Area C (tombstone-merge twin):
+        // legacy entries merge INTO current — read
+        // only when current was absent before, so a
+        // write-first current slot orphaned every
+        // legacy entry. Newest copy per id wins
+        // (current first on a tie), merged list
+        // persists on the current key and the
+        // legacy slot goes.
+        val combined = if (legacyRaw == null) {
+            current
+        } else {
+            val legacy = parseHistorySlot(
+                prefs, legacyKey, legacyRaw, nowMillis
+            )
+            val merged = (current + legacy)
+                .sortedWith(
+                    compareByDescending<
+                        AnnouncementHistoryEntry
+                        > { it.recordedAtMillis }
+                        .thenBy { it.announcement.id }
+                )
+                .distinctBy { it.announcement.id }
+                .take(MAX_HISTORY_ITEMS)
+            val editor = prefs.edit()
+            putHistory(editor, prefs, key, merged)
+            editor.remove(legacyKey).apply()
+            return merged
+        }
+        return combined.sortedWith(
+            compareByDescending<AnnouncementHistoryEntry> {
+                it.recordedAtMillis
+            }.thenBy { it.announcement.id }
+        )
+            // Round 18 Area C (P3-6): a corrupted persisted
+            // list can carry the same id twice — the
+            // history LazyColumn keys by id and crashes on
+            // duplicate keys. Newest copy wins.
+            .distinctBy { it.announcement.id }
+            .take(MAX_HISTORY_ITEMS)
     }
 
     // Fix 147 (Round 9 L4-P1-4): persist a merged (pruned) history.
@@ -658,7 +766,10 @@ object AnnouncementHistoryStore {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        entries.take(500)
+        // Round 43 Area C: sort/dedupe before the
+        // cap — take(500) on an arbitrary head
+        // dropped the newest entries past it.
+        entries
             // Round 36 Area C (C6): never re-serialize an
             // unvalidated stamp/status (see bounded()).
             .map { it.bounded() }
@@ -761,7 +872,10 @@ object AnnouncementHistoryStore {
         // keeps the first copy (stable).
         val distinctCloud = buildList {
             val indexById = mutableMapOf<String, Int>()
-            cloudAnnouncements.take(500).forEach { item ->
+            // Round 43 Area C: dedupe newest-per-id
+            // over the whole materialised list; a
+            // head cap hid the newest copy past 500.
+            cloudAnnouncements.forEach { item ->
                 if (item.id.isBlank()) return@forEach
                 val existingIndex = indexById[item.id]
                 if (existingIndex == null) {
@@ -781,7 +895,14 @@ object AnnouncementHistoryStore {
 
         val keptLocal = buildList {
             val seenLocalIds = mutableSetOf<String>()
-            localEntries.take(500).forEach { entry ->
+            // Round 43 Area C: newest-first before
+            // dedupe/cap, never an arbitrary head.
+            localEntries.sortedWith(
+                compareByDescending<
+                    AnnouncementHistoryEntry
+                    > { it.recordedAtMillis }
+                    .thenBy { it.announcement.id }
+            ).forEach { entry ->
                 val id = entry.announcement.id
                 if (id.isBlank() || !seenLocalIds.add(id)) return@forEach
                 // Fix 147 (Round 9 L4-P1-4): a tombstoned id never stays,

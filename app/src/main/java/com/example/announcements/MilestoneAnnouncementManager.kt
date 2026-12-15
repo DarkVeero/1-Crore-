@@ -166,32 +166,69 @@ object MilestoneAnnouncementManager {
         // can ever match, so the scan stops once all
         // are found and never parses a mega entry
         // (a huge stored set read whole before).
-        var rawValue = runCatching { prefs.all[key] }
+        val rawValue = runCatching { prefs.all[key] }
             .getOrNull()
-        var fromLegacy = false
-        if (rawValue == null) {
-            rawValue = runCatching {
-                prefs.all[legacyCompletedKey(userId)]
-            }.getOrNull()
-            fromLegacy = rawValue != null
-        }
+        // Round 43 Area C (tombstone-merge twin):
+        // legacy completions merge INTO current,
+        // never read only when current is absent —
+        // a write-first current set orphaned the
+        // legacy completions and the milestone
+        // re-showed. Union, like the tombstones.
+        val legacyRawValue = runCatching {
+            prefs.all[legacyCompletedKey(userId)]
+        }.getOrNull()
+        val fromLegacy = legacyRawValue != null
         if (rawValue != null && rawValue !is Set<*>) {
             prefs.preserveCorruptRaw(key, rawValue)
-            return@withLock emptySet()
+            if (legacyRawValue !is Set<*>) {
+                return@withLock emptySet()
+            }
         }
-        val stored = rawValue as? Set<*> ?: emptySet<Any?>()
+        if (legacyRawValue != null &&
+            legacyRawValue !is Set<*>
+        ) {
+            prefs.preserveCorruptRaw(
+                legacyCompletedKey(userId), legacyRawValue
+            )
+        }
+        // No union copy: both sets scan in place,
+        // bounded by the thresholds break below.
+        val storedSets = listOfNotNull(
+            rawValue as? Set<*>,
+            legacyRawValue as? Set<*>
+        )
         // Round 5 Area C (P3): normalise legacy non-canonical entries
         // ("milestone_0100000" stored by an older build) to the
         // canonical id, or that completion would be orphaned by the
         // canonical-only parse and the milestone would re-show.
         val normalized = mutableSetOf<String>()
-        for (entry in stored) {
-            val id = entry as? String ?: continue
-            // Canonical/legacy ids are short; a mega
-            // entry is never one — do not parse it.
-            if (id.length > 64) continue
-            canonicalMilestoneId(id)?.let { normalized.add(it) }
-            if (normalized.size == THRESHOLDS.size) break
+        var dirty = fromLegacy
+        scan@ for (stored in storedSets) {
+            for (entry in stored) {
+                val id = entry as? String
+                if (id == null || id.length > 64) {
+                    dirty = true
+                    continue
+                }
+                val canonical = canonicalMilestoneId(id)
+                if (canonical == null ||
+                    canonical != id ||
+                    !normalized.add(canonical)
+                ) {
+                    dirty = true
+                }
+                if (normalized.size ==
+                    THRESHOLDS.size
+                ) {
+                    break@scan
+                }
+            }
+        }
+        if (normalized.size == THRESHOLDS.size &&
+            storedSets.sumOf { it.size } >
+            normalized.size
+        ) {
+            dirty = true
         }
         // Round 6 Area C (P3): write the normalised set BACK. The
         // read-only normalisation left the legacy identity in
@@ -201,7 +238,7 @@ object MilestoneAnnouncementManager {
         // reader of the raw set kept seeing the second identity.
         // (Also shrinks a huge/corrupt-entry set to the
         // at-most-3 real completions.)
-        if (normalized != stored || fromLegacy) {
+        if (dirty) {
             // Write the new key BEFORE dropping the
             // legacy one, in one edit.
             val editor = prefs.edit()

@@ -482,7 +482,9 @@ class AreaCRound33Test {
         assertFalse(isValidHttpUrlWithHost("https://-bad-.com/x"))
         assertFalse(isValidHttpUrlWithHost("https://com/x"))
         assertFalse(isValidHttpUrlWithHost("https://.example.com/x"))
-        assertFalse(isValidHttpUrlWithHost("https://example.com./x"))
+        // Round 43 Area C: trailing root dot accepted
+        // (R42 F18), like the Ask validator.
+        assertTrue(isValidHttpUrlWithHost("https://example.com./x"))
         assertFalse(isValidHttpUrlWithHost("https://exa_mple.com/x"))
         assertFalse(isValidHttpUrlWithHost("https://example.c/x"))
         assertFalse(

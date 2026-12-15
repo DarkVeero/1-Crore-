@@ -186,7 +186,12 @@ fun buildAudienceDarjaQuery(
             "TRIM(darja, $trimChars) = ?" + typeClause +
             " AND (LOWER(TRIM(audience, $trimChars)) " +
             "IN (?, 'students', 'general') OR " +
-            "(TRIM(audience, $trimChars) = '' AND " +
+            // Round 43 Area C: import stores a blank
+            // audience as NULL, and TRIM(NULL) = ''
+            // is never true in SQLite — blank rows
+            // never reached this stage at all.
+            "((audience IS NULL OR " +
+            "TRIM(audience, $trimChars) = '') AND " +
             "($synonymClause))) " +
             "ORDER BY CASE WHEN createdAtMillis " +
             "BETWEEN 946684800000 AND 4102444800000 " +

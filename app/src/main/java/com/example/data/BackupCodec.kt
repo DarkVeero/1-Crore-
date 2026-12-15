@@ -166,18 +166,25 @@ object BackupCodec {
         raw: String,
         maxSpanChars: Int
     ): String? {
-        var first = -1
-        var last = -1
-        for (i in raw.indices) {
-            if (!raw[i].isWhitespace()) {
-                if (first < 0) first = i
-                if (i - first + 1 > maxSpanChars) {
-                    return null
-                }
-                last = i
-            }
+        // Round 43 Area C: ends-only scan — the
+        // whole-string walk crossed a mega middle
+        // (and mega trailing padding) char by char
+        // even when the span was provably over cap
+        // from its ends. Same result, bounded by
+        // the two padding runs; no copy until the
+        // span is judged within cap.
+        var first = 0
+        while (first < raw.length &&
+            raw[first].isWhitespace()
+        ) {
+            first++
         }
-        if (first < 0) return ""
+        if (first >= raw.length) return ""
+        var last = raw.length - 1
+        while (last > first && raw[last].isWhitespace()) {
+            last--
+        }
+        if (last - first + 1 > maxSpanChars) return null
         return raw.substring(first, last + 1)
     }
 

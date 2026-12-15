@@ -198,14 +198,23 @@ class AreaCRound24Test {
             clampConfiguredAnswerLang(QaAnswerLang.URDU, englishArabic)
         )
 
-        // Unknown codes ignored; an unreadable list keeps
-        // every language (never an empty picker/clamp).
+        // Unknown codes ignored beside a known one.
+        // Round 43 Area C: an xx-only restriction
+        // fails CLOSED (R42 F5) — empty configured
+        // list, and the clamp falls to Urdu, never
+        // back to all three / the detected Arabic.
         assertEquals(
             listOf(QaAnswerLang.ARABIC),
             configuredAnswerLangs(QaConfig(languages = listOf("xx", "ar")))
         )
         assertEquals(
-            QaAnswerLang.ARABIC,
+            emptyList<QaAnswerLang>(),
+            configuredAnswerLangs(
+                QaConfig(languages = listOf("xx"))
+            )
+        )
+        assertEquals(
+            QaAnswerLang.URDU,
             clampConfiguredAnswerLang(
                 QaAnswerLang.ARABIC,
                 QaConfig(languages = listOf("xx"))

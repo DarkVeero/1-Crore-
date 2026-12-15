@@ -632,7 +632,9 @@ internal fun stripUrlFormatControls(text: String): String {
 /** The encoded form to actually open/load, or null
  * when [url] is not a valid https link. */
 internal fun httpsUrlForOpening(url: String): String? =
-    url.trim().takeIf { isValidHttpUrlWithHost(it) }
+    boundedTrimmedSpanOrNull(
+        url, MAX_ANNOUNCEMENT_URL_LENGTH
+    )?.takeIf { isValidHttpUrlWithHost(it) }
         ?.let { percentEncodeNonAsciiUrlSuffix(it) }
 
 /**
@@ -661,8 +663,11 @@ internal fun httpsUrlForOpening(url: String): String? =
  * simply becomes non-openable (no dead button), like http.
  */
 internal fun isValidHttpUrlWithHost(url: String): Boolean {
-    val clean = url.trim()
-    if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
+    // Round 43 Area C: span-judged before any
+    // trim copy (padded-valid kept, mega refused).
+    val clean = boundedTrimmedSpanOrNull(
+        url, MAX_ANNOUNCEMENT_URL_LENGTH
+    ) ?: return false
     if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
     // Round 41 Area C (NEW5): bidi controls spoof
     // the displayed destination (see
@@ -852,8 +857,60 @@ internal fun isPublicIpv6Host(host: String): Boolean {
     if (first and 0xFFC0 == 0xFE80) return false
     if (first and 0xFE00 == 0xFC00) return false
     if (first and 0xFF00 == 0xFF00) return false
+    // Round 43 Area C: the rest of the special-
+    // purpose registry — site-local fec0::/10,
+    // discard 100::/64, the IETF block
+    // 2001::/23 (Teredo 2001::/32, benchmarking,
+    // ORCHID, AMT/AS112 anycast), documentation
+    // 2001:db8::/32 and SRv6 SIDs 5f00::/16 are
+    // never a public announcement host.
+    if (first and 0xFFC0 == 0xFEC0) return false
+    if (first == 0x0100 && full[1] == 0 &&
+        full[2] == 0 && full[3] == 0
+    ) return false
+    if (first == 0x2001 && full[1] < 0x0200) {
+        return false
+    }
     if (first == 0x2001 && full[1] == 0x0DB8) {
         return false
+    }
+    if (first == 0x5F00) return false
+    // NAT64 well-known 64:ff9b::/96 carries an
+    // embedded IPv4 in the last 32 bits (hex or
+    // dotted) — judge it like the mapped form;
+    // 64:ff9b:1::/48 is local-use translation,
+    // refused whole. 6to4 2002::/16 embeds its
+    // IPv4 in groups 1-2, judged the same.
+    if (first == 0x0064 && full[1] == 0xFF9B) {
+        if (full[2] == 1) return false
+        if (full[2] == 0 && full[3] == 0 &&
+            full[4] == 0 && full[5] == 0
+        ) {
+            val nat64 = embedded ?: listOf(
+                full[6] shr 8, full[6] and 0xFF,
+                full[7] shr 8, full[7] and 0xFF
+            )
+            return isPublicIpv4(nat64)
+        }
+        return false
+    }
+    if (first == 0x2002) {
+        val sixTo4 = listOf(
+            full[1] shr 8, full[1] and 0xFF,
+            full[2] shr 8, full[2] and 0xFF
+        )
+        if (!isPublicIpv4(sixTo4)) return false
+    }
+    // IPv4-translated ::ffff:0:0/96 twin of the
+    // mapped form below — embedded judged too.
+    if (full.take(4).all { it == 0 } &&
+        full[4] == 0xFFFF && full[5] == 0
+    ) {
+        val translated = embedded ?: listOf(
+            full[6] shr 8, full[6] and 0xFF,
+            full[7] shr 8, full[7] and 0xFF
+        )
+        return isPublicIpv4(translated)
     }
     if (full.take(5).all { it == 0 } &&
         full[5] == 0xFFFF
@@ -889,8 +946,9 @@ internal fun isPublicIpv6Host(host: String): Boolean {
  * keeping it non-openable.
  */
 internal fun isPreservableHttpUrl(url: String): Boolean {
-    val clean = url.trim()
-    if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
+    val clean = boundedTrimmedSpanOrNull(
+        url, MAX_ANNOUNCEMENT_URL_LENGTH
+    ) ?: return false
     if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
     // Round 42 Area C (F6): preservable http gets
     // the same format-control refusal — a stored
@@ -910,7 +968,9 @@ internal fun isPreservableHttpUrl(url: String): Boolean {
 internal fun firstStoredAnnouncementUrl(vararg values: Any?): String? =
     firstValidAnnouncementUrl(*values)
         ?: values.firstNotNullOfOrNull {
-            (it as? String)?.trim()?.takeIf { v -> isPreservableHttpUrl(v) }
+            boundedTrimmedSpanOrNull(
+                it as? String, MAX_ANNOUNCEMENT_URL_LENGTH
+            )?.takeIf { v -> isPreservableHttpUrl(v) }
         }
 
 /**
@@ -921,7 +981,61 @@ internal fun firstStoredAnnouncementUrl(vararg values: Any?): String? =
  * vanished. Non-string values count as absent, as before.
  */
 internal fun firstNonBlankString(vararg values: Any?): String? =
-    values.firstNotNullOfOrNull { (it as? String)?.trim()?.takeIf { v -> v.isNotEmpty() } }
+    values.firstNotNullOfOrNull {
+        // Round 43 Area C: bound BEFORE the trim
+        // copy — every caller truncates to at most
+        // the body cap, so the bounded trimmed
+        // head is byte-identical downstream and a
+        // mega alias never copies whole.
+        (it as? String)
+            ?.let { raw ->
+                boundedTrimmedTruncate(
+                    raw, MAX_ANNOUNCEMENT_BODY_LENGTH
+                )
+            }
+            ?.takeIf { v -> v.isNotEmpty() }
+    }
+
+/**
+ * Round 43 Area C: trim-then-truncate without the
+ * mega trim copy. Ends-only scan finds the trimmed
+ * span; within [maxLength] it returns whole, past
+ * it only the bounded head materialises (exactly
+ * trim().truncateSurrogateSafe(maxLength)).
+ */
+internal fun boundedTrimmedTruncate(
+    raw: String,
+    maxLength: Int
+): String {
+    if (maxLength <= 0) return ""
+    var first = 0
+    while (first < raw.length &&
+        raw[first].isWhitespace()
+    ) {
+        first++
+    }
+    if (first >= raw.length) return ""
+    var last = raw.length - 1
+    while (last > first && raw[last].isWhitespace()) {
+        last--
+    }
+    return if (last - first + 1 <= maxLength) {
+        raw.substring(first, last + 1)
+    } else {
+        raw.substring(first, first + maxLength)
+            .truncateSurrogateSafe(maxLength)
+    }
+}
+
+/** Bounded trimmed span or null past [maxLength]. */
+internal fun boundedTrimmedSpanOrNull(
+    raw: String?,
+    maxLength: Int
+): String? = raw?.let {
+    com.example.data.BackupCodec.boundedTrimmedSpan(
+        it, maxLength
+    )
+}?.takeIf { it.isNotEmpty() }
 
 /**
  * Round 40 Area C (NEW6): the first alias that is a
@@ -970,7 +1084,9 @@ internal fun firstRecognisedButtonAction(
  */
 internal fun firstValidAnnouncementUrl(vararg values: Any?): String? =
     values.firstNotNullOfOrNull {
-        (it as? String)?.trim()?.takeIf { v -> isValidHttpUrlWithHost(v) }
+        boundedTrimmedSpanOrNull(
+            it as? String, MAX_ANNOUNCEMENT_URL_LENGTH
+        )?.takeIf { v -> isValidHttpUrlWithHost(v) }
     }
 
 /**
@@ -1365,10 +1481,14 @@ data class AnnouncementItem(
             // (pushSentVersion), and the app's marker clear compares it —
             // so a marker for an older version is cleared (re-push) while
             // a marker for the current version is left alone (no duplicate).
-            "title" to title.trim()
-                .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH),
-            "body" to body.trim()
-                .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH),
+            // Round 43 Area C: bound before trim
+            // copy on the write path (both maps).
+            "title" to boundedTrimmedTruncate(
+                title, MAX_ANNOUNCEMENT_TITLE_LENGTH
+            ),
+            "body" to boundedTrimmedTruncate(
+                body, MAX_ANNOUNCEMENT_BODY_LENGTH
+            ),
             "startAt" to com.google.firebase.Timestamp(Date(effectiveStart)),
             "startAtMillis" to effectiveStart,
             "endAt" to com.google.firebase.Timestamp(Date(effectiveEnd)),
@@ -1398,9 +1518,11 @@ data class AnnouncementItem(
         }
         // Fix 118 (Round 6 S6-P3-1): stamp the author so a departing
         // owner's announcements can be found for cleanup.
-        if (authorEmail.isNotBlank()) {
-            map["authorEmail"] = authorEmail.trim()
-                .truncateSurrogateSafe(254)
+        val cleanAuthorEmail = boundedTrimmedTruncate(
+            authorEmail, 254
+        )
+        if (cleanAuthorEmail.isNotEmpty()) {
+            map["authorEmail"] = cleanAuthorEmail
         } else {
             // Round 17 Area C (P2-1): merge writes resurrect stale
             // fields — a cleared author must delete the cloud
@@ -1423,25 +1545,34 @@ data class AnnouncementItem(
                 com.google.firebase.firestore.FieldValue.delete()
             map["dispatched"] = true
         }
-        if (!imageUrl.isNullOrBlank() &&
-            (isValidHttpUrlWithHost(imageUrl.trim()) ||
-                isPreservableHttpUrl(imageUrl.trim()))
+        val cleanImageUrl = boundedTrimmedSpanOrNull(
+            imageUrl, MAX_ANNOUNCEMENT_URL_LENGTH
+        )
+        if (cleanImageUrl != null &&
+            (isValidHttpUrlWithHost(cleanImageUrl) ||
+                isPreservableHttpUrl(cleanImageUrl))
         ) {
-            map["imageUrl"] = imageUrl.trim()
+            map["imageUrl"] = cleanImageUrl
         } else {
             // Fix R2-A-P3-2: a merge write must clear a removed image, or
             // an edit that drops the banner keeps showing the old one.
             map["imageUrl"] = com.google.firebase.firestore.FieldValue.delete()
         }
         if (hasStoredButton) {
-            map["buttonText"] = buttonText?.trim()
-                ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
+            map["buttonText"] = buttonText?.let {
+                boundedTrimmedTruncate(
+                    it, MAX_ANNOUNCEMENT_BUTTON_LENGTH
+                )
+            }
             map["buttonAction"] = buttonAction.wireValue
-            if (!buttonUrl.isNullOrBlank() &&
-                (isValidHttpUrlWithHost(buttonUrl.trim()) ||
-                    isPreservableHttpUrl(buttonUrl.trim()))
+            val cleanButtonUrl = boundedTrimmedSpanOrNull(
+                buttonUrl, MAX_ANNOUNCEMENT_URL_LENGTH
+            )
+            if (cleanButtonUrl != null &&
+                (isValidHttpUrlWithHost(cleanButtonUrl) ||
+                    isPreservableHttpUrl(cleanButtonUrl))
             ) {
-                map["buttonUrl"] = buttonUrl.trim()
+                map["buttonUrl"] = cleanButtonUrl
             } else {
                 // Round 17 Area C (P2-1): a button kept but its
                 // link cleared — delete the stale cloud link
@@ -1453,9 +1584,12 @@ data class AnnouncementItem(
             map["button"] = buildMap<String, Any?> {
                 put(
                     "text",
-                    buttonText?.trim()?.truncateSurrogateSafe(
-                        MAX_ANNOUNCEMENT_BUTTON_LENGTH
-                    )
+                    buttonText?.let {
+                        boundedTrimmedTruncate(
+                            it,
+                            MAX_ANNOUNCEMENT_BUTTON_LENGTH
+                        )
+                    }
                 )
                 put("action", buttonAction.wireValue)
                 // Round 18 Area C (P2-2): nested alias fields
@@ -1473,11 +1607,11 @@ data class AnnouncementItem(
                     "link",
                     com.google.firebase.firestore.FieldValue.delete()
                 )
-                if (!buttonUrl.isNullOrBlank() &&
-                    (isValidHttpUrlWithHost(buttonUrl.trim()) ||
-                        isPreservableHttpUrl(buttonUrl.trim()))
+                if (cleanButtonUrl != null &&
+                    (isValidHttpUrlWithHost(cleanButtonUrl) ||
+                        isPreservableHttpUrl(cleanButtonUrl))
                 ) {
-                    put("url", buttonUrl.trim())
+                    put("url", cleanButtonUrl)
                 } else {
                     put(
                         "url",
@@ -1555,30 +1689,38 @@ data class AnnouncementItem(
         return JSONObject().apply {
             put("id", id)
             put(
-                "title", title.trim().truncateSurrogateSafe(
-                    MAX_ANNOUNCEMENT_TITLE_LENGTH
+                "title", boundedTrimmedTruncate(
+                    title, MAX_ANNOUNCEMENT_TITLE_LENGTH
                 )
             )
             put(
-                "body", body.trim().truncateSurrogateSafe(
-                    MAX_ANNOUNCEMENT_BODY_LENGTH
+                "body", boundedTrimmedTruncate(
+                    body, MAX_ANNOUNCEMENT_BODY_LENGTH
                 )
             )
-            if (!imageUrl.isNullOrBlank() &&
-                (isValidHttpUrlWithHost(imageUrl.trim()) ||
-                    isPreservableHttpUrl(imageUrl.trim()))
-            ) put("imageUrl", imageUrl.trim())
-            if (!buttonText.isNullOrBlank()) put(
-                "buttonText", buttonText.trim()
-                    .truncateSurrogateSafe(
-                        MAX_ANNOUNCEMENT_BUTTON_LENGTH
-                    )
+            val cleanImageUrl = boundedTrimmedSpanOrNull(
+                imageUrl, MAX_ANNOUNCEMENT_URL_LENGTH
+            )
+            if (cleanImageUrl != null &&
+                (isValidHttpUrlWithHost(cleanImageUrl) ||
+                    isPreservableHttpUrl(cleanImageUrl))
+            ) put("imageUrl", cleanImageUrl)
+            val cleanButtonText = buttonText?.let {
+                boundedTrimmedTruncate(
+                    it, MAX_ANNOUNCEMENT_BUTTON_LENGTH
+                )
+            }?.takeIf { it.isNotEmpty() }
+            if (cleanButtonText != null) put(
+                "buttonText", cleanButtonText
             )
             put("buttonAction", buttonAction.wireValue)
-            if (!buttonUrl.isNullOrBlank() &&
-                (isValidHttpUrlWithHost(buttonUrl.trim()) ||
-                    isPreservableHttpUrl(buttonUrl.trim()))
-            ) put("buttonUrl", buttonUrl.trim())
+            val cleanButtonUrl = boundedTrimmedSpanOrNull(
+                buttonUrl, MAX_ANNOUNCEMENT_URL_LENGTH
+            )
+            if (cleanButtonUrl != null &&
+                (isValidHttpUrlWithHost(cleanButtonUrl) ||
+                    isPreservableHttpUrl(cleanButtonUrl))
+            ) put("buttonUrl", cleanButtonUrl)
             put(
                 "startAtMillis", startAtMillis.coerceIn(
                     0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
@@ -1631,9 +1773,11 @@ data class AnnouncementItem(
                 )
             )
             // Fix 118 (Round 6 S6-P3-1): round-trip the author.
-            if (authorEmail.isNotBlank()) put(
-                "authorEmail",
-                authorEmail.trim().truncateSurrogateSafe(254)
+            val cleanAuthorEmail = boundedTrimmedTruncate(
+                authorEmail, 254
+            )
+            if (cleanAuthorEmail.isNotEmpty()) put(
+                "authorEmail", cleanAuthorEmail
             )
             put("cloudPublished", cloudPublished)
             put("needsRepush", needsRepush)
@@ -2305,12 +2449,20 @@ object AnnouncementParser {
             data["title"], data["heading"],
             data["headline"], data["name"],
             data["subject"]
-        ) ?: notificationTitle)?.trim().orEmpty()
+        ) ?: notificationTitle)?.let {
+            boundedTrimmedTruncate(
+                it, MAX_ANNOUNCEMENT_BODY_LENGTH
+            )
+        }.orEmpty()
         val body = (firstNonBlankString(
             data["body"], data["message"],
             data["description"], data["text"],
             data["content"], data["details"]
-        ) ?: notificationBody)?.trim().orEmpty()
+        ) ?: notificationBody)?.let {
+            boundedTrimmedTruncate(
+                it, MAX_ANNOUNCEMENT_BODY_LENGTH
+            )
+        }.orEmpty()
         if (id.isEmpty() && title.isEmpty() && body.isEmpty()) return null
         // Round 18 Area C (P3-9): a no-id push used to mint
         // push_<now>_<hash> — a NEW identity on every
@@ -3289,8 +3441,14 @@ object AnnouncementScheduleStore {
         maxItems: Int,
         nowMillis: Long = System.currentTimeMillis()
     ): List<AnnouncementItem> {
-        val boundedItems = items.take(500)
-        val sorted = boundedItems
+        // Round 43 Area C: no arbitrary head cap —
+        // take(500) before the pending exemption
+        // dropped a pending item sitting past 500
+        // despite "pending never evicted". The list
+        // is already materialised by the caller
+        // (getAll parses a bounded candidate set);
+        // pending/newest priority decides the cap.
+        val sorted = items
             .sortedByDescending { it.effectiveStartAtMillis }
         if (sorted.size <= maxItems) return sorted
         val pending = sorted.filter { !it.cloudPublished || it.needsRepush }
@@ -3374,10 +3532,72 @@ object AnnouncementScheduleStore {
             if (arr.length() > 500) {
                 prefs.preserveCorruptRaw(KEY_ITEMS, raw)
             }
+            // Round 43 Area C: PRIORITY candidate
+            // scan — the first 500 array entries
+            // parsed whole and a pending/newest item
+            // past them never read (then the next
+            // read-modify-write persisted its loss).
+            // Cheap field reads over a bounded
+            // window pick the candidates: pending
+            // first (malformed flags read pending,
+            // like fromJsonObject), then newest
+            // effective start; newest copy per id.
+            val examined = minOf(arr.length(), 5_000)
+            data class Candidate(
+                val index: Int,
+                val pending: Boolean,
+                val start: Long,
+                val updated: Long
+            )
+            val bestById = mutableMapOf<String, Candidate>()
+            for (i in 0 until examined) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.opt("id") as? String
+                    ?: continue
+                if (id.isBlank()) continue
+                val cloudRaw = obj.opt("cloudPublished")
+                val pending =
+                    (obj.has("cloudPublished") &&
+                        !obj.isNull("cloudPublished") &&
+                        cloudRaw !is Boolean) ||
+                        cloudRaw == false ||
+                        obj.opt("needsRepush") == true ||
+                        (obj.has("needsRepush") &&
+                            !obj.isNull("needsRepush") &&
+                            obj.opt("needsRepush")
+                                !is Boolean)
+                val candidate = Candidate(
+                    index = i,
+                    pending = pending,
+                    start = maxOf(
+                        obj.optLong("startAtMillis", 0L),
+                        obj.optLong("scheduledAtMillis", 0L)
+                    ),
+                    updated = obj.optLong(
+                        "updatedAtMillis", 0L
+                    )
+                )
+                val existing = bestById[id]
+                if (existing == null ||
+                    candidate.updated >= existing.updated
+                ) {
+                    bestById[id] = candidate
+                }
+            }
+            val candidateIndices = bestById.values
+                .sortedWith(
+                    compareByDescending<Candidate> {
+                        it.pending
+                    }.thenByDescending { it.start }
+                        .thenByDescending { it.updated }
+                )
+                .take(500)
+                .map { it.index }
             buildList {
-                for (i in 0 until minOf(arr.length(), 500)) {
+                for (i in candidateIndices) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    AnnouncementItem.fromJsonObject(obj)?.let { add(it) }
+                    AnnouncementItem.fromJsonObject(obj)
+                        ?.let { add(it) }
                 }
             }
         } catch (_: Exception) {
@@ -5251,27 +5471,110 @@ object AnnouncementFrequencyStore {
         key: String,
         legacyKey: String? = null
     ): JSONObject? {
-        var raw = readFrequencyRaw(prefs, key)
-        if (raw == null && legacyKey != null &&
-            legacyKey != key
-        ) {
+        fun parse(slot: String, raw: String?): JSONObject? {
+            if (raw.isNullOrBlank()) return null
+            return try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                prefs.preserveCorruptRaw(slot, raw)
+                null
+            }
+        }
+        val currentRaw = readFrequencyRaw(prefs, key)
+        val current = parse(key, currentRaw)
+        if (legacyKey == null || legacyKey == key) {
+            return current
+        }
+        val legacyRaw = readFrequencyRaw(prefs, legacyKey)
+            ?: return current
+        val legacy = parse(legacyKey, legacyRaw)
+        if (legacy == null) {
+            // Corrupt legacy preserved aside above;
+            // drop the slot so it is not re-parsed
+            // (and re-preserved) on every read.
+            prefs.edit().remove(legacyKey).apply()
+            return current
+        }
+        if (current == null) {
             // One-time legacy migration (F3): the old
             // ambiguous key's record moves to the
             // segmented key and the legacy slot goes.
-            raw = readFrequencyRaw(prefs, legacyKey)
-            if (raw != null) {
-                prefs.edit().putString(key, raw)
-                    .remove(legacyKey).apply()
+            prefs.edit().putString(key, legacyRaw)
+                .remove(legacyKey).apply()
+            return legacy
+        }
+        // Round 43 Area C (tombstone-merge twin):
+        // BOTH slots present — a write-first current
+        // record orphaned the legacy record whole,
+        // so its acted-on / show-once / dismissed
+        // stamps reset and the announcement
+        // re-showed. Merge field-wise, legacy as
+        // the older side: numeric stamps take the
+        // max, actedOn ORs, timestamps union
+        // (bounded tail scan, newest cap kept),
+        // any other legacy-only field carries over
+        // (bounded key scan). Merged record lands
+        // on the current key, legacy slot goes.
+        val merged = current
+        for (field in listOf(
+            "lastShownAtMillis", "dismissedAtMillis",
+            "lastSeenVersionMillis",
+            "actedOnVersionMillis",
+            "lastShownElapsedRealtime",
+            "dismissedAtElapsedRealtime"
+        )) {
+            val best = maxOf(
+                merged.optLong(field, 0L),
+                legacy.optLong(field, 0L)
+            )
+            if (best != 0L || merged.has(field)) {
+                merged.put(field, best)
             }
         }
-        if (raw == null) return null
-        if (raw.isBlank()) return null
-        return try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            prefs.preserveCorruptRaw(key, raw)
-            null
+        fun actedFlag(obj: JSONObject): Boolean =
+            when (val flag = obj.opt("actedOn")) {
+                is Boolean -> flag
+                is Number -> flag.toDouble() != 0.0
+                is String -> flag.trim()
+                    .lowercase(Locale.US) in
+                    setOf("true", "1", "yes", "on")
+                else -> false
+            }
+        if (actedFlag(merged) || actedFlag(legacy)) {
+            merged.put("actedOn", true)
         }
+        val stamps = sortedSetOf<Long>()
+        for (obj in listOf(legacy, merged)) {
+            val arr = obj.optJSONArray("timestamps")
+                ?: continue
+            val from = maxOf(
+                0, arr.length() -
+                    MAX_IMPRESSION_TIMESTAMPS * 10
+            )
+            for (i in from until arr.length()) {
+                val ts = arr.optLong(i, -1L)
+                if (ts > 0L) stamps.add(ts)
+            }
+        }
+        if (stamps.isNotEmpty()) {
+            val arr = JSONArray()
+            stamps.toList()
+                .takeLast(MAX_IMPRESSION_TIMESTAMPS)
+                .forEach { arr.put(it) }
+            merged.put("timestamps", arr)
+        }
+        val legacyKeys = legacy.keys()
+        var examined = 0
+        while (legacyKeys.hasNext() && examined < 64) {
+            val field = legacyKeys.next()
+            examined++
+            if (!merged.has(field)) {
+                merged.put(field, legacy.opt(field))
+            }
+        }
+        prefs.edit().putString(key, merged.toString())
+            .remove(legacyKey).apply()
+        return merged
     }
 
     // Round 37 Area C (F2): impression timestamps are
@@ -5517,12 +5820,31 @@ object AnnouncementFrequencyStore {
         fun evictPastCap(keys: List<String>, cap: Int) {
             if (keys.size <= cap) return
             // Cap before scan (F24): a corrupt mega
-            // key set never JSON-parses whole; past
-            // the parse window the excess evicts
-            // unparsed (preserved if corrupt-typed).
+            // key set never JSON-parses whole.
+            // Round 43 Area C: deterministic order,
+            // never map order — a bounded parse
+            // window (sorted keys) evicts its
+            // stalest first; only excess past the
+            // window evicts unparsed (preserved if
+            // corrupt-typed), so the cap still lands
+            // in one pass and recent records inside
+            // the window are protected by staleness.
             val excess = keys.size - cap
             val victims = if (keys.size > 2_000) {
-                keys.take(excess)
+                val sortedKeys = keys.sorted()
+                val window = sortedKeys.take(2_000)
+                val stalestFirst = window
+                    .sortedBy { staleness(it) }
+                val fromWindow = stalestFirst
+                    .take(minOf(excess, window.size))
+                if (fromWindow.size >= excess) {
+                    fromWindow
+                } else {
+                    val windowSet = window.toSet()
+                    fromWindow + sortedKeys
+                        .filter { it !in windowSet }
+                        .take(excess - fromWindow.size)
+                }
             } else {
                 keys.sortedBy { staleness(it) }
                     .take(excess)

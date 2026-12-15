@@ -330,6 +330,12 @@ internal object AskHistoryStore {
         // overlong line still yields its bounded head
         // exactly as the old trim+truncate judged it.
         val items = mutableListOf<AskHistoryItem>()
+        // Round 43 Area C: dedupe DURING the scan —
+        // the cap counted duplicates, so 20 copies
+        // of one query hid every distinct entry
+        // behind them (distinctBy after the cap
+        // returned 1).
+        val seen = mutableSetOf<Pair<AskMode, String>>()
         var start = 0
         var linesScanned = 0
         // Round 42 Area C (F14): garbage head must
@@ -360,7 +366,9 @@ internal object AskHistoryStore {
                         parts[1]
                     }).trim()
                         .truncateSurrogateSafe(MAX_QUERY_CHARS)
-                    if (query.isNotEmpty()) {
+                    if (query.isNotEmpty() &&
+                        seen.add(mode to query)
+                    ) {
                         items.add(AskHistoryItem(mode, query))
                     }
                 }
@@ -368,7 +376,7 @@ internal object AskHistoryStore {
             if (newline < 0) break
             start = newline + 1
         }
-        return items.distinctBy { it.mode to it.query }
+        return items
     }
 
     private const val MAX_LINE_CHARS = 4_096
@@ -2936,7 +2944,10 @@ private fun BookCard(
                         model = percentEncodeNonAsciiUrlSuffix(
                             entry.coverUrl
                         ) ?: entry.coverUrl.trim(),
-                        imageLoader = remember {
+                        // Round 43 Area C: shared
+                        // singleton loader, keyed
+                        // remember — never per-card.
+                        imageLoader = remember(context) {
                             safeAnnouncementImageLoader(context)
                         },
                         contentDescription = entry.title,

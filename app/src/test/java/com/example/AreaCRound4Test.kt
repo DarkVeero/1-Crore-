@@ -298,7 +298,9 @@ class AreaCRound4Test {
         assertFalse(isAllowedAskLink("https://exa_mple.com/x"))
         assertFalse(isAllowedAskLink("https://a..b.com/x"))
         assertFalse(isAllowedAskLink("https://.example.com/x"))
-        assertFalse(isAllowedAskLink("https://example.com./x"))
+        // Round 43 Area C: a single trailing root
+        // dot is a legit FQDN form (R42 F18).
+        assertTrue(isAllowedAskLink("https://example.com./x"))
         assertFalse(isAllowedAskLink("https://-bad-.com/x"))
         assertFalse(isAllowedAskLink("https://example.com:99999/x"))
         assertFalse(isAllowedAskLink("https://example.com\\@evil.example/x"))

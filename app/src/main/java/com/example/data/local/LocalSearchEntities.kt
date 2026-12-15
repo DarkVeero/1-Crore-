@@ -822,7 +822,15 @@ private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
     "ہفتم" to 7, "السابع" to 7, "سابع" to 7, "haftum" to 7,
     "ہشتم" to 8, "الثامن" to 8, "ثامن" to 8, "hashtum" to 8,
     "نہم" to 9, "التاسع" to 9, "تاسع" to 9, "nahum" to 9,
-    "دہم" to 10, "العاشر" to 10, "عاشر" to 10, "dahum" to 10
+    "دہم" to 10, "العاشر" to 10, "عاشر" to 10, "dahum" to 10,
+    // Round 43 Area C: English ordinals — "part
+    // first and second" carried no volume set.
+    // The dedup strip pattern derives from this
+    // map, so the strip span covers them too.
+    "first" to 1, "second" to 2, "third" to 3,
+    "fourth" to 4, "fifth" to 5, "sixth" to 6,
+    "seventh" to 7, "eighth" to 8, "ninth" to 9,
+    "tenth" to 10
 ).mapKeys { stripArabicDiacritics(it.key.lowercase()) }
 
 // Round 35 Area C (F3): Arabic volume words too,
@@ -943,6 +951,15 @@ internal fun ordinalPairBookVolumeNumbers(
             val word = words[i]
             val ordinal = BOOK_VOLUME_ORDINAL_WORDS[word]
             when {
+                // Round 43 Area C: darja guard on the
+                // reversed list — "aama awwal wa doum
+                // jild" is darja 1 + volume 2, never
+                // volumes {1, 2}; the ordinal that
+                // completes the darja phrase stops
+                // the collect.
+                ordinal != null && step < 0 && i > 0 &&
+                    words[i - 1] in DARJA_STAGE_WORDS ->
+                    break
                 ordinal != null -> {
                     if (rangePending &&
                         values.isNotEmpty()
@@ -957,9 +974,15 @@ internal fun ordinalPairBookVolumeNumbers(
                     rangePending = false
                     i += step
                 }
-                word == "و" && values.isNotEmpty() ->
+                // Round 43 Area C: Roman/English
+                // separators — "jild awwal wa doum",
+                // "part first and second" read only
+                // the first ordinal before.
+                word in setOf("و", "wa", "and") &&
+                    values.isNotEmpty() ->
                     i += step
-                word == "تا" && values.isNotEmpty() -> {
+                word in setOf("تا", "ta", "to") &&
+                    values.isNotEmpty() -> {
                     rangePending = true
                     i += step
                 }

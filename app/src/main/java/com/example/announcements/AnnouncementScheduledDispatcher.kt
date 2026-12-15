@@ -780,14 +780,17 @@ object AnnouncementScheduledDispatcher {
         // share ONE budget — max attempt wins and
         // every variant key is removed below.
         val canonicalVersion = parseRetryKey(key)?.second ?: 0L
+        // Round 43 Area C: exact matches first,
+        // wherever they sit in map order — a
+        // take(1_000) head missed the variant and
+        // its attempt budget reset.
         val variantKeys = prefs.all.keys.asSequence()
-            .take(1_000)
             .filter { candidate ->
                 val parsed = parseRetryKey(candidate)
                 parsed != null &&
                     parsed.first == announcementId &&
                     parsed.second == canonicalVersion
-            }.toList()
+            }.take(1_000).toList()
         val attempt = (variantKeys + key + legacyKey)
             .distinct()
             .maxOfOrNull {
@@ -806,8 +809,8 @@ object AnnouncementScheduledDispatcher {
         // order (re-arming a key moves it to the newest end);
         // legacy keys with no order entry sort oldest.
         val liveKeys = prefs.all.keys.asSequence()
-            .take(1_000)
-            .filter { parseRetryKey(it) != null }.toSet()
+            .filter { parseRetryKey(it) != null }
+            .toSet()
         val order = OrderedIdListStore.read(prefs, KEY_RETRY_ORDER, MAX_RETRY_KEYS)
             .filter { it in liveKeys && it != key && it != legacyKey }
             .toMutableList()
@@ -843,8 +846,8 @@ object AnnouncementScheduledDispatcher {
         // Exact-id parse, never a prefix: clearing "a" must
         // not wipe "a_1"'s attempts (P3-4).
         val removed = prefs.all.keys.asSequence()
-            .take(1_000)
             .filter { retryKeyBelongsTo(it, announcementId) }
+            .take(1_000)
             .toList()
         removed.forEach { editor.remove(it) }
         OrderedIdListStore.write(

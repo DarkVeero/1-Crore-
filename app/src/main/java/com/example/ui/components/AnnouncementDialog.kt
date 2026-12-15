@@ -156,45 +156,58 @@ private val URL_REGEX = Regex(
 // (opened, never closed) is not part of the URL.
 internal fun trimLinkifiedUrl(rawUrl: String): String {
     var end = rawUrl.length
-    // Round 42 Area C (F25): trailing emoji/symbol
-    // decoration is not part of the URL.
-    while (end > 0) {
-        val cp = Character.codePointBefore(rawUrl, end)
-        val isEmoji = cp in 0x1F000..0x1FAFF ||
-            cp in 0x2600..0x27BF ||
-            cp == 0xFE0F || cp == 0x200D ||
-            Character.getType(cp) ==
-            Character.OTHER_SYMBOL.toInt()
-        if (!isEmoji) break
-        end -= Character.charCount(cp)
-    }
-    var opens = rawUrl.count { it == '(' }
-    var closes = rawUrl.count { it == ')' }
-    while (end > 0) {
-        when (rawUrl[end - 1]) {
-            '.', ',', ';', '!', '?', ':', '\'', '"', '`',
-            // Round 39 Area C (F10): trailing markdown
-            // emphasis — "**https://…**" opened
-            // "https://…**", "_url_" / "~url~" alike.
-            // Trailing only: the loop never touches a
-            // leading or inner *, _ or ~.
-            '*', '_', '~',
-            '،', '؟', '۔', '؛', '“', '”', '‘', '’', '«', '»' ->
-                end--
-            ')' -> if (closes > opens) {
-                closes--
-                end--
-            } else {
-                return rawUrl.substring(0, end)
-            }
-            '(' -> if (opens > closes) {
-                opens--
-                end--
-            } else {
-                return rawUrl.substring(0, end)
-            }
-            else -> return rawUrl.substring(0, end)
+    // Round 43 Area C: emoji BEFORE punctuation
+    // (x🔥. / x🔥) / x🔥**)
+    // kept the emoji — the emoji pass ran once,
+    // before the punctuation pass. Loop both
+    // passes until stable.
+    while (true) {
+        val before = end
+        // Round 42 Area C (F25): trailing emoji/
+        // symbol decoration is not part of the URL.
+        while (end > 0) {
+            val cp = Character.codePointBefore(rawUrl, end)
+            val isEmoji = cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF ||
+                cp == 0xFE0F || cp == 0x200D ||
+                Character.getType(cp) ==
+                Character.OTHER_SYMBOL.toInt()
+            if (!isEmoji) break
+            end -= Character.charCount(cp)
         }
+        var opens = 0
+        var closes = 0
+        for (i in 0 until end) {
+            if (rawUrl[i] == '(') opens++
+            if (rawUrl[i] == ')') closes++
+        }
+        punct@ while (end > 0) {
+            when (rawUrl[end - 1]) {
+                '.', ',', ';', '!', '?', ':', '\'', '"', '`',
+                // Round 39 Area C (F10): trailing
+                // markdown emphasis — "**https://…**"
+                // opened "https://…**", "_url_" /
+                // "~url~" alike. Trailing only.
+                '*', '_', '~',
+                '،', '؟', '۔', '؛', '“', '”', '‘', '’',
+                '«', '»' ->
+                    end--
+                ')' -> if (closes > opens) {
+                    closes--
+                    end--
+                } else {
+                    break@punct
+                }
+                '(' -> if (opens > closes) {
+                    opens--
+                    end--
+                } else {
+                    break@punct
+                }
+                else -> break@punct
+            }
+        }
+        if (end == before) break
     }
     return rawUrl.substring(0, end)
 }
@@ -240,7 +253,33 @@ internal fun buildLinkifiedAnnouncementBody(
  * accept a non-image content type — the initial
  * URL was validated, its redirect target was not.
  */
+// Round 43 Area C: ONE shared loader (and its
+// OkHttp client/pools) for every card/dialog —
+// BookCard's unkeyed remember built a fresh
+// loader + client per card. Application context
+// only, so the singleton never leaks an Activity.
+@Volatile
+private var sharedSafeImageLoader: ImageLoader? = null
+
 internal fun safeAnnouncementImageLoader(
+    context: android.content.Context
+): ImageLoader {
+    sharedSafeImageLoader?.let { return it }
+    return synchronized(
+        AnnouncementDialogImageLoaderLock
+    ) {
+        sharedSafeImageLoader?.let { return@synchronized it }
+        val built = buildSafeAnnouncementImageLoader(
+            context.applicationContext
+        )
+        sharedSafeImageLoader = built
+        built
+    }
+}
+
+private object AnnouncementDialogImageLoaderLock
+
+private fun buildSafeAnnouncementImageLoader(
     context: android.content.Context
 ): ImageLoader {
     val client = okhttp3.OkHttpClient.Builder()

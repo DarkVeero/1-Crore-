@@ -165,26 +165,21 @@ object LocalDataSync {
     // itself stays; a blank link hides its button) —
     // never truncated, a cut URL is a wrong URL.
     internal fun boundedDataUrl(raw: String): String {
-        // Round 42 Area C (F15): judge length
-        // before trim copies a mega URL.
-        if (raw.length > MAX_DATA_URL_CHARS + 1_024) {
-            return ""
-        }
-        return raw.trim()
-            .takeIf { it.length <= MAX_DATA_URL_CHARS }
+        // Round 43 Area C: span-judged, never raw
+        // length — a valid URL padded past
+        // cap+1024 blanked whole. boundedTrimmedSpan
+        // scans only the padding runs and copies
+        // only the bounded span.
+        return com.example.data.BackupCodec
+            .boundedTrimmedSpan(raw, MAX_DATA_URL_CHARS)
             ?: ""
     }
 
-    /** Bounded trimmed id, judged before trim. */
-    internal fun boundedImportId(raw: String): String? {
-        if (raw.length > MAX_IMPORT_ID_CHARS + 1_024) {
-            return null
-        }
-        return raw.trim().takeIf {
-            it.isNotEmpty() &&
-                it.length <= MAX_IMPORT_ID_CHARS
-        }
-    }
+    /** Bounded trimmed id, span-judged. */
+    internal fun boundedImportId(raw: String): String? =
+        com.example.data.BackupCodec
+            .boundedTrimmedSpan(raw, MAX_IMPORT_ID_CHARS)
+            ?.takeIf { it.isNotEmpty() }
 
     /** F15: nesting depth judged before JSONObject. */
     internal fun jsonDepthAcceptable(
@@ -222,13 +217,24 @@ object LocalDataSync {
             .boundedTrimmedSpan(
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
             )?.lowercase() ?: return "book"
-        return when (span) {
-            "note", "notes" -> "notes"
+        // Round 43 Area C: paper/papers/past paper
+        // imported non-canonical and missed the
+        // DAO type equality (past_paper) whole.
+        // Separators normalise like the query side.
+        val normalized = span.replace('-', '_')
+            .replace(' ', '_')
+        return when (normalized) {
+            "note", "notes", "نوٹس", "نوتس" -> "notes"
             "book", "books" -> "book"
-            "shurooh", "shuroo", "sharh" -> "sharh"
-            "solution", "solutions", "guide" -> "guide"
+            "shurooh", "shuroo", "sharh",
+            "شرح", "شروح", "شروحات" -> "sharh"
+            "solution", "solutions", "guide",
+            "گائیڈ" -> "guide"
+            "paper", "papers", "past_paper",
+            "pastpaper", "پیپر", "پیپرز" ->
+                "past_paper"
             "" -> "book"
-            else -> span
+            else -> normalized
         }
     }
 
@@ -259,13 +265,25 @@ object LocalDataSync {
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
             )?.lowercase() ?: return null
         if (span.isEmpty()) return null
+        // Round 43 Area C: the import table is the
+        // query table (BOYS/GIRLS_AUDIENCE_WORDS)
+        // whole — لڑکوں/لڑکیوں/طلبہ/طالبات/
+        // بوائز/گرلز/talaba/talibat imported
+        // non-canonical and missed every audience
+        // equality/fetch.
         return when (span) {
             "boys", "boy", "male", "ladke", "ladka",
-            "larka", "larkay", "لڑکے", "لڑکا",
-            "بنین", "طالب" -> "boys"
+            "larka", "larkay", "talaba", "talba",
+            "لڑکوں", "لڑکے", "لڑکا", "طلبہ",
+            "طلبا", "طالب", "بنین", "بوائز" ->
+                "boys"
             "girls", "girl", "female", "ladki",
-            "larki", "larkiyan", "لڑکیاں", "لڑکی",
-            "بنات", "طالبہ", "خواتین" -> "girls"
+            "larki", "larkiyan", "talibat",
+            "talibaat", "لڑکیوں", "لڑکیاں",
+            "لڑکی", "طالبات", "طالبہ", "بنات",
+            "خواتین", "گرلز" -> "girls"
+            "student", "students" -> "students"
+            "general" -> "general"
             else -> span
         }
     }
@@ -345,16 +363,17 @@ object LocalDataSync {
     }
 
     // An optional trimmed field within [max] chars, or
-    // "" when over. The raw length is judged first
-    // (with a padding allowance) so a mega value is
-    // refused before trim copies it.
+    // "" when over. Span-judged (Round 43 Area C) so
+    // a mega value is refused before trim copies it
+    // and a padded-valid value still lands.
     private fun boundedOptionalField(
         raw: String,
         max: Int = MAX_IMPORT_SHORT_FIELD_CHARS
-    ): String {
-        if (raw.length > max + 1_024) return ""
-        return raw.trim().takeIf { it.length <= max } ?: ""
-    }
+    ): String =
+        // Round 43 Area C: span-judged like the
+        // URL/id bounds — padded-valid kept.
+        com.example.data.BackupCodec
+            .boundedTrimmedSpan(raw, max) ?: ""
 
     // An optional enum-like field (type/source/
     // language): trimmed + lowercased within the short
@@ -1373,10 +1392,17 @@ object LocalDataSync {
                 MAX_IMPORT_ANSWER_CHARS
             ) continue
             val hawalaRaw = obj.strOr("hawalaUr", "")
-            if (hawalaRaw.length >
-                MAX_IMPORT_REFERENCE_CHARS + 1_024
-            ) continue
-            val hawalaUr = hawalaRaw.trim()
+            // Round 43 Area C: span-judged — a hawala
+            // padded past cap+1024 dropped the whole
+            // durood row. Allowance covers the
+            // حوالہ: label stripped below; the final
+            // length check still judges the result.
+            val hawalaSpan = com.example.data.BackupCodec
+                .boundedTrimmedSpan(
+                    hawalaRaw,
+                    MAX_IMPORT_REFERENCE_CHARS + 16
+                ) ?: continue
+            val hawalaUr = hawalaSpan
                 .removePrefix("حوالہ:")
                 .removePrefix("حوالہ :")
                 .trim()
