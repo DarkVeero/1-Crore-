@@ -633,6 +633,13 @@ object FloatingCounterManager {
             userIdOverride = userIdOverride,
             todayKey = todayKey
         )
+        // Round 1 Area A: a refused tap (signed out / no real user)
+        // must not bump the session count or flash as if it counted —
+        // the bridge wrote nothing. Return the unchanged session count;
+        // the service checks snapshot.accepted before flashing.
+        if (!snapshot.accepted) {
+            return _state.value.sessionCount to snapshot
+        }
         // S-P3-3: atomic increment via updateAndGet — the returned count
         // is the one actually committed, so rapid taps can no longer
         // compute the same nextSessionCount twice.

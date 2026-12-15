@@ -15,7 +15,10 @@ import java.time.LocalDate
 data class WidgetCountsSnapshot(
     val userId: String,
     val todayCount: Long,
-    val totalCount: Long
+    val totalCount: Long,
+    // Round 1 Area A: false when the tap was refused (no signed-in
+    // user) so callers do not flash a count for a tap that never landed.
+    val accepted: Boolean = true
 )
 
 /**
@@ -33,17 +36,45 @@ object WidgetAndFloatingBridge {
     private const val KEY_CACHED_TODAY_COUNT = "cached_today_count"
     private const val KEY_CACHED_TOTAL_COUNT = "cached_total_count"
     private const val KEY_CACHED_DATE_KEY = "cached_date_key"
+    private const val KEY_CACHED_USER_ID = "cached_user_id"
+    private const val KEY_SIGNED_OUT = "signed_out"
     private const val KEY_UNSYNCED_TAP_COUNT = "unsynced_tap_count"
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun setActiveUserId(context: Context, userId: String?) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Round 1 Area A: the cached counts belong to one user. Sign-out
+        // (userId == null, called from the sign-out path) and switching
+        // accounts must clear them — the widget kept showing the
+        // previous user's today/total after sign-out, and the next user
+        // inherited them until the first refresh landed. The unsynced
+        // tap counter is per-user too. KEY_SIGNED_OUT also stops
+        // resolveUserId's database fallback from resurrecting the
+        // signed-out user (their profile row is still in Room).
+        val previousUserId = prefs.getString(KEY_ACTIVE_USER_ID, null)
+        val editor = prefs.edit()
         if (userId.isNullOrBlank()) {
-            prefs.edit().remove(KEY_ACTIVE_USER_ID).apply()
+            editor.remove(KEY_ACTIVE_USER_ID)
+            editor.putBoolean(KEY_SIGNED_OUT, true)
+            clearCachedCounts(editor)
         } else {
-            prefs.edit().putString(KEY_ACTIVE_USER_ID, userId.trim()).apply()
+            val trimmed = userId.trim()
+            editor.putString(KEY_ACTIVE_USER_ID, trimmed)
+            editor.remove(KEY_SIGNED_OUT)
+            if (previousUserId != null && previousUserId != trimmed) {
+                clearCachedCounts(editor)
+            }
         }
+        editor.apply()
+    }
+
+    private fun clearCachedCounts(editor: android.content.SharedPreferences.Editor) {
+        editor.remove(KEY_CACHED_TODAY_COUNT)
+        editor.remove(KEY_CACHED_TOTAL_COUNT)
+        editor.remove(KEY_CACHED_DATE_KEY)
+        editor.remove(KEY_CACHED_USER_ID)
+        editor.putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
     }
 
     fun getStoredActiveUserId(context: Context): String? {
@@ -68,14 +99,24 @@ object WidgetAndFloatingBridge {
         context: Context,
         todayCount: Long,
         totalCount: Long,
-        dateKey: String = LocalDate.now().toString()
+        dateKey: String = LocalDate.now().toString(),
+        // Round 1 Area A: the cache is keyed by its owner. Callers that
+        // resolved a user pass it; the rest fall back to the stored
+        // active user. With no owner the counts are not cached at all —
+        // anonymous counts would leak to whoever signs in next.
+        userId: String? = null
     ) {
+        if (userId?.trim() == FALLBACK_USER_ID) return
+        val ownerId = userId?.trim()?.takeIf { it.isNotBlank() }
+            ?: getStoredActiveUserId(context)
+            ?: return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putLong(KEY_CACHED_TODAY_COUNT, todayCount.coerceAtLeast(0L))
             .putLong(KEY_CACHED_TOTAL_COUNT, totalCount.coerceAtLeast(0L))
             .putString(KEY_CACHED_DATE_KEY, dateKey)
+            .putString(KEY_CACHED_USER_ID, ownerId)
             .apply()
     }
 
@@ -84,6 +125,14 @@ object WidgetAndFloatingBridge {
         todayKey: String = LocalDate.now().toString()
     ): Pair<Long, Long> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Round 1 Area A: only the active user's cache is readable —
+        // after sign-out or an account switch the previous user's
+        // counts must not render, even before the async refresh lands.
+        val activeUserId = getStoredActiveUserId(context)
+        val cachedUserId = prefs.getString(KEY_CACHED_USER_ID, null)
+        if (activeUserId == null || cachedUserId != activeUserId) {
+            return 0L to 0L
+        }
         val storedDate = prefs.getString(KEY_CACHED_DATE_KEY, null)
         val today = if (storedDate == todayKey) {
             prefs.getLong(KEY_CACHED_TODAY_COUNT, 0L).coerceAtLeast(0L)
@@ -106,6 +155,13 @@ object WidgetAndFloatingBridge {
             setActiveUserId(context, firebaseUid)
             return firebaseUid
         }
+        // Round 1 Area A: after an explicit sign-out the database
+        // fallback must not resurrect that user — their profile row
+        // stays in Room, so "latest profile" IS the signed-out user.
+        val signedOut = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SIGNED_OUT, false)
+        if (signedOut) return FALLBACK_USER_ID
         val latestFromDb = runCatching { db.userProfileDao().getLatestUserId() }.getOrNull()
         if (!latestFromDb.isNullOrBlank()) {
             setActiveUserId(context, latestFromDb)
@@ -131,7 +187,7 @@ object WidgetAndFloatingBridge {
         val dailyDao = db.dailyCountDao()
         val todayCount = dailyDao.getDay(userId, todayKey)?.count ?: 0L
         val totalCount = dailyDao.getTotalCountOnce(userId)
-        cacheLatestCounts(context, todayCount, totalCount, todayKey)
+        cacheLatestCounts(context, todayCount, totalCount, todayKey, userId = userId)
         return WidgetCountsSnapshot(
             userId = userId,
             todayCount = todayCount,
@@ -153,20 +209,30 @@ object WidgetAndFloatingBridge {
         // orphaned on sign-in. Refuse the write (and the sync queue) and
         // return an empty snapshot; the user must sign in first.
         if (userId == FALLBACK_USER_ID) {
-            return WidgetCountsSnapshot(userId = userId, todayCount = 0L, totalCount = 0L)
+            return WidgetCountsSnapshot(
+                userId = userId, todayCount = 0L, totalCount = 0L, accepted = false
+            )
         }
         val dailyDao = db.dailyCountDao()
         if (delta > 0L) {
+            // Round 1 Area A: stamp the day with the target in force,
+            // like DuroodRepository.incrementCount — pill/widget taps
+            // created the day with target 0, so History judged it by
+            // whatever target was set later (R4-C9).
+            val target = runCatching { db.userProfileDao().getProfile(userId)?.dailyTarget }
+                .getOrNull()?.takeIf { it > 0 }
+                ?: com.example.data.DuroodRepository.DEFAULT_DAILY_TARGET
             dailyDao.incrementDay(
                 userId = userId,
                 dateKey = todayKey,
                 delta = delta,
-                nowMillis = nowMillis
+                nowMillis = nowMillis,
+                target = target
             )
         }
         val todayCount = dailyDao.getDay(userId, todayKey)?.count ?: 0L
         val totalCount = dailyDao.getTotalCountOnce(userId)
-        cacheLatestCounts(appContext, todayCount, totalCount, todayKey)
+        cacheLatestCounts(appContext, todayCount, totalCount, todayKey, userId = userId)
         OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount)
 
         // Queue background WorkManager outbox sync (NO cloud write per single tap)

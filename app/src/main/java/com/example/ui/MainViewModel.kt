@@ -279,16 +279,33 @@ data class MainUiState(
         get() = (totalCount.toDouble() / DuroodRepository.ONE_CRORE.toDouble()).toFloat().coerceIn(0f, 1f)
 
     val progressPercentFormatted: String
-        get() = String.format(java.util.Locale.US, "%.2f%%", progressFraction * 100f)
-
-    val daysLeft: Long
-        get() = if (remaining <= 0L) 0L else ceil(remaining.toDouble() / dailyTarget.toDouble()).toLong()
-
-    val estimatedFinishDate: LocalDate
-        get() = currentDate.plusDays(daysLeft)
+        get() {
+            // Round 1 Area A: %.2f rounding showed 100.00% while counts
+            // were still left (9,999,999 / 1 Crore). Cap the display
+            // below 100 until the target is actually complete.
+            val percent = progressFraction * 100f
+            val capped = if (remaining > 0L) minOf(percent, 99.99f) else percent
+            return String.format(java.util.Locale.US, "%.2f%%", capped)
+        }
 
     val todayRemaining: Long
         get() = (dailyTarget.toLong() - todayCount).coerceAtLeast(0L)
+
+    // Round 1 Area A: credit today's remaining target. The old
+    // ceil(remaining / target) added a full extra day whenever today
+    // was still incomplete — remaining == one day's target with
+    // nothing counted today finished "tomorrow" instead of today.
+    // daysLeft is the number of days AFTER today still needed at the
+    // daily target, which is also the finish-date offset.
+    val daysLeft: Long
+        get() = when {
+            remaining <= 0L -> 0L
+            remaining <= todayRemaining -> 0L
+            else -> ceil((remaining - todayRemaining).toDouble() / dailyTarget.toDouble()).toLong()
+        }
+
+    val estimatedFinishDate: LocalDate
+        get() = currentDate.plusDays(daysLeft)
 }
 
 // Fix 320 (9 Dec 2026): one member's GROUP-ONLY Durood history inside
@@ -1683,10 +1700,14 @@ class MainViewModel(
             statusMessageFlow.value = result.fold(
                 onSuccess = { outcome ->
                     val totalRestored = outcome.restoredItems + restoredGroups
+                    // Round 1 Area A: parentheses — without them the
+                    // else branches swallowed the following terms, so
+                    // the ledger/skipped notes only appeared when no
+                    // groups were restored.
                     "Restored $totalRestored records safely (higher local counts preserved)." +
-                        if (restoredGroups > 0) " Includes $restoredGroups group${if (restoredGroups == 1) "" else "s"}." else "" +
-                        if (restoredLedgerDays > 0) " Includes $restoredLedgerDays group history day${if (restoredLedgerDays == 1) "" else "s"}." else "" +
-                        if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else ""
+                        (if (restoredGroups > 0) " Includes $restoredGroups group${if (restoredGroups == 1) "" else "s"}." else "") +
+                        (if (restoredLedgerDays > 0) " Includes $restoredLedgerDays group history day${if (restoredLedgerDays == 1) "" else "s"}." else "") +
+                        (if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else "")
                 },
                 onFailure = { "Invalid backup file." }
             )

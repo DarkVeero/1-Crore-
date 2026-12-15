@@ -64,7 +64,17 @@ interface DailyCountDao {
     @Query("SELECT COUNT(*) FROM daily_counts WHERE userId = :userId AND pendingSync = 1")
     fun observePendingDaysCount(userId: String): Flow<Int>
 
-    @Query("SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE userId = :userId AND pendingSync = 1")
+    // Round 1 Area A: the pending badge must show the UNSYNCED DELTA,
+    // not the whole day count — a day synced to 2,600 with 5 new taps
+    // read "2,605 Durood pending". Baseline -1 (never synced / unknown)
+    // keeps the whole count, which is genuinely all unsynced. A manual
+    // reduction below the baseline contributes 0 (the pending-days
+    // count still surfaces it).
+    @Query(
+        "SELECT COALESCE(SUM(CASE WHEN lastSyncedCount >= 0 " +
+            "THEN MAX(count - lastSyncedCount, 0) ELSE count END), 0) " +
+            "FROM daily_counts WHERE userId = :userId AND pendingSync = 1"
+    )
     fun observePendingDuroodTotal(userId: String): Flow<Long>
 
     @Query("SELECT * FROM daily_counts WHERE userId = :userId AND dateKey = :dateKey LIMIT 1")
@@ -174,6 +184,22 @@ interface DailyCountDao {
     // remainder, not the already-pushed part again.
     @Query("UPDATE daily_counts SET lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey")
     suspend fun updateLastSyncedCount(userId: String, dateKey: String, baseline: Long)
+
+    // Round 1 Area A: atomic post-push rebase — count becomes the
+    // pushed cloud value plus only taps after the push snapshot, in
+    // one UPDATE so a tap landing during reconciliation is counted
+    // (its increment either lands before, and is in count, or after,
+    // and adds on top) instead of being overwritten by an upsert of a
+    // stale read. Manual rows are excluded: their absolute push owns
+    // the count.
+    @Query(
+        "UPDATE daily_counts SET " +
+            "count = :finalCount + MAX(count - :snapshotCount, 0), " +
+            "pendingSync = CASE WHEN count > :snapshotCount THEN 1 ELSE 0 END, " +
+            "isManualEdit = 0, lastSyncedCount = :finalCount " +
+            "WHERE userId = :userId AND dateKey = :dateKey AND isManualEdit = 0"
+    )
+    suspend fun rebaseDayAfterPush(userId: String, dateKey: String, snapshotCount: Long, finalCount: Long)
 
     // Fix 135 (Round 9 B1): atomic compare-and-clear — the clear only
     // lands if the row still holds exactly the count + timestamp just
@@ -307,6 +333,17 @@ interface CustomCounterDao {
     // landed mid-push), the next push must send only the remainder.
     @Query("UPDATE custom_counters SET lastSyncedCount = :baseline WHERE id = :id")
     suspend fun updateCounterLastSyncedCount(id: String, baseline: Long)
+
+    // Round 1 Area A: atomic post-push rebase, mirroring
+    // rebaseDayAfterPush for custom counters.
+    @Query(
+        "UPDATE custom_counters SET " +
+            "currentCount = :finalCount + MAX(currentCount - :snapshotCount, 0), " +
+            "pendingSync = CASE WHEN currentCount > :snapshotCount THEN 1 ELSE 0 END, " +
+            "isManualEdit = 0, lastSyncedCount = :finalCount " +
+            "WHERE id = :id AND isManualEdit = 0"
+    )
+    suspend fun rebaseCounterAfterPush(id: String, snapshotCount: Long, finalCount: Long)
 
     // Fix 135 (Round 9 B1): same atomic compare-and-clear as
     // markDaySyncedIfUnchanged, for the custom-counter ensure loop.

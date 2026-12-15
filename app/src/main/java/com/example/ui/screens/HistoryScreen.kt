@@ -99,9 +99,12 @@ fun HistoryScreen(
     // Fix 243: only the current month stays open; past months collapse to
     // one row each. Fix 313 adds the year level (past years collapse to
     // one row each) and the week level (only the current week stays open).
-    var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
-    var expandedYears by remember { mutableStateOf(setOf<Int>()) }
-    var expandedWeeks by remember {
+    // Round 1 Area A: keyed on the current month/week — unkeyed, a
+    // month rollover while this screen stayed composed left the OLD
+    // month expanded and the new current month collapsed.
+    var expandedMonths by remember(currentYearMonth) { mutableStateOf(setOf(currentYearMonth)) }
+    var expandedYears by remember(currentYearMonth.year) { mutableStateOf(setOf<Int>()) }
+    var expandedWeeks by remember(currentYearMonth, weekOfMonth(uiState.currentDate)) {
         mutableStateOf(setOf(HistoryWeekKey(currentYearMonth, weekOfMonth(uiState.currentDate))))
     }
 

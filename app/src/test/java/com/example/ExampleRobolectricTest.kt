@@ -10137,6 +10137,134 @@ class ExampleRobolectricTest {
         assertEquals(listOf(today.toString()), state.days.map { it.dateKey })
         assertEquals(listOf(120L), state.days.map { it.count })
     }
+
+    // Round 1 Area A: backup decode bounds — over-cap counts/targets,
+    // future dateKeys/startedAt and duplicates are dropped/collapsed,
+    // and the display name is capped.
+    @Test
+    fun `round1 backupDecode caps futureDates dedupe and displayName`() {
+        val futureKey = LocalDate.now().plusDays(1).toString()
+        val longName = "A".repeat(200)
+        val json = """
+            {
+              "app": "1 Crore",
+              "profile": {
+                "displayName": "$longName",
+                "dailyTarget": 2600,
+                "startedAtMillis": ${System.currentTimeMillis() + 86_400_000L}
+              },
+              "dailyCounts": [
+                {"dateKey": "2026-11-14", "count": 100},
+                {"dateKey": "2026-11-14", "count": 250},
+                {"dateKey": "2026-11-13", "count": 100000001},
+                {"dateKey": "$futureKey", "count": 500}
+              ],
+              "customCounters": [
+                {"id": "c1", "name": "Zikr", "targetCount": 1000, "currentCount": 10},
+                {"id": "c1", "name": "Zikr", "targetCount": 1000, "currentCount": 40},
+                {"id": "c2", "name": "Over", "targetCount": 100000001, "currentCount": 1},
+                {"id": "c3", "name": "Over", "targetCount": 1000, "currentCount": 100000001}
+              ]
+            }
+        """.trimIndent()
+        val decoded = BackupCodec.decode(json)
+        assertEquals(80, decoded.displayName?.length)
+        assertNull(decoded.startedAtMillis)
+        assertEquals(listOf("2026-11-14" to 250L), decoded.days)
+        assertEquals(1, decoded.customCounters.size)
+        assertEquals(40L, decoded.customCounters.first().currentCount)
+    }
+
+    // Round 1 Area A: the pending badge total is the unsynced delta,
+    // not the whole day count.
+    @Test
+    fun `round1 pendingDuroodTotal shows unsynced delta only`() = runBlocking {
+        val userId = "round1_pending_${System.nanoTime()}"
+        // Synced to 2,600, 5 new taps -> contributes 5, not 2,605.
+        db.dailyCountDao().upsertDay(
+            DailyCountEntity(
+                userId = userId, dateKey = "2026-11-15", count = 2_605L,
+                pendingSync = true, lastSyncedCount = 2_600L
+            )
+        )
+        // Manual reduction below baseline -> contributes 0.
+        db.dailyCountDao().upsertDay(
+            DailyCountEntity(
+                userId = userId, dateKey = "2026-11-14", count = 50L,
+                pendingSync = true, isManualEdit = true, lastSyncedCount = 100L
+            )
+        )
+        // Never synced (baseline unknown) -> whole count is unsynced.
+        db.dailyCountDao().upsertDay(
+            DailyCountEntity(
+                userId = userId, dateKey = "2026-11-13", count = 400L,
+                pendingSync = true, lastSyncedCount = -1L
+            )
+        )
+        assertEquals(405L, db.dailyCountDao().observePendingDuroodTotal(userId).first())
+
+        // Round 1 Area A: post-push rebase keeps only mid-push taps on
+        // top of the pushed cloud value (snapshot 101, local 106 after
+        // 5 mid-push taps, correction made the pushed value 51).
+        db.dailyCountDao().upsertDay(
+            DailyCountEntity(
+                userId = userId, dateKey = "2026-11-12", count = 106L,
+                pendingSync = true, lastSyncedCount = 100L
+            )
+        )
+        db.dailyCountDao().rebaseDayAfterPush(userId, "2026-11-12", 101L, 51L)
+        val rebased = db.dailyCountDao().getDay(userId, "2026-11-12")
+        assertEquals(56L, rebased?.count)
+        assertEquals(true, rebased?.pendingSync)
+        assertEquals(51L, rebased?.lastSyncedCount)
+    }
+
+    // Round 1 Area A: widget cache is keyed by user and cleared on
+    // sign-out / account switch; pill taps stamp the day target and a
+    // refused (signed-out) tap does not flash.
+    @Test
+    fun `round1 widgetCache keyedByUser clearedOnSignOut pillTargetAndRefusedTap`() = runBlocking {
+        val userA = "round1_widget_a_${System.nanoTime()}"
+        val userB = "round1_widget_b_${System.nanoTime()}"
+        WidgetAndFloatingBridge.setActiveUserId(context, userA)
+        WidgetAndFloatingBridge.cacheLatestCounts(context, 10L, 100L, userId = userA)
+        assertEquals(10L to 100L, WidgetAndFloatingBridge.getCachedCounts(context))
+
+        // Sign-out clears it; anonymous caching is refused.
+        WidgetAndFloatingBridge.setActiveUserId(context, null)
+        assertEquals(0L to 0L, WidgetAndFloatingBridge.getCachedCounts(context))
+        WidgetAndFloatingBridge.cacheLatestCounts(context, 10L, 100L)
+        WidgetAndFloatingBridge.setActiveUserId(context, userB)
+        assertEquals(0L to 0L, WidgetAndFloatingBridge.getCachedCounts(context))
+
+        // Switching back does not resurrect user A's cache either.
+        WidgetAndFloatingBridge.cacheLatestCounts(context, 3L, 30L, userId = userB)
+        assertEquals(3L to 30L, WidgetAndFloatingBridge.getCachedCounts(context))
+        WidgetAndFloatingBridge.setActiveUserId(context, userA)
+        assertEquals(0L to 0L, WidgetAndFloatingBridge.getCachedCounts(context))
+
+        // Pill/widget increment stamps the profile's daily target.
+        db.userProfileDao().upsertProfile(
+            UserProfileEntity(
+                userId = userA, displayName = "Ahmad", dailyTarget = 313,
+                setupCompleted = true
+            )
+        )
+        val todayKey = LocalDate.now().toString()
+        val snapshot = WidgetAndFloatingBridge.incrementCountAndSync(
+            context = context, delta = 1L, db = db, userIdOverride = userA
+        )
+        assertTrue(snapshot.accepted)
+        assertEquals(313, db.dailyCountDao().getDay(userA, todayKey)?.dailyTarget)
+
+        // Signed-out tap is refused and does not bump/flash the pill.
+        WidgetAndFloatingBridge.setActiveUserId(context, null)
+        val (session, refused) = FloatingCounterManager.onFloatingButtonTapped(
+            context = context, db = db
+        )
+        assertFalse(refused.accepted)
+        assertEquals(0L, session)
+        assertEquals(0L, FloatingCounterManager.state.value.sessionCount)
+        assertNull(FloatingCounterManager.state.value.flashingNumber)
+    }
 }
-
-

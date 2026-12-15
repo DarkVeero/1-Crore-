@@ -493,8 +493,14 @@ internal object FloatingOverlayController {
             var flashScheduled = false
             var flashShown = false
             try {
-                val (resultValue, _) = withContext(Dispatchers.IO) {
+                val (resultValue, snapshot) = withContext(Dispatchers.IO) {
                     FloatingCounterManager.onFloatingButtonTapped(appContext)
+                }
+                // Round 1 Area A: a refused tap (signed out) flashes
+                // nothing — the finally below fades any pending flash
+                // back to the logo.
+                if (!snapshot.accepted) {
+                    return@launch
                 }
                 val latestState = FloatingCounterManager.state.value
                 if (!latestState.isRunning) {

@@ -304,7 +304,11 @@ private fun CustomCounterListItem(
     val fraction = (counter.currentCount.toDouble() / counter.targetCount.coerceAtLeast(1L).toDouble())
         .toFloat()
         .coerceIn(0f, 1f)
-    val percentLabel = String.format(Locale.US, "%.1f%%", fraction * 100f)
+    // Round 1 Area A: never show 100.0% before the counter completes.
+    val percentLabel = String.format(
+        Locale.US, "%.1f%%",
+        if (counter.currentCount < counter.targetCount) minOf(fraction * 100f, 99.9f) else fraction * 100f
+    )
 
     Surface(
         color = palette.cardSurface,
@@ -435,7 +439,11 @@ fun CustomCounterDetailScreen(
     val progressFraction = (counter.currentCount.toDouble() / counter.targetCount.coerceAtLeast(1L).toDouble())
         .toFloat()
         .coerceIn(0f, 1f)
-    val percentLabel = String.format(Locale.US, "%.1f%%", progressFraction * 100f)
+    // Round 1 Area A: never show 100.0% before the counter completes.
+    val percentLabel = String.format(
+        Locale.US, "%.1f%%",
+        if (counter.currentCount < counter.targetCount) minOf(progressFraction * 100f, 99.9f) else progressFraction * 100f
+    )
     val remaining = (counter.targetCount - counter.currentCount).coerceAtLeast(0L)
 
     Box(modifier = Modifier.fillMaxSize()) {

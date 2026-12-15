@@ -2613,4 +2613,144 @@ class ExampleUnitTest {
         assertEquals(1f, frameDone.ringT, 0.0001f)
         assertEquals(1f, frameDone.waveProgress, 0.0001f)
     }
+
+    // Round 1 Area A: a tap after another phone's manual correction
+    // (before syncing it) must not resurrect the corrected-away count.
+    @Test
+    fun manualCorrection_tapAfterCorrectionDoesNotResurrectDailyOrCustom() {
+        val t = 1_794_800_000_000L
+        // Daily: baseline 100, corrected to 50 on the other phone at
+        // t+1000, this phone tapped once at t+2000 without seeing it.
+        val daily = DuroodRepository.resolveDailyCountConflict(
+            uid = "u1", dateKey = "2026-11-16", todayDateKey = "2026-11-16",
+            local = DailyCountEntity(
+                "u1", "2026-11-16", count = 101L, pendingSync = true,
+                updatedAtMillis = t + 2_000L, lastSyncedCount = 100L
+            ),
+            cloudCount = 50L, cloudUpdatedAtMillis = t + 1_000L,
+            cloudManualEditAtMillis = t + 1_000L
+        )
+        assertEquals(51L, daily.count)
+        assertTrue(daily.pendingSync)
+        assertEquals(50L, daily.lastSyncedCount)
+
+        // Clock-skew variant: the correcting phone's clock ran behind,
+        // so its flag is OLDER than this row even though the correction
+        // happened after this row's last change.
+        val skewed = DuroodRepository.resolveDailyCountConflict(
+            uid = "u1", dateKey = "2026-11-16", todayDateKey = "2026-11-16",
+            local = DailyCountEntity(
+                "u1", "2026-11-16", count = 100L, pendingSync = false,
+                updatedAtMillis = t, lastSyncedCount = 100L
+            ),
+            cloudCount = 50L, cloudUpdatedAtMillis = t - 5_000L,
+            cloudManualEditAtMillis = t - 5_000L
+        )
+        assertEquals(50L, skewed.count)
+        assertFalse(skewed.pendingSync)
+        assertEquals(50L, skewed.lastSyncedCount)
+
+        // Clock-ahead variant: correction already incorporated
+        // (baseline == cloud) but its flag time is in this phone's
+        // future — a later tap must survive, not be re-adopted away.
+        val incorporated = DuroodRepository.resolveDailyCountConflict(
+            uid = "u1", dateKey = "2026-11-16", todayDateKey = "2026-11-16",
+            local = DailyCountEntity(
+                "u1", "2026-11-16", count = 51L, pendingSync = true,
+                updatedAtMillis = t, lastSyncedCount = 50L
+            ),
+            cloudCount = 50L, cloudUpdatedAtMillis = t + 86_400_000L,
+            cloudManualEditAtMillis = t + 86_400_000L
+        )
+        assertEquals(51L, incorporated.count)
+        assertTrue(incorporated.pendingSync)
+        assertEquals(50L, incorporated.lastSyncedCount)
+
+        // Unsynced taps from before the correction are preserved on
+        // top of the corrected count, not wiped by adopting it.
+        val preserved = DuroodRepository.resolveDailyCountConflict(
+            uid = "u1", dateKey = "2026-11-16", todayDateKey = "2026-11-16",
+            local = DailyCountEntity(
+                "u1", "2026-11-16", count = 130L, pendingSync = true,
+                updatedAtMillis = t, lastSyncedCount = 100L
+            ),
+            cloudCount = 50L, cloudUpdatedAtMillis = t + 1_000L,
+            cloudManualEditAtMillis = t + 1_000L
+        )
+        assertEquals(80L, preserved.count)
+        assertTrue(preserved.pendingSync)
+        assertEquals(50L, preserved.lastSyncedCount)
+
+        // Custom counter mirror: tap after correction, and the
+        // clock-ahead already-incorporated case.
+        val custom = DuroodRepository.resolveCustomCounterCount(
+            local = CustomCounterEntity(
+                id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+                currentCount = 101L, pendingSync = true,
+                updatedAtMillis = t + 2_000L, lastSyncedCount = 100L
+            ),
+            cloudCount = 50L, cloudUpdatedAtMillis = t + 1_000L,
+            cloudManualEditAtMillis = t + 1_000L
+        )
+        assertEquals(51L, custom.count)
+        assertTrue(custom.pendingSync)
+        assertEquals(50L, custom.lastSyncedCount)
+
+        val customIncorporated = DuroodRepository.resolveCustomCounterCount(
+            local = CustomCounterEntity(
+                id = "c1", userId = "u1", name = "Zikr", targetCount = 1000L,
+                currentCount = 51L, pendingSync = true,
+                updatedAtMillis = t, lastSyncedCount = 50L
+            ),
+            cloudCount = 50L, cloudUpdatedAtMillis = t + 86_400_000L,
+            cloudManualEditAtMillis = t + 86_400_000L
+        )
+        assertEquals(51L, customIncorporated.count)
+        assertTrue(customIncorporated.pendingSync)
+        assertEquals(50L, customIncorporated.lastSyncedCount)
+    }
+
+    // Round 1 Area A: percent never reads 100.00% before completion,
+    // and the finish date credits today's remaining target.
+    @Test
+    fun mainUiState_percentCapAndFinishDateCreditsToday() {
+        val today = LocalDate.of(2026, 11, 15)
+        val profile = UserProfileEntity(
+            userId = "u1", displayName = "Ahmad", dailyTarget = 2600
+        )
+        assertEquals(
+            "99.99%",
+            MainUiState(totalCount = 9_999_999L, profile = profile, currentDate = today)
+                .progressPercentFormatted
+        )
+        assertEquals(
+            "100.00%",
+            MainUiState(totalCount = 10_000_000L, profile = profile, currentDate = today)
+                .progressPercentFormatted
+        )
+
+        // One day's target left, nothing counted today: finishes today.
+        val finishesToday = MainUiState(
+            totalCount = 10_000_000L - 2_600L, todayCount = 0L,
+            profile = profile, currentDate = today
+        )
+        assertEquals(0L, finishesToday.daysLeft)
+        assertEquals(today, finishesToday.estimatedFinishDate)
+
+        // Same remainder but today's target already met: tomorrow.
+        val finishesTomorrow = MainUiState(
+            totalCount = 10_000_000L - 2_600L, todayCount = 2_600L,
+            profile = profile, currentDate = today
+        )
+        assertEquals(1L, finishesTomorrow.daysLeft)
+        assertEquals(today.plusDays(1), finishesTomorrow.estimatedFinishDate)
+
+        // Two days' target left, nothing counted today: tomorrow.
+        val twoDays = MainUiState(
+            totalCount = 10_000_000L - 5_200L, todayCount = 0L,
+            profile = profile, currentDate = today
+        )
+        assertEquals(1L, twoDays.daysLeft)
+        assertEquals(today.plusDays(1), twoDays.estimatedFinishDate)
+    }
 }

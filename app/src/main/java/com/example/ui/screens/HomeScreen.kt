@@ -1293,7 +1293,11 @@ private fun HomeCustomCounterRow(
     val ratio = (counter.currentCount.toDouble() / counter.targetCount.coerceAtLeast(1L).toDouble())
         .toFloat()
         .coerceIn(0f, 1f)
-    val pct = String.format(Locale.US, "%.1f%%", ratio * 100f)
+    // Round 1 Area A: never show 100.0% before the counter completes.
+    val pct = String.format(
+        Locale.US, "%.1f%%",
+        if (counter.currentCount < counter.targetCount) minOf(ratio * 100f, 99.9f) else ratio * 100f
+    )
 
     Column(
         modifier = Modifier

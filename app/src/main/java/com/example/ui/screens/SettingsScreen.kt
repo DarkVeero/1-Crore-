@@ -178,8 +178,11 @@ fun SettingsScreen(
         if (granted) {
             onUpdateReminders(true, r1Hour, r1Min, r2Hour, r2Min)
         } else {
+            // Round 1 Area A: denying the permission must not turn the
+            // reminders setting itself off — the warning row below
+            // already explains notifications are blocked, and granting
+            // later should find the setting as the user left it.
             localNotice = "Notification permission denied — enable it in Android settings for reminders."
-            onUpdateReminders(false, r1Hour, r1Min, r2Hour, r2Min)
         }
     }
 
@@ -190,8 +193,13 @@ fun SettingsScreen(
             scope.launch {
                 try {
                     val json = onExportBackupJson()
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
+                    // Round 1 Area A: a null stream is a failure, not a
+                    // success — the old ?.use skipped the write and
+                    // still announced "Backup saved successfully."
+                    val out = context.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Could not open the selected file.")
+                    out.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
                     }
                     localNotice = "Backup saved successfully."
                 } catch (e: Exception) {
@@ -298,7 +306,9 @@ fun SettingsScreen(
                     onClick = { showNameDialog = true }
                 )
                 HorizontalDivider(color = palette.hairline)
-                val yrs = DuroodRepository.ONE_CRORE.toDouble() / (uiState.dailyTarget * 365.0)
+                // Round 1 Area A: years from what is LEFT, not the full
+                // crore — halfway done at the same target is half the years.
+                val yrs = uiState.remaining.toDouble() / (uiState.dailyTarget * 365.0)
                 SettingsActionRow(
                     title = "Daily Plan",
                     subtitle = "${formatNumber(uiState.dailyTarget.toLong())} / day (≈ ${String.format(Locale.US, "%.1f", yrs)} years)",
@@ -789,6 +799,7 @@ fun SettingsScreen(
     if (showPlanDialog) {
         EditPlanDialog(
             initialDailyTarget = uiState.dailyTarget,
+            remainingCount = uiState.remaining,
             onDismiss = { showPlanDialog = false },
             onSave = {
                 onUpdatePlan(it)
@@ -1284,13 +1295,16 @@ private fun EditNameDialog(
 @Composable
 private fun EditPlanDialog(
     initialDailyTarget: Int,
+    // Round 1 Area A: years/daily conversions use the remaining count,
+    // not the full crore (defaults to the full target for a fresh plan).
+    remainingCount: Long = DuroodRepository.ONE_CRORE,
     onDismiss: () -> Unit,
     onSave: (Int) -> Unit
 ) {
     val palette = AppThemeColors.palette
     var dailyInput by remember { mutableStateOf(initialDailyTarget.toString()) }
     var yearsInput by remember {
-        val yrs = DuroodRepository.ONE_CRORE.toDouble() / (initialDailyTarget.coerceAtLeast(1) * 365.0)
+        val yrs = remainingCount.toDouble() / (initialDailyTarget.coerceAtLeast(1) * 365.0)
         // C-P3-2: 2 decimals so the years -> daily round-trip is exact
         // (2600/day shows 10.54, typing 10.54 back gives 2600 again).
         mutableStateOf(String.format(Locale.US, "%.2f", yrs))
@@ -1315,7 +1329,7 @@ private fun EditPlanDialog(
                             val yrs = filtered.toDoubleOrNull()
                             if (yrs != null && yrs > 0.0) {
                                 val computedDaily = ceil(
-                                    DuroodRepository.ONE_CRORE.toDouble() / (yrs * 365.0)
+                                    remainingCount.toDouble() / (yrs * 365.0)
                                 ).toLong().coerceIn(1L, DuroodRepository.ONE_CRORE)
                                 dailyInput = computedDaily.toString()
                             }
@@ -1334,7 +1348,7 @@ private fun EditPlanDialog(
                         dailyInput = filtered
                         val daily = filtered.toLongOrNull()
                         if (daily != null && daily > 0L) {
-                            val computedYears = DuroodRepository.ONE_CRORE.toDouble() / (daily * 365.0)
+                            val computedYears = remainingCount.toDouble() / (daily * 365.0)
                             yearsInput = String.format(Locale.US, "%.2f", computedYears)
                         }
                     },

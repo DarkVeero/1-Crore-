@@ -1598,9 +1598,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // push landed — record the cloud count as the new
                     // baseline so the next push sends only the remainder
                     // (taps that landed mid-push), not the pushed part
-                    // again. Only the baseline moves; count/pendingSync
-                    // are untouched.
-                    dailyDao.updateLastSyncedCount(uid, dateKey, finalCount)
+                    // again.
+                    // Round 1 Area A (manual-correction resurrection):
+                    // local > final is NOT always mid-push taps. When a
+                    // manual correction on another phone lowered the
+                    // cloud after this row's baseline was taken, the gap
+                    // is the corrected-away count; keeping the local
+                    // count and only moving the baseline made the next
+                    // push re-send that gap as a fresh delta, undoing
+                    // the correction. Rebase the count itself to the
+                    // pushed cloud value plus only the taps that landed
+                    // after the pre-push snapshot.
+                    val snapCount = snapshotByKey[dateKey]?.first
+                    if (snapCount == null) {
+                        dailyDao.updateLastSyncedCount(uid, dateKey, finalCount)
+                    } else {
+                        dailyDao.rebaseDayAfterPush(uid, dateKey, snapCount, finalCount)
+                    }
                     continue
                 }
                 if (finalCount > localAfter.count && !localAfter.isManualEdit) {
@@ -1744,11 +1758,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * that changed since the push snapshot stays pending for its own
      * push — never cleared unpushed.
      */
-    private suspend fun reconcilePushedCounter(snapshot: CustomCounterEntity, finalCount: Long) {
-        val localAfter = customDao.getCounter(snapshot.id) ?: return
+    // Round 1 Area A: NonCancellable, mirroring the daily reconciliation
+    // (Fix 185). The sync timeout could fire between the transaction
+    // commit in pushCustomCounterToCloud and these baseline writes —
+    // the delta already landed in the cloud but the baseline never
+    // moved, so the next sync re-sent the same delta and
+    // double-counted those taps.
+    private suspend fun reconcilePushedCounter(snapshot: CustomCounterEntity, finalCount: Long) =
+        withContext(NonCancellable) {
+        val localAfter = customDao.getCounter(snapshot.id) ?: return@withContext
         if (localAfter.currentCount > finalCount && !localAfter.isManualEdit) {
-            customDao.updateCounterLastSyncedCount(snapshot.id, finalCount)
-            return
+            // Round 1 Area A (manual-correction resurrection), mirroring
+            // the daily reconciliation: rebase to the pushed cloud value
+            // plus only taps after the push snapshot — keeping the local
+            // count would re-send a corrected-away gap as a fresh delta.
+            customDao.rebaseCounterAfterPush(snapshot.id, snapshot.currentCount, finalCount)
+            return@withContext
         }
         if (finalCount > localAfter.currentCount && !localAfter.isManualEdit) {
             if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
@@ -1762,12 +1787,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     )
                 )
             }
-            return
+            return@withContext
         }
         if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
             customDao.markCounterSyncedWithBaseline(snapshot.id, finalCount)
         }
-    }
+        }
 
     suspend fun deleteAllUserData(userId: String): Result<Unit> {
         return try {
@@ -3372,14 +3397,45 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // R4-C9: keep the day's recorded target; adopt the cloud's target only
             // when this device never recorded one for the day.
             val resolvedTarget = local.dailyTarget.takeIf { it > 0 } ?: cloudDailyTarget
+            // Round 1 Area A (manual-correction resurrection): the baseline
+            // says which cloud count this row already incorporates. If a
+            // manual correction exists in the cloud and the cloud count
+            // differs from that baseline, the correction is not yet
+            // incorporated here — no matter what the timestamps say. A
+            // tap on this phone after the correction (but before syncing
+            // it) made local.updatedAtMillis newer than the correction
+            // flag, so the timestamp rule below skipped the correction,
+            // kept the pre-correction count, and the next delta push
+            // resurrected the corrected-away amount. The same happened
+            // when the correcting phone's clock ran behind. Rebase
+            // instead: corrected cloud count + this row's unsynced taps
+            // (count - baseline), baseline moves to the cloud count.
+            if (cloudManualEditAtMillis > 0L && !local.isManualEdit &&
+                local.lastSyncedCount >= 0L && safeCloudCount != local.lastSyncedCount
+            ) {
+                val unsyncedTaps = (local.count - local.lastSyncedCount).coerceAtLeast(0L)
+                return local.copy(
+                    count = safeCloudCount + unsyncedTaps,
+                    pendingSync = unsyncedTaps > 0L,
+                    isManualEdit = false,
+                    dailyTarget = resolvedTarget,
+                    lastSyncedCount = safeCloudCount
+                )
+            }
             // Fix 120 (Round 7 S-P2-1): a manual correction on another phone
             // wins over this phone's older count, even when smaller. The
             // flag is the correction's client time; it only wins when it is
             // newer than this row's last change and this row is not itself
             // a newer manual edit. The adopted row's timestamp is at least
             // the flag time, so the flag cannot win twice (no ping-pong).
+            // Round 1 Area A (clock-skew variant): baseline == cloud count
+            // means this row already incorporates the correction, so the
+            // flag must never win again — with the correcting phone's
+            // clock ahead, its flag time stays in this phone's future and
+            // re-adopting the cloud count wiped every later tap.
             if (cloudManualEditAtMillis > 0L &&
                 cloudManualEditAtMillis > local.updatedAtMillis &&
+                !(local.lastSyncedCount >= 0L && local.lastSyncedCount == safeCloudCount) &&
                 !(local.isManualEdit && local.updatedAtMillis > cloudManualEditAtMillis)
             ) {
                 return local.copy(
@@ -3470,11 +3526,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             cloudManualEditAtMillis: Long = 0L
         ): ResolvedCustomCounterCount {
             val safeCloudCount = cloudCount.coerceAtLeast(0L)
+            // Round 1 Area A (manual-correction resurrection), same rule
+            // as days: a correction not yet incorporated (cloud count
+            // differs from this row's baseline) rebases the row to the
+            // corrected cloud count plus its unsynced taps, whatever the
+            // timestamps say — a tap after the correction, or a
+            // correcting clock running behind, must not resurrect the
+            // corrected-away amount on the next delta push.
+            if (cloudManualEditAtMillis > 0L && !local.isManualEdit &&
+                local.lastSyncedCount >= 0L && safeCloudCount != local.lastSyncedCount
+            ) {
+                val unsyncedTaps = (local.currentCount - local.lastSyncedCount).coerceAtLeast(0L)
+                return ResolvedCustomCounterCount(
+                    count = safeCloudCount + unsyncedTaps,
+                    pendingSync = unsyncedTaps > 0L,
+                    updatedAtMillis = local.updatedAtMillis,
+                    lastSyncedCount = safeCloudCount
+                )
+            }
             // Fix 120 (Round 7 S-P2-1), same rule as days: a manual
             // correction on another phone wins over this row's older
-            // count, even when smaller.
+            // count, even when smaller. Baseline == cloud count means
+            // the correction is already incorporated (clock-ahead flag
+            // must not wipe later taps).
             if (cloudManualEditAtMillis > 0L &&
                 cloudManualEditAtMillis > local.updatedAtMillis &&
+                !(local.lastSyncedCount >= 0L && local.lastSyncedCount == safeCloudCount) &&
                 !(local.isManualEdit && local.updatedAtMillis > cloudManualEditAtMillis)
             ) {
                 return ResolvedCustomCounterCount(
