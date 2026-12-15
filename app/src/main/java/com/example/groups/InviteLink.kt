@@ -784,9 +784,24 @@ object PendingInviteStore {
         val boundUserId = prefs
             .safeGetStringPreserving(KEY_BOUND_USER_ID, "")
             .orEmpty()
+        // Round 36 Area B F3: a present-but-corrupt
+        // binding is not unbound — peek/save already
+        // sentinel-protect it, but clear read it as
+        // blank, so another account's manual join of
+        // the same code cleared account A's pending
+        // slot. Same sentinel treatment here: the
+        // slot survives until expiry/reap.
+        val rawBound = prefs.rawPrefValue(KEY_BOUND_USER_ID)
+        val boundForDecision = if (rawBound != null &&
+            rawBound !is String && boundUserId.isBlank()
+        ) {
+            " corrupt-bound"
+        } else {
+            boundUserId
+        }
         if (shouldClearPendingInviteForAccount(
                 prefs.safeGetStringPreserving(KEY_CODE, null),
-                expectedCode, boundUserId, userId
+                expectedCode, boundForDecision, userId
             )
         ) {
             clearPendingInviteSlot(prefs)

@@ -417,9 +417,18 @@ class GroupRound35AreaBTest {
         )
         assertNull(GroupRepository.pendingRenameReplayName(null))
         assertNull(GroupRepository.pendingRenameReplayName("  "))
-        assertNull(
+        // Round 36 Area B F1: cap aligned to 80
+        // (canonicalGroupName + rules) — 61..80 is a
+        // valid group name; 81 is corrupt.
+        assertEquals(
+            "x".repeat(61),
             GroupRepository.pendingRenameReplayName(
                 "x".repeat(61)
+            )
+        )
+        assertNull(
+            GroupRepository.pendingRenameReplayName(
+                "x".repeat(81)
             )
         )
         assertNull(

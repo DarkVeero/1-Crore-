@@ -2985,23 +2985,52 @@ object GroupRepository {
 
     /**
      * Round 35 Area B F4: sane-name validation for a
-     * stored pending rename before it replays.
-     * renameGroup stores trim().truncate(60), so a
-     * stored value that is blank, over 60 chars, or
+     * stored pending rename before it replays. A
+     * stored value that is blank, over the cap, or
      * carries ISO control characters was never a
      * legitimate rename — it is corrupt and must not
      * overwrite the cloud name. Null = corrupt/absent;
      * the retry reconstructs from the optimistic
      * local name instead. Pure for tests.
+     * Round 36 Area B F1: the cap is 80, not 60 —
+     * renameGroup truncates at 60, but canonicalGroupName
+     * and the rules both accept 80, so a local/cloud
+     * name of 61..80 chars is a VALID group name. The
+     * old 60 cap made the reconstruct loop below
+     * re-mark that same valid name, write it to the
+     * cloud every refresh (bumping updatedAtMillis),
+     * and never clear (the replay-validated stored
+     * read was null, never equal to the landed name).
      */
     internal fun pendingRenameReplayName(
         storedName: String?
     ): String? {
         val clean = storedName?.trim().orEmpty()
-        if (clean.isEmpty() || clean.length > 60) return null
+        if (clean.isEmpty() || clean.length > 80) return null
         if (clean.any { it.isISOControl() }) return null
         return clean
     }
+
+    /**
+     * Round 36 Area B F1: the optimistic local name
+     * sanitized INTO replay shape for reconstruction
+     * — ISO controls stripped (renameGroup/decode
+     * preserve them, replay rejects them, so the raw
+     * local name re-marked verbatim looped forever),
+     * then the canonical trim/truncate(80)/trim. A
+     * valid 61..80 char name survives unmangled.
+     * Null when nothing sane remains (blank / all
+     * controls): the retry then clears the owed flag
+     * instead of re-marking an unreplayable name.
+     * Pure for tests.
+     */
+    internal fun reconstructedPendingRenameName(
+        localName: String
+    ): String? = pendingRenameReplayName(
+        canonicalGroupName(
+            localName.filterNot { it.isISOControl() }, ""
+        )
+    )
 
     // P1-2: clear a pending rename only when its value is still the
     // one that just landed — a newer rename queued meanwhile keeps
@@ -3057,8 +3086,18 @@ object GroupRepository {
         localTarget: Long?
     ): Pair<Long?, Boolean> {
         val value = raw?.toLongOrNull()
-        return if (value == null || value < 0L) {
-            localTarget to true
+        // Round 36 Area B F2: shape-validate the stored
+        // intent — setWeeklyTarget and the rules accept
+        // only 0 (remove) or 1..100,000,000. A corrupt
+        // "200000000" used to replay as intent, get
+        // rules-denied, and back off forever without
+        // ever reconstructing. Out-of-shape now
+        // reconstructs from the optimistic local target
+        // (clamped the way decode clamps it), same
+        // class as the rename reconstruction.
+        return if (value == null || value !in 0L..100_000_000L) {
+            localTarget?.takeIf { it > 0L }
+                ?.coerceAtMost(100_000_000L) to true
         } else {
             value.takeIf { it > 0L } to false
         }
@@ -3076,7 +3115,10 @@ object GroupRepository {
             userId, allowLegacy
         ) ?: return null
         val value = raw.toLongOrNull() ?: return null
-        return value.takeIf { it > 0L }
+        // Round 36 Area B F2: same shape as the intent
+        // validator — an out-of-range stored target is
+        // corrupt, not a newer intent to preserve.
+        return value.takeIf { it in 1L..100_000_000L }
     }
 
     // P1-2: value-checked clear (raw compare, so remove=0 is exact).
@@ -3130,6 +3172,75 @@ object GroupRepository {
         )
     }
 
+    /**
+     * Round 36 Area B F2: shape-validate a stored
+     * pending period before it replays. The writer
+     * only ever stores an exact wire kind, CUSTOM
+     * with a valid start<=end date range, or a
+     * non-CUSTOM kind with blank keys. The old read
+     * ran any garbage kind through fromWire (which
+     * defaults to WEEK) and carried invalid/reversed
+     * dates verbatim — a corrupt value pushed
+     * WEEK+stale dates over the cloud period or was
+     * rules-denied forever. Null = corrupt/absent;
+     * the retry reconstructs from the optimistic
+     * local period. Pure for tests.
+     */
+    internal fun pendingTargetPeriodIntent(
+        raw: String?
+    ): Triple<GroupPeriodKind, String, String>? {
+        val parts = raw?.split("|") ?: return null
+        if (parts.size != 3) return null
+        val kind = GroupPeriodKind.entries
+            .firstOrNull { it.wireValue == parts[0] }
+            ?: return null
+        val startKey = parts[1]
+        val endKey = parts[2]
+        return when (kind) {
+            GroupPeriodKind.CUSTOM ->
+                if (isValidGroupDateKey(startKey) &&
+                    isValidGroupDateKey(endKey) &&
+                    startKey <= endKey
+                ) {
+                    Triple(kind, startKey, endKey)
+                } else {
+                    null
+                }
+            else ->
+                if (startKey.isEmpty() && endKey.isEmpty()) {
+                    Triple(kind, "", "")
+                } else {
+                    null
+                }
+        }
+    }
+
+    /**
+     * Round 36 Area B F2: the optimistic local period
+     * sanitized INTO replay shape for reconstruction
+     * — decode keeps valid stale keys on a WEEK/MONTH
+     * group and blank/reversed keys on a CUSTOM one,
+     * so the raw local triple re-marked verbatim
+     * would fail validation again next refresh and
+     * loop. Non-CUSTOM drops its keys; a CUSTOM
+     * range that is not valid start<=end has no sane
+     * reconstruction (null — the retry clears the
+     * owed flag rather than inventing WEEK over the
+     * cloud period). Pure for tests.
+     */
+    internal fun reconstructedPendingTargetPeriod(
+        kind: GroupPeriodKind,
+        startKey: String,
+        endKey: String
+    ): Triple<GroupPeriodKind, String, String>? =
+        pendingTargetPeriodIntent(
+            "${kind.wireValue}|$startKey|$endKey"
+        ) ?: if (kind == GroupPeriodKind.CUSTOM) {
+            null
+        } else {
+            Triple(kind, "", "")
+        }
+
     private fun readPendingTargetPeriod(
         context: Context,
         groupId: String,
@@ -3141,9 +3252,7 @@ object GroupRepository {
             context, KEY_PENDING_TARGET_PERIOD_VALUE_PREFIX, groupId,
             userId, allowLegacy
         ) ?: return null
-        val parts = raw.split("|")
-        if (parts.size != 3) return null
-        return Triple(GroupPeriodKind.fromWire(parts[0]), parts[1], parts[2])
+        return pendingTargetPeriodIntent(raw)
     }
 
     // P1-2: value-checked clear for the period triple.
@@ -4076,7 +4185,21 @@ object GroupRepository {
         getLedgerScopedSinceDate(context)
         val raw = prefs.safeGetStringPreserving(KEY_GROUP_DAILY_LEDGER_JSON, null).orEmpty()
         if (raw.isBlank()) return linkedMapOf()
-        val result = linkedMapOf<String, MutableMap<String, MutableMap<String, Long>>>()]
+        val result = linkedMapOf<String, MutableMap<String, MutableMap<String, Long>>>()
+        // Round 36 Area B F5: day entries that cannot
+        // be recovered (corrupt-typed / out-of-range
+        // values, invalid date keys) are collected and
+        // preserved aside below — every ledger write
+        // rewrites the whole JSON, so dropping them
+        // here erased them silently on the next tap.
+        val unrecoverableDays = mutableListOf<String>()
+        fun noteUnrecoverableDay(entry: String) {
+            // Bounded: a corrupt mega-ledger must not
+            // build an unbounded preserved copy per read.
+            if (unrecoverableDays.size < 1_000) {
+                unrecoverableDays += entry
+            }
+        }
         runCatching {
             val root = JSONObject(raw)
             val topKeys = root.keys()
@@ -4114,7 +4237,13 @@ object GroupRepository {
                     while (dateKeys.hasNext() && dayCount < 50_000) {
                         val dateKey = dateKeys.next()
                         dayCount++
-                        if (!isValidGroupDateKey(dateKey)) continue
+                        if (!isValidGroupDateKey(dateKey)) {
+                            noteUnrecoverableDay(
+                                "$topKey|$gid|$dateKey=" +
+                                    daysObj.opt(dateKey)
+                            )
+                            continue
+                        }
                         // Round 11 Area B P3-7 (supersedes the
                         // Round 10 P3-15 read-drop): future days
                         // (clock skew / restored ledger) are
@@ -4128,8 +4257,30 @@ object GroupRepository {
                         // the visible days when their date
                         // arrives.
                         val rawCount = daysObj.opt(dateKey)
-                        val count = (rawCount as? Number)?.toLong() ?: continue
-                        if (count in 1L..100_000_000L) days[dateKey] = count
+                        // Round 36 Area B F5: integral
+                        // scalars only — Number.toLong()
+                        // truncated a corrupt Float 1.9 to
+                        // an invented 1, and a String count
+                        // dropped the day entirely. A
+                        // non-integral / non-numeric value
+                        // is unrecoverable: preserved aside
+                        // below, never invented, never
+                        // silently erased. A stored 0 is
+                        // legitimate absence (the writer
+                        // drops zero days), not corruption.
+                        val count = integralLongOrNull(rawCount)
+                        when {
+                            count == null ->
+                                noteUnrecoverableDay(
+                                    "$topKey|$gid|$dateKey=$rawCount"
+                                )
+                            count in 1L..100_000_000L ->
+                                days[dateKey] = count
+                            count != 0L ->
+                                noteUnrecoverableDay(
+                                    "$topKey|$gid|$dateKey=$rawCount"
+                                )
+                        }
                     }
                     if (days.isNotEmpty()) {
                         groups[gid] = capLedgerDays(days)
@@ -4148,6 +4299,15 @@ object GroupRepository {
             // only copy of the owed history.
             prefs.preserveCorruptRaw(KEY_GROUP_DAILY_LEDGER_JSON, raw)
             Log.w(LOG_TAG, "Group daily ledger JSON is corrupt; preserving it aside (groups registry untouched).", err)
+        }
+        if (unrecoverableDays.isNotEmpty()) {
+            // Deduped inside preserveCorruptRaw, so a
+            // repeat read of the same corrupt days does
+            // not grow the preserved copy.
+            prefs.preserveCorruptRaw(
+                KEY_GROUP_DAILY_LEDGER_JSON,
+                unrecoverableDays.joinToString("\n")
+            )
         }
         return result
     }
@@ -9694,8 +9854,16 @@ object GroupRepository {
                     context, pendingId, userId, entryOwner == null
                 )
             )
-            val pendingName = storedName ?: pendingGroup.name
-            if (storedName == null) {
+            // Round 36 Area B F1: reconstruct SANITIZED
+            // into replay shape — the raw local name
+            // (61..80 chars under the old cap, or ISO
+            // controls renameGroup/decode preserve)
+            // re-marked verbatim failed replay validation
+            // again, wrote the cloud every refresh, and
+            // the value-checked clear never fired.
+            val pendingName = storedName
+                ?: reconstructedPendingRenameName(pendingGroup.name)
+            if (storedName == null && pendingName != null) {
                 // Round 14 P2-7: entry outlived its value —
                 // reconstruct from the optimistic local name
                 // and re-mark entry+value together, or the
@@ -9719,6 +9887,20 @@ object GroupRepository {
                         markPendingRenameSync(context, pendingId, null, pending = false, userId = userId, clearLegacy = entryOwner == null)
                     CloudGroupFetch.Failed -> { /* keep the flag */ }
                 }
+                continue
+            }
+            if (pendingName == null) {
+                // Round 36 Area B F1: no sane name to
+                // replay or reconstruct (local name blank
+                // / all controls) — clear the owed flag
+                // instead of re-marking an unreplayable
+                // name and writing the cloud forever.
+                // The cloud name stands.
+                markPendingRenameSync(
+                    context, pendingId, null, pending = false,
+                    userId = userId,
+                    clearLegacy = entryOwner == null
+                )
                 continue
             }
             when (val outcome = renameGroupInFirestoreTransactionBestEffort(
@@ -9877,18 +10059,26 @@ object GroupRepository {
             val storedPeriod = readPendingTargetPeriod(
                 context, pendingId, userId, entryOwner == null
             )
-            val pendingPeriod = storedPeriod ?: Triple(
-                pendingGroup.targetPeriodKind,
-                pendingGroup.targetPeriodStartDateKey,
-                pendingGroup.targetPeriodEndDateKey
-            ).also { reconstructed ->
-                markPendingTargetPeriodSync(
-                    context, pendingId, reconstructed.first,
-                    reconstructed.second, reconstructed.third,
-                    pending = true,
-                    userId = if (entryOwner == null) "" else userId
-                )
-            }
+            // Round 36 Area B F2: a corrupt stored period
+            // (garbage kind, invalid/reversed CUSTOM
+            // range, stale non-CUSTOM keys) now reads
+            // absent here and reconstructs SANITIZED
+            // from the optimistic local period — the raw
+            // local triple re-marked verbatim could fail
+            // validation again and loop.
+            val pendingPeriod = storedPeriod
+                ?: reconstructedPendingTargetPeriod(
+                    pendingGroup.targetPeriodKind,
+                    pendingGroup.targetPeriodStartDateKey,
+                    pendingGroup.targetPeriodEndDateKey
+                )?.also { reconstructed ->
+                    markPendingTargetPeriodSync(
+                        context, pendingId, reconstructed.first,
+                        reconstructed.second, reconstructed.third,
+                        pending = true,
+                        userId = if (entryOwner == null) "" else userId
+                    )
+                }
             if (!pendingGroup.isOwner(userId)) {
                 when (val fetch = fetchCloudGroup(context, pendingId)) {
                     is CloudGroupFetch.Found -> {
@@ -9900,6 +10090,20 @@ object GroupRepository {
                         markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false, userId = userId, clearLegacy = entryOwner == null)
                     CloudGroupFetch.Failed -> { /* keep the flag */ }
                 }
+                continue
+            }
+            if (pendingPeriod == null) {
+                // Round 36 Area B F2: corrupt stored
+                // period AND no sane local reconstruction
+                // (CUSTOM with an invalid range) — clear
+                // the owed flag instead of inventing WEEK
+                // over the cloud period or denying
+                // forever. The cloud period stands.
+                markPendingTargetPeriodSync(
+                    context, pendingId, null, "", "",
+                    pending = false, userId = userId,
+                    clearLegacy = entryOwner == null
+                )
                 continue
             }
             val (kind, startKey, endKey) = pendingPeriod

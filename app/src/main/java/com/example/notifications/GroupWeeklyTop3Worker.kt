@@ -24,6 +24,7 @@ import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
 import com.example.safeGetBooleanPreserving
 import com.example.safeGetIntPreserving
+import com.example.toLongLosslessOrNull
 import com.example.groups.GroupItem
 import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
@@ -886,12 +887,23 @@ class GroupWeeklyTop3Worker(
         internal const val TOP3_MAX_OFFSET =
             Int.MAX_VALUE - TOP3_ID_BASE
 
-        /** A mapping value recovered from its raw form. */
+        /**
+         * A mapping value recovered from its raw form.
+         * Round 36 Area B F4: recover through the SAME
+         * lossless path safeGetIntPreserving uses —
+         * integral Float/Double included. The old
+         * Int/Long/String-only recovery left a
+         * Float-mapped live id invisible to the
+         * collision scan (re-allocatable to another
+         * group/week) and to both cancel paths, while
+         * safeGetIntPreserving honoured it as live.
+         * Non-integral Float/Double (1.9) recovers as
+         * null, never truncated into an invented id.
+         */
         internal fun recoveredTop3MappingId(raw: Any?): Int? =
             when (raw) {
-                is Int -> raw
-                is Long -> raw
-                    .takeIf {
+                is Number -> raw.toLongLosslessOrNull()
+                    ?.takeIf {
                         it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()
                     }?.toInt()
                 is String -> raw.trim().toIntOrNull()
@@ -1063,12 +1075,23 @@ class GroupWeeklyTop3Worker(
                     PREFS_NAME, Context.MODE_PRIVATE
                 )
                 for ((key, value) in prefs.all) {
-                    if (key.startsWith(
+                    // Round 36 Area B F4: cancel the
+                    // RECOVERED id (String/Long/Float
+                    // mappings included) — value-is-Int
+                    // only left a corrupt-typed mapping's
+                    // tray item up after sign-out.
+                    // Preserved corrupt copies are not
+                    // live mappings (their id may have
+                    // been reallocated), so they never
+                    // cancel here.
+                    if (!key.startsWith(
                             "group_top3_notification_id_"
-                        ) && value is Int && value != 0
+                        ) || CORRUPT_RAW_SUFFIX in key
                     ) {
-                        nm.cancel(value)
+                        continue
                     }
+                    val id = recoveredTop3MappingId(value)
+                    if (id != null && id != 0) nm.cancel(id)
                 }
             }
         }
@@ -1103,11 +1126,16 @@ class GroupWeeklyTop3Worker(
                     PREFS_NAME, Context.MODE_PRIVATE
                 )
                 for ((key, value) in prefs.all) {
-                    if (key.startsWith(prefix) &&
-                        value is Int && value != 0
+                    // Round 36 Area B F4: recovered id,
+                    // preserved copies excluded — see
+                    // cancelAllTrayNotifications.
+                    if (!key.startsWith(prefix) ||
+                        CORRUPT_RAW_SUFFIX in key
                     ) {
-                        nm.cancel(value)
+                        continue
                     }
+                    val id = recoveredTop3MappingId(value)
+                    if (id != null && id != 0) nm.cancel(id)
                 }
                 // Round 32 Area A F9: derive hash ids
                 // for a full year of weeks, not just the
