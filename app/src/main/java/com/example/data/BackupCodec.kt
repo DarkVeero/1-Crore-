@@ -141,7 +141,12 @@ object BackupCodec {
     const val FOREIGN_BACKUP_MESSAGE =
         "This backup file is not from 1 Crore — nothing was restored."
 
-    private fun isValidId(id: String): Boolean =
+    // Round 46 Area A F2: internal — the DAO heal
+    // judges and the push isolation judge a local
+    // row's identity with the SAME rules encode /
+    // decode / Firestore enforce, instead of each
+    // path discovering the refusal separately.
+    internal fun isValidId(id: String): Boolean =
         id.length in 1..MAX_ID_LENGTH && idRegex.matches(id)
 
     /**
@@ -491,7 +496,7 @@ object BackupCodec {
         }
     }
 
-    private fun isValidDateKey(dateKey: String): Boolean {
+    internal fun isValidDateKey(dateKey: String): Boolean {
         // F5: length judge before the regex — a mega
         // ledger key was regex-scanned whole.
         if (dateKey.length != 10) return false
@@ -508,7 +513,55 @@ object BackupCodec {
         }
     }
 
+    /**
+     * Round 46 Area A F2: encode outcome. A local row
+     * whose IDENTITY is invalid (a dateKey decode /
+     * Firestore refuse — future-dated past the +2d
+     * allowance, ancient, or not a date; a counter id
+     * outside the id shape) cannot be healed in place
+     * (the identity is the primary key) and must not
+     * fail the WHOLE backup forever, nor be dropped
+     * silently. [encodeWithOutcome] leaves exactly
+     * those rows out and counts them; the rows stay
+     * on the phone (quarantined in place — a
+     * future-dated day exports by itself once its
+     * date arrives) and the caller warns the user.
+     * Every other corrupt field still fails loudly.
+     */
+    data class EncodeOutcome(
+        val json: String,
+        val skippedInvalidDays: Int,
+        val skippedInvalidCounters: Int
+    ) {
+        val skippedInvalidTotal: Int
+            get() = skippedInvalidDays +
+                skippedInvalidCounters
+    }
+
+    /** Strict encode: an invalid-identity row fails
+     *  loudly (never a silent drop) for callers with
+     *  no warning channel. The export path uses
+     *  [encodeWithOutcome] and warns instead. */
     fun encode(
+        profile: UserProfileEntity?,
+        days: List<DailyCountEntity>,
+        customCounters: List<CustomCounterEntity> = emptyList(),
+        groups: List<JSONObject> = emptyList(),
+        groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
+    ): String {
+        val outcome = encodeWithOutcome(
+            profile, days, customCounters, groups,
+            groupDailyLedger
+        )
+        require(outcome.skippedInvalidTotal == 0) {
+            "Cannot export backup: " +
+                "${outcome.skippedInvalidTotal} record(s) " +
+                "have an invalid date or id."
+        }
+        return outcome.json
+    }
+
+    fun encodeWithOutcome(
         profile: UserProfileEntity?,
         days: List<DailyCountEntity>,
         customCounters: List<CustomCounterEntity> = emptyList(),
@@ -520,7 +573,7 @@ object BackupCodec {
         // count). Without it a restore brought the groups back with an
         // empty history.
         groupDailyLedger: Map<String, Map<String, Long>> = emptyMap()
-    ): String {
+    ): EncodeOutcome {
         // Round 2 Area A P3-9: export must not silently drop a day /
         // counter the decoder would reject (>100M count, future or
         // ancient date) — the old path wrote it, then the round-trip
@@ -563,11 +616,20 @@ object BackupCodec {
                 "Cannot export backup: profile edit time is invalid."
             }
         }
+        // Round 46 Area A F2: partition out the
+        // invalid-identity rows (counted for the
+        // caller's warning, kept on the phone);
+        // everything else validates exactly as before.
+        val validDays = days.filter { isValidDateKey(it.dateKey) }
+        val skippedInvalidDays = days.size - validDays.size
+        val activeCounters =
+            customCounters.filter { !it.isDeleted }
+        val validCounters =
+            activeCounters.filter { isValidId(it.id) }
+        val skippedInvalidCounters =
+            activeCounters.size - validCounters.size
         val seenDayKeys = mutableSetOf<String>()
-        for (day in days) {
-            require(isValidDateKey(day.dateKey)) {
-                "Cannot export backup: day ${capErrorDetailText(day.dateKey, 40)} has an invalid date."
-            }
+        for (day in validDays) {
             require(seenDayKeys.add(day.dateKey)) {
                 "Cannot export backup: duplicate day ${capErrorDetailText(day.dateKey, 40)}."
             }
@@ -586,10 +648,7 @@ object BackupCodec {
             }
         }
         val seenCounterIds = mutableSetOf<String>()
-        for (counter in customCounters.filter { !it.isDeleted }) {
-            require(isValidId(counter.id)) {
-                "Cannot export backup: a counter has an invalid id."
-            }
+        for (counter in validCounters) {
             require(seenCounterIds.add(counter.id)) {
                 "Cannot export backup: duplicate counter ${capErrorDetailText(counter.name, 80)}."
             }
@@ -659,7 +718,7 @@ object BackupCodec {
                 })
             }
             val arr = JSONArray()
-            days.sortedBy { it.dateKey }.forEach { day ->
+            validDays.sortedBy { it.dateKey }.forEach { day ->
                 arr.put(JSONObject().apply {
                     put("dateKey", day.dateKey)
                     put("count", day.count)
@@ -679,7 +738,7 @@ object BackupCodec {
             put("dailyCounts", arr)
 
             val countersArr = JSONArray()
-            customCounters.filter { !it.isDeleted }.forEach { c ->
+            validCounters.forEach { c ->
                 countersArr.put(JSONObject().apply {
                     put("id", c.id)
                     put("name", boundedTrimmedSpan(c.name, MAX_DISPLAY_NAME_LENGTH).orEmpty())
@@ -736,7 +795,11 @@ object BackupCodec {
                 "and could not be restored. Delete old " +
                 "groups or counters and export again."
         }
-        return encoded
+        return EncodeOutcome(
+            json = encoded,
+            skippedInvalidDays = skippedInvalidDays,
+            skippedInvalidCounters = skippedInvalidCounters
+        )
     }
 
     /**

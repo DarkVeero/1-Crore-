@@ -173,6 +173,85 @@ test("Authenticated owner can create, update, list, and delete valid custom coun
   await assertSucceeds(docRef.delete());
 });
 
+// Round 46 Area A F1: type-valid/rules-invalid docs heal.
+// A stored userId/dateKey disagreeing with the path, or a
+// future createdAt, denied EVERY update whole-doc forever
+// because the identity pins could never move. The heal arm
+// lets a pin move only when the stored value is itself
+// rules-invalid; a legit pin still cannot be rewritten.
+test("Rules-invalid identity/createdAt heals, legit pins refuse", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const future = new Date(Date.now() + 86400000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc(ALICE_UID).set({
+      ...validProfile(ALICE_UID),
+      userId: BOB_UID,
+      deleted: "yes",
+      deletedAtMillis: -5,
+      createdAt: future,
+    });
+    await db.collection("users").doc(ALICE_UID)
+      .collection("daily_counts").doc("2026-11-14").set({
+        ...validDailyCount(ALICE_UID, "2026-11-14", 1200),
+        userId: BOB_UID,
+        dateKey: "2020-01-01",
+        manualEditAtMillis: -5,
+        deltaPushIds: "junk",
+        createdAt: future,
+      });
+    await db.collection("users").doc(ALICE_UID)
+      .collection("custom_counters").doc("counter_1").set({
+        ...validCustomCounter(ALICE_UID, "Istighfar", 3300, 120),
+        userId: BOB_UID,
+        manualEditAtMillis: -5,
+        createdAt: future,
+      });
+  });
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+  const dayRef = profileRef.collection("daily_counts").doc("2026-11-14");
+  const counterRef = profileRef.collection("custom_counters").doc("counter_1");
+  // A push that leaves the damage in place still denies.
+  await assertFails(dayRef.update({ count: 1300, updatedAt: pastTimestamp() }));
+  // The repair ride lands: identity to the path, damaged
+  // optional fields healed/deleted, createdAt re-stamped.
+  await assertSucceeds(dayRef.update({
+    userId: ALICE_UID,
+    dateKey: "2026-11-14",
+    count: 1300,
+    manualEditAtMillis: 0,
+    deltaPushIds: {},
+    createdAt: pastTimestamp(),
+    updatedAt: pastTimestamp(),
+  }));
+  await assertSucceeds(counterRef.update({
+    userId: ALICE_UID,
+    currentCount: 130,
+    manualEditAtMillis: 0,
+    createdAt: pastTimestamp(),
+    updatedAt: pastTimestamp(),
+  }));
+  // The client deletes these fields; writing the
+  // rules-valid values judges the same arm here.
+  await assertSucceeds(profileRef.update({
+    userId: ALICE_UID,
+    deleted: false,
+    deletedAtMillis: 0,
+    createdAt: pastTimestamp(),
+    updatedAt: pastTimestamp(),
+  }));
+  // Legit pins cannot move after the heal.
+  await assertFails(dayRef.update({
+    userId: BOB_UID, updatedAt: pastTimestamp(),
+  }));
+  await assertFails(dayRef.update({
+    createdAt: pastTimestamp(), updatedAt: pastTimestamp(),
+  }));
+  await assertFails(profileRef.update({
+    createdAt: pastTimestamp(), updatedAt: pastTimestamp(),
+  }));
+});
+
 test("Invalid dateKey format, negative count, or invalid custom counter is rejected", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const col = aliceDb.collection("users").doc(ALICE_UID).collection("daily_counts");

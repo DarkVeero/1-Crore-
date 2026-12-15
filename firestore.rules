@@ -293,9 +293,27 @@ service cloud.firestore {
                        isValidId(userId) &&
                        request.auth.uid == userId &&
                        isValidUserProfile(incoming(), userId) &&
-                       incoming().userId == existing().userId &&
-                       incoming().createdAt == existing().createdAt &&
+                       // Round 46 Area A F1 (DEPLOY PENDING):
+                       // identity/createdAt heal arm. A stored
+                       // userId disagreeing with the path, or a
+                       // missing/non-timestamp/future createdAt,
+                       // is itself rules-invalid and denied
+                       // EVERY update whole-doc forever — the
+                       // pin could never move. The pin may move
+                       // only then, and isValidUserProfile pins
+                       // the incoming userId to the path and
+                       // createdAt to <= request.time, so a
+                       // legit identity/creation stamp still
+                       // cannot be rewritten.
+                       (!('userId' in existing()) ||
+                        existing().userId != userId ||
+                        incoming().userId == existing().userId) &&
+                       (!('createdAt' in existing()) ||
+                        !(existing().createdAt is timestamp) ||
+                        existing().createdAt > request.time ||
+                        incoming().createdAt == existing().createdAt) &&
                        affectedKeysKnownOrDropped([
+                         'userId', 'createdAt',
                          'displayName', 'dailyTarget', 'setupCompleted',
                          'reminder1Hour', 'reminder1Minute', 'reminder2Hour', 'reminder2Minute',
                          'remindersEnabled', 'themeMode', 'startedAtMillis', 'updatedAt',
@@ -334,10 +352,24 @@ service cloud.firestore {
                          isValidDateKey(dateKey) &&
                          request.auth.uid == userId &&
                          isValidDailyCount(incoming(), userId, dateKey) &&
-                         incoming().userId == existing().userId &&
-                         incoming().dateKey == existing().dateKey &&
-                         incoming().createdAt == existing().createdAt &&
+                         // Round 46 Area A F1 (DEPLOY PENDING):
+                         // identity/createdAt heal arm (profile
+                         // twin above) — pins move only when the
+                         // stored value is itself rules-invalid;
+                         // incoming is pinned to the path by
+                         // isValidDailyCount.
+                         (!('userId' in existing()) ||
+                          existing().userId != userId ||
+                          incoming().userId == existing().userId) &&
+                         (!('dateKey' in existing()) ||
+                          existing().dateKey != dateKey ||
+                          incoming().dateKey == existing().dateKey) &&
+                         (!('createdAt' in existing()) ||
+                          !(existing().createdAt is timestamp) ||
+                          existing().createdAt > request.time ||
+                          incoming().createdAt == existing().createdAt) &&
                          affectedKeysKnownOrDropped([
+                           'userId', 'dateKey', 'createdAt',
                            'count', 'clientUpdatedAt', 'dailyTarget', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
                            'manualEditAtMillis',
@@ -373,9 +405,18 @@ service cloud.firestore {
                          isValidId(counterId) &&
                          request.auth.uid == userId &&
                          isValidCustomCounter(incoming(), userId) &&
-                         incoming().userId == existing().userId &&
-                         incoming().createdAt == existing().createdAt &&
+                         // Round 46 Area A F1 (DEPLOY PENDING):
+                         // identity/createdAt heal arm (profile
+                         // twin above).
+                         (!('userId' in existing()) ||
+                          existing().userId != userId ||
+                          incoming().userId == existing().userId) &&
+                         (!('createdAt' in existing()) ||
+                          !(existing().createdAt is timestamp) ||
+                          existing().createdAt > request.time ||
+                          incoming().createdAt == existing().createdAt) &&
                          affectedKeysKnownOrDropped([
+                           'userId', 'createdAt',
                            'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
                            'manualEditAtMillis',

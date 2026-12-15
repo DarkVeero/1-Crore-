@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.example.data.BackupCodec
 import com.example.qa.truncateSurrogateSafe
 import kotlinx.coroutines.flow.Flow
 
@@ -169,12 +170,25 @@ internal fun cleanCounterNameInput(
  *  fields a heal write must repair even at zero
  *  count move — every field backup encode or the
  *  cloud rules refuse. A 0 dailyTarget / 0 stamp
- *  is legit (unrecorded), not heal. */
+ *  is legit (unrecorded), not heal.
+ *  Round 46 Area A F2: the IDENTITY is judged too.
+ *  An invalid dateKey (not a date, ancient, or
+ *  future past the +2d allowance) is refused by
+ *  backup encode and the cloud rules alike, and
+ *  no heal write can rename a primary key — the
+ *  row is quarantined in place: push/export skip
+ *  it with an honest warning and it stays on the
+ *  phone (a future-dated day heals by itself when
+ *  its date arrives). Judging it here keeps the
+ *  exact-cap refusal and the zero-move heal write
+ *  honest about the row instead of treating it as
+ *  a legit at-cap row. */
 internal fun dayRowNeedsHeal(
     existing: DailyCountEntity?,
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean = existing != null && (
-    existing.count !in 0L..100_000_000L ||
+    !BackupCodec.isValidDateKey(existing.dateKey) ||
+        existing.count !in 0L..100_000_000L ||
         existing.lastSyncedCount < -1L ||
         existing.lastSyncedCount > 100_000_000L ||
         existing.dailyTarget < 0 ||
@@ -184,12 +198,19 @@ internal fun dayRowNeedsHeal(
 
 /** Round 44 Area A F1 + Round 45 F3: custom twin
  *  of [dayRowNeedsHeal] (targetCount legit
- *  1..100M, name legit 1..80 non-blank). */
+ *  1..100M, name legit 1..80 non-blank).
+ *  Round 46 Area A F2: an invalid counter id is
+ *  judged exactly like an invalid dateKey (see
+ *  [dayRowNeedsHeal]) — quarantined in place,
+ *  skipped by push/export with a warning, never
+ *  silently dropped; deleting the counter in the
+ *  UI is the honest removal path. */
 internal fun counterRowNeedsHeal(
     existing: CustomCounterEntity?,
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean = existing != null && (
-    existing.currentCount !in 0L..100_000_000L ||
+    !BackupCodec.isValidId(existing.id) ||
+        existing.currentCount !in 0L..100_000_000L ||
         existing.lastSyncedCount < -1L ||
         existing.lastSyncedCount > 100_000_000L ||
         existing.targetCount !in 1L..100_000_000L ||
@@ -276,6 +297,26 @@ internal fun healedCounterForPush(
             healedTarget != counter.targetCount
     )
 }
+
+/**
+ * Round 46 Area A F3: which row a counter push may
+ * heal-and-push, judged on the FRESH row. The
+ * pending snapshot was this account's row, but a
+ * re-own (restore / account switch) landing before
+ * the push made the fresh row ANOTHER account's —
+ * returning it pushed that account's counter under
+ * this uid and reconciled it as this account's.
+ * A vanished row is likewise skipped (pushing the
+ * snapshot would resurrect a hard-deleted counter).
+ * Null = skip this counter entirely; the row stays
+ * exactly as it is for its real owner / deletion.
+ * Pure for tests.
+ */
+internal fun counterPushHealTarget(
+    snapshot: CustomCounterEntity,
+    fresh: CustomCounterEntity?
+): CustomCounterEntity? =
+    fresh?.takeIf { it.userId == snapshot.userId }
 
 /**
  * Round 45 Area A F1: pre-push heal of the

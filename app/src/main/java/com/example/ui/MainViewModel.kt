@@ -3563,14 +3563,25 @@ class MainViewModel(
             var lastError: Exception? = null
             repeat(EXPORT_SNAPSHOT_ATTEMPTS) {
                 val (encodedBefore, groupJsonBefore, ledgerBefore) = groupSide()
-                val encoded = repository.exportBackupJson(
-                    currentUserId, groupJsonBefore, ledgerBefore
-                )
+                val outcome =
+                    repository.exportBackupJsonWithWarnings(
+                        currentUserId, groupJsonBefore,
+                        ledgerBefore
+                    )
                 val (encodedAfter, _, ledgerAfter) = groupSide()
                 if (encodedBefore == encodedAfter &&
                     ledgerBefore == ledgerAfter
                 ) {
-                    return@withContext encoded
+                    // Round 46 Area A F2: quarantined
+                    // invalid-identity rows were left
+                    // out of the backup — tell the user
+                    // instead of a silent omission.
+                    if (outcome.warnings.isNotEmpty()) {
+                        statusMessageFlow.value =
+                            outcome.warnings
+                                .joinToString(" ")
+                    }
+                    return@withContext outcome.json
                 }
                 lastError = IllegalStateException(
                     "Counts changed during export — please try again."

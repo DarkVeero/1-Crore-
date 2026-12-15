@@ -348,6 +348,41 @@ private fun SharedPreferences.Editor.putCorruptMarker(
         fingerprints.takeLast(16)).joinToString("\n")
 )
 
+/**
+ * Round 46 Area A minor: may a chunk set whose
+ * marker count disagrees with the parts present be
+ * joined? Round 45 joined any SMALL-chunk mismatch
+ * (the arithmetic marker undercounted a small-chunk
+ * set: marker 1, parts 2) — but a small-chunk set
+ * whose marker count EXCEEDS the parts present is
+ * missing its tail: joining it and re-marking the
+ * truncated copy as complete destroyed the only
+ * evidence that more was preserved. Refuse that
+ * direction whole (partial set, manual recovery);
+ * the undercount direction (marker < parts, small
+ * chunks) still joins and re-marks, and a
+ * full-chunk mismatch refuses in both directions
+ * exactly as before. Pure for tests.
+ */
+internal fun corruptChunkSetJoinable(
+    markedCount: Int?,
+    partLengths: List<Int>
+): Boolean {
+    if (partLengths.isEmpty()) return false
+    if (markedCount == null ||
+        markedCount == partLengths.size
+    ) {
+        return true
+    }
+    if (markedCount > partLengths.size) return false
+    // Marker undercounts the parts present: only a
+    // small-chunk set (never written by the chunked
+    // writer) joins; a full-chunk set mismatching
+    // its marker is partial/corrupt either way.
+    return partLengths.dropLast(1)
+        .any { it != CORRUPT_RAW_CHUNK_CHARS }
+}
+
 /** The whole preserved copy for [key], chunks rejoined.
  * A partial/oversized chunk set reads null. */
 internal fun SharedPreferences.readPreservedCorruptRaw(
@@ -386,24 +421,19 @@ private fun SharedPreferences.readPreservedCorruptRawParts(
         parts.add(chunk)
     }
     if (parts.isEmpty()) return null to 0
-    if (markedCount != null && markedCount != parts.size) {
-        // Round 45 Area A F5: a set the chunked
-        // writer produced has every chunk but the
-        // last full-size — a count mismatch there
-        // is a genuinely partial set (missing tail)
-        // and still refuses whole. A SMALL non-last
-        // chunk was never written that way (a
-        // corrupt/manual split, or the arithmetic
-        // marker count the old re-mark wrote): the
-        // contiguous parts are the only copy, so
-        // they join and the next marker records
-        // their actual count instead of refusing
-        // the set forever.
-        val plausibleChunkedWrite = parts.dropLast(1)
-            .all { it.length == CORRUPT_RAW_CHUNK_CHARS }
-        if (plausibleChunkedWrite) {
-            return null to parts.size
-        }
+    // Round 45 Area A F5 + Round 46 minor: see
+    // corruptChunkSetJoinable — a small-chunk set
+    // the marker UNDERCOUNTS joins and re-marks
+    // with the actual part count; a set the marker
+    // says should have MORE parts than are present
+    // is missing its tail and refuses whole, small
+    // chunks or not, instead of joining truncated
+    // and re-marking it complete.
+    if (!corruptChunkSetJoinable(
+            markedCount, parts.map { it.length }
+        )
+    ) {
+        return null to parts.size
     }
     return parts.joinToString("") to parts.size
 }
