@@ -96,9 +96,10 @@ class AreaCRound32Test {
                 )
             )
         )
-        // A حصہ label with no number still falls back.
+        // Round 33 Area C (P4-1): حصہ اول is volume 1
+        // (ordinal word), the field wins over the title.
         assertEquals(
-            2,
+            1,
             books.volumeNumber(
                 BookEntry(title = "Kitab Jild 2", volume = "حصہ اول")
             )

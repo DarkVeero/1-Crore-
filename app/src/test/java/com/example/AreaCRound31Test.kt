@@ -388,9 +388,11 @@ class AreaCRound31Test {
                 )
             )
         }
-        // Prefix label with no number falls back.
+        // Round 33 Area C (P4-1): "Jild Awwal" carries
+        // its number as an ordinal word — volume 1,
+        // the field wins over the title.
         assertEquals(
-            2,
+            1,
             books.volumeNumber(
                 BookEntry(
                     title = "Bahar-e-Shariat Jild 2",

@@ -24,6 +24,7 @@ import com.example.data.local.normalizeBookVolume
 import com.example.data.local.mergeKeywordsNorm
 import com.example.announcements.isValidHttpUrlWithHost
 import com.example.data.local.normalizeKeywords
+import com.example.safeGetString
 import java.io.ByteArrayInputStream
 import java.io.File
 // (ByteArrayOutputStream went out with the old single-shot download;
@@ -177,9 +178,34 @@ object LocalDataSync {
     // re-export (fixed content, version not bumped) was skipped
     // forever by syncFile's version check.
     private const val SHA_PREFS_NAME = "one_crore_local_data_sha"
+    // Round 33 Area C (P3-2): a corrupt-typed stored SHA
+    // reads as absent — the typed getter threw out of
+    // syncFile on every sync, so the file never updated
+    // again. Absent is not trusted, though: see
+    // hasCorruptStoredSha256 / syncFile.
     internal fun storedSha256(context: Context, key: String): String? =
         context.applicationContext.getSharedPreferences(SHA_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(key, null)?.takeIf { it.isNotBlank() }
+            .safeGetString(key, null)?.takeIf { it.isNotBlank() }
+
+    // Round 33 Area C (P3-2): a PRESENT but unreadable
+    // SHA (wrong type, or blank — rememberSha256 never
+    // writes either) is corruption, not the pre-fix
+    // absent seed case. syncFile must not stamp the
+    // manifest SHA over it unverified (that would bless
+    // whatever file is on the phone and block a
+    // same-version re-export forever); it re-downloads,
+    // verifies the bytes against the manifest SHA and
+    // only then remembers it, overwriting the corrupt
+    // value.
+    internal fun hasCorruptStoredSha256(
+        context: Context,
+        key: String
+    ): Boolean {
+        val raw = context.applicationContext
+            .getSharedPreferences(SHA_PREFS_NAME, Context.MODE_PRIVATE)
+            .all[key] ?: return false
+        return raw !is String || raw.isBlank()
+    }
 
     internal fun rememberSha256(context: Context, key: String, sha256: String) {
         if (sha256.isBlank()) return
@@ -711,11 +737,18 @@ object LocalDataSync {
                     return true
                 }
                 val storedSha = storedSha256(context, key)
-                if (storedSha == null) {
+                if (storedSha == null &&
+                    !hasCorruptStoredSha256(context, key)
+                ) {
                     rememberSha256(context, key, file.sha256)
                     return true
                 }
                 if (storedSha == file.sha256.lowercase()) return true
+                // Round 33 Area C (P3-2): a corrupt stored
+                // SHA lands here too — fall through to the
+                // download + byte-level SHA verify below
+                // instead of stamping the manifest SHA over
+                // an unverified local file.
                 Log.i(TAG, "File $key sha changed at v${file.version}; re-importing")
             }
             val gzBytes = downloadResumable(context, key, file) ?: return false

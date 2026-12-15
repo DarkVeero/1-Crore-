@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.example.safeGetBoolean
 import com.example.safeGetInt
+import com.example.safeGetString
 import com.example.safeGetStringSet
 import android.os.SystemClock
 import com.example.BuildConfig
@@ -255,10 +256,51 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
     if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
     if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
     if (!clean.startsWith("https://", ignoreCase = true)) return false
+    // Round 33 Area C (P4-5): no backslash anywhere,
+    // like the Ask validator — browsers treat it as a
+    // path separator, so the opened destination can
+    // differ from the parsed one.
+    if ('\\' in clean) return false
     val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return false
     if (uri.userInfo != null) return false
     if (uri.port != -1 && uri.port !in 1..65535) return false
-    return !uri.host.isNullOrBlank()
+    // Round 33 Area C (P4-5): host LABELS validated,
+    // ported from the Ask validator (isAllowedAskLink)
+    // — "https://a..b", "https://-bad-.com" and the
+    // single label "https://com" passed the non-blank
+    // host check and rendered as dead/wrong buttons.
+    return hasValidHttpsHostLabels(uri.host)
+}
+
+/**
+ * Round 33 Area C (P4-5): the ONE host-label rule both
+ * https validators share (announcement URLs here, Ask
+ * links in isAllowedAskLink): at least two labels, each
+ * 1..63 chars of [a-z0-9] with interior hyphens only,
+ * total <= 253, no leading/trailing dot, and a final
+ * label that is a real TLD (letters, 2+) or an IPv4
+ * tail. [host] is the URI-parsed host (null = no host).
+ */
+internal fun hasValidHttpsHostLabels(host: String?): Boolean {
+    val cleanHost = host?.lowercase() ?: return false
+    if (cleanHost.length > 253 ||
+        cleanHost.startsWith(".") || cleanHost.endsWith(".")
+    ) {
+        return false
+    }
+    val labels = cleanHost.split(".")
+    if (labels.size < 2) return false
+    val labelPattern = Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+    if (labels.any {
+            it.isEmpty() || it.length > 63 ||
+                !labelPattern.matches(it)
+        }
+    ) {
+        return false
+    }
+    val last = labels.last()
+    return last.all { it.isDigit() } ||
+        (last.length >= 2 && last.all { it in 'a'..'z' })
 }
 
 /**
@@ -1603,7 +1645,7 @@ object AnnouncementScheduleStore {
     // Round 8 Area C (P2): pending-delete owner map (see
     // KEY_PENDING_DELETE_OWNERS). Callers hold AnnouncementStoreLock.
     private fun readPendingDeleteOwners(prefs: SharedPreferences): MutableMap<String, String> {
-        val raw = prefs.getString(KEY_PENDING_DELETE_OWNERS, null) ?: return mutableMapOf()
+        val raw = prefs.safeGetString(KEY_PENDING_DELETE_OWNERS, null) ?: return mutableMapOf()
         return try {
             val obj = JSONObject(raw)
             buildMap {
@@ -1654,8 +1696,8 @@ object AnnouncementScheduleStore {
         // pending owner. Without it the replay partition cannot
         // tell A's queued delete from B's.
         val owner = ownerUserId?.takeIf { it.isNotBlank() }
-            ?: prefs.getString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
-            ?: prefs.getString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+            ?: prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+            ?: prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
         val liveIds = OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS).toSet()
         val owners = readPendingDeleteOwners(prefs)
             .filterKeys { it in liveIds }.toMutableMap()
@@ -1751,9 +1793,9 @@ object AnnouncementScheduleStore {
         // them), an unstamped item is THEIRS, not the current
         // store owner's, and stays for the sign-out stamp to
         // attribute. A published copy drops any stale owner.
-        val storeOwner = prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+        val storeOwner = prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)
             ?.takeIf { it.isNotBlank() }
-        val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+        val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
             ?.takeIf { it.isNotBlank() }
         val effectiveItem = when {
             !item.isPendingWork ->
@@ -1914,7 +1956,7 @@ object AnnouncementScheduleStore {
         // store aborted every reader (incl. the pre-26
         // tray sweep). Corrupt reads as empty.
         val raw = runCatching {
-            prefs.getString(KEY_ITEMS, null)
+            prefs.safeGetString(KEY_ITEMS, null)
         }.getOrNull() ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
@@ -2201,9 +2243,9 @@ object AnnouncementScheduleStore {
             // Same attribution guard as saveAnnouncement.
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val storeOwner = prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+            val storeOwner = prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)
                 ?.takeIf { it.isNotBlank() }
-            val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+            val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
                 ?.takeIf { it.isNotBlank() }
             val stampedOwner = stored.pendingOwnerUserId.takeIf { it.isNotBlank() }
                 ?: storeOwner?.takeIf {
@@ -2257,15 +2299,22 @@ object AnnouncementScheduleStore {
     }
 
     // Round 7 Area C (P2): owner stamps (see KEY_STORE_OWNER_USER_ID).
+    // Round 33 Area C (P3-2): every typed prefs read in
+    // this store goes through the shared safeGet*
+    // helpers — a corrupt-typed value (owner stamps,
+    // pending-delete owners, items, audience context,
+    // frequency/global state) reads as its default for
+    // that read instead of throwing ClassCastException
+    // out of whichever path touched it first.
     fun storeOwnerUserId(context: Context): String? =
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+            .safeGetString(KEY_STORE_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
 
     fun pendingOwnerUserId(context: Context): String? =
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
+            .safeGetString(KEY_PENDING_OWNER_USER_ID, null)?.takeIf { it.isNotBlank() }
 
     /**
      * Stamp [userId] as store owner. Round 8 Area C (P2): legacy
@@ -2280,7 +2329,7 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+            val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
                 ?.takeIf { it.isNotBlank() }
             val editor = prefs.edit().putString(KEY_STORE_OWNER_USER_ID, userId)
             if (legacyPendingOwner == null) {
@@ -2368,9 +2417,9 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val storeOwner = prefs.getString(KEY_STORE_OWNER_USER_ID, null)
+            val storeOwner = prefs.safeGetString(KEY_STORE_OWNER_USER_ID, null)
                 ?.takeIf { it.isNotBlank() }
-            val legacyPendingOwner = prefs.getString(KEY_PENDING_OWNER_USER_ID, null)
+            val legacyPendingOwner = prefs.safeGetString(KEY_PENDING_OWNER_USER_ID, null)
                 ?.takeIf { it.isNotBlank() }
             // Round 8 Area C (P3): unstamped pending work is
             // stamped with the SIGNING-OUT uid (falling back to
@@ -2770,7 +2819,7 @@ object AnnouncementFrequencyStore {
         zoneId: ZoneId = ZoneId.systemDefault()
     ): AnnouncementAudienceContext? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(audienceContextKey(userId), null) ?: return null
+        val raw = prefs.safeGetString(audienceContextKey(userId), null) ?: return null
         return try {
             val obj = JSONObject(raw)
             val cachedAtMillis = obj.optLong("cachedAtMillis", 0L)
@@ -3469,7 +3518,7 @@ object AnnouncementFrequencyStore {
 
     private fun readRecord(context: Context, userId: String, announcementId: String): StoredRecord {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(stateKey(userId, announcementId), null) ?: return StoredRecord()
+        val raw = prefs.safeGetString(stateKey(userId, announcementId), null) ?: return StoredRecord()
         return try {
             val obj = JSONObject(raw)
             val arr = obj.optJSONArray("timestamps") ?: JSONArray()
@@ -3531,7 +3580,7 @@ object AnnouncementFrequencyStore {
         val stateKeys = prefs.all.keys.filter { it.startsWith("ann_state_") }
         if (stateKeys.size <= MAX_FREQUENCY_RECORDS) return
         fun staleness(key: String): Long = try {
-            val obj = JSONObject(prefs.getString(key, null) ?: "")
+            val obj = JSONObject(prefs.safeGetString(key, null) ?: "")
             // Round 4 Area C (P3): a show-once/acted-on record
             // written before the show stamp existed may carry
             // only its version stamps — count those as activity
@@ -3558,7 +3607,7 @@ object AnnouncementFrequencyStore {
 
     private fun readGlobalRecord(context: Context, userId: String): GlobalStoredRecord {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(globalStateKey(userId), null) ?: return GlobalStoredRecord()
+        val raw = prefs.safeGetString(globalStateKey(userId), null) ?: return GlobalStoredRecord()
         return try {
             val obj = JSONObject(raw)
             val arr = obj.optJSONArray("timestamps") ?: JSONArray()
@@ -3601,7 +3650,7 @@ object AnnouncementFrequencyStore {
 
     private fun readPushGlobalRecord(context: Context, userId: String): GlobalStoredRecord {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(pushGlobalStateKey(userId), null) ?: return GlobalStoredRecord()
+        val raw = prefs.safeGetString(pushGlobalStateKey(userId), null) ?: return GlobalStoredRecord()
         return try {
             val obj = JSONObject(raw)
             val arr = obj.optJSONArray("timestamps") ?: JSONArray()

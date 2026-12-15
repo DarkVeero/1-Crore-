@@ -417,13 +417,16 @@ class AreaCRound30Test {
     }
 
     // F9: a non-numeric volume label no longer blocks
-    // the title parse; a label alone stays unnumbered,
-    // an invalid numeric volume still refuses.
+    // the title parse; an invalid numeric volume still
+    // refuses. Round 33 Area C (P4-1): "Hissa Awwal"
+    // is no longer a numberless label — the ordinal
+    // word IS volume 1 and the volume field wins over
+    // the title, exactly as "Hissa 1" would.
     @Test
     fun volumeLabelFallsBackToTitle() {
         val books = BookRepository(context, db)
         assertEquals(
-            2,
+            1,
             books.volumeNumber(
                 BookEntry(
                     title = "Bahar-e-Shariat Jild 2",
@@ -431,7 +434,8 @@ class AreaCRound30Test {
                 )
             )
         )
-        assertNull(
+        assertEquals(
+            1,
             books.volumeNumber(
                 BookEntry(
                     title = "Bahar-e-Shariat",

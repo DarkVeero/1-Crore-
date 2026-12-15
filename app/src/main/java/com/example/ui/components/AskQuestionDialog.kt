@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.example.announcements.hasValidHttpsHostLabels
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
@@ -85,6 +86,7 @@ import com.example.qa.QaRepository
 import com.example.qa.QaTopicRow
 import com.example.qa.runCatchingCancellable
 import com.example.qa.truncateSurrogateSafe
+import com.example.safeGetString
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -245,10 +247,10 @@ internal object AskHistoryStore {
         // absent (v1 still migrates) and a corrupt v1
         // as empty, never a ClassCastException.
         val v2 = runCatching {
-            prefs.getString(KEY_HISTORY, null)
+            prefs.safeGetString(KEY_HISTORY, null)
         }.getOrNull()
         val raw = v2 ?: runCatching {
-            prefs.getString(KEY_HISTORY_V1, "")
+            prefs.safeGetString(KEY_HISTORY_V1, "")
         }.getOrNull() ?: ""
         if (raw.isBlank()) return emptyList()
         return raw.split("\n").mapNotNull { line ->
@@ -331,18 +333,11 @@ internal fun isAllowedAskLink(url: String): Boolean {
     if (!uri.scheme.equals("https", ignoreCase = true)) return false
     if (uri.userInfo != null) return false
     if (uri.port != -1 && uri.port !in 1..65535) return false
-    val host = uri.host?.lowercase() ?: return false
-    if (host.length > 253 || host.startsWith(".") || host.endsWith(".")) return false
-    val labels = host.split(".")
-    if (labels.size < 2) return false
-    val labelPattern = Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?")
-    if (labels.any { it.isEmpty() || it.length > 63 || !labelPattern.matches(it) }) {
-        return false
-    }
-    // Final label: a real TLD (letters, 2+) or an IPv4 tail.
-    val last = labels.last()
-    return last.all { it.isDigit() } ||
-        (last.length >= 2 && last.all { it in 'a'..'z' })
+    // Round 33 Area C (P4-5): the label rule itself is
+    // the shared hasValidHttpsHostLabels (announcement
+    // URLs now judge by the same rule) — behaviour
+    // here is unchanged.
+    return hasValidHttpsHostLabels(uri.host)
 }
 
 // Round 10 Area C (P3-5): the Source line, or null when the

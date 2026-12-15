@@ -209,7 +209,15 @@ interface LocalQaDao {
     // so most of the topic list — and the topic filter over it —
     // never saw the rest. No limit now; ORDER BY id gives a stable
     // base order and the caller sorts by numeric id suffix.
-    @Query("SELECT * FROM local_qa WHERE bookName = :bookName ORDER BY id")
+    // Round 33 Area C (P4-4): TRIM/LOWER like every
+    // other name match — a pre-trim stored row
+    // (" Hidayah ") never equalled the tapped book
+    // name, so its topic list came back empty.
+    @Query(
+        "SELECT * FROM local_qa " +
+            "WHERE LOWER(TRIM(bookName)) = LOWER(TRIM(:bookName)) " +
+            "ORDER BY id"
+    )
     suspend fun getByBookName(bookName: String): List<LocalQaEntity>
 
     // Durood in Ask (owner order 12 Dec 2026): the durood entries

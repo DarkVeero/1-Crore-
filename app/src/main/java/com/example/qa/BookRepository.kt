@@ -2,12 +2,14 @@ package com.example.qa
 
 import android.content.Context
 import com.example.data.local.AppDatabase
+import com.example.data.local.BOOK_VOLUME_ORDINAL_PATTERN
 import com.example.data.local.MAX_BOOK_VOLUME
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.calendarYearKeywordParts
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeUrduDigits
+import com.example.data.local.ordinalBookVolumeNumber
 import com.example.data.local.splitGluedCalendarYearToken
 import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForType
@@ -232,7 +234,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // set itself is detected separately (isSetRequest below).
             "tamam", "saari", "sari", "kul", "poori", "puri", "jild",
             "jilden", "jildain", "pehli", "first", "volumes", "volume",
-            "تمام", "ساری", "پہلی", "جلد", "جلدیں"
+            // Round 33 Area C (P3-3): hissa/part set words
+            // describe the WANT like jild does — "tamam
+            // hissay" kept hissay as a name token and the
+            // set never formed.
+            "hissa", "hissay", "hissain", "part", "parts",
+            "تمام", "ساری", "پہلی", "جلد", "جلدیں", "حصہ", "حصے", "حصوں"
         // Round 24 Area C (P2): folded form, like the tokens
         // judged against this set (كتاب -> کتاب is dropped).
         ).map { stripArabicDiacritics(it) }.toSet()
@@ -1480,7 +1487,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // never stripped its volume and dedup missed.
         val digitsNormalised =
             normalizeUrduDigits(entry.title.lowercase())
-        var base = digitsNormalised
+        // Round 33 Area C (P4-1): the base folds through
+        // the shared normalization (airaab/hamza variants
+        // are one title — رسائل folds the same on the
+        // ordinal and digit spellings below, or their
+        // keys could never meet).
+        var base = stripArabicDiacritics(digitsNormalised)
             // Round 29 Area C (P3): strip a decimal volume
             // whole — "Jild 2.5" left ".5" behind and the 5
             // rode into the base key ("bahar5|").
@@ -1491,6 +1503,21 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
                 ""
             )
+        // Round 33 Area C (P4-1): an ordinal-word volume
+        // strips like its digits — "رسائل رضویہ جلد اول"
+        // and "رسائل رضویہ جلد 1" share one dedup key
+        // (the key already carries the parsed volume).
+        if (ordinalBookVolumeNumber(entry.title) != null) {
+            base = base.replace(
+                Regex(
+                    "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)" +
+                        "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                        "|(?:$BOOK_VOLUME_ORDINAL_PATTERN)\\s+" +
+                        "(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)"
+                ),
+                ""
+            )
+        }
         // A trailing bare number ("Bahar-e-Shariat 1", "بہار شریعت ۲"
         // — digits already normalised above) is a volume suffix, not
         // part of the title — strip it, but ONLY when a volume was
@@ -1536,9 +1563,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // reversed/ordinal forms also refuse a plural
         // suffix ("2 parts" / "2 جلدیں" is a count, not
         // volume 2).
-        val match = Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*[-:]?\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)\\s*(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
+        // Round 33 Area C (P4-6): hyphen/underscore join
+        // the forms too — "2nd-jild" / "2-jild" /
+        // "part_2" parsed no volume ("jild-2" already
+        // did), so every volume came back.
+        val match = Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)[\\s\\-:_]*(\\d+(?:\\.\\d+)?)").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)[\\s\\-_]+(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -1549,6 +1581,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             ?: bareTrailingVolumeMatch(normalized)
         if (match == null) {
             ordinalWordVolume(normalized)?.let { return it }
+            // Round 33 Area C (P4-1): volume word +
+            // ordinal word ("جلد اول" / "jild awwal") is
+            // that volume — the shared stored-side parse.
+            ordinalBookVolumeNumber(normalized)?.let { return it }
         }
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
@@ -1652,11 +1688,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 1 Area C: word-boundary triggers — "all" inside
         // "Allah"/"small" (or "kul" inside "kulliyat") next to a jild
         // word used to fake a whole-set request.
+        // Round 33 Area C (P3-3): hissa/part name the
+        // set's volumes too — "tamam hissay" / تمام حصے /
+        // "first 3 parts" / "pehli 3 hissay" formed no
+        // set (top-10 unordered, no dedup/cap) while the
+        // بہار شریعت حصہ rows are exactly that set.
         val hasVolumeWord = containsWordTrigger(query, "jild") ||
             containsWordTrigger(query, "jilden") ||
             containsWordTrigger(query, "jildain") ||
             containsWordTrigger(query, "جلد") ||
-            containsWordTrigger(query, "volume", allowPlural = true)
+            containsWordTrigger(query, "volume", allowPlural = true) ||
+            containsWordTrigger(query, "hissa") ||
+            containsWordTrigger(query, "hissay") ||
+            containsWordTrigger(query, "hissain") ||
+            containsWordTrigger(query, "part", allowPlural = true) ||
+            containsWordTrigger(query, "حصہ") ||
+            containsWordTrigger(query, "حصے") ||
+            containsWordTrigger(query, "حصوں")
         if (!hasVolumeWord) return false
         return containsWordTrigger(query, "tamam") || containsWordTrigger(query, "تمام") ||
             containsWordTrigger(query, "saari") || containsWordTrigger(query, "sari") ||
@@ -1680,7 +1728,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // fractional count is unparseable (null = all
         // volumes, the no-number meaning), never first 2.
         val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume)").find(normalized)
+            // Round 33 Area C (P3-3): the reversed count
+            // reads hissa/part forms too ("3 hissay" /
+            // "3 parts" / ۳ حصے), like jild.
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|jilden|جلد|جلدیں|volume|volumes|hissa|hissay|hissain|حصہ|حصے|حصوں|part|parts)").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -1785,8 +1836,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val number = prefixed?.toLongOrNull() ?: prefixed?.toDoubleOrNull()
             ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
             ?.toLong()
+        // Round 33 Area C (P4-1): a title ordinal volume
+        // ("رسائل رضویہ جلد دوم" with no volume field)
+        // parses like its digits; a numeric title volume
+        // above still wins ("جلد-1 (حصہ دوم)" is 1).
         return number
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
+            ?: ordinalBookVolumeNumber(entry.title)
     }
 
     // Fix 253: AI rerank — when the AI is on and available, Gemini
@@ -1945,7 +2001,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.isNotEmpty() && it !in TYPE_WORDS &&
                 it !in AUDIENCE_WORDS && it !in DARJA_TOKEN_WORDS &&
-                it !in STOPWORDS && it !in setOf("jild", "جلد", "vol", "volume") &&
+                it !in STOPWORDS && it !in setOf(
+                    "jild", "جلد", "vol", "volume",
+                    // Round 33 Area C (P3-3): hissa/part
+                    // are volume words, not name words.
+                    "hissa", "hissay", "hissain", "part", "parts",
+                    "حصہ", "حصے", "حصوں"
+                ) &&
                 it.none { ch -> ch.isDigit() }
             }
             .distinct()

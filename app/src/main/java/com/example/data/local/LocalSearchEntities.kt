@@ -609,6 +609,77 @@ internal fun clampBookCreatedAtMillis(value: Long): Long =
 private val BOOK_VOLUME_PREFIX =
     Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
 
+// Round 33 Area C (P4-1): an ordinal WORD names the
+// volume too — رسائل رضویہ جلد اول / جلد دوم carry the
+// word in the volume field itself (census: جلد اول/دوم
+// volume rows; titles جلد/حصہ اول، دوم، سوم، چہارم،
+// پنجم، ششم، ہفتم، ہشتم، نہم، دہم and the Arabic
+// الأول..السادس), yet volumeNumber read null, so the
+// volume filter kept BOTH rows ("pehli jild" returned
+// the pair) and ordering put them last. The map is the
+// Urdu/Persian + Arabic ordinal set 1..10 plus the
+// Roman spellings a query types (awwal/doum/...);
+// keys fold through the shared normalization (اوّل ->
+// اول, الأول -> الاول) like every other word table.
+private val BOOK_VOLUME_ORDINAL_WORDS = mapOf(
+    "اول" to 1, "الأول" to 1, "awwal" to 1, "awal" to 1,
+    "دوم" to 2, "دوئم" to 2, "الثاني" to 2, "ثاني" to 2,
+    "doum" to 2, "dowm" to 2,
+    "سوم" to 3, "سوئم" to 3, "الثالث" to 3, "ثالث" to 3,
+    "soum" to 3, "soom" to 3,
+    "چہارم" to 4, "الرابع" to 4, "رابع" to 4,
+    "chaharam" to 4, "chaharum" to 4,
+    "پنجم" to 5, "الخامس" to 5, "خامس" to 5,
+    "panjam" to 5, "panjum" to 5,
+    "ششم" to 6, "السادس" to 6, "سادس" to 6,
+    "shasham" to 6, "shashum" to 6,
+    "ہفتم" to 7, "السابع" to 7, "سابع" to 7, "haftum" to 7,
+    "ہشتم" to 8, "الثامن" to 8, "ثامن" to 8, "hashtum" to 8,
+    "نہم" to 9, "التاسع" to 9, "تاسع" to 9, "nahum" to 9,
+    "دہم" to 10, "العاشر" to 10, "عاشر" to 10, "dahum" to 10
+).mapKeys { stripArabicDiacritics(it.key.lowercase()) }
+
+private val BOOK_VOLUME_WORDS = setOf(
+    "jild", "جلد", "vol", "volume", "hissa", "حصہ", "part"
+)
+
+// Round 33 Area C (P4-1): the folded ordinal words as
+// one alternation, for the dedup-key strip — "جلد اول"
+// and "جلد 1" are one volume and must share a key.
+internal val BOOK_VOLUME_ORDINAL_PATTERN: String =
+    BOOK_VOLUME_ORDINAL_WORDS.keys
+        .sortedByDescending { it.length }
+        .joinToString("|") { Regex.escape(it) }
+
+/**
+ * Round 33 Area C (P4-1): the ordinal-word volume in
+ * [raw] — a volume word beside an ordinal word, either
+ * order ("جلد اول" / "jild awwal" / "اول جلد"), or null.
+ * The volume word must be present: a bare اول is a
+ * darja/name word (عامہ اول), never a volume. Shared
+ * by the stored side (boundedBookVolumeNumber, title
+ * fallback) and the query side (requestedVolume) so
+ * the two can never drift.
+ */
+internal fun ordinalBookVolumeNumber(raw: String?): Int? {
+    val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
+    val words = stripArabicDiacritics(
+        normalizeUrduDigits(clean.lowercase())
+    ).split(Regex("[^\\p{L}\\p{N}]+"))
+        .filter { it.isNotEmpty() }
+    for (i in 0 until words.size - 1) {
+        if (words[i] in BOOK_VOLUME_WORDS) {
+            BOOK_VOLUME_ORDINAL_WORDS[words[i + 1]]
+                ?.let { return it }
+        }
+        if (words[i + 1] in BOOK_VOLUME_WORDS) {
+            BOOK_VOLUME_ORDINAL_WORDS[words[i]]
+                ?.let { return it }
+        }
+    }
+    return null
+}
+
 /**
  * Round 16 Area C (P3-2/P3-4): Urdu (۰-۹) and Arabic-Indic
  * (٠-٩) digits fold to ASCII. Query tokens, stored volumes
@@ -651,6 +722,10 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
                     ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
                     ?.toLong()
             }
+        // Round 33 Area C (P4-1): no digits — an ordinal
+        // word beside the volume word ("جلد اول") is
+        // that volume, exactly as "جلد 1" is.
+        ?: ordinalBookVolumeNumber(clean)?.toLong()
         ?: return null
     return number.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
 }

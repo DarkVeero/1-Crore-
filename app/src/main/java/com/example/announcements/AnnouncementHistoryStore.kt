@@ -1,6 +1,7 @@
 package com.example.announcements
 
 import android.content.Context
+import com.example.safeGetString
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -153,7 +154,7 @@ object AnnouncementHistoryStore {
             when {
                 key.startsWith("history_items_") -> {
                     val raw = runCatching {
-                        prefs.getString(key, null)
+                        prefs.safeGetString(key, null)
                     }.getOrNull() ?: continue
                     try {
                         val arr = JSONArray(raw)
@@ -263,12 +264,21 @@ object AnnouncementHistoryStore {
         val existing = getHistoryNewestFirst(appContext, userId)
         val previous = existing.firstOrNull { it.announcement.id == announcement.id }
 
+        // Round 33 Area C (P4-3): a STALE redelivery
+        // (older updatedAt than the stored copy) keeps
+        // the previous recordedAt — max(previous, now)
+        // bumped the entry to the top of history on
+        // every stale re-push, though nothing about it
+        // was new. Same-or-newer keeps the advance.
+        val isStaleVersion = previous != null &&
+            announcement.updatedAtMillis <
+            previous.announcement.updatedAtMillis
         // Keep newer timestamp when upgrading status on an existing message,
         // or advance timestamp when newly received/shown/dismissed.
-        val effectiveTimestamp = if (previous != null) {
-            maxOf(previous.recordedAtMillis, recordedAtMillis)
-        } else {
-            recordedAtMillis
+        val effectiveTimestamp = when {
+            previous == null -> recordedAtMillis
+            isStaleVersion -> previous.recordedAtMillis
+            else -> maxOf(previous.recordedAtMillis, recordedAtMillis)
         }
         // Round 29 Area C (P3): a blank body means "body
         // unchanged" (a title-only newer version, or a
@@ -291,9 +301,7 @@ object AnnouncementHistoryStore {
         // strictly older version now keeps the previous
         // copy AND its status; only the winner (same-or-
         // newer) may move the status.
-        val isStale = previous != null &&
-            announcement.updatedAtMillis <
-            previous.announcement.updatedAtMillis
+        val isStale = isStaleVersion
         val mergedItem = when {
             previous == null -> announcement
             isStale -> previous.announcement
@@ -390,7 +398,7 @@ object AnnouncementHistoryStore {
         // ClassCastException on a corrupt-typed value —
         // guard the read, not only the parse below.
         val raw = runCatching {
-            prefs.getString(historyKey(userId), null)
+            prefs.safeGetString(historyKey(userId), null)
         }.getOrNull() ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
@@ -468,13 +476,28 @@ object AnnouncementHistoryStore {
         // value reads as "different" and is overwritten
         // with the good list, never a ClassCastException.
         val storedRaw = runCatching {
-            prefs.getString(historyKey(userId), null)
+            prefs.safeGetString(historyKey(userId), null)
         }.getOrNull()
         if (storedRaw == newRaw) return
         prefs.edit().putString(historyKey(userId), newRaw).apply()
         _historyUpdates.tryEmit(userId)
         }
     }
+
+    // Round 33 Area C (P4-2): expiry judged plainly —
+    // now past the end. Open-ended is Long.MAX_VALUE
+    // (the parser's absent-end sentinel; the JSON read
+    // defaults absent to MAX too), so end == 0 has no
+    // legitimate meaning: it is the parser's fail-closed
+    // malformed-end expiry. The old guards required
+    // endAtMillis > 0, so a malformed-end entry with no
+    // start was never eligible to show yet never pruned
+    // either — a zombie the merge kept forever. It now
+    // expires like any past end (milestone exemption
+    // at each call site unchanged).
+    private fun AnnouncementItem.isExpiredAt(
+        nowMillis: Long
+    ): Boolean = nowMillis > endAtMillis
 
     fun mergeWithCloudAnnouncements(
         localEntries: List<AnnouncementHistoryEntry>,
@@ -508,8 +531,7 @@ object AnnouncementHistoryStore {
                             // The schedule store still holds the
                             // pending item itself for its late
                             // publish; only the history entry goes.
-                            entry.announcement.endAtMillis > 0L &&
-                            nowMillis > entry.announcement.endAtMillis)
+                            entry.announcement.isExpiredAt(nowMillis))
                 }
                 .sortedWith(
                     compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
@@ -585,9 +607,7 @@ object AnnouncementHistoryStore {
                     // pending entry prunes like any other —
                     // the schedule store still holds the item
                     // for its late publish.
-                    if (!(entry.announcement.endAtMillis > 0L &&
-                            nowMillis > entry.announcement.endAtMillis)
-                    ) {
+                    if (!entry.announcement.isExpiredAt(nowMillis)) {
                         add(entry)
                     }
                 } else if (id in cloudIds) {
@@ -646,7 +666,7 @@ object AnnouncementHistoryStore {
                     // a newer local extension survives a
                     // stale expired cloud copy, and a newer
                     // local copy that itself expired prunes.
-                    if (winner.endAtMillis > 0L && nowMillis > winner.endAtMillis) return@forEach
+                    if (winner.isExpiredAt(nowMillis)) return@forEach
                     add(entry.copy(announcement = winner))
                 }
             }
@@ -666,7 +686,7 @@ object AnnouncementHistoryStore {
             // Fix 128 (Round 8 A-P3-3): an expired announcement must not
             // appear in history as RECEIVED either — the timer deletes it
             // from EVERYWHERE. Milestones are exempt (no timer).
-            .filter { MilestoneAnnouncementManager.isMilestoneAnnouncementId(it.id) || !(it.endAtMillis > 0L && nowMillis > it.endAtMillis) }
+            .filter { MilestoneAnnouncementManager.isMilestoneAnnouncementId(it.id) || !it.isExpiredAt(nowMillis) }
             .map { item ->
                 AnnouncementHistoryEntry(
                     announcement = item,

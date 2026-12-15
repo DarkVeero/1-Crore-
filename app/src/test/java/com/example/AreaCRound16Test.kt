@@ -152,7 +152,9 @@ class AreaCRound16Test {
         assertNull(normalizeBookVolume("9999"))
         assertEquals("2", normalizeBookVolume("۲"))
         assertEquals("2", normalizeBookVolume("جلد ۲"))
-        assertEquals("حصہ اول", normalizeBookVolume("حصہ اول"))
+        // Round 33 Area C (P4-1): an ordinal-word volume
+        // canonicalizes like its digits.
+        assertEquals("1", normalizeBookVolume("حصہ اول"))
     }
 
     // P3-5: blank/invalid primaries never shadow aliases —

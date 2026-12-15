@@ -543,17 +543,55 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // e Taj ki fazilat", "Quran Pak ki tilawat")
             // is a specific entry a generic query must
             // not flood in.
+            // Round 33 Area C (P3-1): judged RAW per field,
+            // like signalCounts — the skeleton compare let
+            // a generic-collision word vouch for the
+            // phrase ("dard fazilat" passed "Durood Pak ki
+            // fazilat" on drd+fzl with pk generic, the
+            // reverse "durood fazilat" passed a "Dard ki
+            // fazilat" field, "salam pak" passed "Islam
+            // Pak" on slm). Every query token must be
+            // vouched by a field raw word of the SAME
+            // genericity (generic query word <- generic
+            // field word, distinctive <- distinctive;
+            // spelling variants dorood/durood and
+            // khwaab/khwab still meet), and every field
+            // raw word must be generic-raw or a vouched
+            // distinctive query word — a distinctive
+            // extra hiding on a generic skeleton (islam
+            // beside durood/fazilat) refuses the phrase.
+            val rawQueryBySkeleton = rawTokens
+                .map { stripArabicDiacritics(it.lowercase()) }
+                .groupBy { normalizeToken(it) }
             val exactTitlePhrase = tokens.size >= 2 &&
                 listOf(
                     entry.title, entry.titleEn, entry.titleAr,
                     entry.question, entry.questionUr,
                     entry.questionEn, entry.questionAr
                 ).any { field ->
-                    val words = storedScorerWords(field)
-                    words.isNotEmpty() &&
-                        tokens.all { it in words } &&
-                        words.all {
-                            it in tokens || it in GENERIC_MATCH_TOKENS
+                    val rawWords = storedRawWords(field)
+                    val words = rawWords
+                        .map { normalizeToken(it) }.toSet()
+                    rawWords.isNotEmpty() &&
+                        tokens.all { token ->
+                            token in words &&
+                                (rawQueryBySkeleton[token]?.let { queryRaws ->
+                                    rawWords.any { raw ->
+                                        normalizeToken(raw) == token &&
+                                            queryRaws.any { queryRaw ->
+                                                (queryRaw in GENERIC_MATCH_RAW_TOKENS) ==
+                                                    (raw in GENERIC_MATCH_RAW_TOKENS)
+                                            }
+                                    }
+                                } ?: true)
+                        } &&
+                        rawWords.all { raw ->
+                            raw in GENERIC_MATCH_RAW_TOKENS ||
+                                (normalizeToken(raw) in tokens &&
+                                    rawQueryBySkeleton[normalizeToken(raw)]
+                                        ?.any {
+                                            it !in GENERIC_MATCH_RAW_TOKENS
+                                        } != false)
                         }
                 }
             Quad(

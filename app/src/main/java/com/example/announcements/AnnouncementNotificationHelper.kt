@@ -15,6 +15,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.safeGetBoolean
 import com.example.qa.remainingTimeoutMillis
 import com.example.qa.truncateSurrogateSafe
 import com.example.widget.WidgetAndFloatingBridge
@@ -196,7 +197,7 @@ object AnnouncementNotificationHelper {
     fun isTopicSubscribedRecorded(context: Context): Boolean {
         return context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_TOPIC_SUBSCRIBED, false)
+            .safeGetBoolean(KEY_TOPIC_SUBSCRIBED, false)
     }
 
     internal fun markTopicSubscribed(context: Context) {
@@ -272,8 +273,11 @@ object AnnouncementNotificationHelper {
     }
 
     fun hasAskedNotificationPermissionBefore(context: Context): Boolean {
+        // Round 33 Area C (P3-2): corrupt-typed flag reads
+        // as the default — this runs on every Home open,
+        // so one bad value crashed Home itself.
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_PERMISSION_REQUESTED, false)
+        return prefs.safeGetBoolean(KEY_PERMISSION_REQUESTED, false)
     }
 
     // True once the system will no longer show its dialog: the user
