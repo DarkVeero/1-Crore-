@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.buildTokenQuery
+import com.example.data.local.expandKeywordsNorm
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeSearchToken
 import com.example.data.local.buildTokenQueryForCategory
@@ -259,7 +260,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // never matched the lowercase token (or counted
             // twice) for rows imported before import
             // normalization landed.
-            val normKeywords = normalizeKeywords(entry.keywordsNorm).ifEmpty {
+            // Round 18 Area C (P3-4): phrase keywordsNorm
+            // entries expand to singles — a phrase never
+            // equals one query token.
+            val normKeywords = expandKeywordsNorm(entry.keywordsNorm).ifEmpty {
                 normalizeKeywords(entry.keywords)
                     .flatMap { it.split(Regex("[^\\p{L}\\p{N}]+")) }
                     .filter { it.isNotEmpty() }
@@ -304,7 +308,12 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val coverage = if (qWords.isEmpty()) 0.0 else qHits.toDouble() / qWords.size
             val bWords = storedScorerWords(entry.bookName)
             val bHits = tokens.count { it in bWords }
-            Quad(entry, matched, qHits, bHits, coverage)
+            Quad(
+                entry, matched, qHits, bHits, coverage,
+                isDurood = entry.category.equals(
+                    LocalDataSync.DUROOD_CATEGORY, ignoreCase = true
+                )
+            )
             // Fix 312 (owner 6 Dec 2026 — "wazu ka tareeqa" showed
             // "shukr ke tareeqe", "ghusl ka tareeqa" the same): a
             // single shared generic token ("tareeqa" -> "trq") is NOT
@@ -318,7 +327,15 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // it too; the Fix 296 gate below still only decides the
             // rerank / AI-find.
         }.filter { quad ->
-            quad.qHits >= minOf(2, tokens.size) || quad.matched >= 2
+            // Round 18 Area C (P3-3): a Durood entry whose
+            // single fazilat keyword hits (khwab / shifa /
+            // rizq) is a real answer — its name/title does
+            // not carry the fazilat word, so qHits stays 0
+            // and the old floor dropped it. Ordinary Q&A
+            // keeps the two-signal floor (no flooding).
+            quad.qHits >= minOf(2, tokens.size) ||
+                quad.matched >= 2 ||
+                (quad.isDurood && quad.matched >= 1)
         }.sortedWith(
             compareByDescending<Quad> { it.bHits }
                 .thenByDescending { it.qHits }
@@ -334,7 +351,8 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         val matched: Int,
         val qHits: Int,
         val bHits: Int,
-        val coverage: Double
+        val coverage: Double,
+        val isDurood: Boolean = false
     )
 
     /**

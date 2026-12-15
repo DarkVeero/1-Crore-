@@ -2831,6 +2831,12 @@ internal fun copyInviteCodeToClipboard(context: Context, inviteCode: String): Bo
     if (cleanCode.isEmpty()) return false
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         ?: return false
-    clipboard.setPrimaryClip(ClipData.newPlainText("Group invite code", cleanCode))
-    return true
+    // Round 18 Area C (P3-8 twin): a throwing clipboard
+    // reports failure instead of crashing / false success.
+    return runCatching {
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText("Group invite code", cleanCode)
+        )
+        true
+    }.getOrDefault(false)
 }

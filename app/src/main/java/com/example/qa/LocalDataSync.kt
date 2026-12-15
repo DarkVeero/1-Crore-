@@ -21,7 +21,7 @@ import com.example.data.local.clampBookCreatedAtMillis
 import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
 import com.example.data.local.normalizeBookVolume
-import com.example.data.local.deriveKeywordsNorm
+import com.example.data.local.mergeKeywordsNorm
 import com.example.data.local.normalizeKeywords
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -964,11 +964,16 @@ object LocalDataSync {
                     // keywordsNormText).
                     keywordsNormJson = org.json.JSONArray(
                         derivedNormFor(
-                            obj, listOf(nameUr, nameRoman)
+                            obj,
+                            // Round 18 Area C (P3-4): the
+                            // fazilat words are search terms
+                            // too — name-only keywords used to
+                            // suppress this derivation.
+                            listOf(nameUr, nameRoman, fazilatUr)
                         )
                     ).toString(),
                     keywordsNormText = com.example.data.local.keywordsToText(
-                        derivedNormFor(obj, listOf(nameUr, nameRoman))
+                        derivedNormFor(obj, listOf(nameUr, nameRoman, fazilatUr))
                     ),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(
@@ -1516,7 +1521,9 @@ object LocalDataSync {
                             listOf(
                                 obj.strOr("title", ""),
                                 obj.strOr("question", ""),
-                                obj.strOr("titleEn", "")
+                                obj.strOr("titleEn", ""),
+                                obj.strOr("questionEn", ""),
+                                obj.strOr("questionUr", "")
                             )
                         )
                     ).toString(),
@@ -1526,7 +1533,9 @@ object LocalDataSync {
                             listOf(
                                 obj.strOr("title", ""),
                                 obj.strOr("question", ""),
-                                obj.strOr("titleEn", "")
+                                obj.strOr("titleEn", ""),
+                                obj.strOr("questionEn", ""),
+                                obj.strOr("questionUr", "")
                             )
                         )
                     ),
@@ -1669,16 +1678,18 @@ object LocalDataSync {
 
     // Round 17 Area C (P3): the stored keywordsNorm, or the
     // derived form when the file carries none.
+    // Round 18 Area C (P3-4): MERGED, not stored-or-derived —
+    // stored phrases expand to singles and the keywords +
+    // title/question/fazilat derivation always joins, so a
+    // phrase-only or name-only row is findable by one word.
     private fun derivedNormFor(
         obj: JSONObject,
         fallbackTexts: List<String>
-    ): List<String> =
-        stringList(obj.optJSONArray("keywordsNorm")).ifEmpty {
-            deriveKeywordsNorm(
-                stringList(obj.optJSONArray("keywords")),
-                fallbackTexts
-            )
-        }
+    ): List<String> = mergeKeywordsNorm(
+        stringList(obj.optJSONArray("keywordsNorm")),
+        stringList(obj.optJSONArray("keywords")),
+        fallbackTexts
+    )
 
     private fun stringListJson(array: JSONArray?): String {
         val list = stringList(array)

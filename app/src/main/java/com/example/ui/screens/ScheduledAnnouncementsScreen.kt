@@ -157,7 +157,10 @@ fun ScheduledAnnouncementsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(
-                        items = items,
+                        // Round 18 Area C (P3-6): last-line
+                        // dedup — duplicate ids crash a keyed
+                        // LazyColumn. The merge dedups too.
+                        items = items.distinctBy { it.id },
                         key = { it.id }
                     ) { item ->
                         ScheduledAnnouncementCard(

@@ -151,8 +151,9 @@ class AreaCRound17Test {
             merged.map { it.announcement.id }.toSet()
         )
 
-        // Offline (null cloud) merge: expired pending survives
-        // the expiry prune.
+        // Offline (null cloud) merge: expired pending prunes
+        // (Round 18 Area C P2-1 — expiry applies to pending
+        // work too; Round 17 kept it forever).
         val expiredPending = AnnouncementHistoryEntry(
             announcement = item(
                 id = "expired-pending",
@@ -167,10 +168,7 @@ class AreaCRound17Test {
             cloudAnnouncements = null,
             nowMillis = now
         )
-        assertEquals(
-            listOf("expired-pending"),
-            offline.map { it.announcement.id }
-        )
+        assertTrue(offline.isEmpty())
 
         // An explicit delete tombstone still removes pending.
         val tombstoned = AnnouncementHistoryStore.mergeWithCloudAnnouncements(

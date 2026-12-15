@@ -329,6 +329,11 @@ object AnnouncementHistoryStore {
                 compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
                     .thenBy { it.announcement.id }
             )
+                // Round 18 Area C (P3-6): a corrupted persisted
+                // list can carry the same id twice — the
+                // history LazyColumn keys by id and crashes on
+                // duplicate keys. Newest copy wins.
+                .distinctBy { it.announcement.id }
         } catch (_: Exception) {
             emptyList()
         }
@@ -362,6 +367,9 @@ object AnnouncementHistoryStore {
                 compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
                     .thenBy { it.announcement.id }
             )
+            // Round 18 Area C (P3-6): never persist duplicate
+            // ids (see getHistoryNewestFirst).
+            .distinctBy { it.announcement.id }
             .take(MAX_HISTORY_ITEMS)
             .forEach { entry ->
                 val obj = JSONObject().apply {
@@ -401,12 +409,15 @@ object AnnouncementHistoryStore {
                         tombstonedIds, id, entry.announcement.updatedAtMillis
                     ) ||
                         (!MilestoneAnnouncementManager.isMilestoneAnnouncementId(id) &&
-                            // Round 17 Area C (P2-2): pending local
-                            // work is never pruned by a merge — the
-                            // merged list is persisted, so dropping
-                            // it here deleted the owner's unsent
-                            // announcement permanently.
-                            !entry.announcement.isPendingWork &&
+                            // Round 18 Area C (P2-1): expiry applies
+                            // to pending work too — the timer
+                            // deletes from everywhere, history
+                            // included. Round 17 kept expired
+                            // pending entries forever (flags never
+                            // cleared here, so they never pruned).
+                            // The schedule store still holds the
+                            // pending item itself for its late
+                            // publish; only the history entry goes.
                             entry.announcement.endAtMillis > 0L &&
                             nowMillis > entry.announcement.endAtMillis)
                 }
@@ -414,6 +425,10 @@ object AnnouncementHistoryStore {
                     compareByDescending<AnnouncementHistoryEntry> { it.recordedAtMillis }
                         .thenBy { it.announcement.id }
                 )
+                // Round 18 Area C (P3-6): duplicate ids in a
+                // corrupted local list crash the keyed
+                // LazyColumn — newest copy wins.
+                .distinctBy { it.announcement.id }
                 .take(MAX_HISTORY_ITEMS)
         }
 
@@ -444,18 +459,35 @@ object AnnouncementHistoryStore {
                     )
                 ) return@forEach
                 val isMilestone = MilestoneAnnouncementManager.isMilestoneAnnouncementId(id)
-                if (isMilestone || entry.announcement.isPendingWork) {
+                if (isMilestone) {
+                    add(entry)
+                } else if (entry.announcement.isPendingWork &&
+                    id !in cloudIds
+                ) {
                     // Round 17 Area C (P2-2): a local pending
                     // announcement (unpublished / re-push owed)
-                    // is by definition not in the cloud list yet
-                    // — or the cloud copy is the older version
-                    // its edit supersedes. Keep the local entry
-                    // verbatim; the merge is persisted, so the
-                    // old drop deleted it permanently. A
-                    // tombstone above still wins (explicit
-                    // delete), and once the publish lands the
-                    // cloud copy takes over as before.
-                    add(entry)
+                    // with NO cloud copy yet is kept verbatim —
+                    // the merge is persisted, so dropping it
+                    // deleted the owner's unsent announcement
+                    // from history permanently. A tombstone
+                    // above still wins (explicit delete).
+                    // Round 18 Area C (P2-1): but only while it
+                    // is truly unpublished AND unexpired. The
+                    // old branch ran before the cloud/expiry
+                    // checks, so once the publish landed the
+                    // stale pending copy (flags never updated
+                    // here) shadowed every cloud correction
+                    // forever and never expiry-pruned. With a
+                    // cloud copy present the branch below wins
+                    // (content + cleared flags); an expired
+                    // pending entry prunes like any other —
+                    // the schedule store still holds the item
+                    // for its late publish.
+                    if (!(entry.announcement.endAtMillis > 0L &&
+                            nowMillis > entry.announcement.endAtMillis)
+                    ) {
+                        add(entry)
+                    }
                 } else if (id in cloudIds) {
                     // Fix 113 (Round 6 P2-4): the cloud copy's content wins
                     // after a correction — keep only the local status and

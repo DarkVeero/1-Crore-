@@ -5506,12 +5506,42 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // parses open-ended (Long.MAX_VALUE) but no Firestore
     // query matches an absent field; every writer stamps an
     // end field, and the by-id fetch still reaches such a doc.
+    //
+    // Round 18 Area C (P3-2): open-ended-by-malformation was
+    // also missed — endAtMillis/endAt/end_at = 0, negative,
+    // true/false or explicit null all parse open-ended (the
+    // alias parser falls back to Long.MAX_VALUE), but every
+    // query above is lower-bounded in the future. Firestore
+    // orders null < bool < number, so ONE <= 0 query per end
+    // field catches exactly null/bool/non-positive values.
+    // App-written docs (positive millis + Timestamp end)
+    // never match it, so it adds no reads for them; a doc
+    // whose OTHER end field is live returns twice, but such
+    // a doc is malformed by construction and rare.
+    //
+    // Round 18 Area C (P3-10): a normal app-written doc IS
+    // billed twice — endAtMillis >= now and endAt (Timestamp)
+    // >= now both return it. That duplicate is unavoidable
+    // while the parser accepts a doc carrying EITHER field
+    // alone (console/seed docs): Firestore has no OR and no
+    // anti-join, and an inequality on the second field
+    // excludes docs where that field is absent — exactly
+    // the single-field docs the second query exists for.
+    // Dropping either query would lose live docs. The
+    // writer keeps stamping both fields (the server poller
+    // reads endAt), so the cost is bounded at 2 reads per
+    // live doc per poll, deduped in mergeAnnouncement-
+    // SnapshotBatches; every other query here is fenced so
+    // it cannot also return a normal app-written doc.
     internal data class AnnouncementScopeQuery(
         val field: String,
         val lowerBound: Any? = null,
         val lowerExclusive: Boolean = false,
         val upperBoundExclusive: Any? = null,
-        val equalTo: Any? = null
+        val equalTo: Any? = null,
+        // Round 18 Area C (P3-2): <= bound for the
+        // open-ended-by-malformation forms (null/bool/<=0).
+        val upperBoundInclusive: Any? = null
     )
 
     internal fun announcementScopeQueries(
@@ -5551,6 +5581,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             ),
             AnnouncementScopeQuery("endAt", lowerBound = ""),
             AnnouncementScopeQuery("end_at", lowerBound = ""),
+            // Round 18 Area C (P3-2): open-ended malformed
+            // ends (0 / negative / bool / explicit null).
+            AnnouncementScopeQuery(
+                "endAtMillis", upperBoundInclusive = 0L
+            ),
+            AnnouncementScopeQuery(
+                "endAt", upperBoundInclusive = 0L
+            ),
+            AnnouncementScopeQuery(
+                "end_at", upperBoundInclusive = 0L
+            ),
             AnnouncementScopeQuery("deleted", equalTo = true),
             AnnouncementScopeQuery(
                 "deleted", lowerBound = true, lowerExclusive = true
@@ -5580,6 +5621,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (spec.upperBoundExclusive != null) {
                 query = query.whereLessThan(
                     spec.field, spec.upperBoundExclusive
+                )
+            }
+            if (spec.upperBoundInclusive != null) {
+                query = query.whereLessThanOrEqualTo(
+                    spec.field, spec.upperBoundInclusive
                 )
             }
             query
@@ -5867,9 +5913,31 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (AnnouncementParser.isDeletedDocument(snap.data)) {
             return PushMarkerClearResult.DELETED
         }
-        if (snap.getLong("pushSentAtMillis") == null) return PushMarkerClearResult.NO_MARKER
-        val markerVersion = snap.getLong("pushSentVersion") ?: 0L
-        val docVersion = snap.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+        // Round 18 Area C (P2-3): type-safe marker reads.
+        // getLong/getTimestamp THROW on a wrong-typed field
+        // (a console edit storing pushSentAtMillis as a
+        // string/Timestamp), outside every catch — the
+        // publish threw AFTER its write landed, and every
+        // retry died at the same item, starving the queue
+        // behind it. Read the raw map parser-tolerantly: a
+        // present non-null marker field IS a marker whatever
+        // its type (clearing it is the point), and versions
+        // parse through the announcement timestamp parser
+        // (number / numeric string / Timestamp / map).
+        val data = snap.data ?: return PushMarkerClearResult.NO_MARKER
+        if (data["pushSentAtMillis"] == null) {
+            return PushMarkerClearResult.NO_MARKER
+        }
+        val markerVersion = AnnouncementParser.parseTimestampMillis(
+            data["pushSentVersion"], defaultMillis = 0L
+        )
+        val docVersion = AnnouncementParser.parseTimestampAlias(
+            listOf(
+                data["updatedAt"], data["updatedAtMillis"],
+                data["updated_at"]
+            ),
+            defaultMillis = 0L
+        )
         if (markerVersion > 0L && docVersion > 0L && markerVersion >= docVersion) {
             // The poller already sent this exact version — leave the
             // marker alone, or it would re-push a duplicate.
@@ -6213,149 +6281,166 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // read the marker while offline, and a failed clear leaves the
         // flag on the saved item).
         for (item in pending) {
-            // Round 9 Area C (P2-4): account switch mid-retry
-            // aborts the whole pass — the remaining queue is
-            // the previous account's work and waits for them.
-            if (!authStillCurrent(retryUid)) {
-                Log.i(ANNOUNCEMENT_LOG_TAG, "retry aborted after account switch")
-                break
-            }
-            // Round 4 Area C (P1): the pending list is a snapshot —
-            // an item edited/paused/deleted since it was taken must
-            // not be written to the cloud from the stale copy. Its
-            // current copy carries its own pending flags for the
-            // next pass.
-            if (com.example.announcements.AnnouncementScheduleStore
-                    .getAnnouncementById(appContext, item.id) != item
-            ) {
-                Log.i(ANNOUNCEMENT_LOG_TAG, "retry skipped concurrently changed item: ${item.id}")
-                continue
-            }
-            var published = item.cloudPublished
-            if (!published) {
-                // Fix 119 (Round 7 A-P2-4): the first write may have
-                // landed server-side while the await timed out — re-stamping
-                // updatedAt would mint a spurious "new version" and the
-                // poller + popup would re-push / re-show identical content.
-                // If the doc already exists, re-write WITHOUT stamping so
-                // the landed version stands; stamp only a genuinely new
-                // doc. A failed read falls back to stamping (old behaviour).
-                val alreadyExists = runCatchingCancellable {
-                    withTimeoutOrNull(4_000L) {
-                        firestore.collection("announcements").document(item.id)
-                            .get(Source.SERVER).await()
-                    }?.exists() == true
-                }.getOrDefault(false)
-                // Fix 146 (Round 9 L4-P1-2): stamp the version when the
-                // item carries an offline edit (needsRepush). Fix 119's
-                // no-re-stamp rule stays for a plain timed-out first
-                // write (needsRepush=false) — re-stamping that would mint
-                // a spurious "new version" and re-push identical content.
-                // But an EDIT changes the content: without a new
-                // updatedAt the edited title/body land while the version
-                // never advances, so the poller's version compare never
-                // re-pushes and users keep seeing the old text.
-                // Round 9 Area C (P2-4): re-check after the
-                // exists-read, before the write itself.
-                val cloudWrite = if (!authStillCurrent(retryUid)) {
-                    Result.failure<Unit?>(
-                        IllegalStateException("Account changed during announcement retry")
+            // Round 18 Area C (P2-3): per-item failure
+            // isolation — one item throwing (a malformed
+            // cloud field, a store glitch) used to kill the
+            // whole pass, so every retry died at the same
+            // item and the queue behind it starved forever.
+            // The failed item keeps its pending flags and
+            // retries next pass; the rest proceed now.
+            try {
+                // Round 9 Area C (P2-4): account switch mid-retry
+                // aborts the whole pass — the remaining queue is
+                // the previous account's work and waits for them.
+                if (!authStillCurrent(retryUid)) {
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "retry aborted after account switch")
+                    break
+                }
+                // Round 4 Area C (P1): the pending list is a snapshot —
+                // an item edited/paused/deleted since it was taken must
+                // not be written to the cloud from the stale copy. Its
+                // current copy carries its own pending flags for the
+                // next pass.
+                if (com.example.announcements.AnnouncementScheduleStore
+                        .getAnnouncementById(appContext, item.id) != item
+                ) {
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "retry skipped concurrently changed item: ${item.id}")
+                    continue
+                }
+                var published = item.cloudPublished
+                if (!published) {
+                    // Fix 119 (Round 7 A-P2-4): the first write may have
+                    // landed server-side while the await timed out — re-stamping
+                    // updatedAt would mint a spurious "new version" and the
+                    // poller + popup would re-push / re-show identical content.
+                    // If the doc already exists, re-write WITHOUT stamping so
+                    // the landed version stands; stamp only a genuinely new
+                    // doc. A failed read falls back to stamping (old behaviour).
+                    val alreadyExists = runCatchingCancellable {
+                        withTimeoutOrNull(4_000L) {
+                            firestore.collection("announcements").document(item.id)
+                                .get(Source.SERVER).await()
+                        }?.exists() == true
+                    }.getOrDefault(false)
+                    // Fix 146 (Round 9 L4-P1-2): stamp the version when the
+                    // item carries an offline edit (needsRepush). Fix 119's
+                    // no-re-stamp rule stays for a plain timed-out first
+                    // write (needsRepush=false) — re-stamping that would mint
+                    // a spurious "new version" and re-push identical content.
+                    // But an EDIT changes the content: without a new
+                    // updatedAt the edited title/body land while the version
+                    // never advances, so the poller's version compare never
+                    // re-pushes and users keep seeing the old text.
+                    // Round 9 Area C (P2-4): re-check after the
+                    // exists-read, before the write itself.
+                    val cloudWrite = if (!authStillCurrent(retryUid)) {
+                        Result.failure<Unit?>(
+                            IllegalStateException("Account changed during announcement retry")
+                        )
+                    } else runCatchingCancellable {
+                        withTimeoutOrNull(4_000L) {
+                            // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
+                            // publish path (Fix 81) uses merge precisely so a write
+                            // cannot wipe server-side markers. A plain set here
+                            // deleted pushSentAtMillis (timed-out first write that
+                            // had actually landed) so the poller re-pushed, and
+                            // could delete a tombstone the same way.
+                            firestore.collection("announcements")
+                                .document(item.id)
+                                .set(item.toFirestoreMap(nowMillis, stampUpdatedAt = !alreadyExists || item.needsRepush), SetOptions.merge())
+                                .await()
+                            // A-P3-3: Task<Void>.await() returns null — without this
+                            // Unit the check below was always false, so retries never
+                            // marked items published and re-wrote them every 5 min.
+                            Unit
+                        }
+                    }
+                    published = cloudWrite.isSuccess && cloudWrite.getOrNull() != null
+                    if (published) {
+                        Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
+                    }
+                }
+                // Fix 166 (Round 10 L4-P2-2): this item was still unpublished
+                // when its window ended — it just published late. Record it
+                // so Settings can tell the owner its scheduled time passed
+                // while offline (the push itself never went out — the poller
+                // skips expired docs — but the cloud doc now reaches
+                // Messages History). Only a first publish counts: a late
+                // re-push of an already-published edit is not a missed
+                // scheduled time.
+                if (!item.cloudPublished && published && nowMillis > item.endAtMillis) {
+                    recordMissedWindowAnnouncement(appContext, item.id)
+                }
+                var stillNeedsRepush = item.needsRepush
+                var editOfDeletedDoc = false
+                if (published && stillNeedsRepush) {
+                    when (clearPushMarkerIfPresent(item.id, retryUid)) {
+                        PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> {
+                            stillNeedsRepush = false
+                            Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit re-push marker cleared on retry: ${item.id}")
+                        }
+                        PushMarkerClearResult.FAILED -> stillNeedsRepush = true
+                        PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
+                    }
+                }
+                if (editOfDeletedDoc) {
+                    // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
+                    // edit was offline — the edit is dead; drop the stale
+                    // local copy instead of retrying it forever.
+                    // Round 4 Area C (P1): only when the stored copy is
+                    // still this snapshot — a concurrent edit/pause
+                    // made during the retry write is preserved and
+                    // judged by its own path, not deleted here.
+                    val removed = com.example.announcements.AnnouncementScheduleStore
+                        .removeAnnouncementIfStoreUnchanged(appContext, item)
+                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id} removed=$removed")
+                } else if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
+                    // Round 4 Area C (P1): version-checked outcome save
+                    // — a concurrent edit/pause/delete during the retry
+                    // write wins over this snapshot's flags.
+                    val updatedItem = item.copy(
+                        cloudPublished = published,
+                        needsRepush = stillNeedsRepush,
+                        // Round 9 Area C (P2-3): a landed edit gets a
+                        // provisional version if it somehow has none
+                        // (legacy pending copy) so version compares
+                        // work from here on. A plain first publish
+                        // keeps version 0 — stamping it could defeat
+                        // the bare dispatched guard and re-post.
+                        updatedAtMillis = if (published && item.needsRepush) {
+                            maxOf(item.updatedAtMillis, nowMillis)
+                        } else {
+                            item.updatedAtMillis
+                        },
+                        // Round 8 Area C (P2): owner stamp lives only
+                        // while work is still pending.
+                        pendingOwnerUserId = if (!published || stillNeedsRepush) {
+                            item.pendingOwnerUserId.ifBlank { retryUid }
+                        } else {
+                            ""
+                        }
                     )
-                } else runCatchingCancellable {
-                    withTimeoutOrNull(4_000L) {
-                        // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
-                        // publish path (Fix 81) uses merge precisely so a write
-                        // cannot wipe server-side markers. A plain set here
-                        // deleted pushSentAtMillis (timed-out first write that
-                        // had actually landed) so the poller re-pushed, and
-                        // could delete a tombstone the same way.
-                        firestore.collection("announcements")
-                            .document(item.id)
-                            .set(item.toFirestoreMap(nowMillis, stampUpdatedAt = !alreadyExists || item.needsRepush), SetOptions.merge())
-                            .await()
-                        // A-P3-3: Task<Void>.await() returns null — without this
-                        // Unit the check below was always false, so retries never
-                        // marked items published and re-wrote them every 5 min.
-                        Unit
+                    val preserved = com.example.announcements.AnnouncementScheduleStore
+                        .saveAnnouncementIfStoreUnchanged(appContext, item, updatedItem)
+                    if (preserved != updatedItem) {
+                        Log.i(ANNOUNCEMENT_LOG_TAG, "retry outcome preserved concurrent local change: ${item.id}")
+                    } else if (published && !stillNeedsRepush) {
+                        // Round 6 Area C (P1): the retry publish landed —
+                        // same rule as the direct publish path, a queued
+                        // pending delete for this id is superseded and
+                        // must not tombstone it on a later replay.
+                        com.example.announcements.AnnouncementScheduleStore
+                            .removePendingDelete(appContext, item.id)
                     }
                 }
-                published = cloudWrite.isSuccess && cloudWrite.getOrNull() != null
-                if (published) {
-                    Log.i(ANNOUNCEMENT_LOG_TAG, "pending announcement published on retry: ${item.id}")
-                }
-            }
-            // Fix 166 (Round 10 L4-P2-2): this item was still unpublished
-            // when its window ended — it just published late. Record it
-            // so Settings can tell the owner its scheduled time passed
-            // while offline (the push itself never went out — the poller
-            // skips expired docs — but the cloud doc now reaches
-            // Messages History). Only a first publish counts: a late
-            // re-push of an already-published edit is not a missed
-            // scheduled time.
-            if (!item.cloudPublished && published && nowMillis > item.endAtMillis) {
-                recordMissedWindowAnnouncement(appContext, item.id)
-            }
-            var stillNeedsRepush = item.needsRepush
-            var editOfDeletedDoc = false
-            if (published && stillNeedsRepush) {
-                when (clearPushMarkerIfPresent(item.id, retryUid)) {
-                    PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> {
-                        stillNeedsRepush = false
-                        Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit re-push marker cleared on retry: ${item.id}")
-                    }
-                    PushMarkerClearResult.FAILED -> stillNeedsRepush = true
-                    PushMarkerClearResult.DELETED -> editOfDeletedDoc = true
-                }
-            }
-            if (editOfDeletedDoc) {
-                // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
-                // edit was offline — the edit is dead; drop the stale
-                // local copy instead of retrying it forever.
-                // Round 4 Area C (P1): only when the stored copy is
-                // still this snapshot — a concurrent edit/pause
-                // made during the retry write is preserved and
-                // judged by its own path, not deleted here.
-                val removed = com.example.announcements.AnnouncementScheduleStore
-                    .removeAnnouncementIfStoreUnchanged(appContext, item)
-                Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit of a deleted announcement dropped on retry: ${item.id} removed=$removed")
-            } else if (published != item.cloudPublished || stillNeedsRepush != item.needsRepush) {
-                // Round 4 Area C (P1): version-checked outcome save
-                // — a concurrent edit/pause/delete during the retry
-                // write wins over this snapshot's flags.
-                val updatedItem = item.copy(
-                    cloudPublished = published,
-                    needsRepush = stillNeedsRepush,
-                    // Round 9 Area C (P2-3): a landed edit gets a
-                    // provisional version if it somehow has none
-                    // (legacy pending copy) so version compares
-                    // work from here on. A plain first publish
-                    // keeps version 0 — stamping it could defeat
-                    // the bare dispatched guard and re-post.
-                    updatedAtMillis = if (published && item.needsRepush) {
-                        maxOf(item.updatedAtMillis, nowMillis)
-                    } else {
-                        item.updatedAtMillis
-                    },
-                    // Round 8 Area C (P2): owner stamp lives only
-                    // while work is still pending.
-                    pendingOwnerUserId = if (!published || stillNeedsRepush) {
-                        item.pendingOwnerUserId.ifBlank { retryUid }
-                    } else {
-                        ""
-                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(
+                    ANNOUNCEMENT_LOG_TAG,
+                    "retry item failed, queue continues: " +
+                        "${item.id}: ${e.message}"
                 )
-                val preserved = com.example.announcements.AnnouncementScheduleStore
-                    .saveAnnouncementIfStoreUnchanged(appContext, item, updatedItem)
-                if (preserved != updatedItem) {
-                    Log.i(ANNOUNCEMENT_LOG_TAG, "retry outcome preserved concurrent local change: ${item.id}")
-                } else if (published && !stillNeedsRepush) {
-                    // Round 6 Area C (P1): the retry publish landed —
-                    // same rule as the direct publish path, a queued
-                    // pending delete for this id is superseded and
-                    // must not tombstone it on a later replay.
-                    com.example.announcements.AnnouncementScheduleStore
-                        .removePendingDelete(appContext, item.id)
-                }
             }
         }
         // Fix 166 (Round 10 L4-P2-2): return only what is STILL

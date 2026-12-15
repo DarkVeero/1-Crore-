@@ -597,6 +597,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     internal fun isCalendarYearToken(token: String): Boolean =
         token.matches(Regex("^(?:19|20)\\d\\d$"))
 
+    // Round 18 Area C (P3-7): the year as a whole token
+    // ("paper-2023", "پیپر ۲۰۲۳" after digit folding), never
+    // a substring of a longer number/word.
+    internal fun containsCalendarYear(text: String, year: Int): Boolean {
+        val y = year.toString()
+        return normalizeDigits(text)
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .any { it == y }
+    }
+
     // Fix 295: boys / girls from the query, or null. Urdu: لڑکوں /
     // طلبہ / بوائز (boys), لڑکیوں / طالبات / گرلز (girls).
     internal fun parseAudience(query: String): String? {
@@ -698,8 +708,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     internal fun matchesFilters(entry: BookEntry, filters: SmartFilters): Boolean {
         filters.darjaLabel?.let { if (!entryDarjaMatches(entry, it)) return false }
         filters.calendarYear?.let { year ->
-            val y = year.toString()
-            if (!entry.title.contains(y) && !entry.keywords.any { it.contains(y) }) return false
+            // Round 18 Area C (P3-7): token-boundary year
+            // match — substring contains accepted 12023 /
+            // 20230 / paper2023x as the year 2023.
+            if (!containsCalendarYear(entry.title, year) &&
+                entry.keywords.none { containsCalendarYear(it, year) }
+            ) return false
         }
         filters.audience?.let { aud ->
             // Round 11 Area C (P2-2): audience="students" (245

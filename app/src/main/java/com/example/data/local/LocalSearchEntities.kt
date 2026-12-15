@@ -70,6 +70,28 @@ internal fun normalizeSearchToken(token: String): String {
     return if (stripped.length >= 2) stripped else lower
 }
 
+/** Cap for a merged keywordsNorm (stored + derived). */
+internal const val MAX_KEYWORDS_NORM = 192
+
+private fun normSingles(texts: List<String>): List<String> =
+    texts.flatMap { it.lowercase().split(Regex("[^\\p{L}\\p{N}]+")) }
+        .filter {
+            it.length >= 2 ||
+                (it.isNotEmpty() && it.all { c -> c.isDigit() })
+        }
+        .map { normalizeSearchToken(it) }
+        .filter { it.isNotEmpty() }
+
+/**
+ * Round 18 Area C (P3-4): expand stored keywordsNorm PHRASES
+ * into single skeleton tokens. A phrase entry ("khwab mein
+ * ziyarat") never equals a single query token in the fetch
+ * text or the scorer, so phrase-only rows were unfindable
+ * by any one word of the phrase.
+ */
+internal fun expandKeywordsNorm(keywordsNorm: List<String>): List<String> =
+    normSingles(normalizeKeywords(keywordsNorm)).distinct()
+
 /**
  * Round 17 Area C (P3): derive keywordsNorm when the data
  * file carries none. The fetch matches ONLY keywordsNormText,
@@ -78,28 +100,41 @@ internal fun normalizeSearchToken(token: String): String {
  * saw it). Keywords first (split into words — a phrase
  * keyword's skeleton never equals a single query token),
  * then the title/question words.
+ *
+ * Round 18 Area C (P3-4): the sources MERGE instead of
+ * keywords-OR-fallback. Name-only keywords (a Durood whose
+ * keywords are just its name) used to suppress the
+ * title/question/fazilat derivation entirely, so a fazilat
+ * word (khwab / shifa / rizq) never reached the fetch. The
+ * old 64 cap also cut the merged tail; see MAX_KEYWORDS_NORM.
  */
 internal fun deriveKeywordsNorm(
     keywords: List<String>,
     fallbackTexts: List<String> = emptyList()
 ): List<String> {
-    val fromKeywords = normalizeKeywords(keywords)
-        .flatMap { it.split(Regex("[^\\p{L}\\p{N}]+")) }
-        .filter { it.length >= 2 || (it.isNotEmpty() && it.all { c -> c.isDigit() }) }
-        .map { normalizeSearchToken(it) }
-    val derived = if (fromKeywords.isNotEmpty()) {
-        fromKeywords
-    } else {
-        fallbackTexts
-            .flatMap { it.lowercase().split(Regex("[^\\p{L}\\p{N}]+")) }
-            .filter {
-                it.length >= 2 ||
-                    (it.isNotEmpty() && it.all { c -> c.isDigit() })
-            }
-            .map { normalizeSearchToken(it) }
-    }
-    return derived.filter { it.isNotEmpty() }.distinct().take(64)
+    val fromKeywords = normSingles(normalizeKeywords(keywords))
+    val fromFallback = normSingles(fallbackTexts)
+    return (fromKeywords + fromFallback)
+        .distinct()
+        .take(MAX_KEYWORDS_NORM)
 }
+
+/**
+ * Round 18 Area C (P3-4): the one merged keywordsNorm —
+ * stored entries expanded to singles, plus everything
+ * derived from keywords and the title/question/fazilat
+ * fallback texts. Import, entity write and entity read all
+ * route through here so fetch text and scorer agree.
+ */
+internal fun mergeKeywordsNorm(
+    storedNorm: List<String>,
+    keywords: List<String>,
+    fallbackTexts: List<String> = emptyList()
+): List<String> =
+    (expandKeywordsNorm(storedNorm) +
+        deriveKeywordsNorm(keywords, fallbackTexts))
+        .distinct()
+        .take(MAX_KEYWORDS_NORM)
 
 internal fun keywordsToText(keywords: List<String>): String =
     normalizeKeywords(keywords).joinToString(" ")
@@ -400,12 +435,26 @@ data class LocalQaEntity(
             // Round 17 Area C (P3): a row imported before the
             // import-side derivation (keywordsNorm absent)
             // still reaches the scorer findable.
-            keywordsNorm = keywordsFromJson(keywordsNormJson).ifEmpty {
-                deriveKeywordsNorm(
-                    keywordsFromJson(keywordsJson),
-                    listOf(title, question, titleEn, questionEn)
-                )
-            },
+            // Round 18 Area C (P3-4): merged + phrase-expanded
+            // on read too, so rows already on the phone score
+            // on singles and fazilat/title words. (The fetch
+            // text refreshes on the next data-file import.)
+            keywordsNorm = mergeKeywordsNorm(
+                keywordsFromJson(keywordsNormJson),
+                keywordsFromJson(keywordsJson),
+                // A Durood row's answer IS its fazilat text —
+                // its words (khwab / shifa / rizq) must be
+                // searchable. Ordinary Q&A answers stay out:
+                // their words would flood the fetch.
+                listOf(
+                    title, question, titleEn, questionEn,
+                    questionUr
+                ) + if (category.equals("Durood", ignoreCase = true)) {
+                    listOf(answer)
+                } else {
+                    emptyList()
+                }
+            ),
             keywords = keywordsFromJson(keywordsJson),
             active = active
         )
@@ -414,13 +463,25 @@ data class LocalQaEntity(
     companion object {
         fun fromQaEntry(entry: QaEntry): LocalQaEntity {
             val keywords = normalizeKeywords(entry.keywords)
-            val keywordsNorm = normalizeKeywords(entry.keywordsNorm)
-                .ifEmpty {
-                    deriveKeywordsNorm(
-                        keywords,
-                        listOf(entry.title, entry.question)
+            // Round 18 Area C (P3-4): merged derivation (see
+            // mergeKeywordsNorm) — stored phrases expand to
+            // singles and title/question words always join.
+            val keywordsNorm = mergeKeywordsNorm(
+                entry.keywordsNorm,
+                keywords,
+                listOf(
+                    entry.title, entry.question,
+                    entry.titleEn, entry.questionEn,
+                    entry.questionUr
+                ) + if (entry.category.equals(
+                        "Durood", ignoreCase = true
                     )
+                ) {
+                    listOf(entry.answer)
+                } else {
+                    emptyList()
                 }
+            )
             return LocalQaEntity(
                 id = entry.id,
                 question = entry.question,

@@ -249,6 +249,36 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
 }
 
 /**
+ * Round 18 Area C (P3-1): a pre-policy plain-http URL with a
+ * real host and no userinfo is PRESERVED in storage (owner
+ * data saved before the strict-https rule) but never opened
+ * or loaded — every display/execution surface gates on
+ * [isValidHttpUrlWithHost], and hasActionButton is false for
+ * it, so no dead button is ever shown or marked acted. The
+ * parser used to drop it, so preservation did not survive a
+ * local/cloud round-trip and the next edit silently deleted
+ * the link. Other schemes (javascript:, data:, userinfo
+ * tricks) are still dropped outright.
+ */
+internal fun isPreservableHttpUrl(url: String): Boolean {
+    val clean = url.trim()
+    if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
+    if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
+    if (!clean.startsWith("http://", ignoreCase = true)) return false
+    val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return false
+    if (!uri.userInfo.isNullOrEmpty()) return false
+    return !uri.host.isNullOrBlank()
+}
+
+/** First alias that is a valid https URL, else the first
+ * preservable pre-policy http URL (stored, never opened). */
+internal fun firstStoredAnnouncementUrl(vararg values: Any?): String? =
+    firstValidAnnouncementUrl(*values)
+        ?: values.firstNotNullOfOrNull {
+            (it as? String)?.trim()?.takeIf { v -> isPreservableHttpUrl(v) }
+        }
+
+/**
  * Round 16 Area C (P3-5): the first NON-BLANK string among
  * alias fields. The old `a ?: b` chains let a present-but-
  * blank primary ("title": "") shadow a real alias
@@ -436,10 +466,22 @@ data class AnnouncementItem(
     /** Still owes the cloud a write (unpublished or re-push owed). */
     val isPendingWork: Boolean
         get() = !cloudPublished || needsRepush
-    val hasActionButton: Boolean
+    /** A button is stored (text + action + link for LINK),
+     * openable or not — a preserved pre-policy http link
+     * (P3-1) is stored data the write path must not delete. */
+    val hasStoredButton: Boolean
         get() = !buttonText.isNullOrBlank() &&
             buttonAction != AnnouncementAction.NONE &&
             (buttonAction != AnnouncementAction.LINK || !buttonUrl.isNullOrBlank())
+
+    /** Round 18 Area C (P3-1): only an OPENABLE button is
+     * shown/tappable. A LINK button whose URL fails strict
+     * https (preserved http) used to render, and its tap
+     * marked the announcement ACTED while opening nothing. */
+    val hasActionButton: Boolean
+        get() = hasStoredButton &&
+            (buttonAction != AnnouncementAction.LINK ||
+                isValidHttpUrlWithHost(buttonUrl.orEmpty()))
 
     val effectiveStartAtMillis: Long
         get() = maxOf(startAtMillis, scheduledAtMillis)
@@ -543,7 +585,7 @@ data class AnnouncementItem(
             // an edit that drops the banner keeps showing the old one.
             map["imageUrl"] = com.google.firebase.firestore.FieldValue.delete()
         }
-        if (hasActionButton) {
+        if (hasStoredButton) {
             map["buttonText"] = buttonText
             map["buttonAction"] = buttonAction.wireValue
             if (!buttonUrl.isNullOrBlank()) {
@@ -559,6 +601,21 @@ data class AnnouncementItem(
             map["button"] = buildMap<String, Any?> {
                 put("text", buttonText)
                 put("action", buttonAction.wireValue)
+                // Round 18 Area C (P2-2): nested alias fields
+                // resurrect on a merge write exactly like the
+                // top-level ones below.
+                put(
+                    "label",
+                    com.google.firebase.firestore.FieldValue.delete()
+                )
+                put(
+                    "type",
+                    com.google.firebase.firestore.FieldValue.delete()
+                )
+                put(
+                    "link",
+                    com.google.firebase.firestore.FieldValue.delete()
+                )
                 if (!buttonUrl.isNullOrBlank()) {
                     put("url", buttonUrl)
                 } else {
@@ -574,6 +631,42 @@ data class AnnouncementItem(
             map["buttonAction"] = com.google.firebase.firestore.FieldValue.delete()
             map["buttonUrl"] = com.google.firebase.firestore.FieldValue.delete()
             map["button"] = com.google.firebase.firestore.FieldValue.delete()
+        }
+        // Round 18 Area C (P2-2): delete EVERY parser alias on
+        // a merge write. Only canonical fields were written /
+        // deleted before, so a legacy alias beside them
+        // (image_url, button_text + action + linkUrl,
+        // scheduled_at / sendAt, audience / targeting, ...)
+        // survived the write and resurrected on the next
+        // fetch — a cleared image/button/schedule came back,
+        // and a targeted audience alias beat an explicit
+        // targetAudience=all (the parser's targeted-wins
+        // rule), so clearing the audience never worked.
+        // Canonical values above are always written, so no
+        // alias carries data this write does not. The one
+        // exception is updated_at on a no-stamp retry write:
+        // it may be the doc's only version stamp, and the
+        // canonical updatedAt beside it already wins.
+        val aliasFields = mutableListOf(
+            "heading", "message", "description",
+            "image_url", "pictureUrl", "picture_url",
+            "bannerUrl", "banner_url", "image",
+            "button_text", "button_action", "action",
+            "button_url", "linkUrl", "url", "link",
+            "scheduled_at", "sendAt", "send_at",
+            "start_at", "end_at",
+            "max_shows_per_day", "max_shows_per_week",
+            "target_audience", "audience", "targeting",
+            "targetType", "target_type",
+            "inactive_days", "inactiveDaysThreshold",
+            "inactive_days_threshold",
+            "urgent", "is_urgent", "show_once",
+            "isActive", "enabled"
+        )
+        if (stampUpdatedAt) aliasFields += "updated_at"
+        aliasFields.forEach { alias ->
+            map[alias] =
+                com.google.firebase.firestore.FieldValue.delete()
         }
         return map
     }
@@ -873,7 +966,11 @@ object AnnouncementParser {
             .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         if (title.isEmpty() && body.isEmpty()) return null
 
-        val cleanImageUrl = firstValidAnnouncementUrl(
+        // Round 18 Area C (P3-1): a valid https alias wins;
+        // a lone pre-policy http image is preserved in
+        // storage (never loaded — banner surfaces gate on
+        // strict https) instead of being silently dropped.
+        val cleanImageUrl = firstStoredAnnouncementUrl(
             data["imageUrl"], data["image_url"],
             data["pictureUrl"], data["picture_url"],
             data["bannerUrl"], data["banner_url"],
@@ -892,7 +989,10 @@ object AnnouncementParser {
             data["action"]
         )
 
-        val cleanButtonUrl = firstValidAnnouncementUrl(
+        // Round 18 Area C (P3-1): same preservation for the
+        // button link — stored, never opened (hasActionButton
+        // / LINK execution gate on strict https).
+        val cleanButtonUrl = firstStoredAnnouncementUrl(
             buttonMap?.get("url"), buttonMap?.get("link"),
             data["buttonUrl"], data["button_url"],
             data["linkUrl"], data["url"], data["link"]
@@ -1057,7 +1157,31 @@ object AnnouncementParser {
             ?: data["description"]?.takeIf { it.isNotBlank() }
             ?: notificationBody)?.trim().orEmpty()
         if (id.isEmpty() && title.isEmpty() && body.isEmpty()) return null
-        val effectiveId = id.ifEmpty { "push_${System.currentTimeMillis()}_${("$title:$body").hashCode()}" }
+        // Round 18 Area C (P3-9): a no-id push used to mint
+        // push_<now>_<hash> — a NEW identity on every
+        // redelivery, so dedup (dispatched guard, history,
+        // tombstone) never matched and a retract for it
+        // could not either. The id is now a deterministic
+        // content hash: the same push redelivered is the
+        // same announcement.
+        val effectiveId = id.ifEmpty {
+            val seed = listOf(
+                title, body,
+                data["imageUrl"].orEmpty(), data["image_url"].orEmpty(),
+                data["buttonText"].orEmpty(), data["button_text"].orEmpty(),
+                data["buttonUrl"].orEmpty(), data["linkUrl"].orEmpty(),
+                data["url"].orEmpty(), data["link"].orEmpty(),
+                data["startAt"].orEmpty(), data["startAtMillis"].orEmpty(),
+                data["scheduledAt"].orEmpty(),
+                data["scheduledAtMillis"].orEmpty(),
+                data["endAt"].orEmpty(), data["endAtMillis"].orEmpty()
+            ).joinToString("\u0000")
+            val digest = java.security.MessageDigest
+                .getInstance("SHA-256")
+                .digest(seed.toByteArray(Charsets.UTF_8))
+            "push_" + digest.joinToString("") { "%02x".format(it) }
+                .take(32)
+        }
 
         val mergedMap = mutableMapOf<String, Any?>()
         mergedMap.putAll(data)

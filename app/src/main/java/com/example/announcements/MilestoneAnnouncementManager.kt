@@ -107,7 +107,7 @@ object MilestoneAnnouncementManager {
 
             MILESTONE_TEN_LAKH -> {
                 "10 Lakh Durood Milestone! ✨" to
-                    "مَا شَاءَ اللَّهُ! Our community together has crossed 1,000,000 Durood Pak toward our 1 Crore goal!"
+                    "مَاشَاءَ اللّٰهُ! Our community together has crossed 1,000,000 Durood Pak toward our 1 Crore goal!"
             }
 
             else -> {

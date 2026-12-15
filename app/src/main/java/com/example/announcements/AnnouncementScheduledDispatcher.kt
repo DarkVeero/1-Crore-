@@ -972,7 +972,7 @@ object AnnouncementScheduledDispatcher {
         }
         if (dueCandidates.isEmpty()) return@withLock 0
 
-        val (userId, audienceContext) = resolveAudienceContextFromDatabase(
+        val (userId, _) = resolveAudienceContextFromDatabase(
             context = appContext,
             db = db,
             userIdOverride = userIdOverride,
@@ -1010,6 +1010,24 @@ object AnnouncementScheduledDispatcher {
             ) {
                 return@withLock dispatchedCount
             }
+            // Round 18 Area C (P3-5): fresh now + audience per
+            // item. The loop judged every item against the
+            // entry-time nowMillis and one audience snapshot,
+            // but each post can spend up to the 15s banner
+            // deadline — by item three, expiry / show-once /
+            // audience (the user just counted, completing the
+            // daily target) were all stale. A caller-supplied
+            // future nowMillis (tests) still wins via maxOf.
+            val itemNowMillis = maxOf(
+                nowMillis, System.currentTimeMillis()
+            )
+            val (_, audienceContext) =
+                resolveAudienceContextFromDatabase(
+                    context = appContext,
+                    db = db,
+                    userIdOverride = userId,
+                    nowMillis = itemNowMillis
+                )
             // Round 17 Area C (P3): re-read the stored copy per
             // item — dueCandidates is a snapshot from before the
             // loop, so a pause/delete/edit landing mid-loop
@@ -1033,7 +1051,7 @@ object AnnouncementScheduledDispatcher {
                         !AnnouncementScheduleStore.wasPushDispatched(
                             appContext, current.id, current.updatedAtMillis
                         ) &&
-                        nowMillis in current.effectiveStartAtMillis..current.endAtMillis
+                        itemNowMillis in current.effectiveStartAtMillis..current.endAtMillis
                 } ?: continue
             // Round 10 Area C (P2-2): re-read the tombstones per
             // item — the set above is a snapshot from before the
@@ -1051,7 +1069,7 @@ object AnnouncementScheduledDispatcher {
                     context = appContext,
                     userId = userId,
                     announcement = item,
-                    nowMillis = nowMillis,
+                    nowMillis = itemNowMillis,
                     audienceContext = audienceContext
                 )
             ) {
@@ -1063,7 +1081,7 @@ object AnnouncementScheduledDispatcher {
                 // with the app closed — bounded retry alarm. (An
                 // audience-blocked item simply exhausts its retries.)
                 if (item.active && item.targetAudience != AnnouncementAudience.UNKNOWN) {
-                    scheduleRetryAlarm(appContext, item.id, item.updatedAtMillis, nowMillis)
+                    scheduleRetryAlarm(appContext, item.id, item.updatedAtMillis, itemNowMillis)
                 }
                 continue
             }
@@ -1081,12 +1099,50 @@ object AnnouncementScheduledDispatcher {
                 startAtMillis = item.effectiveStartAtMillis,
                 updatedAtMillis = item.updatedAtMillis,
                 // Round 11 Area C (P3-1): tray re-check uid.
-                expectedUserId = userId
+                expectedUserId = userId,
+                // Round 18 Area C (P3-5): re-judge at the
+                // post itself, after the banner download —
+                // fresh clock, stored copy still current and
+                // undispatched, no tombstone, and eligibility
+                // (expiry / show-once / audience / caps) at
+                // that moment.
+                prePostGate = {
+                    val postNowMillis = maxOf(
+                        itemNowMillis, System.currentTimeMillis()
+                    )
+                    val current = AnnouncementScheduleStore
+                        .getAnnouncementById(appContext, item.id)
+                    current != null &&
+                        current == item &&
+                        postNowMillis in
+                            current.effectiveStartAtMillis..
+                            current.endAtMillis &&
+                        !AnnouncementScheduleStore.wasPushDispatched(
+                            appContext, current.id,
+                            current.updatedAtMillis
+                        ) &&
+                        !AnnouncementHistoryStore
+                            .isTombstoneBlocking(
+                                AnnouncementHistoryStore
+                                    .getTombstonedIds(
+                                        appContext, userId
+                                    ),
+                                current.id,
+                                current.updatedAtMillis
+                            ) &&
+                        AnnouncementFrequencyStore.isEligibleForPush(
+                            context = appContext,
+                            userId = userId,
+                            announcement = current,
+                            nowMillis = postNowMillis,
+                            audienceContext = audienceContext
+                        )
+                }
             )
             if (!posted) {
                 // Round 1 Area C: post failed (e.g. notifications
                 // off) — not marked dispatched, retry alarm armed.
-                scheduleRetryAlarm(appContext, item.id, item.updatedAtMillis, nowMillis)
+                scheduleRetryAlarm(appContext, item.id, item.updatedAtMillis, itemNowMillis)
             }
             if (posted) {
                 clearRetryAttempts(appContext, item.id)
@@ -1097,13 +1153,13 @@ object AnnouncementScheduledDispatcher {
                 AnnouncementScheduleStore.markPushDispatched(appContext, item.id, item.updatedAtMillis)
                 // Fix 73: record the push as a show of THIS announcement too,
                 // so maxShowsPerDay counts pushes (not just popups).
-                AnnouncementFrequencyStore.recordPushShown(appContext, userId, item, nowMillis)
+                AnnouncementFrequencyStore.recordPushShown(appContext, userId, item, itemNowMillis)
                 AnnouncementHistoryStore.recordAnnouncement(
                     context = appContext,
                     userId = userId,
                     announcement = item,
                     status = AnnouncementHistoryStore.STATUS_PUSHED,
-                    recordedAtMillis = nowMillis
+                    recordedAtMillis = itemNowMillis
                 )
                 // Fix 119 (Round 7 A-P3-7): the due-event is a "posted"
                 // signal — a failed post must not trigger a Home refresh.

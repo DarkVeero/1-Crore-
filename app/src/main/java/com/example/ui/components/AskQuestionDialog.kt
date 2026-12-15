@@ -660,23 +660,36 @@ fun AskQuestionDialog(
         return "$qLine${stripBoldMarkers(answerText(entry))}"
     }
 
-    fun copyAnswer(entry: QaEntry) {
+    // Round 18 Area C (P3-8): honest copy result — a null
+    // clipboard (or a throwing setPrimaryClip) used to
+    // still toast "Copied".
+    private fun copyToClipboard(label: String, text: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboard?.setPrimaryClip(ClipData.newPlainText("Answer", formatCopyText(entry)))
-        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+        val copied = clipboard != null && runCatching {
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+            true
+        }.getOrDefault(false)
+        Toast.makeText(
+            context,
+            if (copied) "Copied" else "Could not copy. Please try again.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun copyAnswer(entry: QaEntry) {
+        copyToClipboard("Answer", formatCopyText(entry))
     }
 
     // Fix 270: copies the Durood's Arabic text + its source, for the
     // Durood dialog's Copy button.
     fun copyDuroodText(entry: QaEntry) {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         // Round 10 Area C (P3-5): no Source line on a blank hawala.
         val sourceLine = sourceLineOrNull(entry.reference)
             ?.let { "\n\n$it" }.orEmpty()
-        clipboard?.setPrimaryClip(
-            ClipData.newPlainText("Durood", "${entry.duroodTextAr}$sourceLine")
+        // Round 18 Area C (P3-8): honest result (see above).
+        copyToClipboard(
+            "Durood", "${entry.duroodTextAr}$sourceLine"
         )
-        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
     }
 
     fun shareAnswer(entry: QaEntry) {
@@ -705,8 +718,18 @@ fun AskQuestionDialog(
             }.getOrDefault(false)
             if (launched) return
         }
-        runCatching {
+        // Round 18 Area C (P3-8): a failed chooser launch
+        // was swallowed — the tap did nothing, silently.
+        val launched = runCatching {
             context.startActivity(Intent.createChooser(sendIntent, "Share answer"))
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            Toast.makeText(
+                context,
+                "Could not share. Please try again.",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -1969,7 +1992,7 @@ fun AskQuestionDialog(
                                             modifier = Modifier.testTag("ask_dialog_not_available")
                                         )
                                         Text(
-                                            text = "Please wait 40 minutes, اِنْ شَاءَ اللّٰہ.",
+                                            text = "Please wait 40 minutes, اِنْ شَاءَ اللّٰهُ.",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = palette.onCardSubtext
                                         )
@@ -2045,7 +2068,7 @@ fun AskQuestionDialog(
                                 // line above is the whole message. The
                                 // 40-minute promise is the empty-state
                                 // text now (owner spec 15:06, proper
-                                // English; اِنْ شَاءَ اللّٰہ stays
+                                // English; اِنْ شَاءَ اللّٰهُ stays
                                 // Arabic with airaab, never Roman).
                                 if (downloadingNotice == null) {
                                     Column(
@@ -2061,7 +2084,7 @@ fun AskQuestionDialog(
                                             modifier = Modifier.testTag("ask_dialog_not_available")
                                         )
                                         Text(
-                                            text = "Please wait 40 minutes, اِنْ شَاءَ اللّٰہ.",
+                                            text = "Please wait 40 minutes, اِنْ شَاءَ اللّٰهُ.",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = palette.onCardSubtext
                                         )

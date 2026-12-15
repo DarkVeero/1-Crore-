@@ -162,7 +162,12 @@ fun MessagesHistoryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(
-                        items = entries,
+                        // Round 18 Area C (P3-6): last-line
+                        // dedup — duplicate ids crash a keyed
+                        // LazyColumn. Merges/store dedup too.
+                        items = entries.distinctBy {
+                            it.announcement.id
+                        },
                         key = { it.announcement.id }
                     ) { entry ->
                         AnnouncementHistoryCard(

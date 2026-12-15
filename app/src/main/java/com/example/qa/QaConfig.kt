@@ -103,7 +103,7 @@ private const val DEFAULT_AI_BOOK_RERANK_INSTRUCTION = "You help students of the
     "the request, best first. " +
     "Pick only from the given IDs — never invent one. If none fits, reply with []. " +
     "No explanation, no other text."
-private const val DEFAULT_EMPTY_STATE_TEXT = "We will add this answer soon, اِنْ شَاءَ اللّٰہ."
+private const val DEFAULT_EMPTY_STATE_TEXT = "We will add this answer soon, اِنْ شَاءَ اللّٰهُ."
 private const val DEFAULT_SHARE_LABEL = "Share to your bro"
 private const val DEFAULT_WEBSITE_BUTTON_TEXT = "Coming Soon"
 private const val DEFAULT_WEBSITE_URL = ""

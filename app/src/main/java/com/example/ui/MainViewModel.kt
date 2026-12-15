@@ -3603,7 +3603,12 @@ class MainViewModel(
         cloudFuture: List<AnnouncementItem>,
         nowMillis: Long = System.currentTimeMillis()
     ): List<AnnouncementItem> {
-        val cloudIds = cloudFuture.map { it.id }.toSet()
+        // Round 18 Area C (P3-6): dedup by id — duplicate
+        // cloud rows (or duplicate local rows from a
+        // corrupted store) crashed the Scheduled
+        // LazyColumn, which keys by id.
+        val distinctCloud = cloudFuture.distinctBy { it.id }
+        val cloudIds = distinctCloud.map { it.id }.toSet()
         // Round 8 Area C (P2): only THIS account's pending future
         // items merge in — another account's preserved unpublished
         // announcement was listed (and editable/deletable) here.
@@ -3618,9 +3623,10 @@ class MainViewModel(
                     item.effectiveStartAtMillis > nowMillis &&
                     item.endAtMillis >= item.effectiveStartAtMillis
             }
+            .distinctBy { it.id }
             .sortedBy { it.effectiveStartAtMillis }
-        if (localUnpublished.isEmpty()) return cloudFuture
-        return cloudFuture + localUnpublished
+        if (localUnpublished.isEmpty()) return distinctCloud
+        return distinctCloud + localUnpublished
     }
 
     // Round 10 Area C (P2-2): drop future items a local delete
@@ -4841,6 +4847,18 @@ class MainViewModel(
         // from a stale on-screen copy — same backstop as the history Join
         // guard. (Milestones are active by construction, unaffected.)
         if (!announcement.active) return
+        // Round 18 Area C (P3-1): a LINK button whose URL is
+        // not openable under strict https (a preserved
+        // pre-policy http link) is not rendered any more
+        // (hasActionButton) — this is the stale-UI backstop.
+        // It must not mark ACTED or dismiss the popup while
+        // opening nothing; the user is told plainly.
+        if (announcement.buttonAction == AnnouncementAction.LINK &&
+            !isValidHttpUrlWithHost(announcement.buttonUrl.orEmpty())
+        ) {
+            statusMessageFlow.value = "This link cannot be opened."
+            return
+        }
         val wasDirect = isDirectAnnouncementFlow.value
         // Round 3 Area C (P2): an action on an UNCONFIRMED direct
         // popup does not execute from the optimistic local copy
@@ -4905,6 +4923,15 @@ class MainViewModel(
         // UI, and this is the backstop for a stale history entry.
         // (Milestones are active by construction, so they are unaffected.)
         if (!announcement.active) return
+        // Round 18 Area C (P3-1): same non-openable-link
+        // backstop as the popup tap — no ACTED mark, no
+        // silent dead tap.
+        if (announcement.buttonAction == AnnouncementAction.LINK &&
+            !isValidHttpUrlWithHost(announcement.buttonUrl.orEmpty())
+        ) {
+            statusMessageFlow.value = "This link cannot be opened."
+            return
+        }
         // Fix 117 (Round 6 A-P3-3): a Join tap from history marks the
         // announcement acted-on (with its version), like the popup tap —
         // otherwise the same announcement could still pop up later.
@@ -4967,12 +4994,22 @@ class MainViewModel(
                 // userinfo — a stored http/trusted@evil link
                 // from an older build never opens.
                 if (isValidHttpUrlWithHost(url)) {
-                    runCatching {
+                    val opened = runCatching {
                         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         appContext.startActivity(intent)
+                        true
+                    }.getOrDefault(false)
+                    if (!opened) {
+                        statusMessageFlow.value =
+                            "Could not open this link."
                     }
+                } else {
+                    // Round 18 Area C (P3-1): never a silent
+                    // dead tap (see the action handlers).
+                    statusMessageFlow.value =
+                        "This link cannot be opened."
                 }
             }
 

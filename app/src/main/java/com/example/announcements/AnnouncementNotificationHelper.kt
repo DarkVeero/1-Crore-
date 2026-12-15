@@ -518,7 +518,13 @@ object AnnouncementNotificationHelper {
         updatedAtMillis: Long = 0L,
         // Round 11 Area C (P3-1): the account this post belongs
         // to, re-checked at notify() (see shouldPostTrayNotification).
-        expectedUserId: String? = null
+        expectedUserId: String? = null,
+        // Round 18 Area C (P3-5): caller gate re-run AFTER the
+        // banner download (up to the 15s deadline), just
+        // before notify() — expiry / show-once / audience /
+        // tombstone judged at entry can all go stale in that
+        // window. False = do not post.
+        prePostGate: (() -> Boolean)? = null
     ): Boolean {
         // Snapshot the active account when the caller did not
         // name one, so a switch during the banner download is
@@ -602,6 +608,14 @@ object AnnouncementNotificationHelper {
                     Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
                 }.getOrNull()
             )
+        ) {
+            return false
+        }
+        // Round 18 Area C (P3-5): the caller's fresh gate,
+        // after the download, at the post itself. A gate
+        // that throws fails closed.
+        if (prePostGate != null &&
+            !runCatching { prePostGate() }.getOrDefault(false)
         ) {
             return false
         }
