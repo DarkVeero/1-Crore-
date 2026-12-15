@@ -60,28 +60,107 @@ object AnnouncementHistoryStore {
     // announcements. The merge re-adds cloud-only entries, so without a
     // persistent tombstone a deleted announcement reappeared in history
     // on the next cloud refresh (and an expired one on the next app
-    // start, from the stale persisted list). Tombstones are NEVER
-    // cleared — the poller's 30-day doc hard-delete is separate, and a
-    // re-created announcement gets a new id, so a tombstoned id is dead
-    // forever.
+    // start, from the stale persisted list). A DELETE tombstone is
+    // never cleared — the poller's 30-day doc hard-delete is separate,
+    // and a re-created announcement gets a new id, so a deleted id is
+    // dead forever.
+    // Round 5 Area C (P2): an EXPIRY tombstone is version-aware
+    // ("id:version", the same entry shape as the dispatched guard).
+    // Expiry is not deletion: the owner can edit the same doc and
+    // extend its window, which mints a NEW version — the old bare-id
+    // tombstone blocked that revival forever on every delivery path
+    // (FCM service, handler, dispatcher, history record, merge), so
+    // an extended announcement could never reach this phone again.
+    // A versioned tombstone blocks only its own-or-older version; a
+    // newer version flows. Bare entries (deletes, and expiry purges
+    // written by older builds) stay permanent.
     private fun tombstoneKey(userId: String): String {
         val safeUser = userId.trim().ifBlank { "default" }
         return "history_tombstones_$safeUser"
     }
 
+    /** Raw tombstone entries: "id" (permanent) or "id:version" (expiry). */
     fun getTombstonedIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return LinkedHashSet(OrderedIdListStore.read(prefs, tombstoneKey(userId)))
     }
 
-    private fun addTombstone(context: Context, userId: String, announcementId: String) {
+    private fun tombstoneEntryId(entry: String): String = entry.substringBefore(':')
+
+    /** 0 = permanent (bare id); >0 = expiry tombstone at that version. */
+    private fun tombstoneEntryVersion(entry: String): Long =
+        entry.substringAfter(':', "").toLongOrNull() ?: 0L
+
+    /**
+     * Round 5 Area C (P2): does a tombstone block [announcementId] at
+     * [versionMillis]? A permanent entry blocks every version. A
+     * versioned (expiry) entry blocks its own-or-older version and
+     * any unstamped copy (version 0 cannot prove it is the revival);
+     * a strictly newer version is the owner's extension and flows.
+     */
+    fun isTombstoneBlocking(
+        entries: Set<String>,
+        announcementId: String,
+        versionMillis: Long
+    ): Boolean = entries.any { entry ->
+        if (tombstoneEntryId(entry) != announcementId) {
+            false
+        } else {
+            val tombstoneVersion = tombstoneEntryVersion(entry)
+            tombstoneVersion <= 0L || versionMillis <= 0L ||
+                tombstoneVersion >= versionMillis
+        }
+    }
+
+    fun isTombstoned(
+        context: Context,
+        userId: String,
+        announcementId: String,
+        versionMillis: Long
+    ): Boolean = isTombstoneBlocking(
+        getTombstonedIds(context, userId), announcementId, versionMillis
+    )
+
+    /**
+     * Round 5 Area C (P2): a blocked stale delivery must not take a
+     * NEWER stored copy down with it. The delivery paths removed the
+     * stored copy unconditionally, so a redelivered pre-expiry push
+     * (v1) deleted the owner's extended v2 copy from the store and
+     * re-marked the dispatched guard at v2 — the revival was blocked
+     * by its own stale twin. Removal is right only for a permanent
+     * tombstone, or when the stored copy is no newer than the
+     * versioned tombstone that blocked the delivery.
+     */
+    fun shouldRemoveStoredCopyForTombstone(
+        entries: Set<String>,
+        announcementId: String,
+        storedVersionMillis: Long?
+    ): Boolean {
+        val matching = entries.filter { tombstoneEntryId(it) == announcementId }
+        if (matching.isEmpty()) return false
+        if (matching.any { tombstoneEntryVersion(it) <= 0L }) return true
+        val storedVersion = storedVersionMillis ?: return true
+        return storedVersion <= matching.maxOf { tombstoneEntryVersion(it) }
+    }
+
+    private fun addTombstone(
+        context: Context,
+        userId: String,
+        announcementId: String,
+        expiryVersionMillis: Long = 0L
+    ) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — past the cap the
         // OLDEST tombstone drops. The unordered StringSet evicted
         // an arbitrary one, possibly the delete that just landed.
+        val entry = if (expiryVersionMillis > 0L) {
+            "$announcementId:$expiryVersionMillis"
+        } else {
+            announcementId
+        }
         OrderedIdListStore.addBounded(
-            prefs, tombstoneKey(userId), announcementId, MAX_TOMBSTONES
+            prefs, tombstoneKey(userId), entry, MAX_TOMBSTONES
         )
         }
     }
@@ -97,8 +176,10 @@ object AnnouncementHistoryStore {
         if (announcement.id.isBlank()) return
         // Fix 147 (Round 9 L4-P1-4): never re-record a tombstoned id —
         // a late FCM/scheduled delivery of a deleted announcement must
-        // not resurrect it in history.
-        if (announcement.id in getTombstonedIds(context, userId)) return
+        // not resurrect it in history. Round 5 Area C (P2): version-
+        // aware — a newer version than an expiry tombstone is the
+        // owner's extension and records normally.
+        if (isTombstoned(context, userId, announcement.id, announcement.updatedAtMillis)) return
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = getHistoryNewestFirst(appContext, userId)
@@ -143,7 +224,18 @@ object AnnouncementHistoryStore {
         }
     }
 
-    fun removeAnnouncementById(context: Context, userId: String, announcementId: String) {
+    /**
+     * Remove + tombstone. [expiryVersionMillis] > 0 marks an EXPIRY
+     * purge (Round 5 Area C P2): the tombstone is versioned, so a
+     * later owner extension (newer version, same id) can still be
+     * delivered. The default 0 is a genuine delete — permanent.
+     */
+    fun removeAnnouncementById(
+        context: Context,
+        userId: String,
+        announcementId: String,
+        expiryVersionMillis: Long = 0L
+    ) {
         AnnouncementStoreLock.withLock {
         if (announcementId.isBlank()) return
         // Fix R4-A-P3-5 (Round 4): emit the deleted id unconditionally.
@@ -158,8 +250,10 @@ object AnnouncementHistoryStore {
         // server-marked deletedIds, FCM delete push, tray-tap rescue),
         // never a plain dismiss, so the id must never come back. Record
         // it even when no local entry exists (early return below) — the
-        // entry may arrive from the cloud afterwards.
-        addTombstone(context, userId, announcementId)
+        // entry may arrive from the cloud afterwards. Round 5 Area C
+        // (P2): an expiry purge passes its version, so only that
+        // version is dead; a delete (default) stays permanent.
+        addTombstone(context, userId, announcementId, expiryVersionMillis)
         val current = getHistoryNewestFirst(context, userId)
         val kept = current.filterNot { it.announcement.id == announcementId }
         if (kept.size == current.size) return
@@ -271,7 +365,11 @@ object AnnouncementHistoryStore {
             return localEntries
                 .filterNot { entry ->
                     val id = entry.announcement.id
-                    id in tombstonedIds ||
+                    // Round 5 Area C (P2): version-aware — an extended
+                    // (newer-version) copy survives an expiry tombstone.
+                    isTombstoneBlocking(
+                        tombstonedIds, id, entry.announcement.updatedAtMillis
+                    ) ||
                         (!MilestoneAnnouncementManager.isMilestoneAnnouncementId(id) &&
                             entry.announcement.endAtMillis > 0L &&
                             nowMillis > entry.announcement.endAtMillis)
@@ -301,7 +399,14 @@ object AnnouncementHistoryStore {
                 // Fix 147 (Round 9 L4-P1-4): a tombstoned id never stays,
                 // even if it is still in the cloud list (a delete push
                 // may arrive after the cloud fetch that listed it).
-                if (id in tombstonedIds) return@forEach
+                // Round 5 Area C (P2): judged at the LOCAL entry's
+                // version — an expiry-tombstoned v1 entry drops, and
+                // the owner's extended v2 cloud copy re-enters below
+                // as RECEIVED instead of inheriting the v1 status.
+                if (isTombstoneBlocking(
+                        tombstonedIds, id, entry.announcement.updatedAtMillis
+                    )
+                ) return@forEach
                 val isMilestone = MilestoneAnnouncementManager.isMilestoneAnnouncementId(id)
                 if (isMilestone) {
                     add(entry)
@@ -328,8 +433,12 @@ object AnnouncementHistoryStore {
             .filter { it.id !in keptIds }
             // Fix 147 (Round 9 L4-P1-4): a tombstoned id is never re-added
             // from the cloud — the merge used to resurrect deleted
-            // announcements on the next refresh.
-            .filter { it.id !in tombstonedIds }
+            // announcements on the next refresh. Round 5 Area C (P2):
+            // version-aware — a cloud copy newer than an expiry
+            // tombstone is the owner's extension and re-enters.
+            .filter {
+                !isTombstoneBlocking(tombstonedIds, it.id, it.updatedAtMillis)
+            }
             // Fix 128 (Round 8 A-P3-3): an expired announcement must not
             // appear in history as RECEIVED either — the timer deletes it
             // from EVERYWHERE. Milestones are exempt (no timer).

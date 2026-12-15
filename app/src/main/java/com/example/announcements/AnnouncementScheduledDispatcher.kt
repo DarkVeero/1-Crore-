@@ -440,7 +440,13 @@ object AnnouncementScheduledDispatcher {
         val tombstonedIds = AnnouncementHistoryStore.getTombstonedIds(appContext, userId)
 
         var dispatchedCount = 0
-        for (item in dueCandidates.filter { it.id !in tombstonedIds }.sortedWith(
+        // Round 5 Area C (P2): version-aware — a copy newer than an
+        // expiry tombstone (owner extension) dispatches normally.
+        for (item in dueCandidates.filter {
+            !AnnouncementHistoryStore.isTombstoneBlocking(
+                tombstonedIds, it.id, it.updatedAtMillis
+            )
+        }.sortedWith(
             compareByDescending<AnnouncementItem> { it.isUrgent }
                 .thenByDescending { it.priority }
                 .thenByDescending { it.effectiveStartAtMillis }

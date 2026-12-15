@@ -834,6 +834,25 @@ object AnnouncementScheduleStore {
         return LinkedHashSet(OrderedIdListStore.read(prefs, KEY_PENDING_DELETE_IDS))
     }
 
+    /**
+     * Round 5 Area C (P1): pending cloud work = unpublished /
+     * re-push-awaiting items PLUS queued pending deletes, counted
+     * by distinct id (an id with both a pending edit and a queued
+     * delete is one announcement with pending work, not two). The
+     * Settings indicator used the item count alone, so a queued
+     * delete was invisible.
+     */
+    fun pendingWorkCount(
+        items: List<AnnouncementItem>,
+        pendingDeleteIds: Set<String>
+    ): Int {
+        val pendingItemIds = items
+            .filter { !it.cloudPublished || it.needsRepush }
+            .map { it.id }
+            .toSet()
+        return (pendingItemIds + pendingDeleteIds).size
+    }
+
     fun saveAnnouncement(
         context: Context,
         item: AnnouncementItem,

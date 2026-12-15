@@ -3390,6 +3390,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // requires nowMillis <= endAtMillis — a past-start item (its
         // window started, or even ended, while offline) is still
         // published on retry instead of being dropped for starting late.
+        // Round 5 Area C (P1): replay pending deletes BEFORE the
+        // pending-writes early return below. The replay used to sit
+        // after the write loop, so a phone whose only queued work was
+        // a failed delete (no pending writes — the common case, the
+        // item is already gone locally) returned here every retry and
+        // the delete NEVER replayed: the announcement stayed live in
+        // the cloud forever while Settings showed nothing pending.
+        replayPendingAnnouncementDeletes(appContext)
         val pending = all.filter { !it.cloudPublished || it.needsRepush }
         if (pending.isEmpty()) return windowPassedUnpublished
         // Fix R4-A-P2-1 (Round 4): items flagged needsRepush are retried
@@ -3502,11 +3510,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
         }
-        // Fix R5-A-P3-2 (Round 5): replay owner deletes that failed
-        // (offline / timed out) — without this queue a failed delete left
-        // the announcement live in the cloud with only a toast as
-        // evidence. A success removes the id; a failure leaves it for
-        // the next retry.
+        // Fix 166 (Round 10 L4-P2-2): return only what is STILL
+        // unpublished after this attempt — the window-passed items that
+        // published late above are done (recorded for Settings), and
+        // nothing is dropped from the store any more.
+        return com.example.announcements.AnnouncementScheduleStore
+            .getAllAnnouncements(appContext)
+            .filter { !it.cloudPublished && nowMillis > it.endAtMillis }
+    }
+
+    // Fix R5-A-P3-2 (Round 5): replay owner deletes that failed
+    // (offline / timed out) — without this queue a failed delete left
+    // the announcement live in the cloud with only a toast as
+    // evidence. A success removes the id; a failure leaves it for
+    // the next retry. Round 5 Area C (P1): called before the
+    // pending-writes early return in the retry loop (see there).
+    private suspend fun replayPendingAnnouncementDeletes(appContext: Context) {
         val pendingDeletes = com.example.announcements.AnnouncementScheduleStore.getPendingDeletes(appContext)
         for (deleteId in pendingDeletes) {
             // Round 4 Area C (P1): a pending local edit now holding
@@ -3552,7 +3571,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix 166 (Round 10 L4-P2-2): a window-passed item is still
         // pending work — it still has to publish late to the cloud — so
         // the old "not expired" filter no longer applies.
-        return all.count { !it.cloudPublished || it.needsRepush }
+        // Round 5 Area C (P1): a queued pending DELETE is pending
+        // work too — it was counted nowhere, so Settings showed 0
+        // while a failed delete sat in the queue (and, before the
+        // replay moved ahead of the early return, never replayed).
+        return com.example.announcements.AnnouncementScheduleStore.pendingWorkCount(
+            all,
+            com.example.announcements.AnnouncementScheduleStore
+                .getPendingDeletes(context.applicationContext)
+        )
     }
 
     suspend fun deleteAnnouncement(announcementId: String): Result<Unit> {

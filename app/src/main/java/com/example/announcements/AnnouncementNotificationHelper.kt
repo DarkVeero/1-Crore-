@@ -509,8 +509,25 @@ object AnnouncementNotificationHelper {
         // below (future save included). The service checks too;
         // this covers direct handler calls and the race where the
         // delete lands between the service check and here.
-        if (item.id in AnnouncementHistoryStore.getTombstonedIds(appContext, resolvedUserId)) {
-            AnnouncementScheduleStore.removeAnnouncement(appContext, item.id)
+        // Round 5 Area C (P2): version-aware expiry tombstone, and a
+        // blocked stale delivery never removes/blocks a newer stored
+        // copy (see AnnouncementHistoryStore.shouldRemoveStoredCopyForTombstone).
+        val tombstoneEntries =
+            AnnouncementHistoryStore.getTombstonedIds(appContext, resolvedUserId)
+        if (AnnouncementHistoryStore.isTombstoneBlocking(
+                tombstoneEntries, item.id, item.updatedAtMillis
+            )
+        ) {
+            val storedVersion = AnnouncementScheduleStore
+                .getAnnouncementById(appContext, item.id)?.updatedAtMillis
+            if (AnnouncementHistoryStore.shouldRemoveStoredCopyForTombstone(
+                    tombstoneEntries, item.id, storedVersion
+                )
+            ) {
+                AnnouncementScheduleStore.removeAnnouncement(
+                    appContext, item.id, item.updatedAtMillis
+                )
+            }
             return false
         }
 

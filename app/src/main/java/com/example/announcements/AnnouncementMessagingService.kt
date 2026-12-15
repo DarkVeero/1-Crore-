@@ -192,15 +192,34 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // dropped here (and any stored copy removed), exactly
         // like the delete branch above.
         val currentUserId = Firebase.auth.currentUser?.uid.orEmpty()
-        if (parsedItem.id in AnnouncementHistoryStore.getTombstonedIds(
-                applicationContext, currentUserId
+        // Round 5 Area C (P2): version-aware — an expiry tombstone
+        // blocks only its own-or-older version; the owner's extended
+        // newer version is delivered. A blocked stale delivery also
+        // must not remove/block a newer stored copy (the revival):
+        // removal runs only when the stored copy is no newer than
+        // the tombstone, and the dispatched guard is marked at the
+        // INCOMING version, never the stored newer one.
+        val tombstoneEntries = AnnouncementHistoryStore.getTombstonedIds(
+            applicationContext, currentUserId
+        )
+        if (AnnouncementHistoryStore.isTombstoneBlocking(
+                tombstoneEntries, parsedItem.id, parsedItem.updatedAtMillis
             )
         ) {
-            runCatching { cancelTrayNotification(applicationContext, parsedItem.id) }
-            runCatching {
-                AnnouncementScheduleStore.removeAnnouncement(
-                    applicationContext, parsedItem.id, syncCommit = true
+            val storedVersion = AnnouncementScheduleStore
+                .getAnnouncementById(applicationContext, parsedItem.id)
+                ?.updatedAtMillis
+            if (AnnouncementHistoryStore.shouldRemoveStoredCopyForTombstone(
+                    tombstoneEntries, parsedItem.id, storedVersion
                 )
+            ) {
+                runCatching { cancelTrayNotification(applicationContext, parsedItem.id) }
+                runCatching {
+                    AnnouncementScheduleStore.removeAnnouncement(
+                        applicationContext, parsedItem.id,
+                        parsedItem.updatedAtMillis, syncCommit = true
+                    )
+                }
             }
             return
         }

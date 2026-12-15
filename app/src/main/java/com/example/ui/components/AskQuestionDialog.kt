@@ -721,16 +721,24 @@ fun AskQuestionDialog(
     fun openDurood(entry: QaEntry) {
         if (entry.linkedDuroodId.isBlank() || duroodLoading) return
         duroodLoading = true
+        // Round 5 Area C (P2): capture the search token — a search /
+        // topic tap while this loads supersedes it, and the stale
+        // completion must not pop the dialog over the new results
+        // (or clear a newer load's flag in finally; the superseding
+        // tap resets duroodLoading itself).
+        val token = searchToken
         scope.launch {
             try {
                 val linked = qaRepository.getById(entry.linkedDuroodId)
-                if (linked != null) {
-                    duroodDialogEntry = linked
-                } else {
-                    Toast.makeText(context, "Durood text not added yet", Toast.LENGTH_SHORT).show()
+                if (token == searchToken) {
+                    if (linked != null) {
+                        duroodDialogEntry = linked
+                    } else {
+                        Toast.makeText(context, "Durood text not added yet", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } finally {
-                duroodLoading = false
+                if (token == searchToken) duroodLoading = false
             }
         }
     }
@@ -755,16 +763,27 @@ fun AskQuestionDialog(
         topicRows = emptyList()
         topicEntry = null
         topicLoading = true
+        // Round 5 Area C (P2): a topic tap supersedes any in-flight
+        // search/rerank/book-topic/durood load — bump the shared
+        // token so their late state writes (finally included) land
+        // nowhere, and reset their loading flags here so none sticks
+        // (their guarded finally will not clear them).
+        searchToken += 1
+        val token = searchToken
+        isSearching = false
+        bookTopicLoading = false
+        duroodLoading = false
         scope.launch {
             try {
                 // Fix 312: the topic list is filtered to the searched
                 // question — an off-topic question of the same book
                 // (the rivers Q for a namaz search) must not surface.
-                topicRows = qaRepository.getQuestionsByBook(
+                val rows = qaRepository.getQuestionsByBook(
                     entry.bookName, lastSearchQuestion, entry.id
                 )
+                if (token == searchToken) topicRows = rows
             } finally {
-                topicLoading = false
+                if (token == searchToken) topicLoading = false
             }
         }
     }
@@ -774,8 +793,12 @@ fun AskQuestionDialog(
     // page link all work there). A missing entry is a toast, never a
     // crash — the row stays in the list.
     fun openTopicEntry(row: QaTopicRow) {
+        // Round 5 Area C (P2): token-captured like openDurood — a
+        // superseding search/topic tap drops this late write.
+        val token = searchToken
         scope.launch {
             val full = runCatching { qaRepository.getEntryById(row.id) }.getOrNull()
+            if (token != searchToken) return@launch
             if (full != null) {
                 topicEntry = full
             } else {
@@ -806,12 +829,23 @@ fun AskQuestionDialog(
         bookTopicLoading = true
         searchToken += 1
         val token = searchToken
+        // Round 5 Area C (P2): superseding tap resets the flags of
+        // the work it supersedes (their finally is token-guarded).
+        isSearching = false
+        topicLoading = false
+        duroodLoading = false
         scope.launch {
             try {
                 // Fix 303 (offline rule, owner 15:10): Topic is a Room
                 // query and works offline; the topic rerank below is
                 // skipped offline (the keyword order shows directly).
                 val outcome = bookRepository.getBooksByTopic(query, isOnline = isOnline)
+                // Round 5 Area C (P2): EVERY state write is token-
+                // guarded, not just the rerank — the primary write
+                // and the finally flag used to land even after a
+                // newer search/topic superseded this one, clobbering
+                // its results and clearing its loading flag.
+                if (token != searchToken) return@launch
                 bookTopicResults = outcome.entries
                 bookTopicLoading = false
                 if (isOnline && outcome.rerankable && outcome.entries.size >= 2) {
@@ -823,9 +857,10 @@ fun AskQuestionDialog(
                     }
                 }
             } catch (e: Exception) {
-                bookTopicResults = emptyList()
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (token == searchToken) bookTopicResults = emptyList()
             } finally {
-                bookTopicLoading = false
+                if (token == searchToken) bookTopicLoading = false
             }
         }
     }
@@ -871,6 +906,11 @@ fun AskQuestionDialog(
         bookTopicQuery = null
         bookTopicHeading = ""
         bookTopicResults = emptyList()
+        // Round 5 Area C (P2): reset the superseded loads' flags —
+        // their finally blocks are token-guarded and will not.
+        topicLoading = false
+        bookTopicLoading = false
+        duroodLoading = false
         isSearching = true
         if (askMode == AskMode.QUESTION && !langPickedManually) answerLang = detectLang(question)
         // Fix 288: the token for this search — the background rerank
@@ -889,6 +929,15 @@ fun AskQuestionDialog(
                     // list — it is swallowed here (rerankBooks already
                     // keeps keyword order on any Gemini failure).
                     val books = bookRepository.searchKeyword(question, isOnline = isOnline)
+                    // Round 5 Area C (P2): token-guard EVERY state
+                    // write below, not just the rerank. A topic tap
+                    // (or a newer search after this one's spinner
+                    // cleared) supersedes this coroutine; its late
+                    // primary write / notice / history / finally flag
+                    // used to clobber the newer state — the finally
+                    // clearing isSearching mid-newer-search even let
+                    // a third search race both.
+                    if (token != searchToken) return@launch
                     bookResults = books.entries
                     results = emptyList()
                     showBooks = true
@@ -924,8 +973,13 @@ fun AskQuestionDialog(
                     } else if (books.entries.isEmpty()) {
                         qaRepository.logUnanswered(question, type = "book")
                     }
-                    history = AskHistoryStore.save(context, askMode, question)
-                    isSearching = false
+                    // Round 5 Area C (P2): re-check the token — a
+                    // superseded search writes neither history nor
+                    // the flag.
+                    if (token == searchToken) {
+                        history = AskHistoryStore.save(context, askMode, question)
+                        isSearching = false
+                    }
                     // Fix 301: Stage 2a for a weak result runs inside
                     // rerankBooks (AI terms → second keyword pass →
                     // rerank); the miss path already ran it
@@ -943,6 +997,7 @@ fun AskQuestionDialog(
                     }
                 } else {
                     val outcome = qaRepository.searchKeyword(question)
+                    if (token != searchToken) return@launch
                     results = outcome.entries
                     bookResults = emptyList()
                     showBooks = false
@@ -974,8 +1029,13 @@ fun AskQuestionDialog(
                     } else if (outcome.searchFailed) {
                         errorMessage = "Could not search right now. Please try again."
                     }
-                    history = AskHistoryStore.save(context, askMode, question)
-                    isSearching = false
+                    // Round 5 Area C (P2): re-check the token — a
+                    // superseded search writes neither history nor
+                    // the flag.
+                    if (token == searchToken) {
+                        history = AskHistoryStore.save(context, askMode, question)
+                        isSearching = false
+                    }
                     // Round 3 Area C: this search's OWN final
                     // entries for the unanswered decision below —
                     // the shared `results` state may already hold
@@ -1011,16 +1071,23 @@ fun AskQuestionDialog(
                     // Once the download is complete, a genuine miss is
                     // logged (type=question) and the empty state shows
                     // the 40-minute promise below.
-                    if (!outcome.searchFailed && !outcome.dataNotReady &&
-                        !outcome.downloading && finalEntries.isEmpty()
+                    if (token == searchToken && !outcome.searchFailed &&
+                        !outcome.dataNotReady && !outcome.downloading &&
+                        finalEntries.isEmpty()
                     ) {
                         qaRepository.logUnanswered(question)
                     }
                 }
             } catch (e: Exception) {
-                errorMessage = "Could not search right now. Please try again."
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (token == searchToken) {
+                    errorMessage = "Could not search right now. Please try again."
+                }
             } finally {
-                isSearching = false
+                // Round 5 Area C (P2): a superseded search must not
+                // clear the newer search's spinner (that re-opened
+                // runSearch while it was still running).
+                if (token == searchToken) isSearching = false
             }
         }
     }

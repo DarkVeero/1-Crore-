@@ -28,11 +28,33 @@ object MilestoneAnnouncementManager {
     }
 
     fun parseMilestoneThresholdFromId(announcementId: String): Long? {
+        val threshold = parseMilestoneThresholdLenient(announcementId) ?: return null
+        // Round 5 Area C (P3): canonical id only. toLongOrNull also
+        // accepts "milestone_0100000" and "milestone_+100000" — ids
+        // that parse as a real threshold but are NOT the canonical
+        // "milestone_100000". Every store keyed by id (completed set,
+        // schedule store, history, dispatched guard) then held a
+        // second identity for the same milestone: completing the
+        // canonical id did not complete the variant (it re-showed),
+        // and completing the variant left the canonical eligible.
+        // Only the exact id milestoneAnnouncementId() mints counts.
+        return threshold.takeIf {
+            announcementId == milestoneAnnouncementId(it)
+        }
+    }
+
+    /** Lenient parse for normalising legacy stored ids (see below). */
+    private fun parseMilestoneThresholdLenient(announcementId: String): Long? {
         if (!hasMilestoneIdPrefix(announcementId)) return null
         val threshold = announcementId.removePrefix(MILESTONE_ID_PREFIX).toLongOrNull()
             ?: return null
         return threshold.takeIf { it in THRESHOLDS }
     }
+
+    /** Canonical form of a (possibly legacy non-canonical) milestone id. */
+    internal fun canonicalMilestoneId(announcementId: String): String? =
+        parseMilestoneThresholdLenient(announcementId)
+            ?.let { milestoneAnnouncementId(it) }
 
     /**
      * Round 4 Area C (P1): may a tray tap on [announcementId] show
@@ -116,7 +138,12 @@ object MilestoneAnnouncementManager {
 
     fun getCompletedMilestoneIds(context: Context, userId: String): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getStringSet(completedKey(userId), emptySet()) ?: emptySet()
+        val stored = prefs.getStringSet(completedKey(userId), emptySet()) ?: emptySet()
+        // Round 5 Area C (P3): normalise legacy non-canonical entries
+        // ("milestone_0100000" stored by an older build) to the
+        // canonical id, or that completion would be orphaned by the
+        // canonical-only parse and the milestone would re-show.
+        return stored.mapNotNull { canonicalMilestoneId(it) }.toSet()
     }
 
     fun isMilestoneCompletedForUser(
@@ -136,7 +163,9 @@ object MilestoneAnnouncementManager {
         AnnouncementStoreLock.withLock {
         if (!isMilestoneAnnouncementId(announcementId)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val current = (prefs.getStringSet(completedKey(userId), emptySet()) ?: emptySet()).toMutableSet()
+        // Round 5 Area C (P3): store the canonical set (legacy
+        // variants folded in), never a second identity.
+        val current = getCompletedMilestoneIds(context, userId).toMutableSet()
         if (current.add(announcementId)) {
             prefs.edit().putStringSet(completedKey(userId), current).apply()
         }

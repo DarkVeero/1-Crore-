@@ -2819,10 +2819,14 @@ class MainViewModel(
                     AnnouncementScheduleStore.removeAnnouncement(
                         appContext, request.announcementId, item.updatedAtMillis
                     )
+                    // Round 5 Area C (P2): expiry purge — versioned
+                    // tombstone, so an owner extension of this same
+                    // doc (newer version) can still be delivered.
                     AnnouncementHistoryStore.removeAnnouncementById(
                         context = appContext,
                         userId = currentUserId,
-                        announcementId = request.announcementId
+                        announcementId = request.announcementId,
+                        expiryVersionMillis = item.updatedAtMillis
                     )
                 } else {
                     // Keep the freshest copy so an unpause / the start
