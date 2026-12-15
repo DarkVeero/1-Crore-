@@ -1447,17 +1447,21 @@ fun FloatingButtonHomeToggleRow(
 
             Spacer(modifier = Modifier.width(12.dp))
 
+            // Round 24 Area A F3: visual only — the row
+            // above is the one labeled Role.Switch node.
+            // This pill used to carry its own unlabeled
+            // clickable, so TalkBack landed on a second,
+            // nameless toggle inside the switch. No
+            // clickable and no testTag here; tests drive
+            // the row tag.
             Surface(
                 color = if (isEnabled) palette.accent else palette.cardSurface,
                 shape = RoundedCornerShape(999.dp),
-                modifier = Modifier
-                    .border(
-                        width = 1.dp,
-                        color = if (isEnabled) palette.accent else palette.hairline,
-                        shape = RoundedCornerShape(999.dp)
-                    )
-                    .clickable(onClick = onToggle)
-                    .testTag("home_floating_button_toggle")
+                modifier = Modifier.border(
+                    width = 1.dp,
+                    color = if (isEnabled) palette.accent else palette.hairline,
+                    shape = RoundedCornerShape(999.dp)
+                )
             ) {
                 Text(
                     text = if (isEnabled) "ON" else "OFF",

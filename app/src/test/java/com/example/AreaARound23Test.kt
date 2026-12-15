@@ -2,19 +2,20 @@ package com.example
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.example.ui.components.BlackPillButton
 import com.example.ui.screens.SubmitAttemptWrapper
 import com.example.ui.screens.dismissSettingsBanner
 import com.example.ui.screens.submitAttemptContentDescription
-import com.example.ui.screens.submitAttemptInnerModifier
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -35,36 +36,39 @@ class AreaARound23Test {
     @Test
     fun settingsBannerDismissClearsShownSourceOnly() {
         val clearedNotices = mutableListOf<Pair<String, Long>>()
-        var statusClears = 0
+        val statusClears = mutableListOf<Long>()
 
         // Local notice shown, status unseen underneath:
         // only the notice (with its generation) clears.
         dismissSettingsBanner(
             shownLocalNotice = "Backup exported",
             shownGeneration = 7L,
+            shownStatusGeneration = 3L,
             clearNoticeIfCurrent = { text, generation ->
                 clearedNotices += text to generation
             },
-            clearStatusMessage = { statusClears++ }
+            clearStatusMessageIfCurrent = { statusClears += it }
         )
         assertEquals(
             listOf("Backup exported" to 7L), clearedNotices
         )
-        assertEquals(0, statusClears)
+        assertEquals(emptyList<Long>(), statusClears)
 
         // Status shown (no local notice): only status clears.
         dismissSettingsBanner(
             shownLocalNotice = null,
             shownGeneration = 7L,
+            shownStatusGeneration = 3L,
             clearNoticeIfCurrent = { text, generation ->
                 clearedNotices += text to generation
             },
-            clearStatusMessage = { statusClears++ }
+            clearStatusMessageIfCurrent = { statusClears += it }
         )
         assertEquals(
             listOf("Backup exported" to 7L), clearedNotices
         )
-        assertEquals(1, statusClears)
+        // Round 24 F2: only the shown status generation.
+        assertEquals(listOf(3L), statusClears)
     }
 
     // P3-2: wrapper label names the visible action and
@@ -87,10 +91,10 @@ class AreaARound23Test {
         )
     }
 
-    // P3-2: while the confirm is disabled the wrapper is
+    // P3-2: while the confirm is invalid the wrapper is
     // the one labeled Role.Button node (merged, carries
-    // the testTag, tap = attempt, inner disabled button
-    // has no duplicate semantics); once enabled the
+    // the testTag, tap = attempt, inner pill enabled
+    // with disabled styling); once valid the
     // wrapper vanishes from semantics and the inner
     // button alone takes the tap.
     @Test
@@ -106,14 +110,12 @@ class AreaARound23Test {
                     testTag = "save_custom_counter_button",
                     onAttempt = { attempts++ }
                 ) {
+                    // Round 24 F1: enabled pill with
+                    // disabled styling, tap = attempt.
                     BlackPillButton(
                         text = "Save",
-                        enabled = saveEnabled,
-                        onClick = { saves++ },
-                        modifier = Modifier.submitAttemptInnerModifier(
-                            attemptEnabled = !saveEnabled,
-                            testTag = "save_custom_counter_button"
-                        )
+                        visualDisabled = !saveEnabled,
+                        onClick = { attempts++ }
                     )
                 }
             }
@@ -125,12 +127,21 @@ class AreaARound23Test {
             "Save, show what's missing"
         )
         wrapper.assertHasClickAction()
+        // Round 24 F1: NOT disabled — no Disabled
+        // semantics merge into the wrapper.
+        wrapper.assertIsEnabled()
         assertEquals(
             Role.Button,
             wrapper.fetchSemanticsNode()
                 .config[SemanticsProperties.Role]
         )
-        composeTestRule.onNodeWithText("Save").assertDoesNotExist()
+        // The pill text merges into the wrapper: exactly
+        // one node carries "Save", no duplicate button.
+        assertEquals(
+            1,
+            composeTestRule.onAllNodesWithText("Save")
+                .fetchSemanticsNodes().size
+        )
         composeTestRule
             .onNodeWithTag("save_custom_counter_button")
             .performClick()
@@ -154,9 +165,8 @@ class AreaARound23Test {
                         text = "Save",
                         enabled = true,
                         onClick = { saves++ },
-                        modifier = Modifier.submitAttemptInnerModifier(
-                            attemptEnabled = false,
-                            testTag = "save_custom_counter_button"
+                        modifier = Modifier.testTag(
+                            "save_custom_counter_button"
                         )
                     )
                 }

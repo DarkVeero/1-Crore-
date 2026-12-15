@@ -788,18 +788,32 @@ private fun CreateOrEditCustomCounterDialog(
                     testTag = "save_custom_counter_button",
                     onAttempt = { submitAttempted = true }
                 ) {
+                    // Round 24 Area A F1: enabled pill
+                    // with disabled styling while invalid
+                    // (tap = submit attempt, no Disabled
+                    // semantics merging into the wrapper);
+                    // testTag on the wrapper until valid.
                     BlackPillButton(
                         text = confirmLabel,
-                        enabled = saveEnabled,
+                        visualDisabled = !saveEnabled,
                         onClick = {
-                            if (cleanName.isNotEmpty() && parsedTarget != null && parsedCount != null) {
+                            if (saveEnabled &&
+                                cleanName.isNotEmpty() &&
+                                parsedTarget != null &&
+                                parsedCount != null
+                            ) {
                                 onSave(cleanName, parsedTarget, parsedCount)
+                            } else if (!saveEnabled) {
+                                submitAttempted = true
                             }
                         },
-                        modifier = Modifier.submitAttemptInnerModifier(
-                            attemptEnabled = !saveEnabled,
-                            testTag = "save_custom_counter_button"
-                        )
+                        modifier = if (saveEnabled) {
+                            Modifier.testTag(
+                                "save_custom_counter_button"
+                            )
+                        } else {
+                            Modifier
+                        }
                     )
                 }
             }

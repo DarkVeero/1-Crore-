@@ -275,8 +275,11 @@ fun GroupsHubScreen(
     groupsLoaded: Boolean = false,
     slotCount: Int = groups.distinctBy { it.id }.size,
     statusMessage: String?,
+    // Round 24 Area A F2: banner tap clears only the
+    // shown generation, never a newer replacement.
+    statusMessageGeneration: Long = 0L,
     isJoiningGroup: Boolean = false,
-    onClearStatusMessage: () -> Unit,
+    onClearStatusMessage: (Long) -> Unit,
     onBack: () -> Unit,
     onOpenGroup: (String) -> Unit,
     onCreateGroup: (name: String, type: GroupType, zikrName: String?, targetCount: Long, weeklyTargetCount: Long?, targetPeriodKind: GroupPeriodKind, targetPeriodStartDateKey: String, targetPeriodEndDateKey: String) -> Unit,
@@ -363,7 +366,11 @@ fun GroupsHubScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
-                        .clickable { onClearStatusMessage() }
+                        .clickable {
+                            onClearStatusMessage(
+                                statusMessageGeneration
+                            )
+                        }
                         .testTag("groups_status_banner")
                 ) {
                     Text(
@@ -658,7 +665,8 @@ fun GroupDetailScreen(
     // Same banner as the hub + the member whose owner change is in
     // flight (its row goes busy instead of looking dead).
     statusMessage: String? = null,
-    onClearStatusMessage: () -> Unit = {},
+    statusMessageGeneration: Long = 0L,
+    onClearStatusMessage: (Long) -> Unit = {},
     ownerActionBusyUserId: String? = null,
     isFloatingButtonEnabled: Boolean? = null,
     onToggleFloatingButton: ((GroupItem) -> Unit)? = null,
@@ -931,7 +939,11 @@ fun GroupDetailScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, palette.strongBorder, RoundedCornerShape(12.dp))
-                        .clickable { onClearStatusMessage() }
+                        .clickable {
+                            onClearStatusMessage(
+                                statusMessageGeneration
+                            )
+                        }
                         .testTag("group_detail_status_banner")
                 ) {
                     Text(

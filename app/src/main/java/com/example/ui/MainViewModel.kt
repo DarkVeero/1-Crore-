@@ -367,6 +367,9 @@ data class MainUiState(
     // mutable operation until the teardown lands.
     val isSigningOut: Boolean = false,
     val statusMessage: String? = null,
+    // Round 24 Area A F2: generation of statusMessage
+    // (same-text replacements get a new one).
+    val statusMessageGeneration: Long = 0L,
     val lastSyncErrorMessage: String? = null,
     val accountCreatedAtMillis: Long = 0L,
     val currentDate: LocalDate = LocalDate.now(),
@@ -512,6 +515,57 @@ data class GroupPeriodHistoriesUiState(
     val isLoading: Boolean = false,
     val errorMessage: String? = null
 )
+
+/**
+ * Round 24 Area A F2: one status message + its generation,
+ * swapped atomically. Status used to be a bare
+ * MutableStateFlow<String?> with no generation (unlike the
+ * Settings local notice, Round 12): a same-text replacement
+ * emitted nothing, so the Settings banner timer kept the
+ * FIRST message's deadline and wiped the second early, the
+ * snackbar consumed-check compared text only, and every
+ * clear was an unguarded wipe of whatever was current.
+ * Every set — same text included — now bumps the
+ * generation in the same atomic state, timers/consumed
+ * tracking key on it, and clears are generation-guarded.
+ */
+internal data class StatusMessageState(
+    val text: String?,
+    val generation: Long
+)
+
+internal class StatusMessageHolder {
+    val state = MutableStateFlow(StatusMessageState(null, 0L))
+    private val lock = Any()
+
+    var value: String?
+        get() = state.value.text
+        set(newValue) {
+            synchronized(lock) {
+                state.value = StatusMessageState(
+                    newValue,
+                    state.value.generation + 1L
+                )
+            }
+        }
+
+    /** Clear only the exact generation that was shown —
+     *  never a newer message (even with the same text)
+     *  that replaced it while a timer/snackbar ran. */
+    fun clearIfCurrent(generation: Long) {
+        synchronized(lock) {
+            val current = state.value
+            if (current.generation == generation &&
+                current.text != null
+            ) {
+                state.value = StatusMessageState(
+                    null,
+                    current.generation + 1L
+                )
+            }
+        }
+    }
+}
 
 /**
  * Round 10 Area A P3-2: backup export/restore transfer state held
@@ -850,7 +904,7 @@ class MainViewModel(
         java.util.Collections.newSetFromMap(
             java.util.concurrent.ConcurrentHashMap<Job, Boolean>()
         )
-    private val statusMessageFlow = MutableStateFlow<String?>(null)
+    private val statusMessageFlow = StatusMessageHolder()
     // R1 sync-error surfacing: the last sync failure, if any — shown
     // persistently in Settings DATA & BACKUP until the next successful sync.
     // Silent (auto) syncs used to swallow failures entirely, so a broken
@@ -1407,18 +1461,19 @@ class MainViewModel(
         ) { syncing, deleting, restoring, exporting, signingOut ->
             listOf(syncing, deleting, restoring, exporting, signingOut)
         },
-        statusMessageFlow,
+        statusMessageFlow.state,
         lastSyncErrorFlow,
         initializedFlow,
         ThemePreferenceStore.themeModeFlow(appContext)
-    ) { flags, statusMsg, lastSyncError, initialized, themeMode ->
+    ) { flags, status, lastSyncError, initialized, themeMode ->
         StatusAndThemeUi(
             isSyncing = flags[0],
             isDeletingAccount = flags[1],
             isRestoringBackup = flags[2],
             isExportingBackup = flags[3],
             isSigningOut = flags[4],
-            statusMessage = statusMsg,
+            statusMessage = status.text,
+            statusMessageGeneration = status.generation,
             lastSyncErrorMessage = lastSyncError,
             initialized = initialized,
             themeMode = themeMode
@@ -1453,6 +1508,7 @@ class MainViewModel(
             isExportingBackup = statusAndTheme.isExportingBackup,
             isSigningOut = statusAndTheme.isSigningOut,
             statusMessage = statusAndTheme.statusMessage,
+            statusMessageGeneration = statusAndTheme.statusMessageGeneration,
             lastSyncErrorMessage = statusAndTheme.lastSyncErrorMessage,
             accountCreatedAtMillis = accountCreatedAtMillis,
             currentDate = base.currentDate,
@@ -2036,6 +2092,14 @@ class MainViewModel(
 
     fun clearStatusMessage() {
         statusMessageFlow.value = null
+    }
+
+    // Round 24 Area A F2: generation-guarded clear for
+    // banner timers / X taps / snackbar completion — a
+    // newer message (even same text) is never wiped by
+    // the previous one's dismissal.
+    fun clearStatusMessageIfCurrent(generation: Long) {
+        statusMessageFlow.clearIfCurrent(generation)
     }
 
     fun getUnsyncedTapCountForTest(): Int = getPersistedUnsyncedTapCount()
@@ -8126,6 +8190,7 @@ class MainViewModel(
         val isExportingBackup: Boolean = false,
         val isSigningOut: Boolean = false,
         val statusMessage: String?,
+        val statusMessageGeneration: Long = 0L,
         val lastSyncErrorMessage: String?,
         val initialized: Boolean,
         val themeMode: AppThemeMode

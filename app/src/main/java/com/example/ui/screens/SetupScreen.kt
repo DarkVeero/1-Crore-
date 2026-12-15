@@ -31,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -121,18 +120,28 @@ internal fun submitAttemptContentDescription(
  * wrappers (Custom counter, Log a Date, Setup) were
  * unlabeled clickables — TalkBack landed on a
  * nameless node next to the disabled "Save" button.
- * While the confirm is disabled this wrapper is the
- * ONE actionable node: Role.Button, merged
+ * While the confirm is not yet valid this wrapper is
+ * the ONE actionable node: Role.Button, merged
  * descendants, content description
  * "<action>, show what's missing", on-click label
  * "Show what's missing", and it carries the confirm
  * testTag so the tag always sits on the node that
- * takes the tap. The disabled inner button clears
- * its semantics in that state (see
- * [submitAttemptInnerModifier]) so there is no second
- * disabled duplicate. Once the confirm is enabled the
+ * takes the tap. Once the confirm is valid the
  * wrapper adds no clickable/semantics at all and the
  * inner button is the sole node, tag included.
+ *
+ * Round 24 Area A F1: the inner pill must NOT be a
+ * truly disabled Button in the attempt state. The
+ * Round 23 clearAndSetSemantics on it cleared only
+ * its descendants — Button's own Role/Disabled
+ * semantics live on the same layout node as that
+ * modifier, so Disabled merged straight into this
+ * wrapper and TalkBack announced the attempt control
+ * as disabled. Callers now render the pill enabled
+ * with disabled styling (BlackPillButton
+ * visualDisabled) and route its tap to the attempt;
+ * no Disabled property exists to merge, and the
+ * merged node is an enabled button.
  */
 @Composable
 internal fun SubmitAttemptWrapper(
@@ -174,26 +183,6 @@ internal fun SubmitAttemptWrapper(
         content()
     }
 }
-
-/**
- * Round 23 Area A P3: semantics for the confirm button
- * inside [SubmitAttemptWrapper]. While the attempt
- * wrapper is active the button is disabled and its
- * semantics are cleared — the wrapper speaks for it,
- * so TalkBack gets one labeled node, not a labeled
- * wrapper plus a disabled duplicate. When enabled the
- * button keeps its own semantics and testTag.
- */
-internal fun Modifier.submitAttemptInnerModifier(
-    attemptEnabled: Boolean,
-    testTag: String? = null
-): Modifier = then(
-    when {
-        attemptEnabled -> Modifier.clearAndSetSemantics {}
-        testTag != null -> Modifier.testTag(testTag)
-        else -> Modifier
-    }
-)
 
 /** P3-4 summary daily line: the TYPED daily value, never
  *  the clamped one; invalid years edit shows invalid. */
@@ -570,17 +559,30 @@ fun SetupScreen(
                 testTag = "setup_start_button",
                 onAttempt = { submitAttempted = true }
             ) {
+                // Round 24 Area A F1: enabled pill with
+                // disabled styling while invalid — its
+                // tap is the submit attempt, and no
+                // Disabled semantics merge into the
+                // wrapper. The testTag sits on the
+                // wrapper in that state, here once valid.
                 BlackPillButton(
                     text = "Start Journey",
-                    enabled = startEnabled,
+                    visualDisabled = !startEnabled,
                     onClick = {
-                        onCompleteSetup(nameInput.trim(), parsedDaily)
+                        if (startEnabled) {
+                            onCompleteSetup(nameInput.trim(), parsedDaily)
+                        } else {
+                            submitAttempted = true
+                        }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .submitAttemptInnerModifier(
-                            attemptEnabled = !startEnabled,
-                            testTag = "setup_start_button"
+                        .then(
+                            if (startEnabled) {
+                                Modifier.testTag("setup_start_button")
+                            } else {
+                                Modifier
+                            }
                         )
                 )
             }

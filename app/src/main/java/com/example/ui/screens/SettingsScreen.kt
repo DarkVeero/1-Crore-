@@ -141,17 +141,23 @@ internal fun settingsErrorDetail(error: Throwable?): String =
  * this one rule; after the shown source clears, the
  * other (if any) becomes the banner and gets its own
  * timer / X.
+ *
+ * Round 24 Area A F2: the status side is generation-
+ * guarded too — dismissing the shown status clears
+ * only that generation, never a same-text replacement
+ * that arrived under/after it.
  */
 internal fun dismissSettingsBanner(
     shownLocalNotice: String?,
     shownGeneration: Long,
+    shownStatusGeneration: Long,
     clearNoticeIfCurrent: (String, Long) -> Unit,
-    clearStatusMessage: () -> Unit
+    clearStatusMessageIfCurrent: (Long) -> Unit
 ) {
     if (shownLocalNotice != null) {
         clearNoticeIfCurrent(shownLocalNotice, shownGeneration)
     } else {
-        clearStatusMessage()
+        clearStatusMessageIfCurrent(shownStatusGeneration)
     }
 }
 
@@ -162,7 +168,7 @@ fun SettingsScreen(
     onUpdatePlan: (Int) -> Unit,
     onUpdateReminders: (Boolean, Int, Int, Int, Int) -> Unit,
     onSyncNow: () -> Unit,
-    onClearStatusMessage: () -> Unit,
+    onClearStatusMessage: (Long) -> Unit,
     onExportBackupJson: suspend () -> String,
     onRestoreBackupJson: (String) -> Unit,
     onDeleteAccount: ((() -> Unit) -> Unit) -> Unit,
@@ -505,17 +511,33 @@ fun SettingsScreen(
             // generation too — a same-text replacement notice
             // did not restart this timer and was cleared by
             // its predecessor's deadline.
+            // Round 24 Area A F2: same for the status
+            // generation, but only while the status is the
+            // SHOWN source — a status replacing itself
+            // under a local notice must not extend the
+            // notice's timer, and when the notice clears
+            // the revealed status starts a fresh timer.
+            val shownStatusGeneration =
+                if (localNotice == null) {
+                    uiState.statusMessageGeneration
+                } else {
+                    -1L
+                }
             LaunchedEffect(
-                bannerText, localNotice != null, localNoticeGeneration
+                bannerText, localNotice != null,
+                localNoticeGeneration, shownStatusGeneration
             ) {
                 if (bannerText != null) {
                     val shownLocalNotice =
                         if (localNotice != null) bannerText else null
                     val shownGeneration = localNoticeGeneration
+                    val statusGeneration =
+                        uiState.statusMessageGeneration
                     delay(4000L)
                     dismissSettingsBanner(
                         shownLocalNotice,
                         shownGeneration,
+                        statusGeneration,
                         transfer::clearNoticeIfCurrent,
                         onClearStatusMessage
                     )
@@ -554,6 +576,7 @@ fun SettingsScreen(
                                         null
                                     },
                                     localNoticeGeneration,
+                                    uiState.statusMessageGeneration,
                                     transfer::clearNoticeIfCurrent,
                                     onClearStatusMessage
                                 )

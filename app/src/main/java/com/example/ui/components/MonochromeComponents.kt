@@ -278,6 +278,16 @@ fun BlackPillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    // Round 24 Area A F1: disabled LOOK while staying
+    // enabled — the submit-attempt confirm must take the
+    // tap (to reveal what's missing) and announce as an
+    // enabled button, not a disabled one. A truly
+    // disabled Button merged its Disabled semantics into
+    // the attempt wrapper (clearAndSetSemantics clears
+    // descendants only, and Button's semantics sit on
+    // the same node), so TalkBack said "disabled" for a
+    // control that does act on tap.
+    visualDisabled: Boolean = false,
     reduceMotion: Boolean = rememberReduceMotion(),
     contentPadding: PaddingValues = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
     maxLines: Int = Int.MAX_VALUE
@@ -286,7 +296,7 @@ fun BlackPillButton(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.97f else 1f,
+        targetValue = if (pressed && enabled && !visualDisabled) 0.97f else 1f,
         animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150, easing = FastOutSlowInEasing),
         label = "pill_scale"
     )
@@ -297,8 +307,16 @@ fun BlackPillButton(
         interactionSource = interactionSource,
         shape = RoundedCornerShape(999.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = palette.accent,
-            contentColor = palette.onAccent,
+            containerColor = if (visualDisabled) {
+                palette.hairline
+            } else {
+                palette.accent
+            },
+            contentColor = if (visualDisabled) {
+                palette.onCardSubtext
+            } else {
+                palette.onAccent
+            },
             disabledContainerColor = palette.hairline,
             disabledContentColor = palette.onCardSubtext
         ),

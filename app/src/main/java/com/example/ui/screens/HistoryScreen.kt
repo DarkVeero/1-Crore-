@@ -661,17 +661,23 @@ private fun AddPastDateDialog(
                     attemptEnabled = !saveEnabled,
                     onAttempt = { submitAttempted = true }
                 ) {
+                    // Round 24 Area A F1: enabled pill
+                    // with disabled styling while invalid
+                    // (tap = submit attempt, no Disabled
+                    // semantics merging into the wrapper).
                     BlackPillButton(
                         text = "Save",
-                        enabled = saveEnabled,
+                        visualDisabled = !saveEnabled,
                         onClick = {
-                            if (validDate && isMeaningfulSave && parsedCount != null) {
+                            if (saveEnabled && validDate &&
+                                isMeaningfulSave &&
+                                parsedCount != null
+                            ) {
                                 onSave(dateInput.trim(), parsedCount)
+                            } else if (!saveEnabled) {
+                                submitAttempted = true
                             }
-                        },
-                        modifier = Modifier.submitAttemptInnerModifier(
-                            attemptEnabled = !saveEnabled
-                        )
+                        }
                     )
                 }
             }

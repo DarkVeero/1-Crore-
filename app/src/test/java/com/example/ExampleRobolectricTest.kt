@@ -1788,10 +1788,10 @@ class ExampleRobolectricTest {
 
         // Verify Floating button row is present on Home below custom counters and initially OFF
         composeTestRule.onNodeWithTag("home_floating_button_row").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
 
         // Tap toggle without permission -> launches ACTION_MANAGE_OVERLAY_PERMISSION and stays OFF until granted
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").performClick()
+        composeTestRule.onNodeWithTag("home_floating_button_row").performClick()
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.state.value.isRunning)
         val shadowApp = Shadows.shadowOf(context as android.app.Application)
@@ -1801,15 +1801,15 @@ class ExampleRobolectricTest {
 
         // 2. Grant overlay permission -> tapping toggle turns Floating button ON immediately, and tapping again turns it OFF
         FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").performClick()
+        composeTestRule.onNodeWithTag("home_floating_button_row").performClick()
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.state.value.isRunning)
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("ON")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
 
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").performClick()
+        composeTestRule.onNodeWithTag("home_floating_button_row").performClick()
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.state.value.isRunning)
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
 
         // 3. Launching CounterScreen from widget "Add Custom" button opens "Add Custom Amount" popup immediately
         showCounterWithCustomPopup = true
@@ -3569,7 +3569,7 @@ class ExampleRobolectricTest {
         val host = FrameLayout(context)
 
         // Initially OFF -> widget pill shows "Floating Button" and Home toggle shows "OFF"
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").performScrollTo().assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").performScrollTo().assertTextContains("OFF")
         val initialApplied = OneCroreWidgetProvider.buildRemoteViews(context, 10L, 100L).apply(context, host)
         val initialBtn = initialApplied.findViewById<TextView>(R.id.widget_btn_floating)
         assertEquals("Floating Button", initialBtn.text.toString())
@@ -3587,7 +3587,7 @@ class ExampleRobolectricTest {
             "Widget ON tap must directly attach the floating overlay window even without foreground startService",
             com.example.floating.FloatingOverlayController.isOverlayShowing()
         )
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("ON")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
         val onApplied = OneCroreWidgetProvider.buildRemoteViews(context, 10L, 100L).apply(context, host)
         val onBtn = onApplied.findViewById<TextView>(R.id.widget_btn_floating)
         assertEquals("Floating ON", onBtn.text.toString())
@@ -3602,7 +3602,7 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isRunning(context))
         assertFalse(com.example.floating.FloatingOverlayController.isOverlayShowing())
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
         val offApplied = OneCroreWidgetProvider.buildRemoteViews(context, 10L, 100L).apply(context, host)
         val offBtn = offApplied.findViewById<TextView>(R.id.widget_btn_floating)
         assertEquals("Floating Button", offBtn.text.toString())
@@ -3622,7 +3622,7 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
 
         assertFalse(com.example.floating.FloatingOverlayController.isOverlayShowing())
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
         val afterDragApplied = OneCroreWidgetProvider.buildRemoteViews(context, 10L, 100L).apply(context, host)
         assertEquals(
             "Floating Button",
@@ -6463,7 +6463,7 @@ class ExampleRobolectricTest {
                             groups = state.userGroups,
                             statusMessage = state.statusMessage,
                             isJoiningGroup = state.isJoiningGroup,
-                            onClearStatusMessage = vm::clearStatusMessage,
+                            onClearStatusMessage = vm::clearStatusMessageIfCurrent,
                             onBack = {},
                             onOpenGroup = { joinedGroupId = it },
                             onCreateGroup = { _, _, _, _ -> },
@@ -7207,9 +7207,9 @@ class ExampleRobolectricTest {
         }
 
         // 1. Start Main Durood floating button from Home toggle -> Home ON, Widget "Floating ON"
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("home_floating_button_row").performScrollTo().performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("ON")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
         assertTrue(FloatingCounterManager.isMainRunning(context))
         assertEquals("Floating ON", readWidgetFloatingLabel())
 
@@ -7218,7 +7218,7 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.isGroupRunning(groupA.id))
         assertFalse(FloatingCounterManager.isMainRunning(context))
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
         assertEquals("Floating Button", readWidgetFloatingLabel())
 
         // 3. Turn Group B floating button ON -> Group A turns OFF, only Group B is ON
@@ -7238,7 +7238,7 @@ class ExampleRobolectricTest {
         assertFalse(FloatingCounterManager.isGroupRunning(groupA.id))
         assertFalse(FloatingCounterManager.isGroupRunning(groupB.id))
         assertTrue(FloatingCounterManager.isMainRunning(context))
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("ON")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
         assertEquals("Floating ON", readWidgetFloatingLabel())
 
         // 5. Tap Home-Screen Widget again -> turns Main OFF
@@ -7249,14 +7249,14 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isRunning(context))
         assertFalse(FloatingCounterManager.isMainRunning(context))
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").assertTextEquals("OFF")
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
         assertEquals("Floating Button", readWidgetFloatingLabel())
 
         // 6. Turn Group A ON, then tap Home's toggle row -> turns Group A OFF and turns Main ON
         assertTrue(FloatingCounterManager.toggleGroupFloatingButton(context, groupA))
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.isGroupRunning(groupA.id))
-        composeTestRule.onNodeWithTag("home_floating_button_toggle").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("home_floating_button_row").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isGroupRunning(groupA.id))
         assertTrue(FloatingCounterManager.isMainRunning(context))

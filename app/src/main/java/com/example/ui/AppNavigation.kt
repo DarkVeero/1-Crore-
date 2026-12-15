@@ -153,6 +153,37 @@ internal val NESTED_TAB_SUB_ROUTES = listOf(
     ROUTE_GROUPS
 )
 
+/**
+ * Round 24 Area A F2: how a status message is presented.
+ * A banner route only CONSUMES the message when the
+ * banner actually shows it — in Settings a local notice
+ * covers the status (banner = localNotice ?: status), and
+ * the old unconditional consume meant leaving Settings
+ * never displayed that status anywhere. Covered = WAIT
+ * (it shows when the notice clears, or snackbars on
+ * leaving). Consumed tracking is by generation, so a
+ * same-text replacement is a new message again.
+ */
+internal enum class StatusPresentation {
+    CONSUME_BANNER, SNACKBAR, WAIT
+}
+
+internal fun statusPresentation(
+    statusHasBanner: Boolean,
+    statusShownInBanner: Boolean,
+    canPresentPopups: Boolean,
+    generation: Long,
+    consumedGeneration: Long?
+): StatusPresentation = when {
+    statusHasBanner && statusShownInBanner ->
+        StatusPresentation.CONSUME_BANNER
+    statusHasBanner -> StatusPresentation.WAIT
+    !canPresentPopups -> StatusPresentation.WAIT
+    generation == consumedGeneration ->
+        StatusPresentation.WAIT
+    else -> StatusPresentation.SNACKBAR
+}
+
 internal data class TabNavigationSpec(
     val route: String,
     val saveStateOnLeave: Boolean = false,
@@ -1062,30 +1093,68 @@ internal fun MainTabScaffold(
     // Custom Counters was set and silently never seen. Show it
     // as a snackbar on those routes (Settings/Groups keep their
     // banner, no double display), then clear it.
-    val statusHasBanner = currentRoute == AppTab.SETTINGS.route || isGroupsRoute
+    // Round 24 Area A F2: only routes that actually render
+    // the status banner count — group history/member
+    // screens have none, so a status there snackbars
+    // instead of being consumed unseen.
+    val statusHasBanner = currentRoute == AppTab.SETTINGS.route ||
+        currentRoute == ROUTE_GROUPS ||
+        currentRoute.startsWith("group_detail")
     // Round 7 Area A P3 (snackbar stale): a message shown as a
     // Settings/Groups banner was never cleared, so navigating
     // to a snackbar route popped it again as a stale snackbar
     // long after the action. Track the consumed message: a
     // banner display consumes it, and only a NEW message
-    // snackbars. Clearing (null) re-arms the same text.
-    var consumedStatusMessage by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(uiState.statusMessage, statusHasBanner, canPresentPopups) {
+    // snackbars.
+    // Round 24 Area A F2: consumed is tracked by GENERATION
+    // and marked only when actually shown. The Settings
+    // banner shows the local notice over the status, so a
+    // status under a notice was consumed unseen and leaving
+    // Settings never displayed it; now it waits, then shows
+    // when the notice clears or snackbars on leaving. A
+    // same-text replacement carries a new generation, so it
+    // presents again and the snackbar-end clear is guarded
+    // to the shown generation.
+    val settingsLocalNotice by
+        viewModel.backupTransferState.notice
+            .collectAsStateWithLifecycle()
+    val statusShownInBanner = when {
+        currentRoute == ROUTE_GROUPS ||
+            currentRoute.startsWith("group_detail") -> true
+        currentRoute == AppTab.SETTINGS.route ->
+            settingsLocalNotice == null
+        else -> false
+    }
+    var consumedStatusGeneration by remember {
+        mutableStateOf<Long?>(null)
+    }
+    LaunchedEffect(
+        uiState.statusMessage,
+        uiState.statusMessageGeneration,
+        statusHasBanner,
+        statusShownInBanner,
+        canPresentPopups
+    ) {
         val msg = uiState.statusMessage?.takeIf { it.isNotBlank() }
-        if (msg == null) {
-            consumedStatusMessage = null
-            return@LaunchedEffect
-        }
-        if (statusHasBanner) {
-            consumedStatusMessage = msg
-            return@LaunchedEffect
-        }
-        if (!canPresentPopups) return@LaunchedEffect
-        if (msg == consumedStatusMessage) return@LaunchedEffect
-        consumedStatusMessage = msg
-        snackbarHostState.showSnackbar(msg)
-        if (uiState.statusMessage == msg) {
-            viewModel.clearStatusMessage()
+            ?: return@LaunchedEffect
+        val generation = uiState.statusMessageGeneration
+        when (
+            statusPresentation(
+                statusHasBanner = statusHasBanner,
+                statusShownInBanner = statusShownInBanner,
+                canPresentPopups = canPresentPopups,
+                generation = generation,
+                consumedGeneration = consumedStatusGeneration
+            )
+        ) {
+            StatusPresentation.CONSUME_BANNER ->
+                consumedStatusGeneration = generation
+            StatusPresentation.WAIT -> Unit
+            StatusPresentation.SNACKBAR -> {
+                consumedStatusGeneration = generation
+                snackbarHostState.showSnackbar(msg)
+                viewModel.clearStatusMessageIfCurrent(generation)
+            }
         }
     }
 
@@ -1274,7 +1343,7 @@ internal fun MainTabScaffold(
                             onUpdatePlan = viewModel::onUpdatePlan,
                             onUpdateReminders = viewModel::onUpdateReminders,
                             onSyncNow = { viewModel.triggerSync(silent = false) },
-                            onClearStatusMessage = viewModel::clearStatusMessage,
+                            onClearStatusMessage = viewModel::clearStatusMessageIfCurrent,
                             onExportBackupJson = viewModel::exportBackupJson,
                             onRestoreBackupJson = viewModel::restoreBackupJson,
                             onDeleteAccount = viewModel::deleteAccount,
@@ -1365,8 +1434,10 @@ internal fun MainTabScaffold(
                             groupsLoaded = uiState.userGroupsLoaded,
                             slotCount = uiState.userGroupSlotCount,
                             statusMessage = uiState.statusMessage,
+                            statusMessageGeneration =
+                                uiState.statusMessageGeneration,
                             isJoiningGroup = uiState.isJoiningGroup,
-                            onClearStatusMessage = viewModel::clearStatusMessage,
+                            onClearStatusMessage = viewModel::clearStatusMessageIfCurrent,
                             onBack = { navController.popBackStack() },
                             onOpenGroup = { groupId ->
                                 navController.navigate("group_detail/$groupId")
@@ -1405,7 +1476,9 @@ internal fun MainTabScaffold(
                             // Fix 142 (Round 9 L2-P1-2): status + busy row
                             // on the detail screen.
                             statusMessage = uiState.statusMessage,
-                            onClearStatusMessage = viewModel::clearStatusMessage,
+                            statusMessageGeneration =
+                                uiState.statusMessageGeneration,
+                            onClearStatusMessage = viewModel::clearStatusMessageIfCurrent,
                             ownerActionBusyUserId = uiState.groupOwnerActionUserId,
                             onScreenOpen = { viewModel.openGroupDetail(groupId) },
                             onScreenClose = { viewModel.closeGroupDetail(groupId) },
