@@ -268,6 +268,31 @@ object AnnouncementHistoryStore {
             }
         }
 
+    // Round 45 Area C: a history slot's recency,
+    // structurally — the old substring scan for
+    // "\"recordedAtMillis\"" ranked a stale slot
+    // recent when its TITLE carried the text (or a
+    // nested announcement field did), read a string
+    // stamp as 0 though optLong coerces it in the
+    // real parse, and overflowed on non-ASCII
+    // digits. Depth-2 field tokens only, ASCII
+    // digits, string stamps coerced, scan bounded
+    // by [maxScanChars] (see boundedJsonFieldStampMax).
+    internal fun cheapHistorySlotRecency(
+        raw: String,
+        nowMillis: Long,
+        maxScanChars: Int = raw.length
+    ): Long {
+        if (raw.length > 4_000_000) return 0L
+        val stamp = OrderedIdListStore
+            .boundedJsonFieldStampMax(
+                raw, setOf("recordedAtMillis"),
+                fieldDepth = 2,
+                maxScanChars = maxScanChars
+            )["recordedAtMillis"] ?: return 0L
+        return boundedRecordedAtMillis(stamp, nowMillis)
+    }
+
     /**
      * Round 30 Area C (P3): every announcement id this
      * phone still knows from history — entries and
@@ -289,112 +314,92 @@ object AnnouncementHistoryStore {
         // the whole pre-26 tray sweep, so NO legacy copy
         // was cancelled. Corrupt = empty for that key
         // only; every other key still derives its ids.
-        val keys = runCatching { prefs.all.keys }.getOrDefault(emptySet())
-        // Round 43 Area C: relevant slots first,
-        // deterministic order, then the cap —
-        // keys.take(200) in map order let unrelated
-        // keys crowd out the history/tombstone
-        // slots the sweep exists to read.
-        // Round 44 Area C (F7): deterministic is
-        // not priority — sorted().take(200) let
-        // early-alphabet slots crowd out a recent
-        // slot past them and the tray sweep missed
-        // its ids. Slots now rank by recency (a
-        // cheap bounded stamp scan of the raw,
-        // no JSON parse) within a wider examined
-        // bound, key as deterministic tiebreak;
-        // tombstone slots (no stamp) interleave
-        // with history slots so neither class
-        // crowds out the other, and the sweep
-        // stops at a total id cap.
+        // Round 45 Area C: ONE prefs.all snapshot,
+        // and NO alphabet examined bound — the old
+        // sorted().take(2_000) never examined a
+        // recent history_items_zzz slot behind
+        // 2_000 history_items_a#### slots, so the
+        // tray sweep missed its ids whole. Every
+        // relevant slot is examined; priority is
+        // recency, judged length-first under a
+        // total stamp-scan budget (small slots
+        // scan first, so a small recent slot is
+        // never crowded out by mega slots; a slot
+        // past the 4M raw cap or past the budget
+        // ranks unknown-stale, never retained —
+        // the ranked list holds key + recency
+        // only, raws are re-read from the snapshot
+        // when their slot is processed).
+        val snapshot = runCatching { prefs.all }
+            .getOrDefault(emptyMap())
         val nowMillis = System.currentTimeMillis()
-        val examinedKeys = keys.filter { key ->
+        val relevantKeys = snapshot.keys.filter { key ->
             CORRUPT_RAW_SUFFIX !in key &&
                 (key.startsWith("history_items_") ||
                     key.startsWith("history_tombstones_"))
-        }.sorted().take(2_000)
-        fun cheapSlotRecency(raw: String): Long {
-            var best = 0L
-            var from = 0
-            var scanned = 0
-            while (scanned < 5_000) {
-                val at = raw.indexOf(
-                    "\"recordedAtMillis\"", from
-                )
-                if (at < 0) break
-                scanned++
-                var i = at + 18
-                while (i < raw.length &&
-                    (raw[i] == ':' || raw[i].isWhitespace())
-                ) i++
-                var value = 0L
-                var digits = 0
-                while (i < raw.length &&
-                    raw[i].isDigit() && digits < 18
-                ) {
-                    value = value * 10 + (raw[i] - '0')
-                    i++
-                    digits++
-                }
-                if (digits > 0) {
-                    best = maxOf(
-                        best,
-                        boundedRecordedAtMillis(
-                            value, nowMillis
-                        )
-                    )
-                }
-                from = at + 18
-            }
-            return best
         }
-        val historyKeys = examinedKeys
+        var scanBudget = 16_000_000
+        val rankedHistory = relevantKeys
             .filter { it.startsWith("history_items_") }
             .map { key ->
-                val raw = runCatching {
-                    prefs.safeGetString(key, null)
-                }.getOrNull()
-                Triple(
-                    key, raw,
-                    if (raw == null ||
-                        raw.length > 4_000_000
-                    ) 0L else cheapSlotRecency(raw)
-                )
+                key to ((snapshot[key] as? String)
+                    ?.length ?: Int.MAX_VALUE)
             }
             .sortedWith(
-                compareByDescending<
-                    Triple<String, String?, Long>
-                    > { it.third }.thenBy { it.first }
+                compareBy<Pair<String, Int>> { it.second }
+                    .thenBy { it.first }
             )
-        val tombstoneKeys = examinedKeys
+            .map { (key, length) ->
+                val recency = if (length > 4_000_000 ||
+                    scanBudget <= 0
+                ) {
+                    0L
+                } else {
+                    val raw = snapshot[key] as? String
+                    if (raw == null) {
+                        0L
+                    } else {
+                        val scan = minOf(
+                            raw.length, scanBudget
+                        )
+                        scanBudget -= scan
+                        cheapHistorySlotRecency(
+                            raw, nowMillis, scan
+                        )
+                    }
+                }
+                key to recency
+            }
+            .sortedWith(
+                compareByDescending<Pair<String, Long>> {
+                    it.second
+                }.thenBy { it.first }
+            )
+        val tombstoneKeys = relevantKeys
             .filter { it.startsWith("history_tombstones_") }
-        // Interleave the two classes, history first.
-        val slotOrder = mutableListOf<Pair<String, String?>>()
-        var h = 0
-        var t = 0
-        while (h < historyKeys.size ||
-            t < tombstoneKeys.size
-        ) {
-            if (h < historyKeys.size) {
-                slotOrder.add(
-                    historyKeys[h].first to
-                        historyKeys[h].second
-                )
-                h++
-            }
-            if (t < tombstoneKeys.size) {
-                slotOrder.add(tombstoneKeys[t] to null)
-                t++
-            }
-        }
-        for ((key, slotRaw) in slotOrder) {
+            .sorted()
+        // Recent history before tombstones: the old
+        // 1:1 interleave let tombstone slots fill
+        // the 5_000-id cap ahead of recent history
+        // ids. History with a real stamp ranks
+        // first (newest slot first), then
+        // tombstones (no stamp to rank by), then
+        // unknown-stale history.
+        val slotOrder =
+            rankedHistory.filter { it.second > 0L }
+                .map { it.first } +
+                tombstoneKeys +
+                rankedHistory.filter { it.second <= 0L }
+                    .map { it.first }
+        for (key in slotOrder) {
             if (ids.size >= 5_000) break
             // Round 37 Area C (F3): a preserved corrupt
             // copy is never a source (see the filter
             // above) — only exact user slots scan.
             when {
                 key.startsWith("history_items_") -> {
-                    val raw = slotRaw ?: continue
+                    val raw = snapshot[key] as? String
+                        ?: continue
                     if (raw.length > 4_000_000) {
                         prefs.preserveCorruptRaw(key, raw)
                         continue
@@ -405,20 +410,19 @@ object AnnouncementHistoryStore {
                         // validity gate + bounded
                         // stamps + dedupe before a
                         // candidate slot, parse until
-                        // 500 VALID distinct ids — raw
-                        // Long.MAX/future stamps and
-                        // duplicate/invalid entries
-                        // filled the take(500) window
-                        // and the sweep missed the
-                        // valid ids behind them.
-                        val examined = minOf(
-                            arr.length(), 5_000
-                        )
+                        // 500 VALID distinct ids.
+                        // Round 45 Area C: every entry
+                        // cheap-gates (no 5_000 head
+                        // bound — the array is already
+                        // materialised under the 4M raw
+                        // cap, and a valid id behind
+                        // 5_000 invalid entries was
+                        // never read).
                         val copiesById = mutableMapOf<
                             String,
                             MutableList<Pair<Int, Long>>
                             >()
-                        for (i in 0 until examined) {
+                        for (i in 0 until arr.length()) {
                             val obj = arr.optJSONObject(i)
                                 ?: continue
                             val annObj = obj.optJSONObject(
@@ -494,10 +498,13 @@ object AnnouncementHistoryStore {
                         prefs.preserveCorruptRaw(key, raw)
                     }
                 }
-                key.startsWith("history_tombstones_") ->
+                key.startsWith("history_tombstones_") -> {
+                    val rawValue = snapshot[key]
+                        ?: continue
                     runCatching {
-                        OrderedIdListStore.read(
-                            prefs, key, MAX_TOMBSTONES,
+                        OrderedIdListStore.readRaw(
+                            prefs, key, rawValue,
+                            MAX_TOMBSTONES,
                             versionedAnnouncementIds = true
                         )
                     }
@@ -509,6 +516,7 @@ object AnnouncementHistoryStore {
                                 ids.add(it)
                             }
                         }
+                }
             }
         }
         return ids
@@ -757,14 +765,21 @@ object AnnouncementHistoryStore {
             // Round 44 Area C (F1): cheap validity
             // gate before a candidate slot, dedupe
             // by canonical id, parse until 500
-            // VALID entries within the examined
-            // bound — 500 newest invalid entries
-            // (unstorable id, blank title+body) hid
-            // every valid older entry behind them,
-            // and the next write persisted the loss.
-            // An older copy stands in when the
-            // newest copy refuses the full parse.
-            val examined = minOf(arr.length(), 5_000)
+            // VALID entries — 500 newest invalid
+            // entries (unstorable id, blank
+            // title+body) hid every valid older
+            // entry behind them, and the next write
+            // persisted the loss. An older copy
+            // stands in when the newest copy refuses
+            // the full parse.
+            // Round 45 Area C: no 5_000 head examined
+            // bound — a valid entry at index 5_000
+            // behind 5_000 invalid ones (raw under
+            // the 4M cap) was never read and the
+            // next write persisted its loss. The
+            // array is already materialised whole
+            // under the raw cap; cheap-gate all.
+            val examined = arr.length()
             val copiesById =
                 mutableMapOf<String, MutableList<Pair<Int, Long>>>()
             for (i in 0 until examined) {

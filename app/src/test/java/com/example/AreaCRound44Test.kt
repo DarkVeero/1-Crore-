@@ -313,9 +313,21 @@ class AreaCRound44Test {
             it.startsWith("ann_state_")
         }
         assertEquals(200, remaining.size)
+        // Round 45 Area C: the 2_000 a-records all
+        // share one staleness, so the deterministic
+        // key tiebreak evicts a0000..a1799 (after
+        // the 100 staler z-records) and the
+        // survivors are a1800..a1999 — this test
+        // asserted a0000 survived, which no
+        // priority-true tiebreak can promise.
         assertTrue(
             AnnouncementFrequencyStore.stateKey(
-                "u1", "a0000"
+                "u1", "a1800"
+            ) in remaining
+        )
+        assertFalse(
+            AnnouncementFrequencyStore.stateKey(
+                "u1", "a1799"
             ) in remaining
         )
         assertFalse(

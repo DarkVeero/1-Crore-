@@ -241,6 +241,16 @@ internal fun stripArabicDiacritics(text: String): String =
                     // (U+0610-U+0615), bidi marks/controls/
                     // isolates, variation selectors.
                     ch.code in 0x0610..0x0615 ||
+                    // Round 45 Area C: invisible format
+                    // controls join like ZWNJ/ZWJ — a
+                    // word joiner / BOM / soft hyphen /
+                    // Arabic letter mark inside a word
+                    // (م\u2060طالبہ, طالب\u2060ان) split
+                    // the segment and defeated the
+                    // audience segment refusals.
+                    ch.code in 0x2060..0x2064 ||
+                    ch.code == 0xFEFF || ch.code == 0x00AD ||
+                    ch.code == 0x061C ||
                     ch.code == 0x200E || ch.code == 0x200F ||
                     ch.code in 0x202A..0x202E ||
                     ch.code in 0x2066..0x2069 ||

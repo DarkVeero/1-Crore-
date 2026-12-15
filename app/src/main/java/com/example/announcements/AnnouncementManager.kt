@@ -158,6 +158,246 @@ internal object OrderedIdListStore {
             0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
         )
 
+    // Round 45 Area C: candidate stamps parse like
+    // the full parser — an ISO-string updatedAt /
+    // startAt (or its *Millis twin carrying an ISO
+    // value) ranked 0 under optLong, so a newer ISO
+    // copy lost to an older millis copy in the
+    // candidate scan and the stale copy persisted.
+    // Same bounded parser (string length, clamp),
+    // alias keys included, max across aliases for
+    // ranking priority.
+    internal fun candidateStampMillis(
+        obj: JSONObject,
+        vararg keys: String
+    ): Long = keys.maxOfOrNull { key ->
+        boundedCandidateStamp(
+            AnnouncementParser.parseTimestampMillis(
+                obj.opt(key), 0L
+            )
+        )
+    } ?: 0L
+
+    // Round 45 Area C: structural bounded stamp scan
+    // of a JSON raw — field-name tokens at exactly
+    // [fieldDepth] only, string contents consumed
+    // whole (a title carrying
+    // "\"recordedAtMillis\":<now>" or a nested
+    // announcement object carrying the field never
+    // ranks), ASCII digits only (non-ASCII digits
+    // overflowed the old (ch - '0') scan), string
+    // numeric stamps coerced like optLong, scan
+    // capped at [maxScanChars] so a mega raw is
+    // never parsed whole to learn its recency.
+    // Returns the max stamp per field; an array
+    // value contributes its max numeric element.
+    internal fun boundedJsonFieldStampMax(
+        raw: String,
+        fields: Set<String>,
+        fieldDepth: Int,
+        maxScanChars: Int
+    ): Map<String, Long> {
+        val limit = minOf(
+            raw.length, maxScanChars.coerceAtLeast(0)
+        )
+        val best = mutableMapOf<String, Long>()
+        fun parseAsciiStamp(text: String): Long? {
+            if (text.isEmpty() || text.length > 32) {
+                return null
+            }
+            if (!text.all {
+                    it in '0'..'9' || it in "+-.eE"
+                }
+            ) return null
+            return text.toLongOrNull()
+                ?: text.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.let { value ->
+                        when {
+                            value >=
+                                Long.MAX_VALUE.toDouble() ->
+                                Long.MAX_VALUE
+                            value <=
+                                Long.MIN_VALUE.toDouble() ->
+                                Long.MIN_VALUE
+                            else -> value.toLong()
+                        }
+                    }
+        }
+        // String token at [start] (a quote): decoded
+        // content (null past 64 chars) to end index.
+        fun stringToken(start: Int): Pair<String?, Int> {
+            var i = start + 1
+            val sb = StringBuilder()
+            var tooLong = false
+            while (i < limit) {
+                val c = raw[i]
+                when {
+                    c == '\\' && i + 1 < limit -> {
+                        val e = raw[i + 1]
+                        if (sb.length < 64) {
+                            when (e) {
+                                'u' -> {
+                                    val code =
+                                        if (i + 5 < limit) {
+                                            raw.substring(
+                                                i + 2, i + 6
+                                            ).toIntOrNull(16)
+                                        } else {
+                                            null
+                                        }
+                                        if (code != null) {
+                                            sb.append(
+                                                code.toChar()
+                                            )
+                                        } else {
+                                            tooLong = true
+                                        }
+                                }
+                                'n' -> sb.append('\n')
+                                't' -> sb.append('\t')
+                                'r' -> sb.append('\r')
+                                else -> sb.append(e)
+                            }
+                        } else {
+                            tooLong = true
+                        }
+                        i += if (e == 'u') 6 else 2
+                    }
+                    c == '"' -> return (
+                        if (tooLong) null
+                        else sb.toString()
+                        ) to i + 1
+                    else -> {
+                        if (sb.length < 64) {
+                            sb.append(c)
+                        } else {
+                            tooLong = true
+                        }
+                        i++
+                    }
+                }
+            }
+            return null to limit
+        }
+        fun record(field: String, stamp: Long?) {
+            if (stamp != null) {
+                best[field] = maxOf(
+                    best[field] ?: Long.MIN_VALUE, stamp
+                )
+            }
+        }
+        var depth = 0
+        var i = 0
+        while (i < limit) {
+            val c = raw[i]
+            when {
+                c == '"' -> {
+                    val (token, end) = stringToken(i)
+                    i = end
+                    if (token != null && token in fields &&
+                        depth == fieldDepth
+                    ) {
+                        var j = i
+                        while (j < limit &&
+                            raw[j].isWhitespace()
+                        ) j++
+                        if (j < limit && raw[j] == ':') {
+                            j++
+                            while (j < limit &&
+                                raw[j].isWhitespace()
+                            ) j++
+                            if (j < limit) {
+                                when {
+                                    raw[j] == '"' -> {
+                                        val (value, vEnd) =
+                                            stringToken(j)
+                                        record(
+                                            token,
+                                            value?.trim()?.let {
+                                                parseAsciiStamp(it)
+                                            }
+                                        )
+                                        i = vEnd
+                                    }
+                                    raw[j] == '[' -> {
+                                        var k = j + 1
+                                        var arrayDepth = 1
+                                        while (k < limit &&
+                                            arrayDepth > 0
+                                        ) {
+                                            when {
+                                                raw[k] == '"' ->
+                                                    k = stringToken(k)
+                                                        .second
+                                                raw[k] == '[' -> {
+                                                    arrayDepth++
+                                                    k++
+                                                }
+                                                raw[k] == ']' -> {
+                                                    arrayDepth--
+                                                    k++
+                                                }
+                                                raw[k] in '0'..'9' ||
+                                                    raw[k] == '-' -> {
+                                                    var e = k
+                                                    while (e < limit &&
+                                                        e - k < 32 &&
+                                                        (raw[e] in
+                                                            '0'..'9' ||
+                                                            raw[e] in
+                                                            "+-.eE")
+                                                    ) e++
+                                                    record(
+                                                        token,
+                                                        parseAsciiStamp(
+                                                            raw.substring(
+                                                                k, e
+                                                            )
+                                                        )
+                                                    )
+                                                    k = e
+                                                }
+                                                else -> k++
+                                            }
+                                        }
+                                        i = k
+                                    }
+                                    raw[j] in '0'..'9' ||
+                                        raw[j] == '-' -> {
+                                        var e = j
+                                        while (e < limit &&
+                                            e - j < 32 &&
+                                            (raw[e] in '0'..'9' ||
+                                                raw[e] in "+-.eE")
+                                        ) e++
+                                        record(
+                                            token,
+                                            parseAsciiStamp(
+                                                raw.substring(j, e)
+                                            )
+                                        )
+                                        i = e
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                c == '{' || c == '[' -> {
+                    depth++
+                    i++
+                }
+                c == '}' || c == ']' -> {
+                    depth--
+                    i++
+                }
+                else -> i++
+            }
+        }
+        return best
+    }
+
     // Round 40 Area C (NEW7): [plainAnnouncementIds]
     // lists hold bare announcement ids (pending
     // deletes), unlike tombstone/retry entries
@@ -195,9 +435,27 @@ internal object OrderedIdListStore {
         plainAnnouncementIds: Boolean = false,
         versionedAnnouncementIds: Boolean = false
     ): List<String> {
-        val cap = maxSize.coerceAtLeast(0)
         val raw = runCatching { prefs.all[key] }.getOrNull()
             ?: return emptyList()
+        return readRaw(
+            prefs, key, raw, maxSize,
+            plainAnnouncementIds, versionedAnnouncementIds
+        )
+    }
+
+    // Round 45 Area C: snapshot-fed twin of read —
+    // a caller that already holds one prefs.all
+    // snapshot (allKnown tray sweep) must not pay a
+    // fresh full-map copy per slot.
+    internal fun readRaw(
+        prefs: SharedPreferences,
+        key: String,
+        raw: Any,
+        maxSize: Int = DEFAULT_MAX_IDS,
+        plainAnnouncementIds: Boolean = false,
+        versionedAnnouncementIds: Boolean = false
+    ): List<String> {
+        val cap = maxSize.coerceAtLeast(0)
         // Round 42 Area C (F24): cap BEFORE scan — a
         // corrupt mega list is judged from a bounded
         // newest window, never materialised whole
@@ -829,15 +1087,32 @@ internal fun hasValidHttpsHostLabels(host: String?): Boolean {
 
 internal fun isPublicIpv4(octets: List<Int>): Boolean {
     if (octets.size != 4) return false
-    val a = octets[0]; val b = octets[1]
+    val a = octets[0]; val b = octets[1]; val c = octets[2]
+    // IANA IPv4 special-purpose registry audit
+    // (Round 45 Area C): 0/8, 10/8, 100.64/10,
+    // 127/8, 169.254/16, 172.16/12, 192.0.0/24 +
+    // 192.0.2/24 (b == 0 covers both), AS112-v4
+    // 192.31.196/24, AMT 192.52.193/24, deprecated
+    // 6to4 relay 192.88.99/24 (b == 88 covers it),
+    // 192.168/16, direct-delegation AS112
+    // 192.175.48/24, benchmarking 198.18/15,
+    // TEST-NET-2 198.51.100/24 (b == 51 covers it),
+    // TEST-NET-3 203.0.113/24 (b == 0 covers it),
+    // multicast/reserved/broadcast 224/4+. The
+    // AS112/AMT anycast blocks passed before, so a
+    // NAT64/mapped/translated/6to4 host embedding
+    // one validated as a public announcement host.
     return when {
         a == 0 || a == 10 || a == 127 -> false
         a == 100 && b in 64..127 -> false
         a == 169 && b == 254 -> false
         a == 172 && b in 16..31 -> false
         a == 192 && b == 0 -> false
+        a == 192 && b == 31 && c == 196 -> false
+        a == 192 && b == 52 && c == 193 -> false
         a == 192 && b == 88 -> false
         a == 192 && b == 168 -> false
+        a == 192 && b == 175 && c == 48 -> false
         a == 198 && b in 18..19 -> false
         a == 198 && b == 51 -> false
         a == 203 && b == 0 -> false
@@ -3603,11 +3878,20 @@ object AnnouncementScheduleStore {
             // so invalid/mega-stamped pending entries
             // cannot crowd out the valid pending
             // entry behind them; parsing then runs
-            // until 500 VALID distinct ids within
-            // the examined bound, falling back to an
-            // older copy when the newest copy of an
-            // id refuses the full parse.
-            val examined = minOf(arr.length(), 5_000)
+            // until 500 VALID distinct ids, falling
+            // back to an older copy when the newest
+            // copy of an id refuses the full parse.
+            // Round 45 Area C: no head examined bound
+            // — min(length, 5_000) never read a valid
+            // pending entry at index 5_000 behind
+            // 5_000 invalid ones (raw under the 4M
+            // cap) and the next write persisted its
+            // loss. The JSONArray is already
+            // materialised whole under the raw-length
+            // cap, so the bound protected nothing:
+            // cheap-gate every entry, parse until
+            // 500 valid.
+            val examined = arr.length()
             data class Candidate(
                 val index: Int,
                 val pending: Boolean,
@@ -3637,23 +3921,25 @@ object AnnouncementScheduleStore {
                         Candidate(
                             index = i,
                             pending = pending,
-                            start = OrderedIdListStore
-                                .boundedCandidateStamp(
-                                    maxOf(
-                                        obj.optLong(
-                                            "startAtMillis", 0L
-                                        ),
-                                        obj.optLong(
-                                            "scheduledAtMillis",
-                                            0L
-                                        )
+                            // Round 45 Area C: ISO /
+                            // alias stamps rank like
+                            // the parser reads them.
+                            start = maxOf(
+                                OrderedIdListStore
+                                    .candidateStampMillis(
+                                        obj, "startAt",
+                                        "startAtMillis"
+                                    ),
+                                OrderedIdListStore
+                                    .candidateStampMillis(
+                                        obj, "scheduledAt",
+                                        "scheduledAtMillis"
                                     )
-                                ),
+                            ),
                             updated = OrderedIdListStore
-                                .boundedCandidateStamp(
-                                    obj.optLong(
-                                        "updatedAtMillis", 0L
-                                    )
+                                .candidateStampMillis(
+                                    obj, "updatedAt",
+                                    "updatedAtMillis"
                                 )
                         )
                     )
@@ -5850,7 +6136,15 @@ object AnnouncementFrequencyStore {
         userId: String
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val allStateKeys = prefs.all.keys.filter {
+        // Round 45 Area C: ONE prefs.all snapshot —
+        // staleness/preserve used to re-copy the
+        // whole map per key (prefs.all[key] in a
+        // loop) and evictPastCap ran the whole
+        // ranking twice (own cap, then global),
+        // quadratic in the record count.
+        val snapshot = runCatching { prefs.all }
+            .getOrDefault(emptyMap())
+        val allStateKeys = snapshot.keys.filter {
             it.startsWith("ann_state_") &&
                 CORRUPT_RAW_SUFFIX !in it
         }
@@ -5863,15 +6157,43 @@ object AnnouncementFrequencyStore {
             allStateKeys.size <= MAX_GLOBAL_FREQUENCY_RECORDS
         ) return
         val nowMillis = System.currentTimeMillis()
-        fun staleness(key: String): Long {
-            val raw = runCatching { prefs.all[key] }
-                .getOrNull() as? String ?: return 0L
+        fun staleness(rawValue: Any?): Long {
+            val raw = rawValue as? String ?: return 0L
             // Round 44 Area C (F7): a legit record is
-            // small (50 stamps + flags); a mega raw is
-            // corrupt, ranks stalest, and is preserved
-            // before eviction — never JSON-parsed
-            // whole to learn that.
-            if (raw.length > 8_192) return 0L
+            // small (50 stamps + flags); a mega raw
+            // ranks stalest without a whole parse.
+            // Round 45 Area C: that evicted a VALID
+            // mega record carrying a fresh stamp
+            // (extra fields past 8_192 chars) ahead
+            // of genuinely stale small records, and
+            // preserveIfCorrupt then parsed the mega
+            // raw whole only to preserve nothing
+            // (valid = unpreserved eviction). A mega
+            // raw now ranks by a bounded structural
+            // stamp scan (depth-1 fields only, ASCII
+            // digits, string stamps coerced — see
+            // boundedJsonFieldStampMax); a stamp past
+            // the scan bound ranks stale but the
+            // eviction preserves the raw aside first
+            // (below), never a silent loss.
+            if (raw.length > 8_192) {
+                val stamps = OrderedIdListStore
+                    .boundedJsonFieldStampMax(
+                        raw,
+                        setOf(
+                            "lastShownAtMillis",
+                            "dismissedAtMillis",
+                            "lastSeenVersionMillis",
+                            "actedOnVersionMillis",
+                            "timestamps"
+                        ),
+                        fieldDepth = 1,
+                        maxScanChars = 1_000_000
+                    )
+                return stamps.values.maxOfOrNull {
+                    it.coerceIn(0L, nowMillis)
+                } ?: 0L
+            }
             val obj = try {
                 JSONObject(raw)
             } catch (_: Exception) {
@@ -5898,50 +6220,59 @@ object AnnouncementFrequencyStore {
                 it.coerceIn(0L, nowMillis)
             } ?: 0L
         }
-        fun preserveIfCorrupt(key: String) {
-            val rawValue = runCatching { prefs.all[key] }
-                .getOrNull() ?: return
-            val corrupt = when (rawValue) {
-                is String -> rawValue.isNotBlank() && try {
-                    JSONObject(rawValue)
-                    false
-                } catch (_: Exception) {
-                    true
-                }
+        // Preserve before eviction, honestly: a
+        // corrupt small raw, any mega raw (valid or
+        // corrupt — judged without a whole parse),
+        // and any non-string raw are preserved
+        // aside; only a small VALID record evicts
+        // unpreserved, which is the cap working as
+        // designed.
+        fun preserveBeforeEvict(key: String) {
+            val rawValue = snapshot[key] ?: return
+            val preserve = when (rawValue) {
+                is String -> rawValue.isNotBlank() && (
+                    rawValue.length > 8_192 || try {
+                        JSONObject(rawValue)
+                        false
+                    } catch (_: Exception) {
+                        true
+                    }
+                    )
                 else -> true
             }
-            if (corrupt) prefs.preserveCorruptRaw(key, rawValue)
+            if (preserve) {
+                prefs.preserveCorruptRaw(key, rawValue)
+            }
         }
+        // Rank ONCE: recency priority, key as the
+        // deterministic tiebreak (equal staleness
+        // evicts in key order — the Round 44 test
+        // asserted the wrong survivor of exactly
+        // this tiebreak). Both caps draw victims
+        // from the same ranked list.
+        val ranked = allStateKeys
+            .map { it to staleness(snapshot[it]) }
+            .sortedWith(
+                compareBy<Pair<String, Long>> { it.second }
+                    .thenBy { it.first }
+            )
+            .map { it.first }
         val editor = prefs.edit()
         val evicted = mutableSetOf<String>()
         fun evictPastCap(keys: List<String>, cap: Int) {
             if (keys.size <= cap) return
-            // Round 44 Area C (F7): priority is
-            // recency, not alphabet. The sorted
-            // 2,000-key window evicted its stalest
-            // while a just-shown record past the
-            // window evicted unparsed (or a staler
-            // record past it survived) — deterministic
-            // is not priority. Every key ranks by
-            // its bounded staleness (mega/corrupt
-            // raws rank stalest without a parse, see
-            // staleness), key as the deterministic
-            // tiebreak; the excess stalest evict.
             val excess = keys.size - cap
-            val victims = keys
-                .map { it to staleness(it) }
-                .sortedWith(
-                    compareBy<Pair<String, Long>> { it.second }
-                        .thenBy { it.first }
-                )
-                .take(excess)
-                .map { it.first }
-            victims
-                .forEach { key ->
-                    preserveIfCorrupt(key)
+            val keySet = keys.toSet()
+            var taken = 0
+            for (key in ranked) {
+                if (taken >= excess) break
+                if (key in keySet && key !in evicted) {
+                    preserveBeforeEvict(key)
                     editor.remove(key)
                     evicted.add(key)
+                    taken++
                 }
+            }
         }
         evictPastCap(ownKeys, MAX_FREQUENCY_RECORDS)
         evictPastCap(

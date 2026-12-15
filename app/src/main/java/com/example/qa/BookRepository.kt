@@ -27,6 +27,7 @@ import com.example.data.local.ordinalPairBookVolumeNumbers
 import com.example.data.local.splitGluedCalendarYearToken
 import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForType
+import java.util.Locale
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -176,6 +177,70 @@ internal fun containsWordTrigger(
     return Regex("(?<![a-z0-9])$pattern$plural(?![a-z0-9])").containsMatchIn(lower)
 }
 
+// Round 45 Area C: Arabic-script TYPE triggers
+// segment-judge like the audience words, never
+// bare substring — حل inside حلال / محل parsed
+// requestedType=guide, so "رزق حلال اور سود" was
+// hard-filtered to guides and the shipped حلال
+// books (and the محل notes) were excluded whole.
+// A standalone حل (الحل / وحل / حل کا) is still
+// guide; حلال / محل / حلول are not. The same
+// segment rule covers شرح / نوٹ / پیپر / گائیڈ:
+// article/conjunction prefixes and inflection /
+// glued-postposition suffixes count, a different
+// lexeme glued on either side does not.
+internal fun containsArabicSegmentTrigger(
+    text: String,
+    trigger: String
+): Boolean {
+    val folded = stripArabicDiacritics(
+        text.lowercase(Locale.ROOT)
+    )
+    val needle = stripArabicDiacritics(
+        trigger.lowercase(Locale.ROOT)
+    )
+    if (needle.isEmpty()) return false
+    if (needle.all { it.code <= 127 }) {
+        return containsWordTrigger(text, trigger)
+    }
+    var from = 0
+    while (true) {
+        val at = folded.indexOf(needle, from)
+        if (at < 0) return false
+        var segStart = at
+        while (segStart > 0 &&
+            folded[segStart - 1].isLetterOrDigit()
+        ) segStart--
+        var segEnd = at + needle.length
+        while (segEnd < folded.length &&
+            folded[segEnd].isLetterOrDigit()
+        ) segEnd++
+        val prefix = folded.substring(segStart, at)
+        val suffix = folded.substring(
+            at + needle.length, segEnd
+        )
+        val prefixOk = prefix.isEmpty() ||
+            prefix in setOf(
+                "ال", "لل", "ل", "و", "بال", "وال", "فال"
+            ) ||
+            (prefix.length <= 3 &&
+                prefix.all { it in "وفبکل" }) ||
+            (prefix.length <= 3 &&
+                (prefix.endsWith("ال") ||
+                    prefix.endsWith("لل"))) ||
+            prefix.endsWith("ہال") ||
+            prefix.endsWith("ہلل")
+        val suffixOk = suffix in setOf(
+            "", "یں", "وں", "ات", "ز", "س", "ی",
+            "کی", "کے", "کا", "کو", "میں", "سے",
+            "پر", "نے", "تک", "بھی", "والی",
+            "والے", "والا"
+        )
+        if (prefixOk && suffixOk) return true
+        from = at + 1
+    }
+}
+
 fun isBookRequest(query: String): Boolean {
     return BOOK_WORDS.any { containsWordTrigger(query, it, allowPlural = true) }
 }
@@ -242,10 +307,15 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
 // underscore); Latin plurals of a plural-allowed
 // synonym canonicalise like the query trigger.
 internal fun canonicalBookType(raw: String): String? {
-    val folded = stripArabicDiacritics(raw.lowercase())
+    // Round 45 Area C: Locale.ROOT — a Turkish
+    // default locale lowercased GUIDE to "guıde"
+    // and the type never canonicalised.
+    val folded = stripArabicDiacritics(
+        raw.lowercase(Locale.ROOT)
+    )
     for (entry in BOOK_TYPE_SYNONYMS) {
         val synonym = stripArabicDiacritics(
-            entry.synonym.lowercase()
+            entry.synonym.lowercase(Locale.ROOT)
         )
         if (folded == synonym) return entry.canonical
         if (entry.allowPlural &&
@@ -323,6 +393,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         internal val BOYS_AUDIENCE_WORDS = listOf(
             "boys", "boy", "male", "لڑکوں", "لڑکے",
             "لڑکا", "طلبہ", "طلبا", "طالب", "بنین",
+            // Round 45 Area C: طالبعلم / طالب العلم
+            // (student) is boys, consistently —
+            // query, import and filter fallback all
+            // read this table.
+            "طالبعلم", "طالب العلم",
             "بوائز", "talaba", "talba", "ladke",
             "larkay", "larka", "ladka"
         )
@@ -427,16 +502,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                             // and وللطالبات /
                             // فللطالبات / کالطالبات
                             // queries parsed no
-                            // audience. A glued prefix
-                            // now counts when it is an
-                            // Arabic-script segment
-                            // ending in the article ال
-                            // or the لل contraction, or
-                            // a short conjunction/
-                            // preposition cluster
-                            // (و/ف/ب/ک/ل) — مطالبہ
-                            // (prefix م) still never
-                            // counts. The suffix is
+                            // audience.
+                            // Round 45 Area C: any long
+                            // prefix merely ENDING in ال
+                            // was too loose — مثالطالبات
+                            // (prefix مثال) read girls
+                            // and حلالطالب (prefix حلال)
+                            // read boys, though مثال /
+                            // حلال are whole words whose
+                            // final ال is no article. A
+                            // long glued prefix now counts
+                            // only in the shipped shape:
+                            // a ة/ۃ-final word (folded ہ)
+                            // carrying the article /
+                            // contraction (العربیہال,
+                            // مدرسہال), beside the short
+                            // article/conjunction forms.
+                            // مطالبہ (prefix م) still
+                            // never counts. The suffix is
                             // judged too: inflection
                             // (طالبین/طالبون) and glued
                             // postpositions count, a
@@ -449,17 +532,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                                         "و", "بال", "وال",
                                         "فال"
                                     ) ||
-                                    (prefix.all {
-                                        it.code > 127 &&
-                                            it.isLetter()
-                                    } && (
-                                        prefix.endsWith("ال") ||
-                                            prefix.endsWith("لل")
-                                        )) ||
                                     (prefix.length <= 3 &&
                                         prefix.all {
                                             it in "وفبکل"
-                                        })
+                                        }) ||
+                                    (prefix.length <= 3 &&
+                                        (prefix.endsWith("ال") ||
+                                            prefix.endsWith("لل"))) ||
+                                    prefix.endsWith("ہال") ||
+                                    prefix.endsWith("ہلل")
                             val suffixOk = suffix in setOf(
                                 "", "ین", "ون", "وں",
                                 "کی", "کے", "کا", "کو",
@@ -1211,7 +1292,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         return null
     }
 
-    private fun requestedType(query: String): String? {
+    internal fun requestedType(query: String): String? {
         // Round 44 Area C (F3): the shared
         // BOOK_TYPE_SYNONYMS table, in its priority
         // order — the same table import
@@ -1223,10 +1304,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             val hit = BOOK_TYPE_SYNONYMS.any { entry ->
                 entry.canonical == canonical &&
                     entry.queryTrigger &&
-                    containsWordTrigger(
-                        query, entry.synonym,
-                        allowPlural = entry.allowPlural
-                    )
+                    // Round 45 Area C: Arabic type
+                    // triggers segment-judge (حل in
+                    // حلال/محل is no guide request);
+                    // Latin triggers keep the word
+                    // boundary rule.
+                    if (entry.synonym.any {
+                            it.code > 127
+                        }
+                    ) {
+                        containsArabicSegmentTrigger(
+                            query, entry.synonym
+                        )
+                    } else {
+                        containsWordTrigger(
+                            query, entry.synonym,
+                            allowPlural = entry.allowPlural
+                        )
+                    }
             }
             if (hit) return canonical
         }
@@ -1644,14 +1739,35 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // hard equality below excluded every one of them from
             // a boys/girls search. Blank counts as unstated and
             // falls through to the keyword fallback.
+            // Round 45 Area C: a stored non-canonical
+            // audience (طَالِبَات / وللطالبات /
+            // طالبین / boys/girls / both — imported
+            // before the import normalisation, or by
+            // a producer that never canonicalised)
+            // judges by the same query parse, never
+            // exact-table only: it missed every
+            // audience equality and this filter
+            // excluded the row whole.
             val entryAudience = entry.audience?.trim()
-                ?.lowercase()?.let { raw ->
-                    when (raw) {
-                        in BOYS_AUDIENCE_WORDS -> "boys"
-                        in GIRLS_AUDIENCE_WORDS -> "girls"
+                ?.lowercase(Locale.ROOT)
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { raw ->
+                    val boys = audienceWordsMatch(
+                        raw, BOYS_AUDIENCE_WORDS
+                    )
+                    val girls = audienceWordsMatch(
+                        raw, GIRLS_AUDIENCE_WORDS
+                    )
+                    when {
+                        raw in BOTH_AUDIENCES -> raw
+                        raw == "student" ||
+                            raw == "both" -> "students"
+                        boys && girls -> "students"
+                        boys -> "boys"
+                        girls -> "girls"
                         else -> raw
                     }
-                }?.takeIf { it.isNotEmpty() }
+                }
             if (entryAudience != null) {
                 if (entryAudience != aud &&
                     entryAudience !in BOTH_AUDIENCES
@@ -2513,20 +2629,36 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // second" parsed {1,2} but stripped only
             // "part first", stranding "and second"
             // in the base so the dedup twin missed.
+            // Round 45 Area C: punctuation separators
+            // strip like the parse reads them (the
+            // parse splits on punctuation) — "part
+            // first, second" / "first & second" /
+            // "part: first and second" parsed {1,2}
+            // but stripped only "part first",
+            // stranding the tail in the dedup base.
+            val ordinalSep =
+                "(?:\\s*(?:[,،&/+\\-–—:;]\\s*)+" +
+                    "(?:(?:و|تا|wa|and|ta|to)" +
+                    "(?![a-z\\u0600-\\u06FF])" +
+                    "[\\s,،&/+\\-–—:;]*)?" +
+                    "|\\s+(?:(?:و|تا|wa|and|ta|to)" +
+                    "(?![a-z\\u0600-\\u06FF])" +
+                    "[\\s,،&/+\\-–—:;]*)?" +
+                    "|\\s*(?:و|تا|wa|and|ta|to)" +
+                    "(?![a-z\\u0600-\\u06FF])\\s*)"
             val ordinalList =
                 "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                    "(?:\\s+(?:و|تا|wa|and|ta|to)\\s+" +
-                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                    "|\\s+(?:$BOOK_VOLUME_ORDINAL_PATTERN))*"
+                    "(?:$ordinalSep" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN))*"
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "\\s*-?\\s*$ordinalList"
+                        "[\\s\\-_:,،]*$ordinalList"
                 ),
                 ""
             ).replace(
                 Regex(
-                    "(?i)$ordinalList\\s+" +
+                    "(?i)$ordinalList[\\s\\-_:,،]+" +
                         "($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
@@ -2594,7 +2726,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "\\s*-?\\s*(?:\\(\\s*" +
+                        "[\\s\\-_:,،]*(?:\\(\\s*" +
                         "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                         "\\s*\\)|(?:$BOOK_VOLUME_ORDINAL_PATTERN))"
                 ),
@@ -2604,7 +2736,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "(?i)(?:\\(\\s*" +
                         "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                         "\\s*\\)|(?:$BOOK_VOLUME_ORDINAL_PATTERN))" +
-                        "\\s+($BOOK_VOLUME_WORD_PATTERN)"
+                        "[\\s\\-_:,،]+($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
             )

@@ -25,6 +25,7 @@ import com.example.data.local.normalizeBookVolume
 import com.example.data.local.mergeKeywordsNorm
 import com.example.announcements.isValidHttpUrlWithHost
 import com.example.data.local.normalizeKeywords
+import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.MAX_KEYWORDS
 import com.example.data.local.MAX_KEYWORDS_NORM
 import com.example.safeGetString
@@ -36,6 +37,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -213,20 +215,27 @@ object LocalDataSync {
     // span, so " Durood " / " note " cannot drop
     // to blank/default and bypass guards.
     internal fun canonicalImportType(raw: String): String {
+        // Round 45 Area C: Locale.ROOT (a Turkish
+        // default locale lowercased GUIDE to
+        // "guıde") and separator runs collapse —
+        // "past  paper" stored past__paper, a tab
+        // separator stored whole, "(sharh)" stored
+        // with its parentheses, all non-canonical
+        // and missing every DAO type equality.
         val span = com.example.data.BackupCodec
             .boundedTrimmedSpan(
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
-            )?.lowercase() ?: return "book"
+            )?.lowercase(Locale.ROOT) ?: return "book"
         // Round 43 Area C: paper/papers/past paper
         // imported non-canonical and missed the
         // DAO type equality (past_paper) whole.
-        // Separators normalise like the query side.
         // Round 44 Area C (F3): the shared
         // BOOK_TYPE_SYNONYMS table — sharah, حل
         // and hal imported non-canonical while
         // the query side read them as sharh/guide.
-        val normalized = span.replace('-', '_')
-            .replace(' ', '_')
+        val normalized = span
+            .replace(Regex("[^\\p{L}\\p{N}]+"), "_")
+            .trim('_')
         if (normalized.isEmpty()) return "book"
         return canonicalBookType(normalized)
             ?: normalized
@@ -257,27 +266,37 @@ object LocalDataSync {
         val span = com.example.data.BackupCodec
             .boundedTrimmedSpan(
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
-            )?.lowercase() ?: return null
+            )?.lowercase(Locale.ROOT) ?: return null
         if (span.isEmpty()) return null
         // Round 43 Area C: the import table is the
-        // query table (BOYS/GIRLS_AUDIENCE_WORDS)
-        // whole — لڑکوں/لڑکیوں/طلبہ/طالبات/
-        // بوائز/گرلز/talaba/talibat imported
-        // non-canonical and missed every audience
-        // equality/fetch.
-        return when (span) {
-            "boys", "boy", "male", "ladke", "ladka",
-            "larka", "larkay", "talaba", "talba",
-            "لڑکوں", "لڑکے", "لڑکا", "طلبہ",
-            "طلبا", "طالب", "بنین", "بوائز" ->
-                "boys"
-            "girls", "girl", "female", "ladki",
-            "larki", "larkiyan", "talibat",
-            "talibaat", "لڑکیوں", "لڑکیاں",
-            "لڑکی", "طالبات", "طالبہ", "بنات",
-            "خواتین", "گرلز" -> "girls"
-            "student", "students" -> "students"
-            "general" -> "general"
+        // query table (BOYS/GIRLS_AUDIENCE_WORDS).
+        // Round 45 Area C: exact-table matching
+        // still drifted from the query parse —
+        // طَالِبَات (airaab), وللطالبات (glued),
+        // طالبین (inflected), boys/girls and both
+        // imported non-canonical, missed the DAO
+        // audience equality, and matchesFilters
+        // excluded the rows. Import now judges by
+        // the query parse itself (diacritic fold,
+        // glued prefix, suffix, synonyms); a
+        // both-genders value canonicalises to
+        // "students" (a BOTH_AUDIENCES value).
+        val folded = stripArabicDiacritics(span).trim()
+        when (folded) {
+            "student", "students", "both" ->
+                return "students"
+            "general" -> return "general"
+        }
+        val boys = BookRepository.audienceWordsMatch(
+            span, BookRepository.BOYS_AUDIENCE_WORDS
+        )
+        val girls = BookRepository.audienceWordsMatch(
+            span, BookRepository.GIRLS_AUDIENCE_WORDS
+        )
+        return when {
+            boys && girls -> "students"
+            boys -> "boys"
+            girls -> "girls"
             else -> span
         }
     }
@@ -1338,31 +1357,85 @@ object LocalDataSync {
     internal fun boundedHawalaReference(
         raw: String
     ): String? {
+        // Round 45 Area C: label variants — a
+        // vocalised حَوَالَہ:, a colon-less
+        // "حوالہ <value>", and NBSP/ZWNJ spacing
+        // around the colon were unrecognised, so
+        // the label was kept (duplicated beside
+        // the card's Source line) or ate the value
+        // allowance and rejected a max-length
+        // hawala whole. The label is recognised in
+        // place, bounded: its letters with any
+        // diacritics/format controls between them,
+        // then spacing (incl. NBSP/ZWNJ/BOM/soft
+        // hyphen/word joiner) and an optional
+        // colon; a glued letter after the label
+        // (حوالہجات) is content, never a label.
+        fun isSpacing(c: Char): Boolean =
+            c.isWhitespace() || c.code == 0x00A0 ||
+                c.code == 0x200C || c.code == 0x200D ||
+                c.code == 0x2060 || c.code == 0xFEFF ||
+                c.code == 0x00AD || c.code == 0x061C
+        fun isLabelMark(c: Char): Boolean =
+            c.code in 0x064B..0x065F ||
+                c.code == 0x0670 || c.code == 0x0640 ||
+                c.code in 0x06D6..0x06DC ||
+                c.code in 0x06DF..0x06E4 ||
+                c.code in 0x06E7..0x06E8 ||
+                c.code in 0x06EA..0x06ED ||
+                isSpacing(c)
         var first = 0
         while (first < raw.length &&
-            raw[first].isWhitespace()
+            isSpacing(raw[first])
         ) first++
         var valueStart = first
         val label = "حوالہ"
-        if (raw.startsWith(label, first)) {
-            var i = first + label.length
-            while (i < raw.length &&
-                raw[i].isWhitespace()
-            ) i++
-            if (i < raw.length &&
-                (raw[i] == ':' || raw[i] == '：')
-            ) {
-                valueStart = i + 1
+        var i = first
+        var matched = 0
+        // Bounded label scan: the vocalised label
+        // is a handful of chars; never walk a mega
+        // raw looking for it.
+        while (matched < label.length &&
+            i < raw.length && i - first <= 32
+        ) {
+            val c = raw[i]
+            when {
+                isLabelMark(c) -> i++
+                c == label[matched] ||
+                    // Final ہ variants: ه / ة / ۃ.
+                    (matched == label.lastIndex &&
+                        (c == 'ه' || c == 'ة' ||
+                            c == 'ۃ')) -> {
+                    matched++
+                    i++
+                }
+                else -> break
+            }
+        }
+        if (matched == label.length) {
+            var j = i
+            while (j < raw.length &&
+                isLabelMark(raw[j])
+            ) j++
+            val hasColon = j < raw.length &&
+                (raw[j] == ':' || raw[j] == '：' ||
+                    raw[j] == '﹕')
+            if (hasColon) {
+                valueStart = j + 1
+            } else if (j > i || j >= raw.length) {
+                // Colon-less label: spacing (or end)
+                // after it separates label from value.
+                valueStart = j
             }
         }
         var valueFirst = valueStart
         while (valueFirst < raw.length &&
-            raw[valueFirst].isWhitespace()
+            isSpacing(raw[valueFirst])
         ) valueFirst++
         if (valueFirst >= raw.length) return ""
         var valueLast = raw.length - 1
         while (valueLast > valueFirst &&
-            raw[valueLast].isWhitespace()
+            isSpacing(raw[valueLast])
         ) valueLast--
         if (valueLast - valueFirst + 1 >
             MAX_IMPORT_REFERENCE_CHARS
