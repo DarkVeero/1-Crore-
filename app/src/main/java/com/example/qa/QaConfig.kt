@@ -158,6 +158,20 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
 internal fun isCacheFresh(cachedAtMillis: Long, nowMillis: Long, ttlMillis: Long): Boolean =
     (nowMillis - cachedAtMillis) in 0 until ttlMillis
 
+/**
+ * Round 17 Area C (P3): aiEnabled fails CLOSED on a malformed
+ * value. Absent/null keeps the legacy default (AI on); a
+ * present non-Boolean ("false", 0, a list — a console typo)
+ * used to read as `?: true`, silently re-enabling AI the
+ * owner meant to switch off.
+ */
+internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
+    if (!data.containsKey("aiEnabled") || data["aiEnabled"] == null) {
+        return true
+    }
+    return data["aiEnabled"] as? Boolean ?: false
+}
+
 // Round 12 Area C (owner-decision text): the website pill text
 // is cloud-set; bound its display length so an over-long value
 // cannot stretch the pill across the card. Blank/absent keeps
@@ -286,7 +300,7 @@ object QaConfigStore {
                     QaConfig()
                 } else {
                     QaConfig(
-                        aiEnabled = data["aiEnabled"] as? Boolean ?: true,
+                        aiEnabled = parseAiEnabled(data),
                         aiBookInstruction = boundedConfigString(
                             data["aiBookInstruction"] as? String,
                             DEFAULT_AI_BOOK_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH

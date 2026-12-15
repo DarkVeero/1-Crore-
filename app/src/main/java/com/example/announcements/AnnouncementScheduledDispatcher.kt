@@ -987,7 +987,7 @@ object AnnouncementScheduledDispatcher {
         var dispatchedCount = 0
         // Round 5 Area C (P2): version-aware — a copy newer than an
         // expiry tombstone (owner extension) dispatches normally.
-        for (item in dueCandidates.filter {
+        for (snapshot in dueCandidates.filter {
             !AnnouncementHistoryStore.isTombstoneBlocking(
                 tombstonedIds, it.id, it.updatedAtMillis
             )
@@ -1010,6 +1010,31 @@ object AnnouncementScheduledDispatcher {
             ) {
                 return@withLock dispatchedCount
             }
+            // Round 17 Area C (P3): re-read the stored copy per
+            // item — dueCandidates is a snapshot from before the
+            // loop, so a pause/delete/edit landing mid-loop
+            // (FCM retract, owner edit, cloud sync) still posted
+            // the stale form. A copy that is gone, no longer
+            // dispatchable for this account, already dispatched
+            // at its current version, or outside its (possibly
+            // edited) window is skipped; the fresh copy is what
+            // eligibility and the post below judge.
+            val item = AnnouncementScheduleStore
+                .getAnnouncementById(appContext, snapshot.id)
+                ?.takeIf { current ->
+                    (ownerUid == null ||
+                        AnnouncementScheduleStore.isItemDispatchableForUser(
+                            current, ownerUid,
+                            AnnouncementScheduleStore
+                                .storeOwnerUserId(appContext),
+                            AnnouncementScheduleStore
+                                .pendingOwnerUserId(appContext)
+                        )) &&
+                        !AnnouncementScheduleStore.wasPushDispatched(
+                            appContext, current.id, current.updatedAtMillis
+                        ) &&
+                        nowMillis in current.effectiveStartAtMillis..current.endAtMillis
+                } ?: continue
             // Round 10 Area C (P2-2): re-read the tombstones per
             // item — the set above is a snapshot from before the
             // loop, so a delete landing mid-loop (or after a stale

@@ -1077,7 +1077,19 @@ internal fun buildAnnouncementItemFromForm(
     val cleanButtonText = buttonText.trim()
         .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
         .ifBlank { "Join" }
-    val cleanImage = imageUrl?.trim()?.takeIf { isValidHttpUrl(it) }
+    // Round 17 Area C (P3): on EDIT the hidden link/image are
+    // preserved verbatim (Fix 135) — including a pre-policy
+    // http link/image. The old build-from-form silently
+    // stripped them (image dropped, LINK action demoted to
+    // NONE) on a message-only edit. They stay stored but
+    // non-openable: every display/execution surface enforces
+    // strict https (parser, dialog, history, tray, LINK
+    // execution), so preserving loses no safety and no data.
+    // A fresh create still drops an invalid URL here (the
+    // form validation blocks it before this runs).
+    val isEdit = existingId != null
+    val cleanImage = imageUrl?.trim()
+        ?.takeIf { it.isNotEmpty() && (isEdit || isValidHttpUrl(it)) }
     val id = existingId?.takeIf { it.isNotBlank() } ?: "ann_${UUID.randomUUID()}"
     val effectiveStart = if (existingId != null && existingStartAtMillis > 0L) {
         existingStartAtMillis
@@ -1119,13 +1131,15 @@ internal fun buildAnnouncementItemFromForm(
         body = cleanBody,
         imageUrl = cleanImage,
         buttonText = if (resolvedAction != AnnouncementAction.NONE &&
-            (resolvedAction != AnnouncementAction.LINK || isValidHttpUrl(cleanLink))
+            (resolvedAction != AnnouncementAction.LINK ||
+                isValidHttpUrl(cleanLink) || isEdit)
         ) cleanButtonText else null,
         buttonAction = if (resolvedAction == AnnouncementAction.LINK &&
-            !isValidHttpUrl(cleanLink)
+            !isValidHttpUrl(cleanLink) && !isEdit
         ) AnnouncementAction.NONE else resolvedAction,
         buttonUrl = if (resolvedAction == AnnouncementAction.LINK &&
-            isValidHttpUrl(cleanLink)
+            cleanLink.isNotEmpty() &&
+            (isValidHttpUrl(cleanLink) || isEdit)
         ) cleanLink else null,
         startAtMillis = boundedStart,
         endAtMillis = effectiveEnd,

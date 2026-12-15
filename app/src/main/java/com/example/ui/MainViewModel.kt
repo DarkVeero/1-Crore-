@@ -4097,6 +4097,17 @@ class MainViewModel(
                     continue
                 }
                 latestCloudAnnouncementsForHistory = fetchResult.items
+                // Round 17 Area C (P3): the bootstrap retry is
+                // the recovery path when the first refresh
+                // failed — it updated history/popup but never
+                // the Scheduled list, which stayed empty/stale
+                // until the owner opened the Scheduled screen.
+                // Same scheduled refresh as
+                // performAnnouncementRefresh.
+                scheduledAnnouncementsFlow.value =
+                    mergeLocalUnpublishedFuture(
+                        filterTombstonedFuture(fetchResult.futureItems)
+                    )
                 lastHistoryCloudFetchMillis = System.currentTimeMillis()
                 applyMergedAnnouncementHistory(cloudAnnouncements = fetchResult.items)
                 // Fix R3-A-P2-3 (Round 3): same tombstone purge as Fix 75

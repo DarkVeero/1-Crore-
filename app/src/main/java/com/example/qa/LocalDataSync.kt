@@ -21,6 +21,7 @@ import com.example.data.local.clampBookCreatedAtMillis
 import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
 import com.example.data.local.normalizeBookVolume
+import com.example.data.local.deriveKeywordsNorm
 import com.example.data.local.normalizeKeywords
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -957,9 +958,17 @@ object LocalDataSync {
                     reference = hawalaUr,
                     category = DUROOD_CATEGORY,
                     duroodTextAr = arabicText,
-                    keywordsNormJson = stringListJson(obj.optJSONArray("keywordsNorm")),
+                    // Round 17 Area C (P3): keywordsNorm absent
+                    // -> derive from keywords / names, or the
+                    // entry is unfindable (fetch matches only
+                    // keywordsNormText).
+                    keywordsNormJson = org.json.JSONArray(
+                        derivedNormFor(
+                            obj, listOf(nameUr, nameRoman)
+                        )
+                    ).toString(),
                     keywordsNormText = com.example.data.local.keywordsToText(
-                        stringList(obj.optJSONArray("keywordsNorm"))
+                        derivedNormFor(obj, listOf(nameUr, nameRoman))
                     ),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(
@@ -1500,9 +1509,26 @@ object LocalDataSync {
                     linkedDuroodLabel = obj.strOr("linkedDuroodLabel", ""),
                     bookDownloadUrl = obj.strOr("bookDownloadUrl", ""),
                     bookPageUrl = obj.strOr("bookPageUrl", ""),
-                    keywordsNormJson = stringListJson(obj.optJSONArray("keywordsNorm")),
+                    // Round 17 Area C (P3): see parseDuroodArray.
+                    keywordsNormJson = org.json.JSONArray(
+                        derivedNormFor(
+                            obj,
+                            listOf(
+                                obj.strOr("title", ""),
+                                obj.strOr("question", ""),
+                                obj.strOr("titleEn", "")
+                            )
+                        )
+                    ).toString(),
                     keywordsNormText = com.example.data.local.keywordsToText(
-                        stringList(obj.optJSONArray("keywordsNorm"))
+                        derivedNormFor(
+                            obj,
+                            listOf(
+                                obj.strOr("title", ""),
+                                obj.strOr("question", ""),
+                                obj.strOr("titleEn", "")
+                            )
+                        )
                     ),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(
@@ -1640,6 +1666,19 @@ object LocalDataSync {
                 .map { array.optString(it) }
         )
     }
+
+    // Round 17 Area C (P3): the stored keywordsNorm, or the
+    // derived form when the file carries none.
+    private fun derivedNormFor(
+        obj: JSONObject,
+        fallbackTexts: List<String>
+    ): List<String> =
+        stringList(obj.optJSONArray("keywordsNorm")).ifEmpty {
+            deriveKeywordsNorm(
+                stringList(obj.optJSONArray("keywords")),
+                fallbackTexts
+            )
+        }
 
     private fun stringListJson(array: JSONArray?): String {
         val list = stringList(array)

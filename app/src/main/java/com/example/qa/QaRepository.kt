@@ -5,7 +5,7 @@ import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.normalizeKeywords
-import com.example.data.local.normalizeUrduDigits
+import com.example.data.local.normalizeSearchToken
 import com.example.data.local.buildTokenQueryForCategory
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.tasks.await
@@ -177,24 +177,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             "کون", "کونسا", "کیسا", "کتنا"
         )
 
-        // Fix 312 (owner 6 Dec 2026 — rivers Q ranked below the karamat
-        // Q): number words are numbers — "5" in the query must meet
-        // "paanch" / "five" / "پانچ" in the question. Both sides
-        // canonicalize to the digit in normalizeToken(), so the numeral
-        // is never dropped and never missed. Checked before the Latin
-        // test so the Urdu forms work too.
-        private val NUMBER_WORDS = mapOf(
-            "one" to "1", "ek" to "1", "aik" to "1", "ایک" to "1",
-            "two" to "2", "دو" to "2",
-            "three" to "3", "teen" to "3", "tin" to "3", "تین" to "3",
-            "four" to "4", "chaar" to "4", "char" to "4", "چار" to "4",
-            "five" to "5", "paanch" to "5", "panch" to "5", "پانچ" to "5",
-            "six" to "6", "chay" to "6", "che" to "6", "چھ" to "6",
-            "seven" to "7", "saat" to "7", "سات" to "7",
-            "eight" to "8", "aath" to "8", "آٹھ" to "8",
-            "nine" to "9", "nau" to "9", "نو" to "9",
-            "ten" to "10", "das" to "10", "دس" to "10"
-        )
+        // Fix 312: number words are numbers — the map and the
+        // token skeleton live in LocalSearchEntities
+        // (SEARCH_NUMBER_WORDS / normalizeSearchToken, Round 17
+        // Area C) so query and stored sides share one form.
 
         // array-contains-any accepts at most 10 values.
         private const val MAX_QUERY_TOKENS = 10
@@ -241,20 +227,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // 'y'), so the query and the stored keywordsNorm meet on one form.
     // Non-Latin tokens (Urdu script) pass through unchanged. The
     // original is kept when the stripped form would be under 2 chars.
-    internal fun normalizeToken(token: String): String {
-        // Round 16 Area C (P3-2): Urdu/Arabic-Indic digits fold
-        // to ASCII first — "۵" / "۵۵" used to pass through
-        // unchanged (the Latin test below rejected them) and
-        // never met the stored "5" keyword.
-        val lower = normalizeUrduDigits(token.lowercase())
-        // Fix 312: number words canonicalize to their digit — see
-        // NUMBER_WORDS above.
-        NUMBER_WORDS[lower]?.let { return it }
-        if (!lower.matches(Regex("^[a-z0-9\\- ]+$"))) return lower
-        var stripped = lower.replace(Regex("[aeiou]"), "")
-        if (stripped.endsWith("y")) stripped = stripped.dropLast(1)
-        return if (stripped.length >= 2) stripped else lower
-    }
+    internal fun normalizeToken(token: String): String =
+        // Round 17 Area C (P3): shared skeleton (digit folding,
+        // number words, vowel strip) — see normalizeSearchToken.
+        normalizeSearchToken(token)
 
     // Fix 293: one mapping from a stored row to QaEntry — shared by
     // searchKeywordUncached(), getById(), getEntryById() and
@@ -285,7 +261,17 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // normalization landed.
             val normKeywords = normalizeKeywords(entry.keywordsNorm).ifEmpty {
                 normalizeKeywords(entry.keywords)
+                    .flatMap { it.split(Regex("[^\\p{L}\\p{N}]+")) }
+                    .filter { it.isNotEmpty() }
                     .map { normalizeToken(it) }.distinct()
+            }.ifEmpty {
+                // Round 17 Area C (P3): no keywordsNorm AND no
+                // keywords — fall back to the title/question
+                // words so the entry can still score.
+                storedScorerWords(
+                    entry.title + " " + entry.question + " " +
+                        entry.titleEn + " " + entry.questionEn
+                ).toList()
             }
             val matched = normKeywords.count { it in tokens }
             if (matched <= 0) return@mapNotNull null
@@ -369,7 +355,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // in-memory cache instead of re-reading Firestore.
     suspend fun searchKeyword(question: String): QaSearchOutcome {
         val key = cacheKey(question)
-        searchCache[key]?.let { cached ->
+        // Round 17 Area C (P3): the access-ordered LRU mutates
+        // on get — concurrent searches raced it unsynchronized.
+        synchronized(searchCache) { searchCache[key] }?.let { cached ->
             // Round 12 Area C (P3-6): backwards clock = stale.
             if (isCacheFresh(cached.atMillis, System.currentTimeMillis(), SEARCH_CACHE_TTL_MILLIS)) {
                 return cached.outcome
@@ -383,7 +371,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         if (!outcome.searchFailed && outcome.entries.isNotEmpty() &&
             !outcome.dataNotReady && !outcome.downloading
         ) {
-            searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
+            synchronized(searchCache) {
+                searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
+            }
         }
         return outcome
     }
@@ -588,9 +578,21 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // Fix 303 (local search): Room equality fetch on bookName,
         // uncapped (see DAO). The topic filter below runs over the
         // whole book, not a truncated prefix.
-        val rows = runCatchingCancellable {
-            qaDao.getByBookName(bookName)
-        }.getOrNull() ?: return emptyList()
+        // Round 17 Area C (P3): the mapping/sort/filter below
+        // ran OUTSIDE the guard — a throw there crashed the
+        // Ask topic path. The whole read is guarded now; a
+        // failure is the documented empty list.
+        return runCatchingCancellable {
+            getQuestionsByBookGuarded(bookName, query, currentId)
+        }.getOrDefault(emptyList())
+    }
+
+    private suspend fun getQuestionsByBookGuarded(
+        bookName: String,
+        query: String,
+        currentId: String
+    ): List<QaTopicRow> {
+        val rows = qaDao.getByBookName(bookName)
         // Fix 298: Room guarantees no order — sort the rows by their
         // numeric suffix in code, or "More on this topic" shows
         // jumbled. (Plain lexicographic sort misorders _999 vs _1000;

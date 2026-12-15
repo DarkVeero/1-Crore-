@@ -667,12 +667,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Audience + type are enforced in code below, never fetched on.
     // With no filter, the tokens pass through exactly as before.
     internal fun fetchTokensFor(filters: SmartFilters, tokens: List<String>): List<String> {
-        if (!filters.hasAny) return tokens
+        // Round 17 Area C (P3): a bare digit token ("2" in
+        // "Bahar-e-Shariat 2") is volume noise in the FETCH —
+        // whole-word " 2 " matches every book carrying that
+        // keyword and crowds the named book out of the LIMIT.
+        // The digit still scores/filters in code
+        // (requestedVolume); it only leaves the fetch when a
+        // real word remains. A calendar year is discriminating
+        // and stays (added explicitly below / kept here).
+        val fetchable = tokens.filter {
+            !it.all { c -> c.isDigit() } || isCalendarYearToken(it)
+        }.ifEmpty { tokens }
+        if (!filters.hasAny) return fetchable
         val extra = mutableListOf<String>()
         filters.darjaLabel?.let { extra += darjaFetchTokens(it) }
         filters.calendarYear?.let { extra += it.toString() }
         extra += filters.bookTokens
-        val rest = tokens.filter { tok ->
+        val rest = fetchable.filter { tok ->
             tok !in TYPE_WORDS && tok !in AUDIENCE_WORDS &&
                 tok !in DARJA_TOKEN_WORDS && !isCalendarYearToken(tok)
         }
@@ -720,7 +731,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             val haystack = (entry.bookName + " " + entry.title + " " + entry.keywords.joinToString(" "))
                 .lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
             if (!filters.bookTokens.all { tok ->
-                    haystack.any { w -> w == tok || w.startsWith(tok) || tok.startsWith(w) }
+                    haystack.any { w -> bookKeywordMatches(w, tok) }
                 }) return false
         }
         if (filters.typeIsHard && entry.type != filters.requestedType) return false
@@ -780,7 +791,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // kept answering "Not available yet" after the net/data came
         // back.
         val key = cacheKey(query) + if (isOnline) "|online" else "|offline"
-        searchCache[key]?.let { cached ->
+        // Round 17 Area C (P3): synchronized LRU access — see
+        // QaRepository.searchKeyword.
+        synchronized(searchCache) { searchCache[key] }?.let { cached ->
             // Round 12 Area C (P3-6): backwards clock = stale.
             if (isCacheFresh(cached.atMillis, System.currentTimeMillis(), SEARCH_CACHE_TTL_MILLIS)) {
                 return cached.outcome
@@ -788,7 +801,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         }
         val outcome = searchKeywordUncached(query, isOnline = isOnline)
         if (!outcome.searchFailed && outcome.entries.isNotEmpty() && !outcome.dataNotReady) {
-            searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
+            synchronized(searchCache) {
+                searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
+            }
         }
         return outcome
     }
@@ -862,10 +877,34 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // discriminating words (audience / darja words); the generic
     // type words are the last resort, only when nothing else exists
     // (a bare "papers" query, where any paper will do).
-    private fun fallbackTokens(tokens: List<String>): List<String> {
+    internal fun fallbackTokens(tokens: List<String>): List<String> {
+        // Round 17 Area C (P3): prefer non-digit words too —
+        // a bare volume digit must not become the whole fetch.
         return tokens.filter { it !in TYPE_WORDS }
+            .let { nonType ->
+                nonType.filter { !it.all { c -> c.isDigit() } }
+                    .ifEmpty { nonType }
+            }
             .ifEmpty { tokens }
             .take(MAX_QUERY_TOKENS)
+    }
+
+    /**
+     * Round 17 Area C (P3): prefix matching is for half-typed
+     * WORDS. A single-character side ("2", "a") prefix-matched
+     * everything starting with it ("2023", "21", "aaliya"),
+     * and a digit token prefix-matched longer numbers — pure
+     * noise in the scorer and the book-name gate. Exact match
+     * always counts; prefix needs both sides >= 2 chars and
+     * neither side all-digits.
+     */
+    internal fun bookKeywordMatches(keyword: String, token: String): Boolean {
+        if (keyword == token) return true
+        if (keyword.length < 2 || token.length < 2) return false
+        if (keyword.all { it.isDigit() } || token.all { it.isDigit() }) {
+            return false
+        }
+        return keyword.startsWith(token) || token.startsWith(keyword)
     }
 
     // Fix 306: the named book's subject — its stored topic first
@@ -1669,9 +1708,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // everything (startsWith("") is always true).
             val cleanTokens = normalizeKeywords(tokens)
             val matched = normalizeKeywords(entry.keywords).count { kw ->
-                cleanTokens.any { tok ->
-                    kw == tok || kw.startsWith(tok) || tok.startsWith(kw)
-                }
+                cleanTokens.any { tok -> bookKeywordMatches(kw, tok) }
             }
             if (matched <= 0) return@mapNotNull null
             entry to matched

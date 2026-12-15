@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
@@ -1474,8 +1475,11 @@ fun FloatingButtonHomeToggleRow(
 // Pre-filled salaam, so the user only has to press Send.
 // Owner correction 15 Dec 2026 10:49 PKT: the app order place shows ONE
 // number only — 0327-7375491 IN PLACE OF the previous number, not both.
-private const val AK_QURBAT_ORDER_URL =
-    "https://wa.me/923277375491?text=%D8%A7%D9%84%D8%B3%D9%84%D8%A7%D9%85%20%D8%B9%D9%84%DB%8C%DA%A9%D9%85%20%D9%88%D8%B1%D8%AD%D9%85%DB%83%20%D8%A7%D9%84%D9%84%DB%81%20%D9%88%D8%A8%D8%B1%DA%A9%D8%A7%D8%AA%DB%81"
+// Round 17 Area C (P3): the prefilled salam carries airaab
+// (Arabic is always written with airaab) —
+// اَلسَّلَامُ عَلَيْكُمْ وَرَحْمَةُ اللّٰهِ وَبَرَكَاتُهُ
+internal const val AK_QURBAT_ORDER_URL =
+    "https://wa.me/923277375491?text=%D8%A7%D9%8E%D9%84%D8%B3%D9%8E%D9%91%D9%84%D9%8E%D8%A7%D9%85%D9%8F%20%D8%B9%D9%8E%D9%84%D9%8E%D9%8A%D9%92%D9%83%D9%8F%D9%85%D9%92%20%D9%88%D9%8E%D8%B1%D9%8E%D8%AD%D9%92%D9%85%D9%8E%D8%A9%D9%8F%20%D8%A7%D9%84%D9%84%D9%91%D9%B0%D9%87%D9%90%20%D9%88%D9%8E%D8%A8%D9%8E%D8%B1%D9%8E%D9%83%D9%8E%D8%A7%D8%AA%D9%8F%D9%87%D9%8F"
 
 // Fix 255 (AK Qurbat brand): permanent brand card on Home, below the stats
 // grid and above the counter buttons. Black + gold (brand identity), exact
@@ -1688,7 +1692,10 @@ private fun AkQurbatBrandCard(
             BlackPillButton(
                 text = "Order Now \u00b7 0327-7375491",
                 onClick = {
-                    runCatching {
+                    // Round 17 Area C (P3): no WhatsApp/browser
+                    // used to fail silently — the tap looked
+                    // dead. Say so in proper English.
+                    val opened = runCatching {
                         context.startActivity(
                             Intent(
                                 Intent.ACTION_VIEW,
@@ -1697,6 +1704,14 @@ private fun AkQurbatBrandCard(
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                         )
+                        true
+                    }.getOrDefault(false)
+                    if (!opened) {
+                        Toast.makeText(
+                            context,
+                            "Could not open WhatsApp. Please install WhatsApp or a browser and try again.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 },
                 reduceMotion = reduceMotion,

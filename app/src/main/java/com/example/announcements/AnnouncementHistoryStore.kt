@@ -401,6 +401,12 @@ object AnnouncementHistoryStore {
                         tombstonedIds, id, entry.announcement.updatedAtMillis
                     ) ||
                         (!MilestoneAnnouncementManager.isMilestoneAnnouncementId(id) &&
+                            // Round 17 Area C (P2-2): pending local
+                            // work is never pruned by a merge — the
+                            // merged list is persisted, so dropping
+                            // it here deleted the owner's unsent
+                            // announcement permanently.
+                            !entry.announcement.isPendingWork &&
                             entry.announcement.endAtMillis > 0L &&
                             nowMillis > entry.announcement.endAtMillis)
                 }
@@ -438,7 +444,17 @@ object AnnouncementHistoryStore {
                     )
                 ) return@forEach
                 val isMilestone = MilestoneAnnouncementManager.isMilestoneAnnouncementId(id)
-                if (isMilestone) {
+                if (isMilestone || entry.announcement.isPendingWork) {
+                    // Round 17 Area C (P2-2): a local pending
+                    // announcement (unpublished / re-push owed)
+                    // is by definition not in the cloud list yet
+                    // — or the cloud copy is the older version
+                    // its edit supersedes. Keep the local entry
+                    // verbatim; the merge is persisted, so the
+                    // old drop deleted it permanently. A
+                    // tombstone above still wins (explicit
+                    // delete), and once the publish lands the
+                    // cloud copy takes over as before.
                     add(entry)
                 } else if (id in cloudIds) {
                     // Fix 113 (Round 6 P2-4): the cloud copy's content wins

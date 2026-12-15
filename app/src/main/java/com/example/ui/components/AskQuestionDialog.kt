@@ -767,6 +767,13 @@ fun AskQuestionDialog(
                         Toast.makeText(context, "Durood text not added yet", Toast.LENGTH_SHORT).show()
                     }
                 }
+            } catch (e: Exception) {
+                // Round 17 Area C (P3): try/finally with no catch
+                // crashed the dialog on a read failure.
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (token == searchToken) {
+                    Toast.makeText(context, "Could not open this Durood", Toast.LENGTH_SHORT).show()
+                }
             } finally {
                 if (token == searchToken) duroodLoading = false
             }
@@ -834,6 +841,13 @@ fun AskQuestionDialog(
                     entry.bookName, lastSearchQuestion, entry.id
                 )
                 if (token == searchToken) topicRows = rows
+            } catch (e: Exception) {
+                // Round 17 Area C (P3): see openDurood.
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (token == searchToken) {
+                    topicRows = emptyList()
+                    Toast.makeText(context, "Could not open this topic", Toast.LENGTH_SHORT).show()
+                }
             } finally {
                 if (token == searchToken) topicLoading = false
             }

@@ -5428,28 +5428,112 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     //   >= Timestamp would also return every string value)
     // - deleted in the recognised truthy forms (whereIn)
     // A failure in ANY query fails the whole fetch, as before.
-    internal val announcementTombstoneTruthyValues: List<Any> = listOf(
-        true, 1L,
-        "true", "True", "TRUE", "yes", "Yes", "YES",
-        "on", "On", "ON", "1", "y", "t", "deleted"
+    //
+    // Round 17 Area C (P3): the scope still missed docs the
+    // parser accepts (parseTimestampAlias: Timestamp, number
+    // in seconds OR millis, numeric/ISO string, {seconds}
+    // map; isDeletedDocument: ANY truthy form). Firestore
+    // orders null < bool < number < timestamp < string <
+    // array < map, and comparisons cross types, so:
+    // - endAtMillis >= nowMillis already returns every
+    //   Timestamp/string/map endAtMillis (greater types) —
+    //   only the SECONDS-form number (1.7e9 < nowMillis) was
+    //   missed; a [nowSec, 1e10) range catches exactly it
+    //   (millis values sit above the range, expired seconds
+    //   below it).
+    // - endAt / end_at as a NUMBER (seconds or millis) had
+    //   no query at all; >= nowSec fenced below a Timestamp
+    //   keeps it numeric-only (an unfenced >= number would
+    //   return every Timestamp/string/map doc ever written,
+    //   including expired app-written ones).
+    // - endAt / end_at as string/map were fenced OUT by the
+    //   < "" bound; >= "" returns exactly string/array/map.
+    // - deleted: == true plus > true (every number/string/
+    //   map form; the parser's isDeletedDocument decides —
+    //   "false"/0 docs return too and are filtered there,
+    //   bounded by how rare a deleted field is).
+    // Residual, unqueryable: a doc with NO end field at all
+    // parses open-ended (Long.MAX_VALUE) but no Firestore
+    // query matches an absent field; every writer stamps an
+    // end field, and the by-id fetch still reaches such a doc.
+    internal data class AnnouncementScopeQuery(
+        val field: String,
+        val lowerBound: Any? = null,
+        val lowerExclusive: Boolean = false,
+        val upperBoundExclusive: Any? = null,
+        val equalTo: Any? = null
     )
+
+    internal fun announcementScopeQueries(
+        nowMillis: Long
+    ): List<AnnouncementScopeQuery> {
+        val nowTimestamp = Timestamp(java.util.Date(nowMillis))
+        val nowSeconds = nowMillis / 1000L
+        // Any Timestamp fences numbers from above (number <
+        // timestamp in Firestore type order).
+        val numericCeiling = Timestamp(java.util.Date(0L))
+        return listOf(
+            AnnouncementScopeQuery("endAtMillis", lowerBound = nowMillis),
+            AnnouncementScopeQuery(
+                "endAtMillis",
+                lowerBound = nowSeconds,
+                upperBoundExclusive = 10_000_000_000L
+            ),
+            AnnouncementScopeQuery(
+                "endAt",
+                lowerBound = nowTimestamp,
+                upperBoundExclusive = ""
+            ),
+            AnnouncementScopeQuery(
+                "end_at",
+                lowerBound = nowTimestamp,
+                upperBoundExclusive = ""
+            ),
+            AnnouncementScopeQuery(
+                "endAt",
+                lowerBound = nowSeconds,
+                upperBoundExclusive = numericCeiling
+            ),
+            AnnouncementScopeQuery(
+                "end_at",
+                lowerBound = nowSeconds,
+                upperBoundExclusive = numericCeiling
+            ),
+            AnnouncementScopeQuery("endAt", lowerBound = ""),
+            AnnouncementScopeQuery("end_at", lowerBound = ""),
+            AnnouncementScopeQuery("deleted", equalTo = true),
+            AnnouncementScopeQuery(
+                "deleted", lowerBound = true, lowerExclusive = true
+            )
+        )
+    }
 
     private suspend fun fetchScopedAnnouncementBatch(
         collectionRef: CollectionReference,
         nowMillis: Long,
         fetch: suspend (Query) -> QuerySnapshot
     ): AnnouncementSnapshotBatch = coroutineScope {
-        val nowTimestamp = Timestamp(java.util.Date(nowMillis))
-        val queries = listOf(
-            collectionRef.whereGreaterThanOrEqualTo("endAtMillis", nowMillis),
-            collectionRef
-                .whereGreaterThanOrEqualTo("endAt", nowTimestamp)
-                .whereLessThan("endAt", ""),
-            collectionRef
-                .whereGreaterThanOrEqualTo("end_at", nowTimestamp)
-                .whereLessThan("end_at", ""),
-            collectionRef.whereIn("deleted", announcementTombstoneTruthyValues)
-        )
+        val queries = announcementScopeQueries(nowMillis).map { spec ->
+            var query: Query = collectionRef
+            if (spec.equalTo != null) {
+                query = query.whereEqualTo(spec.field, spec.equalTo)
+            }
+            if (spec.lowerBound != null) {
+                query = if (spec.lowerExclusive) {
+                    query.whereGreaterThan(spec.field, spec.lowerBound)
+                } else {
+                    query.whereGreaterThanOrEqualTo(
+                        spec.field, spec.lowerBound
+                    )
+                }
+            }
+            if (spec.upperBoundExclusive != null) {
+                query = query.whereLessThan(
+                    spec.field, spec.upperBoundExclusive
+                )
+            }
+            query
+        }
         val snaps = queries.map { query -> async { fetch(query) } }
             .map { it.await() }
         snaps.map { snap ->

@@ -51,6 +51,7 @@ import coil.request.ImageRequest
 import com.example.announcements.AnnouncementHistoryEntry
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.MilestoneAnnouncementManager
+import com.example.announcements.isValidHttpUrlWithHost
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.ScheduleAnnouncementDialog
@@ -265,7 +266,11 @@ private fun AnnouncementHistoryCard(
     // Fix 291: whole picture in its own aspect ratio (1:1, 9:16, 16:9,
     // anything) — no crop; height follows the image, capped at 420 dp.
     val context = LocalContext.current
-    val bannerUrl = item.imageUrl?.takeIf { it.isNotBlank() }
+    // Round 17 Area C (P3): strict-https banner, same rule as
+    // the popup (Round 16 policy) — a stored http/userinfo
+    // banner from an older build never loads here either.
+    val bannerUrl = item.imageUrl?.trim()
+        ?.takeIf { isValidHttpUrlWithHost(it) }
     var imageLoadFailed by remember(bannerUrl) { mutableStateOf(false) }
     val showBanner = bannerUrl != null && !imageLoadFailed
 

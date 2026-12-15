@@ -34,8 +34,72 @@ import org.json.JSONArray
 // blanks and the JSON-null literal dropped.
 internal fun normalizeKeywords(keywords: List<String>): List<String> =
     keywords.mapNotNull { raw ->
-        raw.trim().lowercase().takeIf { it.isNotEmpty() && it != "null" }
+        // Round 17 Area C (P3): fold Urdu/Arabic-Indic digits
+        // to ASCII on the STORED side too — query tokens fold
+        // (Round 16), so a stored keyword "۵" never met the
+        // query "5" in the fetch text or the scorer.
+        normalizeUrduDigits(raw.trim().lowercase())
+            .takeIf { it.isNotEmpty() && it != "null" }
     }.distinct()
+
+// Round 17 Area C (P3): the ONE search-token skeleton, shared
+// by the query side (QaRepository.normalizeToken) and the
+// stored side (deriveKeywordsNorm below) so the two can never
+// drift. Number words canonicalize to their digit; a Latin
+// token strips vowels (and a trailing 'y') so Roman-Urdu
+// spelling variants meet; non-Latin tokens pass through.
+internal val SEARCH_NUMBER_WORDS = mapOf(
+    "one" to "1", "ek" to "1", "aik" to "1", "ایک" to "1",
+    "two" to "2", "دو" to "2",
+    "three" to "3", "teen" to "3", "tin" to "3", "تین" to "3",
+    "four" to "4", "chaar" to "4", "char" to "4", "چار" to "4",
+    "five" to "5", "paanch" to "5", "panch" to "5", "پانچ" to "5",
+    "six" to "6", "chay" to "6", "che" to "6", "چھ" to "6",
+    "seven" to "7", "saat" to "7", "سات" to "7",
+    "eight" to "8", "aath" to "8", "آٹھ" to "8",
+    "nine" to "9", "nau" to "9", "نو" to "9",
+    "ten" to "10", "das" to "10", "دس" to "10"
+)
+
+internal fun normalizeSearchToken(token: String): String {
+    val lower = normalizeUrduDigits(token.lowercase())
+    SEARCH_NUMBER_WORDS[lower]?.let { return it }
+    if (!lower.matches(Regex("^[a-z0-9\\- ]+$"))) return lower
+    var stripped = lower.replace(Regex("[aeiou]"), "")
+    if (stripped.endsWith("y")) stripped = stripped.dropLast(1)
+    return if (stripped.length >= 2) stripped else lower
+}
+
+/**
+ * Round 17 Area C (P3): derive keywordsNorm when the data
+ * file carries none. The fetch matches ONLY keywordsNormText,
+ * so an entry without keywordsNorm was unfindable however
+ * good its keywords/title were (the scorer fallback never
+ * saw it). Keywords first (split into words — a phrase
+ * keyword's skeleton never equals a single query token),
+ * then the title/question words.
+ */
+internal fun deriveKeywordsNorm(
+    keywords: List<String>,
+    fallbackTexts: List<String> = emptyList()
+): List<String> {
+    val fromKeywords = normalizeKeywords(keywords)
+        .flatMap { it.split(Regex("[^\\p{L}\\p{N}]+")) }
+        .filter { it.length >= 2 || (it.isNotEmpty() && it.all { c -> c.isDigit() }) }
+        .map { normalizeSearchToken(it) }
+    val derived = if (fromKeywords.isNotEmpty()) {
+        fromKeywords
+    } else {
+        fallbackTexts
+            .flatMap { it.lowercase().split(Regex("[^\\p{L}\\p{N}]+")) }
+            .filter {
+                it.length >= 2 ||
+                    (it.isNotEmpty() && it.all { c -> c.isDigit() })
+            }
+            .map { normalizeSearchToken(it) }
+    }
+    return derived.filter { it.isNotEmpty() }.distinct().take(64)
+}
 
 internal fun keywordsToText(keywords: List<String>): String =
     normalizeKeywords(keywords).joinToString(" ")
@@ -333,7 +397,15 @@ data class LocalQaEntity(
             linkedDuroodLabel = cleanNullText(linkedDuroodLabel),
             bookDownloadUrl = cleanNullText(bookDownloadUrl),
             bookPageUrl = cleanNullText(bookPageUrl),
-            keywordsNorm = keywordsFromJson(keywordsNormJson),
+            // Round 17 Area C (P3): a row imported before the
+            // import-side derivation (keywordsNorm absent)
+            // still reaches the scorer findable.
+            keywordsNorm = keywordsFromJson(keywordsNormJson).ifEmpty {
+                deriveKeywordsNorm(
+                    keywordsFromJson(keywordsJson),
+                    listOf(title, question, titleEn, questionEn)
+                )
+            },
             keywords = keywordsFromJson(keywordsJson),
             active = active
         )
@@ -341,8 +413,14 @@ data class LocalQaEntity(
 
     companion object {
         fun fromQaEntry(entry: QaEntry): LocalQaEntity {
-            val keywordsNorm = normalizeKeywords(entry.keywordsNorm)
             val keywords = normalizeKeywords(entry.keywords)
+            val keywordsNorm = normalizeKeywords(entry.keywordsNorm)
+                .ifEmpty {
+                    deriveKeywordsNorm(
+                        keywords,
+                        listOf(entry.title, entry.question)
+                    )
+                }
             return LocalQaEntity(
                 id = entry.id,
                 question = entry.question,

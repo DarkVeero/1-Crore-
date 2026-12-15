@@ -23,6 +23,17 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneOffset
 
+/**
+ * Round 17 Area C (P3): the retract id is the first NON-BLANK
+ * alias. The old `data["announcementId"] ?: data["id"]` let a
+ * present-but-blank announcementId shadow a real id, so the
+ * delete/pause retract was silently dropped.
+ */
+internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
+    firstNonBlankString(
+        data["announcementId"], data["id"], data["announcement_id"]
+    ).orEmpty()
+
 class AnnouncementMessagingService : FirebaseMessagingService() {
 
     // S-P3-2: the handler runs on an IO coroutine, not on the FCM thread.
@@ -121,8 +132,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             // Round 9 Area C (P3-5): owner guard, same as the
             // parsed branch below.
             if (!fcmOwnerGuardPasses()) return
-            val deletedId = (message.data["announcementId"] ?: message.data["id"])
-                ?.trim().orEmpty()
+            val deletedId = fcmRetractAnnouncementId(message.data)
             if (deletedId.isNotBlank()) {
                 val otherAccountPending = isOtherAccountPendingCopy(deletedId)
                 val retractUid = Firebase.auth.currentUser?.uid.orEmpty()
@@ -186,8 +196,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             // Round 9 Area C (P3-5): owner guard, same as the
             // parsed branch below.
             if (!fcmOwnerGuardPasses()) return
-            val pausedId = (message.data["announcementId"] ?: message.data["id"])
-                ?.trim().orEmpty()
+            val pausedId = fcmRetractAnnouncementId(message.data)
             // Round 6 Area C (P2): carry the pause's version when
             // the push has one, so a pending unpause stamped newer
             // is preserved instead of retracted (version compare in

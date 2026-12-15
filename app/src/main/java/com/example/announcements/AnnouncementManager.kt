@@ -514,6 +514,12 @@ data class AnnouncementItem(
         // owner's announcements can be found for cleanup.
         if (authorEmail.isNotBlank()) {
             map["authorEmail"] = authorEmail
+        } else {
+            // Round 17 Area C (P2-1): merge writes resurrect stale
+            // fields — a cleared author must delete the cloud
+            // value, not leave the old one to come back on fetch.
+            map["authorEmail"] =
+                com.google.firebase.firestore.FieldValue.delete()
         }
         if (scheduledAtMillis > 0L) {
             val cleanScheduledAt = scheduledAtMillis
@@ -522,6 +528,12 @@ data class AnnouncementItem(
             map["scheduledAtMillis"] = cleanScheduledAt
             map["dispatched"] = scheduledAtMillis <= nowMillis
         } else {
+            // Round 17 Area C (P2-1): unscheduling must clear the
+            // cloud schedule stamps too (see authorEmail above).
+            map["scheduledAt"] =
+                com.google.firebase.firestore.FieldValue.delete()
+            map["scheduledAtMillis"] =
+                com.google.firebase.firestore.FieldValue.delete()
             map["dispatched"] = true
         }
         if (!imageUrl.isNullOrBlank()) {
@@ -536,12 +548,24 @@ data class AnnouncementItem(
             map["buttonAction"] = buttonAction.wireValue
             if (!buttonUrl.isNullOrBlank()) {
                 map["buttonUrl"] = buttonUrl
+            } else {
+                // Round 17 Area C (P2-1): a button kept but its
+                // link cleared — delete the stale cloud link
+                // (top-level and nested; a merge write merges
+                // the nested map, so omitting "url" kept it).
+                map["buttonUrl"] =
+                    com.google.firebase.firestore.FieldValue.delete()
             }
             map["button"] = buildMap<String, Any?> {
                 put("text", buttonText)
                 put("action", buttonAction.wireValue)
                 if (!buttonUrl.isNullOrBlank()) {
                     put("url", buttonUrl)
+                } else {
+                    put(
+                        "url",
+                        com.google.firebase.firestore.FieldValue.delete()
+                    )
                 }
             }
         } else {
