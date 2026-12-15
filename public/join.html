@@ -28,6 +28,7 @@
   <a class="btn primary" id="openApp" href="#">Open in app &amp; join</a>
   <a class="btn secondary" id="download" href="#">Download the app</a>
   <button class="btn secondary" id="copyCode" type="button">Copy invite code</button>
+  <p class="hint" id="status">Opening the app&hellip;</p>
   <p class="hint">After installing, open the app — it will ask to join this group.
      If it does not, paste the code in Groups &rarr; Join with code.</p>
 </main>
@@ -65,10 +66,40 @@
       document.getElementById("copyCode").textContent = "Copied";
     });
   });
-  // App installed? Open it straight away. Not installed: intent fails
-  // silently / falls back here, download button remains.
+  // App installed? Open it straight away. Not installed (page still
+  // visible after the intent attempt, or Android fell back to this
+  // page): copy the invite link, then AUTO-START the download.
+  // Manual buttons above stay as fallback. If the app opens, the page
+  // hides and the download never starts.
+  var statusEl = document.getElementById("status");
+  var appOpened = false;
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) appOpened = true;
+  });
+  window.addEventListener("pagehide", function () { appOpened = true; });
+  function autoDownload() {
+    if (appOpened || document.hidden) return;
+    statusEl.textContent = "App not found — download starting…";
+    copyText(inviteLink).then(function () {
+      setTimeout(function () {
+        if (!appOpened && !document.hidden) location.href = DOWNLOAD_URL;
+      }, 400);
+    });
+  }
   if (/Android/i.test(navigator.userAgent) && code) {
-    setTimeout(function () { location.href = intentUrl; }, 600);
+    var triedKey = "inviteTried:" + code;
+    var alreadyTried = false;
+    try { alreadyTried = sessionStorage.getItem(triedKey) === "1"; } catch (e) {}
+    if (alreadyTried) {
+      // Android fell back here: the app is not installed.
+      setTimeout(autoDownload, 800);
+    } else {
+      try { sessionStorage.setItem(triedKey, "1"); } catch (e) {}
+      setTimeout(function () { location.href = intentUrl; }, 600);
+      setTimeout(autoDownload, 3000);
+    }
+  } else {
+    statusEl.textContent = "";
   }
 </script>
 </body>

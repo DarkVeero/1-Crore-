@@ -1,10 +1,14 @@
 [
   {
-    "relation": ["delegate_permission/common.handle_all_urls"],
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
     "target": {
       "namespace": "android_app",
       "package_name": "com.aistudio.onecrore.xkmqzp",
-      "sha256_cert_fingerprints": []
+      "sha256_cert_fingerprints": [
+        "B8:1C:28:55:36:65:6C:07:F4:11:B5:8D:8A:DC:E6:B3:9E:F4:12:87:B7:C2:55:E4:B8:2A:0F:9C:9D:CB:C2:7F"
+      ]
     }
   }
 ]
