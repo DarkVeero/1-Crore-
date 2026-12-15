@@ -217,6 +217,202 @@ fun applyGroupHistoryWeekFloor(
     return result
 }
 
+/**
+ * Round 16 Area B P3-3: split the week-floor [excess]
+ * across the month / week-of-month partitions the ISO
+ * week actually spans, in proportion to each partition's
+ * day-row sum inside the week (largest-remainder, so the
+ * shares sum to the excess exactly). The old code
+ * attributed the WHOLE excess to today's partition: an
+ * ISO week crossing a month boundary inflated today's
+ * month/week header with counts that belonged to the
+ * neighbouring month (and, on the This-month tab, with
+ * counts from outside the month entirely), while the
+ * neighbouring partition understated. No day rows at all
+ * (weekly counts only in members[]) keeps the Round 15
+ * behaviour: everything attributes to today's partition,
+ * whose headers are then created. Pure for tests.
+ */
+fun splitGroupHistoryWeekFloorExcess(
+    excess: Long,
+    partitionDaySums: Map<HistoryWeekKey, Long>,
+    todayPartition: HistoryWeekKey
+): Map<HistoryWeekKey, Long> {
+    if (excess <= 0L) return emptyMap()
+    val weights = partitionDaySums
+        .mapValues { it.value.coerceAtLeast(0L) }
+        .filterValues { it > 0L }
+    val totalWeight = weights.values.sum()
+    if (totalWeight <= 0L) return mapOf(todayPartition to excess)
+    // Largest-remainder apportionment in exact integer
+    // arithmetic (excess * weight can overflow Long for
+    // adversarial counts — BigInteger keeps it exact).
+    val excessBig = java.math.BigInteger.valueOf(excess)
+    val totalBig = java.math.BigInteger.valueOf(totalWeight)
+    data class Share(
+        val key: HistoryWeekKey,
+        val floor: Long,
+        val remainder: java.math.BigInteger
+    )
+    val shares = weights.map { (key, weight) ->
+        val numerator = excessBig *
+            java.math.BigInteger.valueOf(weight)
+        Share(
+            key = key,
+            floor = (numerator / totalBig).toLong(),
+            remainder = numerator % totalBig
+        )
+    }
+    var leftover = excess - shares.sumOf { it.floor }
+    val result = shares.associate { it.key to it.floor }
+        .toMutableMap()
+    // Deterministic: largest remainder first, then the
+    // newest partition, so every render splits the same.
+    val byRemainder = shares.sortedWith(
+        compareByDescending<Share> { it.remainder }
+            .thenByDescending { it.key.yearMonth }
+            .thenByDescending { it.key.week }
+    )
+    for (share in byRemainder) {
+        if (leftover <= 0L) break
+        result[share.key] = (result[share.key] ?: 0L) + 1L
+        leftover--
+    }
+    return result.filterValues { it > 0L }
+}
+
+/**
+ * Round 16 P3-3: apply per-partition week-floor [shares]
+ * (see splitGroupHistoryWeekFloorExcess). Existing
+ * month/week headers lift by their partition's share;
+ * a past-year header lifts by the shares inside it
+ * (collapsed years show no month headers). Missing
+ * headers are created only for today's partition (the
+ * Round 15 case) and for a week chunk inside a present,
+ * expanded month; a share whose month is not in the
+ * built list (This-month tab: the neighbouring month is
+ * filtered out) is simply not shown, never folded into
+ * today's month. Pure for tests.
+ */
+fun applyGroupHistoryWeekFloorShares(
+    built: List<HistoryListItem>,
+    shares: Map<HistoryWeekKey, Long>,
+    currentYearMonth: YearMonth,
+    currentWeek: Int,
+    monthExpanded: Boolean,
+    weekExpanded: Boolean
+): List<HistoryListItem> {
+    val cleanShares = shares.filterValues { it > 0L }
+    if (cleanShares.isEmpty()) return built
+    val todayPartition = HistoryWeekKey(currentYearMonth, currentWeek)
+    val monthShares = cleanShares.entries
+        .groupBy { it.key.yearMonth }
+        .mapValues { (_, entries) -> entries.sumOf { it.value } }
+    val yearShares = cleanShares.entries
+        .groupBy { it.key.yearMonth.year }
+        .mapValues { (_, entries) -> entries.sumOf { it.value } }
+    val presentMonths = built.filterIsInstance<HistoryListItem.MonthHeader>()
+        .map { it.yearMonth }.toSet()
+    val result = built.map { item ->
+        when (item) {
+            is HistoryListItem.YearHeader ->
+                item.copy(total = item.total + (yearShares[item.year] ?: 0L))
+            is HistoryListItem.MonthHeader ->
+                item.copy(
+                    total = item.total + (monthShares[item.yearMonth] ?: 0L)
+                )
+            is HistoryListItem.WeekHeader ->
+                item.copy(
+                    total = item.total + (cleanShares[
+                        HistoryWeekKey(item.yearMonth, item.week)
+                    ] ?: 0L)
+                )
+            else -> item
+        }
+    }.toMutableList()
+    // Create today's headers when absent (Round 15 P2-5),
+    // carrying only today's share.
+    val todayShare = cleanShares[todayPartition] ?: 0L
+    if (todayShare > 0L && currentYearMonth !in presentMonths) {
+        result.add(
+            0,
+            HistoryListItem.MonthHeader(
+                yearMonth = currentYearMonth,
+                total = todayShare,
+                dayCount = 0,
+                expanded = monthExpanded
+            )
+        )
+        if (monthExpanded) {
+            result.add(
+                1,
+                HistoryListItem.WeekHeader(
+                    yearMonth = currentYearMonth,
+                    week = currentWeek,
+                    total = todayShare,
+                    dayCount = 0,
+                    expanded = weekExpanded
+                )
+            )
+        }
+        return result
+    }
+    // Create missing week chunks inside present, expanded
+    // months (newest week first within the month block).
+    for ((partition, share) in cleanShares.entries
+        .sortedWith(
+            compareByDescending<Map.Entry<HistoryWeekKey, Long>> {
+                it.key.yearMonth
+            }.thenByDescending { it.key.week }
+        )
+    ) {
+        val monthIndex = result.indexOfFirst {
+            it is HistoryListItem.MonthHeader &&
+                it.yearMonth == partition.yearMonth
+        }
+        if (monthIndex < 0) continue
+        val month = result[monthIndex] as HistoryListItem.MonthHeader
+        if (!month.expanded) continue
+        val weekExists = result.any {
+            it is HistoryListItem.WeekHeader &&
+                it.yearMonth == partition.yearMonth &&
+                it.week == partition.week
+        }
+        if (weekExists) continue
+        // Insert before the first older week chunk of this
+        // month, else at the end of the month block.
+        var insertAt = monthIndex + 1
+        var i = monthIndex + 1
+        while (i < result.size) {
+            val item = result[i]
+            if (item is HistoryListItem.MonthHeader ||
+                item is HistoryListItem.YearHeader
+            ) {
+                break
+            }
+            if (item is HistoryListItem.WeekHeader &&
+                item.yearMonth == partition.yearMonth &&
+                item.week < partition.week
+            ) {
+                break
+            }
+            i++
+            insertAt = i
+        }
+        result.add(
+            insertAt,
+            HistoryListItem.WeekHeader(
+                yearMonth = partition.yearMonth,
+                week = partition.week,
+                total = share,
+                dayCount = 0,
+                expanded = partition == todayPartition && weekExpanded
+            )
+        )
+    }
+    return result
+}
+
 // Fix 324 Item 6 (G2): history tabs — This week / This month /
 // Custom filter the already-loaded days (no new reads). Tab state is
 // local remember and resets to This week on re-entry.
@@ -326,12 +522,31 @@ fun GroupHistoryScreen(
             }
         }
         val excess = groupHistoryWeekFloorExcess(weekFloor, isoWeekDaySum)
-        // Round 15 P2-5: create today's headers when the
-        // day rows lack them (weekly counts only in
-        // members[]) instead of lifting nothing.
-        applyGroupHistoryWeekFloor(
+        // Round 16 P3-3: split the excess across the
+        // month/week partitions the ISO week spans (by
+        // each partition's day-row sum in the week), then
+        // apply per partition — never the whole excess to
+        // today's month. Round 15 P2-5 header creation for
+        // today's partition lives in the shares apply.
+        val partitionDaySums = sortedDays.mapNotNull { day ->
+            val date = runCatching { LocalDate.parse(day.dateKey) }
+                .getOrNull() ?: return@mapNotNull null
+            if (date.isBefore(isoWeekStart) || date.isAfter(isoWeekEnd)) {
+                return@mapNotNull null
+            }
+            HistoryWeekKey(YearMonth.from(date), weekOfMonth(date)) to
+                day.count.coerceAtLeast(0L)
+        }.groupBy({ it.first }, { it.second })
+            .mapValues { (_, counts) -> counts.sum() }
+        applyGroupHistoryWeekFloorShares(
             built = built,
-            excess = excess,
+            shares = splitGroupHistoryWeekFloorExcess(
+                excess = excess,
+                partitionDaySums = partitionDaySums,
+                todayPartition = HistoryWeekKey(
+                    currentYearMonth, weekOfMonth(currentDate)
+                )
+            ),
             currentYearMonth = currentYearMonth,
             currentWeek = weekOfMonth(currentDate),
             monthExpanded = currentYearMonth in expandedMonths,

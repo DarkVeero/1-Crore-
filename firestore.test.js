@@ -556,6 +556,50 @@ test("Group invites: creator-transfer heal update; delete rights follow current 
   await assertSucceeds(aliceInvite.delete());
 });
 
+test("Group invites: malformed invite delete cleanup; live invite stays creator-only", async () => {
+  await seedGroup();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Round 16 Area B P3-4: malformed docs (missing /
+  // non-string / blank / bad-shape groupId, bad code)
+  // resolve to nothing and any signed-in cleanup may
+  // delete them — the old rule errored on
+  // exists(/groups/$(groupId)) and denied forever.
+  const malformed = [
+    ["MAL234", { creatorUserId: ALICE_UID }],
+    ["MAL235", { groupId: 42, creatorUserId: ALICE_UID }],
+    ["MAL236", { groupId: "", creatorUserId: ALICE_UID }],
+    ["MAL237", { groupId: "grp|evil", creatorUserId: ALICE_UID }],
+    ["bad!", { groupId: GROUP_ID, creatorUserId: ALICE_UID }],
+  ];
+  for (const [code, data] of malformed) {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().collection("group_invites").doc(code).set(data);
+    });
+    await assertFails(
+      unauthDb.collection("group_invites").doc(code).delete()
+    );
+    await assertSucceeds(
+      bobDb.collection("group_invites").doc(code).delete()
+    );
+  }
+
+  // A well-formed invite for a LIVE group: only the
+  // current creator may delete it.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    });
+  });
+  await assertFails(bobDb.collection("group_invites").doc(INVITE_CODE).delete());
+  await assertSucceeds(
+    aliceDb.collection("group_invites").doc(INVITE_CODE).delete()
+  );
+});
+
 test("Member history: members read, only self writes, no list, shape enforced", async () => {
   await seedGroup(twoMemberGroup());
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();

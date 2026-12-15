@@ -6520,9 +6520,54 @@ class MainViewModel(
         val userId: String,
         val onJoinedCallbacks: MutableList<(GroupItem) -> Unit>,
         val onJoinFailedCallbacks: MutableList<(Throwable) -> Unit>
-    )
+    ) {
+        // Guarded by pendingJoinLock: callbacks have been
+        // snapshotted for firing, so a duplicate arriving
+        // now must queue a fresh request instead of merging
+        // into lists nobody will read again.
+        var callbacksFired: Boolean = false
+    }
 
+    // Round 16 Area B P3-1: the queue, the active request
+    // and the processor-running flag are ONE synchronized
+    // state. The old unsynchronized ArrayDeque + flow-flag
+    // check-then-act raced across threads: two callers
+    // could both start a processor, a request enqueued
+    // between the processor's empty check and its flag
+    // reset was stranded forever (callbacks never fired,
+    // persisted invite never cleared), and duplicate
+    // callbacks merged into a list mid-iteration.
+    private val pendingJoinLock = Any()
     private val pendingJoinRequests = ArrayDeque<PendingJoinRequest>()
+    private var activeJoinRequest: PendingJoinRequest? = null
+    private var joinProcessorRunning: Boolean = false
+    private var joinProcessorGeneration: Long = 0L
+
+    /** Snapshot + fire a request's callbacks exactly once. */
+    private fun fireJoinCallbacks(
+        request: PendingJoinRequest,
+        joined: GroupItem?,
+        failure: Throwable?
+    ) {
+        var joinedCallbacks: List<(GroupItem) -> Unit> = emptyList()
+        var failedCallbacks: List<(Throwable) -> Unit> = emptyList()
+        synchronized(pendingJoinLock) {
+            if (request.callbacksFired) return
+            request.callbacksFired = true
+            joinedCallbacks = request.onJoinedCallbacks.toList()
+            failedCallbacks = request.onJoinFailedCallbacks.toList()
+        }
+        if (joined != null) {
+            joinedCallbacks.forEach { callback ->
+                runCatching { callback(joined) }
+            }
+        }
+        if (failure != null) {
+            failedCallbacks.forEach { callback ->
+                runCatching { callback(failure) }
+            }
+        }
+    }
 
     fun onJoinGroupByCode(
         code: String,
@@ -6554,43 +6599,73 @@ class MainViewModel(
             return
         }
         val normalizedCode = GroupLogic.normalizeInviteCode(code)
-        val duplicate = pendingJoinRequests.firstOrNull {
-            it.userId == actorUserId && it.code == normalizedCode
-        }
-        if (duplicate != null) {
-            duplicate.onJoinedCallbacks += onJoined
-            duplicate.onJoinFailedCallbacks += onJoinFailed
-            return
-        }
-        pendingJoinRequests.addLast(
-            PendingJoinRequest(
-                normalizedCode, actorUserId,
-                mutableListOf(onJoined), mutableListOf(onJoinFailed)
+        var processorId: Long = -1L
+        synchronized(pendingJoinLock) {
+            val duplicate = (listOfNotNull(activeJoinRequest) +
+                pendingJoinRequests).firstOrNull {
+                !it.callbacksFired &&
+                    it.userId == actorUserId && it.code == normalizedCode
+            }
+            if (duplicate != null) {
+                duplicate.onJoinedCallbacks += onJoined
+                duplicate.onJoinFailedCallbacks += onJoinFailed
+                return
+            }
+            pendingJoinRequests.addLast(
+                PendingJoinRequest(
+                    normalizedCode, actorUserId,
+                    mutableListOf(onJoined), mutableListOf(onJoinFailed)
+                )
             )
-        )
-        if (isJoiningGroupFlow.value) return
-        isJoiningGroupFlow.value = true
+            if (joinProcessorRunning) return
+            joinProcessorRunning = true
+            isJoiningGroupFlow.value = true
+            processorId = ++joinProcessorGeneration
+        }
         launchSafe(onRejected = {
             // Delete refused the queued join: fail every queued
             // request instead of wedging the joining flag/queue.
-            val queued = pendingJoinRequests.toList()
-            pendingJoinRequests.clear()
-            isJoiningGroupFlow.value = false
-            queued.forEach { request ->
-                request.onJoinFailedCallbacks.forEach { callback ->
-                    runCatching {
-                        callback(
-                            IllegalStateException(
-                                "Account deletion in progress — please wait."
-                            )
-                        )
+            val queued: List<PendingJoinRequest> =
+                synchronized(pendingJoinLock) {
+                    if (joinProcessorGeneration != processorId) {
+                        emptyList()
+                    } else {
+                        val all = pendingJoinRequests.toList()
+                        pendingJoinRequests.clear()
+                        activeJoinRequest = null
+                        joinProcessorRunning = false
+                        isJoiningGroupFlow.value = false
+                        all
                     }
                 }
+            queued.forEach { request ->
+                fireJoinCallbacks(
+                    request, joined = null,
+                    failure = IllegalStateException(
+                        "Account deletion in progress — please wait."
+                    )
+                )
             }
         }) {
             try {
-                while (pendingJoinRequests.isNotEmpty()) {
-                    val request = pendingJoinRequests.removeFirst()
+                while (true) {
+                    // Poll + running-flag reset in ONE lock
+                    // hold: an enqueue either lands before
+                    // the empty check (and is processed) or
+                    // after the reset (and starts a fresh
+                    // processor) — never stranded between.
+                    val request = synchronized(pendingJoinLock) {
+                        if (pendingJoinRequests.isEmpty()) {
+                            activeJoinRequest = null
+                            joinProcessorRunning = false
+                            isJoiningGroupFlow.value = false
+                            null
+                        } else {
+                            pendingJoinRequests.removeFirst().also {
+                                activeJoinRequest = it
+                            }
+                        }
+                    } ?: break
                     // Account switched while queued: never join
                     // as the new account or fire the old
                     // account's navigation. Transient failure —
@@ -6598,15 +6673,12 @@ class MainViewModel(
                     if (request.userId != currentUserId ||
                         !groupActorStillCurrent(request.userId)
                     ) {
-                        request.onJoinFailedCallbacks.forEach { callback ->
-                            runCatching {
-                                callback(
-                                    IllegalStateException(
-                                        "Account changed — please try joining again."
-                                    )
-                                )
-                            }
-                        }
+                        fireJoinCallbacks(
+                            request, joined = null,
+                            failure = IllegalStateException(
+                                "Account changed — please try joining again."
+                            )
+                        )
                         continue
                     }
                     try {
@@ -6615,15 +6687,12 @@ class MainViewModel(
                         val profile = runCatching { repository.getProfileOnce(request.userId) }.getOrNull()
                         val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
                         if (!groupActorStillCurrent(request.userId)) {
-                            request.onJoinFailedCallbacks.forEach { callback ->
-                                runCatching {
-                                    callback(
-                                        IllegalStateException(
-                                            "Account changed — please try joining again."
-                                        )
-                                    )
-                                }
-                            }
+                            fireJoinCallbacks(
+                                request, joined = null,
+                                failure = IllegalStateException(
+                                    "Account changed — please try joining again."
+                                )
+                            )
                             continue
                         }
                         val result = GroupRepository.joinGroupByCode(
@@ -6650,15 +6719,12 @@ class MainViewModel(
                                     appContext, request.code, request.userId
                                 )
                             }
-                            request.onJoinFailedCallbacks.forEach { callback ->
-                                runCatching {
-                                    callback(
-                                        IllegalStateException(
-                                            "Account changed — please try joining again."
-                                        )
-                                    )
-                                }
-                            }
+                            fireJoinCallbacks(
+                                request, joined = null,
+                                failure = IllegalStateException(
+                                    "Account changed — please try joining again."
+                                )
+                            )
                             continue
                         }
                         result.fold(
@@ -6678,9 +6744,10 @@ class MainViewModel(
                                 // A throwing callback must not
                                 // kill the queue or re-fire as a
                                 // join failure.
-                                request.onJoinedCallbacks.forEach { callback ->
-                                    runCatching { callback(joined) }
-                                }
+                                fireJoinCallbacks(
+                                    request, joined = joined,
+                                    failure = null
+                                )
                             },
                             onFailure = { err ->
                                 // Round 14 P3-4: a DEFINITIVE
@@ -6697,41 +6764,58 @@ class MainViewModel(
                                         )
                                 }
                                 statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Invalid code"
-                                request.onJoinFailedCallbacks.forEach { callback ->
-                                    runCatching { callback(err) }
-                                }
+                                fireJoinCallbacks(
+                                    request, joined = null, failure = err
+                                )
                             }
                         )
                     } catch (err: Exception) {
                         if (err is kotlinx.coroutines.CancellationException) throw err
-                        request.onJoinFailedCallbacks.forEach { callback ->
-                            runCatching { callback(err) }
-                        }
+                        fireJoinCallbacks(
+                            request, joined = null, failure = err
+                        )
                     }
                 }
             } finally {
-                isJoiningGroupFlow.value = false
                 // Round 7 Area A P3 (launchSafe leak): cancelled
                 // mid-queue (delete), the queued requests were
                 // stranded — callbacks never fired and the next
                 // join merged into a dead queue. Drain + fail
                 // them; onRejected only covers never-ran.
-                if (!currentCoroutineContext().isActive &&
-                    pendingJoinRequests.isNotEmpty()
-                ) {
-                    val queued = pendingJoinRequests.toList()
-                    pendingJoinRequests.clear()
-                    queued.forEach { request ->
-                        request.onJoinFailedCallbacks.forEach { callback ->
-                            runCatching {
-                                callback(
-                                    IllegalStateException(
-                                        "Account deletion in progress — please wait."
-                                    )
-                                )
+                // Round 16 P3-1: generation-guarded — a fresh
+                // processor may already own the queue after a
+                // normal empty-exit, and this finally must not
+                // reset its flag or drain its requests. A
+                // cancelled processor still owns its generation
+                // (no new processor can start while running),
+                // so its active + queued requests all fail.
+                val cancelled = !currentCoroutineContext().isActive
+                val drained: List<PendingJoinRequest> =
+                    synchronized(pendingJoinLock) {
+                        if (joinProcessorGeneration != processorId) {
+                            emptyList()
+                        } else {
+                            joinProcessorRunning = false
+                            isJoiningGroupFlow.value = false
+                            val active = activeJoinRequest
+                            activeJoinRequest = null
+                            if (cancelled) {
+                                val all = listOfNotNull(active) +
+                                    pendingJoinRequests.toList()
+                                pendingJoinRequests.clear()
+                                all
+                            } else {
+                                emptyList()
                             }
                         }
                     }
+                drained.forEach { request ->
+                    fireJoinCallbacks(
+                        request, joined = null,
+                        failure = IllegalStateException(
+                            "Account deletion in progress — please wait."
+                        )
+                    )
                 }
             }
         }

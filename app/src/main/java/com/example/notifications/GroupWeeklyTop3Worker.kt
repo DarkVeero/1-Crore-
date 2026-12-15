@@ -127,8 +127,18 @@ fun top3FreshRanking(
     fetchedDays: Map<String, Pair<Long, Map<String, Long>>>,
     groupCreatedAtMillis: Long,
     weekStart: LocalDate,
-    weekEnd: LocalDate
+    weekEnd: LocalDate,
+    // Round 16 Area B P3-2: the createdAt the fetched days
+    // were FILTERED by. The fresh value alone cannot
+    // revalidate: days cut by an older (later) createdAt
+    // are already gone from the fetch, so a createdAt that
+    // moved earlier mid-run silently undercounted instead
+    // of retrying. Any move = unprovable = null (retry).
+    fetchedGroupCreatedAtMillis: Long = groupCreatedAtMillis
 ): List<Triple<String, String, Long>>? {
+    if (fetchedGroupCreatedAtMillis != groupCreatedAtMillis) {
+        return null
+    }
     val totals = mutableListOf<Triple<String, String, Long>>()
     for (member in freshMembers.distinctBy { it.userId }) {
         val (fetchedJoinedAt, rawDays) = fetchedDays[member.userId]
@@ -147,6 +157,31 @@ fun top3FreshRanking(
         )
     }
     return rankClosedWeekTopThreeByMember(totals)
+}
+
+/**
+ * Round 16 Area B P3-2: did the SELF ledger / explicit-
+ * reduce snapshot move between the history fetch and the
+ * post? The self days were merged from the fetch-time
+ * ledger + reduce markers; a backfill or reduction of a
+ * closed-week day landing mid-fetch made the ranking
+ * stale while every other member revalidated fresh.
+ * Only entries on/before [throughDateKey] (the last
+ * closed week being ranked) count — today's taps move
+ * the ledger constantly and must not retry-loop the
+ * worker. Pure for tests.
+ */
+fun top3SelfSnapshotMoved(
+    fetchedLedgerDays: Map<String, Long>,
+    fetchedReduceDays: Map<String, Long>,
+    freshLedgerDays: Map<String, Long>,
+    freshReduceDays: Map<String, Long>,
+    throughDateKey: String
+): Boolean {
+    fun relevant(days: Map<String, Long>): Map<String, Long> =
+        days.filterKeys { it <= throughDateKey }
+    return relevant(fetchedLedgerDays) != relevant(freshLedgerDays) ||
+        relevant(fetchedReduceDays) != relevant(freshReduceDays)
 }
 
 /**
@@ -353,6 +388,12 @@ class GroupWeeklyTop3Worker(
         // Failure semantics unchanged: any fetch failure
         // throws and the caller retries / waits periodic.
         val fetchGate = Semaphore(8)
+        // Round 16 P3-2: fetch-time self snapshot, re-read
+        // and compared at post time (see top3SelfSnapshotMoved).
+        val selfSnapshot =
+            java.util.concurrent.atomic.AtomicReference<
+                Pair<Map<String, Long>, Map<String, Long>>?
+            >(null)
         val memberDays = coroutineScope {
             group.members.distinctBy { it.userId }.map { member ->
                 async {
@@ -372,6 +413,11 @@ class GroupWeeklyTop3Worker(
                                 .readGroupDailyLedgerForGroup(
                                     context, group.id, currentUserId
                                 )
+                            val reduceDays = GroupRepository
+                                .readPendingHistoryReduceDays(
+                                    context, group.id, currentUserId
+                                )
+                            selfSnapshot.set(ledgerDays to reduceDays)
                             // Round 5 Area B P2: server-confirmed
                             // only — a cache hit ranked stale days
                             // and marked the week fired.
@@ -387,12 +433,7 @@ class GroupWeeklyTop3Worker(
                                 // the ranking); explicit-reduce
                                 // markers excepted.
                                 mergeSelfGroupDays(
-                                    ledgerDays, docDays,
-                                    GroupRepository
-                                        .readPendingHistoryReduceDays(
-                                            context, group.id,
-                                            currentUserId
-                                        )
+                                    ledgerDays, docDays, reduceDays
                                 ),
                                 group.createdAtMillis,
                                 member.joinedAtMillis
@@ -462,12 +503,37 @@ class GroupWeeklyTop3Worker(
             // roster the fetch cannot prove throws for a
             // retry with fresh data; nobody-read stays
             // unmarked, as before.
+            // Round 16 P3-2: self ledger/reduce re-read at
+            // post time — a moved snapshot retries with a
+            // fresh fetch instead of posting a ranking the
+            // fetch-time merge no longer proves.
+            val fetchedSelf = selfSnapshot.get()
+            if (fetchedSelf != null && top3SelfSnapshotMoved(
+                    fetchedLedgerDays = fetchedSelf.first,
+                    fetchedReduceDays = fetchedSelf.second,
+                    freshLedgerDays = GroupRepository
+                        .readGroupDailyLedgerForGroup(
+                            context, group.id, currentUserId
+                        ),
+                    freshReduceDays = GroupRepository
+                        .readPendingHistoryReduceDays(
+                            context, group.id, currentUserId
+                        ),
+                    throughDateKey = unfiredWeeks.maxOf { it.second.second }
+                        .toString()
+                )
+            ) {
+                throw IllegalStateException(
+                    "Top 3 self ledger changed during fetch for ${group.id}"
+                )
+            }
             val topThree = top3FreshRanking(
                 freshMembers = freshGroup.members,
                 fetchedDays = memberDays.toMap(),
                 groupCreatedAtMillis = freshGroup.createdAtMillis,
                 weekStart = weekStart,
-                weekEnd = weekEnd
+                weekEnd = weekEnd,
+                fetchedGroupCreatedAtMillis = group.createdAtMillis
             ) ?: throw IllegalStateException(
                 "Top 3 roster changed during fetch for ${group.id}"
             )

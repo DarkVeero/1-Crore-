@@ -528,6 +528,37 @@ object GroupLogic {
     }
 
     /**
+     * Round 16 Area B P3-8: a group name is owner-controlled
+     * text riding in a line-structured share message. A name
+     * carrying newlines could inject fake "Join: <link>" /
+     * "Invite Code: <code>" lines above the real ones and
+     * send invitees to another group. Strip every control /
+     * line-separator / bidi-format character and collapse
+     * whitespace to single spaces, so the name can only ever
+     * occupy its own single line.
+     */
+    fun sanitizeShareGroupName(name: String): String =
+        name.map { ch ->
+            when {
+                ch.isWhitespace() -> ' '
+                ch.category == CharCategory.CONTROL ||
+                    ch.category == CharCategory.LINE_SEPARATOR ||
+                    ch.category == CharCategory.PARAGRAPH_SEPARATOR ||
+                    // Bidi embedding/override/isolate controls
+                    // only — ZWJ/ZWNJ (also FORMAT) are real
+                    // Urdu/Arabic text and stay.
+                    ch.code in 0x202A..0x202E ||
+                    ch.code in 0x2066..0x2069 ||
+                    ch.code == 0x200E || ch.code == 0x200F ||
+                    ch.code == 0x061C -> ' '
+                else -> ch
+            }
+        }.joinToString("")
+            .replace(Regex(" +"), " ")
+            .trim()
+            .ifBlank { "1 Crore Group" }
+
+    /**
      * Builds the WhatsApp group invite (owner order 15 Dec 2026):
      * group name + tap-to-join LINK first, invite code kept visible as
      * the fallback for anyone whose link does not open the app.
@@ -537,7 +568,7 @@ object GroupLogic {
         downloadUrl: String? = null
     ): String {
         val code = normalizeInviteCode(group.inviteCode)
-        val cleanGroupName = group.name.trim().ifBlank { "1 Crore Group" }
+        val cleanGroupName = sanitizeShareGroupName(group.name)
         return buildString {
             appendLine(cleanGroupName)
             appendLine("Join: ${InviteLink.buildInviteLink(code)}")

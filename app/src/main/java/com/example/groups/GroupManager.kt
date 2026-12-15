@@ -597,12 +597,24 @@ object GroupRepository {
         return (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet()
     }
 
-    private fun writeStringSet(context: Context, key: String, values: Set<String>) {
-        context.applicationContext
+    private fun writeStringSet(context: Context, key: String, values: Set<String>): Boolean {
+        // Round 16 Area B P3-10: COMMIT, never apply. These
+        // sets are the pending-op ledger — a mark written
+        // with apply() lived only in memory until the async
+        // disk flush, so a process death right after marking
+        // (the exact crash window the mark exists for) lost
+        // the owed op forever. A failed commit is logged;
+        // the in-memory prefs value still stands for this
+        // process, and the next mark retries the write.
+        val committed = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putStringSet(key, values)
-            .apply()
+            .commit()
+        if (!committed) {
+            Log.w(LOG_TAG, "Pending set commit failed for $key")
+        }
+        return committed
     }
 
     // Round 1 Area B P2-10: pending-flag sets are read-modify-write —
@@ -1316,7 +1328,22 @@ object GroupRepository {
         if (code.length != 6 || groupId.isBlank()) return
         val entry = "$code|$groupId|$userId"
         updateStringSet(context, KEY_PENDING_INVITE_DELETE_IDS) { set ->
-            if (pending) set.add(entry) else set.remove(entry)
+            if (pending) {
+                set.add(entry)
+            } else {
+                // Round 16 Area B P3-9: clearing for a named
+                // actor also drops the blank-actor and legacy
+                // two-part forms for this (code, group) — the
+                // retry adopts those under the signed-in user,
+                // and leaving them behind woke SyncWorker for
+                // a delete that had already landed/voided.
+                var removed = set.remove(entry)
+                if (userId.isNotBlank()) {
+                    removed = set.remove("$code|$groupId|") || removed
+                    removed = set.remove("$code|$groupId") || removed
+                }
+                removed
+            }
         }
     }
 
@@ -1444,16 +1471,26 @@ object GroupRepository {
                 }
             }
         }
+        // Read once: the invite-publish ownership check below
+        // may consult the local registry (superseded creator).
+        val registry by lazy { readAllGroups(context) }
         return keys.any { key ->
             readStringSet(context, key).any { entry ->
                 entryCounts(key, entry) &&
-                    pendingEntryBelongsToUser(key, entry, userId)
+                    pendingEntryBelongsToUser(key, entry, userId) { groupId ->
+                        registry[groupId]
+                    }
             }
         }
     }
 
     /** Entry ownership per set shape (see the mark* functions). */
-    private fun pendingEntryBelongsToUser(key: String, entry: String, userId: String): Boolean {
+    private fun pendingEntryBelongsToUser(
+        key: String,
+        entry: String,
+        userId: String,
+        localGroup: (String) -> GroupItem? = { null }
+    ): Boolean {
         val parts = entry.split("|")
         return when (key) {
             // "groupId|targetUid|actorUid" (legacy: no actor — the
@@ -1463,6 +1500,29 @@ object GroupRepository {
             // "code|groupId|userId".
             KEY_PENDING_INVITE_DELETE_IDS ->
                 parts.size < 3 || parts[2] == userId || parts[2].isBlank()
+            // Round 16 Area B P2-3: an invite-publish entry
+            // keyed to a blank or SUPERSEDED creator (departed
+            // / transferred) belongs to nobody by the plain
+            // key check, so SyncWorker never woke for the one
+            // account that can land it. It counts for the
+            // local copy's healed creator and earliest owner
+            // (both can heal the creator slot / publish; the
+            // refresh retry re-keys the obligation from the
+            // proven cloud creator either way).
+            KEY_PENDING_INVITE_PUBLISH_IDS -> {
+                if (parts.size < 2 || parts[1].isBlank() ||
+                    parts[1] == userId
+                ) {
+                    true
+                } else {
+                    val group = localGroup(parts[0])
+                    group != null && (
+                        userId == healedCreatorUserId(group) ||
+                            userId == group.effectiveOwnerUserIds()
+                                .firstOrNull()
+                        )
+                }
+            }
             // "groupId|userId"; bare legacy counts for whoever is
             // signed in (refresh guards it), another user's keyed
             // entry never does.
@@ -3595,8 +3655,19 @@ object GroupRepository {
             resolvedWeeklyTarget = weeklyTargetCount
             resolvedPeriodKind = targetPeriodKind
             if (targetPeriodKind == GroupPeriodKind.CUSTOM) {
-                val start = runCatching { LocalDate.parse(targetPeriodStartDateKey) }.getOrNull()
-                val end = runCatching { LocalDate.parse(targetPeriodEndDateKey) }.getOrNull()
+                // Round 16 P3-7: canonical keys only — a
+                // signed-year key parses but can never be
+                // written to the cloud (rules regex).
+                val start = if (isValidGroupDateKey(targetPeriodStartDateKey)) {
+                    LocalDate.parse(targetPeriodStartDateKey)
+                } else {
+                    null
+                }
+                val end = if (isValidGroupDateKey(targetPeriodEndDateKey)) {
+                    LocalDate.parse(targetPeriodEndDateKey)
+                } else {
+                    null
+                }
                 if (start == null || end == null || start.isAfter(end)) {
                     return Result.failure(IllegalArgumentException("Pick a valid start and end date for the custom target."))
                 }
@@ -4081,7 +4152,29 @@ object GroupRepository {
                             if (joinAccountSwitched()) {
                                 return joinSwitchedFailure()
                             }
-                            return Result.success(targetGroup)
+                            // Round 16 Area B P2-1: UNVERIFIABLE
+                            // is not joined. The old success
+                            // cleared the pending invite and
+                            // navigated as "Joined" while the
+                            // user may have been removed (or
+                            // the group deleted) in the cloud,
+                            // with nothing owed to ever check.
+                            // Keep the local copy, owe a
+                            // pending join (its retry proves
+                            // membership / lands the rejoin /
+                            // drops the stale copy), and fail
+                            // TRANSIENT so the pending invite
+                            // survives too.
+                            markPendingJoinSync(
+                                context, targetGroup.id,
+                                pending = true, userId = userId
+                            )
+                            return Result.failure(
+                                GroupJoinException(
+                                    GroupJoinFailureKind.TRANSIENT,
+                                    "Couldn't join group right now. Check internet and try again."
+                                )
+                            )
                         }
                     }
                 }
@@ -4430,11 +4523,37 @@ object GroupRepository {
             return Result.failure(IllegalArgumentException("Enter a target between 1 and 100,000,000."))
         }
         if (targetPeriodKind == GroupPeriodKind.CUSTOM) {
-            val start = runCatching { LocalDate.parse(targetPeriodStartDateKey) }.getOrNull()
-            val end = runCatching { LocalDate.parse(targetPeriodEndDateKey) }.getOrNull()
+            // Round 16 P3-7: canonical keys only (see create).
+            val start = if (isValidGroupDateKey(targetPeriodStartDateKey)) {
+                LocalDate.parse(targetPeriodStartDateKey)
+            } else {
+                null
+            }
+            val end = if (isValidGroupDateKey(targetPeriodEndDateKey)) {
+                LocalDate.parse(targetPeriodEndDateKey)
+            } else {
+                null
+            }
             if (start == null || end == null || start.isAfter(end)) {
                 return Result.failure(IllegalArgumentException("Pick a valid start and end date for the custom target."))
             }
+        }
+        // Round 16 P3-7: a WEEK/MONTH period carries no date
+        // keys — stray (possibly signed-year) keys passed
+        // alongside were stored and cloud-written verbatim.
+        val resolvedStartKey = if (targetPeriodKind == null ||
+            targetPeriodKind == GroupPeriodKind.CUSTOM
+        ) {
+            targetPeriodStartDateKey
+        } else {
+            ""
+        }
+        val resolvedEndKey = if (targetPeriodKind == null ||
+            targetPeriodKind == GroupPeriodKind.CUSTOM
+        ) {
+            targetPeriodEndDateKey
+        } else {
+            ""
         }
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId]
@@ -4451,16 +4570,16 @@ object GroupRepository {
         }
         val periodUnchanged = targetPeriodKind == null ||
             (group.targetPeriodKind == targetPeriodKind &&
-                group.targetPeriodStartDateKey == targetPeriodStartDateKey &&
-                group.targetPeriodEndDateKey == targetPeriodEndDateKey)
+                group.targetPeriodStartDateKey == resolvedStartKey &&
+                group.targetPeriodEndDateKey == resolvedEndKey)
         if (group.weeklyTargetCount == targetCount && periodUnchanged) return Result.success(group)
 
         val nextUpdatedAt = maxOf(nowMillis, group.updatedAtMillis + 1L)
         val updatedLocal = group.copy(
             weeklyTargetCount = targetCount,
             targetPeriodKind = targetPeriodKind ?: group.targetPeriodKind,
-            targetPeriodStartDateKey = if (targetPeriodKind != null) targetPeriodStartDateKey else group.targetPeriodStartDateKey,
-            targetPeriodEndDateKey = if (targetPeriodKind != null) targetPeriodEndDateKey else group.targetPeriodEndDateKey,
+            targetPeriodStartDateKey = if (targetPeriodKind != null) resolvedStartKey else group.targetPeriodStartDateKey,
+            targetPeriodEndDateKey = if (targetPeriodKind != null) resolvedEndKey else group.targetPeriodEndDateKey,
             updatedAtMillis = nextUpdatedAt
         ).withFieldStamps(
             nextUpdatedAt,
@@ -4486,8 +4605,8 @@ object GroupRepository {
             fallbackGroup = updatedLocal,
             nowMillis = nextUpdatedAt,
             targetPeriodKind = targetPeriodKind,
-            targetPeriodStartDateKey = targetPeriodStartDateKey,
-            targetPeriodEndDateKey = targetPeriodEndDateKey
+            targetPeriodStartDateKey = resolvedStartKey,
+            targetPeriodEndDateKey = resolvedEndKey
         )) {
             is OwnerWriteOutcome.Written -> {
                 // P1-3 + Round 4 P3: keep local dirty rows and
@@ -4538,7 +4657,7 @@ object GroupRepository {
                 // rides its own pending flag (Item 5 retry) — the local
                 // value survives and syncs once the rules deploy.
                 if (targetPeriodKind != null) {
-                    markPendingTargetPeriodSync(context, groupId, targetPeriodKind, targetPeriodStartDateKey, targetPeriodEndDateKey, pending = true, userId = userId)
+                    markPendingTargetPeriodSync(context, groupId, targetPeriodKind, resolvedStartKey, resolvedEndKey, pending = true, userId = userId)
                 }
                 Result.success(updatedLocal)
             }
@@ -7584,15 +7703,64 @@ object GroupRepository {
             val actorUid = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
             if (actorUid != null && actorUid != userId) continue
             val localGroup = readAllGroups(context)[pendingGroupId]
-            if (localGroup == null) {
-                if (actorUid == userId || actorUid == null) {
-                    markPendingOwnerRemoveSync(context, pendingGroupId, pendingTargetUid, pending = false)
-                }
-                continue
-            }
-            if (actorUid == null && !localGroup.isOwner(userId)) {
+            // Round 16 Area B P3-6: local copy gone is NOT
+            // proof the removal landed — clear-data / a
+            // stale-drop / another account's cleanup can
+            // remove the registry copy while the target is
+            // still a cloud member. The old code cleared
+            // the pending entry here and the removal was
+            // lost forever. Fall through and LAND it: the
+            // transaction classifies from the cloud base
+            // (Removed clears entry + baseline below;
+            // NotOwnerInCloud clears the entry with no
+            // local copy to roll back; Denied backs off;
+            // Failed keeps the flag). A legacy entry is
+            // gated by the cloud ownership check inside
+            // the transaction when no local copy remains
+            // to gate on.
+            if (actorUid == null && localGroup != null &&
+                !localGroup.isOwner(userId)
+            ) {
                 Log.i(LOG_TAG, "Skipping legacy pending owner-removal for $pendingGroupId: signed-in user is not a local owner")
                 continue
+            }
+            if (actorUid == null && localGroup == null) {
+                // Legacy entry, no local copy to gate on:
+                // prove ownership from the cloud before
+                // landing (or clearing) another account's
+                // possible intent. Target already gone /
+                // group gone = landed, clear entry +
+                // baseline; not an owner = leave the entry
+                // for its owner; unreadable = keep.
+                when (val fetch = fetchCloudGroup(context, pendingGroupId)) {
+                    is CloudGroupFetch.Found -> {
+                        if (fetch.group.members.none {
+                                it.userId == pendingTargetUid
+                            }
+                        ) {
+                            clearLastSyncedMember(
+                                context, pendingGroupId, pendingTargetUid
+                            )
+                            markPendingOwnerRemoveSync(
+                                context, pendingGroupId,
+                                pendingTargetUid, pending = false
+                            )
+                            continue
+                        }
+                        if (!fetch.group.isOwner(userId)) continue
+                    }
+                    CloudGroupFetch.Missing -> {
+                        clearLastSyncedMember(
+                            context, pendingGroupId, pendingTargetUid
+                        )
+                        markPendingOwnerRemoveSync(
+                            context, pendingGroupId,
+                            pendingTargetUid, pending = false
+                        )
+                        continue
+                    }
+                    CloudGroupFetch.Failed -> continue
+                }
             }
             if (!isPendingOpDue(context, "remove|$pendingGroupId|$userId")) continue
             when (val outcome = removeMemberInFirestoreTransactionBestEffort(
@@ -8089,11 +8257,35 @@ object GroupRepository {
             // is not this refresh's to land or clear — unless
             // the local copy proves this user is the current
             // creator (the transfer case).
+            // Round 16 Area B P2-3: a superseded entry
+            // (departed/blank creator) is this refresh's to
+            // land when the local copy proves this user is
+            // the healed creator or the earliest owner —
+            // both can heal the creator slot, and the
+            // publish re-keys to the proven cloud creator.
             val mineToRetry = entryOwners.any {
                 it == null || it == userId
-            } || localGroup?.creatorUserId == userId
+            } || localGroup?.creatorUserId == userId ||
+                (localGroup != null && (
+                    userId == healedCreatorUserId(localGroup) ||
+                        userId == localGroup.effectiveOwnerUserIds()
+                            .firstOrNull()
+                    ))
             if (!mineToRetry) continue
             if (!isPendingOpDue(context, "invite|$pendingId|$userId")) continue
+            // Denied backoff keys to the EFFECTIVE creator
+            // (P2-3) — an earliest-owner retry must honour
+            // that stamp too, not spin past it.
+            val localEffectiveCreator = localGroup
+                ?.let { healedCreatorUserId(it) }
+                ?.takeIf { it.isNotBlank() && it != userId }
+            if (localEffectiveCreator != null &&
+                !isPendingOpDue(
+                    context, "invite|$pendingId|$localEffectiveCreator"
+                )
+            ) {
+                continue
+            }
             val group = localGroup ?: when (val fetch = fetchCloudGroup(context, pendingId)) {
                 is CloudGroupFetch.Found -> fetch.group
                 CloudGroupFetch.Missing -> {
@@ -8113,13 +8305,26 @@ object GroupRepository {
             // A keyed entry of OURS still attempts: the
             // transaction reads the cloud creator and either
             // publishes, heals, or transfers the obligation.
+            // Round 16 P2-3: re-key to the EFFECTIVE
+            // creator (healed), never a departed/blank
+            // stored creator nobody can publish as.
+            val effectiveCreator = healedCreatorUserId(group)
+            if (effectiveCreator.isBlank()) {
+                // No members, no creator: the publish is
+                // moot and would retry forever.
+                clearAllPendingInvitePublish(context, pendingId)
+                continue
+            }
             if (entryOwners.isNotEmpty() &&
                 entryOwners.all { it == null } &&
-                group.creatorUserId != userId &&
-                group.creatorUserId.isNotBlank()
+                effectiveCreator != userId &&
+                // The earliest owner attempts instead: their
+                // heal write lands the creator slot, then the
+                // publish re-keys to the healed creator.
+                userId != group.effectiveOwnerUserIds().firstOrNull()
             ) {
                 markPendingInvitePublishForCreator(
-                    context, pendingId, group.creatorUserId
+                    context, pendingId, effectiveCreator
                 )
                 continue
             }
@@ -8166,11 +8371,30 @@ object GroupRepository {
         // restored/recreated group, killing its join link.
         // Only a gone group lets the delete land (rules:
         // dead-group invite cleanup).
+        val seenInviteDeletes = mutableSetOf<Pair<String, String>>()
         for (entry in readStringSet(context, KEY_PENDING_INVITE_DELETE_IDS).toList()) {
             if (actorGone()) return false
             val parts = entry.split("|")
-            if (parts.size < 3 || parts[2] != userId) continue
+            // Round 16 Area B P3-9: a blank-actor (or legacy
+            // two-part) entry is ADOPTED by the signed-in
+            // user — the old exact-actor check skipped it
+            // forever while hasPendingGroupOps kept waking
+            // SyncWorker for it. The group-lives void check
+            // below and the rules (dead-group cleanup / live
+            // creator only) gate the actual delete, so
+            // adoption cannot kill a live group's invite.
+            // Another account's KEYED entry still never runs
+            // under this session.
+            val entryActor = parts.getOrNull(2).orEmpty()
+            if (parts.size < 2 ||
+                (entryActor.isNotBlank() && entryActor != userId)
+            ) {
+                continue
+            }
             val (code, pendingGroupId) = parts[0] to parts[1]
+            // Blank-actor + adopted keyed forms of the same
+            // delete attempt once per refresh.
+            if (!seenInviteDeletes.add(code to pendingGroupId)) continue
             if (!isPendingOpDue(context, "invitedelete|$pendingGroupId|$userId")) continue
             when (val fetch = fetchCloudGroup(context, pendingGroupId)) {
                 is CloudGroupFetch.Found -> {
@@ -8547,7 +8771,7 @@ object GroupRepository {
                 // publish clears it (clearAllPendingInvitePublish).
                 markPendingInvitePublishSync(
                     appContext, group.id, pending = true,
-                    userId = group.creatorUserId
+                    userId = healedCreatorUserId(group)
                 )
                 val outcome = runCatchingCancellable {
                     writeGroupInviteOutcome(appContext, group)
@@ -8589,7 +8813,7 @@ object GroupRepository {
                         putExtra(Intent.EXTRA_TEXT, message)
                         putExtra(
                             Intent.EXTRA_SUBJECT,
-                            "Join ${currentGroup.name} on 1 Crore"
+                            "Join ${GroupLogic.sanitizeShareGroupName(currentGroup.name)} on 1 Crore"
                         )
                     }
                     // P3-8: WhatsApp Business counts too —
@@ -8664,10 +8888,10 @@ object GroupRepository {
      */
     internal fun inviteGroupIdFromDoc(data: Map<String, Any?>?): String? {
         val groupId = (data?.get("groupId") as? String)?.trim().orEmpty()
-        if (groupId.isEmpty() || groupId.length > 128) return null
-        if (!groupId.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
-            return null
-        }
+        // Round 16 P2-2: the one canonical id shape (the
+        // old isLetterOrDigit check admitted unicode
+        // letters the rules' isValidId rejects).
+        if (!isValidFirestoreId(groupId)) return null
         return groupId
     }
 
@@ -8894,7 +9118,10 @@ object GroupRepository {
     private suspend fun writeGroupInviteOutcome(
         context: Context,
         group: GroupItem,
-        collisionAttempts: Int = 0
+        collisionAttempts: Int = 0,
+        // Round 16 Area B P2-3: one creator-heal + republish
+        // per call, never a loop.
+        creatorHealAttempted: Boolean = false
     ): ShareInviteOutcome {
         if (!GROUPS_CLOUD_SYNC_ENABLED) return ShareInviteOutcome.Unpublished
         // Round 8 Share S4: every early return below still
@@ -8906,14 +9133,16 @@ object GroupRepository {
         // until someone happened to share again.
         val db = firestoreOrNull(context) ?: run {
             markPendingInvitePublishSync(
-                context, group.id, pending = true, userId = group.creatorUserId
+                context, group.id, pending = true,
+                userId = healedCreatorUserId(group)
             )
             return ShareInviteOutcome.Unpublished
         }
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull()
         if (authUser == null || authUser.uid.isBlank()) {
             markPendingInvitePublishSync(
-                context, group.id, pending = true, userId = group.creatorUserId
+                context, group.id, pending = true,
+                userId = healedCreatorUserId(group)
             )
             return ShareInviteOutcome.Unpublished
         }
@@ -8922,7 +9151,8 @@ object GroupRepository {
             !isValidFirestoreId(group.id)
         ) {
             markPendingInvitePublishSync(
-                context, group.id, pending = true, userId = group.creatorUserId
+                context, group.id, pending = true,
+                userId = healedCreatorUserId(group)
             )
             // Round 13 P3: exactly-6 valid chars or no share.
             return ShareInviteOutcome.BlockedInvalidCode
@@ -8941,10 +9171,18 @@ object GroupRepository {
         // stale local creatorUserId.
         val cloudCreatorId =
             java.util.concurrent.atomic.AtomicReference<String?>(null)
+        // Round 16 P2-3: cloud snapshot when the stored
+        // creator is departed/blank and must heal before
+        // the invite can publish (rules: invite create /
+        // heal-update require the GROUP doc's creator to
+        // be the actor).
+        val creatorHealSnapshot =
+            java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
         val result = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     cloudCreatorId.set(null)
+                    creatorHealSnapshot.set(null)
                     if (!actorStillSignedIn(actorUserId)) {
                         return@runTransaction InvitePublishResult.Unproven
                     }
@@ -8979,7 +9217,19 @@ object GroupRepository {
                     val cloudGroup = parseFirestoreGroupDoc(
                         groupSnap.id, groupSnap.data
                     ) ?: return@runTransaction InvitePublishResult.Unproven
-                    cloudCreatorId.set(cloudGroup.creatorUserId)
+                    // Round 16 Area B P2-3: the EFFECTIVE
+                    // creator — the stored creator while
+                    // they are a member, else the earliest
+                    // member (the rules' creator-heal
+                    // formula; earliest owner heals via
+                    // the same write). Keying the pending
+                    // publish / backoff to a departed or
+                    // blank stored creator stranded it:
+                    // nobody's refresh owned the entry and
+                    // the rules deny that account forever.
+                    val effectiveCreatorId =
+                        healedCreatorUserId(cloudGroup)
+                    cloudCreatorId.set(effectiveCreatorId)
                     if (cloudGroup.members.none {
                             it.userId == actorUserId
                         }
@@ -8991,6 +9241,18 @@ object GroupRepository {
                         ) != code
                     ) {
                         return@runTransaction InvitePublishResult.Collision
+                    }
+                    if (cloudGroup.creatorUserId != effectiveCreatorId) {
+                        // Stored creator departed/blank: heal
+                        // the group doc FIRST (separate
+                        // transaction — the invite rules read
+                        // the pre-transaction group creator,
+                        // so healing and publishing in one
+                        // transaction would still deny), then
+                        // republish as the healed creator.
+                        creatorHealSnapshot.set(cloudGroup)
+                        return@runTransaction
+                            InvitePublishResult.CreatorHealNeeded
                     }
                     val existing = tx.get(docRef)
                     val existingGroupId =
@@ -9009,8 +9271,8 @@ object GroupRepository {
                         }
                         existing.exists() -> {
                             if ((existing.data?.get("creatorUserId")
-                                    as? String) != cloudGroup.creatorUserId &&
-                                actorUserId == cloudGroup.creatorUserId
+                                    as? String) != effectiveCreatorId &&
+                                actorUserId == effectiveCreatorId
                             ) {
                                 // P3-18: creator transfer left a
                                 // stale creatorUserId (delete
@@ -9022,7 +9284,7 @@ object GroupRepository {
                                     mapOf(
                                         "groupId" to group.id,
                                         "creatorUserId" to
-                                            cloudGroup.creatorUserId
+                                            effectiveCreatorId
                                     ),
                                     com.google.firebase.firestore
                                         .SetOptions.merge()
@@ -9030,7 +9292,7 @@ object GroupRepository {
                             }
                             InvitePublishResult.Published
                         }
-                        actorUserId != cloudGroup.creatorUserId ->
+                        actorUserId != effectiveCreatorId ->
                             // Rules let only the creator create
                             // the lookup doc; the pending flag
                             // is keyed to the creator so their
@@ -9044,7 +9306,7 @@ object GroupRepository {
                                 mapOf(
                                     "groupId" to group.id,
                                     "creatorUserId" to
-                                        cloudGroup.creatorUserId
+                                        effectiveCreatorId
                                 )
                             )
                             InvitePublishResult.Published
@@ -9074,18 +9336,20 @@ object GroupRepository {
                         val authUid = runCatching { Firebase.auth.currentUser?.uid }
                             .getOrNull().orEmpty()
                         if (collisionAttempts < 3 &&
-                            authUid == (cloudCreatorId.get() ?: group.creatorUserId)) {
+                            authUid == (cloudCreatorId.get()
+                                ?: healedCreatorUserId(group))) {
                             regenerateInviteCodeAfterCollision(
                                 context, group, collisionAttempts,
                                 creatorUserId = cloudCreatorId.get()
-                                    ?: group.creatorUserId
+                                    ?: healedCreatorUserId(group)
                             )
                         } else {
                             // Round 15 P2-3: owed by the proven
                             // creator; superseded entries go.
                             markPendingInvitePublishForCreator(
                                 context, group.id,
-                                cloudCreatorId.get() ?: group.creatorUserId
+                                cloudCreatorId.get()
+                                    ?: healedCreatorUserId(group)
                             )
                             // Known collision, no fresh code:
                             // the local code is another
@@ -9110,10 +9374,53 @@ object GroupRepository {
                         } else {
                             markPendingInvitePublishSync(
                                 context, group.id, pending = true,
-                                userId = group.creatorUserId
+                                userId = healedCreatorUserId(group)
                             )
                         }
                         shareOutcomeForInvitePublishResult(publish)
+                    }
+                    InvitePublishResult.CreatorHealNeeded -> {
+                        // Owed by the healed creator (superseded
+                        // departed/blank entries cleared), then
+                        // heal + republish once. A denied heal
+                        // backs off under the SAME key the
+                        // refresh retry checks
+                        // (invite|group|effectiveCreator), so a
+                        // permanent denial cannot spin every
+                        // refresh; a transient heal failure
+                        // keeps the pending entry owed.
+                        val effectiveCreator = cloudCreatorId.get()
+                            ?: healedCreatorUserId(group)
+                        markPendingInvitePublishForCreator(
+                            context, group.id, effectiveCreator
+                        )
+                        val snapshot = creatorHealSnapshot.get()
+                        if (creatorHealAttempted || snapshot == null) {
+                            ShareInviteOutcome.Unpublished
+                        } else {
+                            when (healGroupCreatorInFirestore(
+                                context, snapshot, actorUserId
+                            )) {
+                                CreatorHealOutcome.Landed ->
+                                    writeGroupInviteOutcome(
+                                        context,
+                                        group.copy(
+                                            creatorUserId = effectiveCreator
+                                        ),
+                                        collisionAttempts,
+                                        creatorHealAttempted = true
+                                    )
+                                CreatorHealOutcome.Denied -> {
+                                    recordPendingOpDenied(
+                                        context,
+                                        "invite|${group.id}|$effectiveCreator"
+                                    )
+                                    ShareInviteOutcome.Unpublished
+                                }
+                                CreatorHealOutcome.Failed ->
+                                    ShareInviteOutcome.Unpublished
+                            }
+                        }
                     }
                     InvitePublishResult.GroupGone -> {
                         // Proven deleted: the publish is moot
@@ -9132,7 +9439,7 @@ object GroupRepository {
                         } else {
                             markPendingInvitePublishSync(
                                 context, group.id, pending = true,
-                                userId = group.creatorUserId
+                                userId = healedCreatorUserId(group)
                             )
                         }
                         ShareInviteOutcome.Unpublished
@@ -9149,13 +9456,13 @@ object GroupRepository {
                 } else {
                     markPendingInvitePublishSync(
                         context, group.id, pending = true,
-                        userId = group.creatorUserId
+                        userId = healedCreatorUserId(group)
                     )
                 }
                 if ((err as? FirebaseFirestoreException)?.code ==
                     FirebaseFirestoreException.Code.PERMISSION_DENIED
                 ) {
-                    recordPendingOpDenied(context, "invite|${group.id}|${cloudCreatorId.get() ?: group.creatorUserId}")
+                    recordPendingOpDenied(context, "invite|${group.id}|${cloudCreatorId.get() ?: healedCreatorUserId(group)}")
                 }
                 ShareInviteOutcome.Unpublished
             }
@@ -9305,7 +9612,100 @@ object GroupRepository {
     // create to explain it: proven deleted, share blocked.
     internal enum class InvitePublishResult {
         Published, Collision, NotCreatorMember, NotMember,
-        GroupGone, Unproven
+        GroupGone, Unproven, CreatorHealNeeded
+    }
+
+    private enum class CreatorHealOutcome { Landed, Denied, Failed }
+
+    /**
+     * Round 16 Area B P2-3: heal a departed/blank stored
+     * creator to the earliest member (the rules'
+     * groupCreatorHealOnly formula), owners to the
+     * effective list, in ONE transaction re-reading the
+     * cloud base. Only creator/owner/updated keys change,
+     * so the write rides the member stats arm (any member
+     * may land it — the earliest owner included) as well
+     * as the owner arm. Already-healed by a concurrent
+     * write counts as Landed; a creator who is a member
+     * again (rejoined) is never overwritten.
+     */
+    private suspend fun healGroupCreatorInFirestore(
+        context: Context,
+        snapshot: GroupItem,
+        actorUserId: String
+    ): CreatorHealOutcome {
+        if (!isValidFirestoreId(snapshot.id) ||
+            actorUserId.isBlank()
+        ) {
+            return CreatorHealOutcome.Failed
+        }
+        val db = firestoreOrNull(context)
+            ?: return CreatorHealOutcome.Failed
+        if (!actorStillSignedIn(actorUserId)) {
+            return CreatorHealOutcome.Failed
+        }
+        val groupRef = db.collection("groups").document(snapshot.id)
+        val result = runCatchingCancellable {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    if (!actorStillSignedIn(actorUserId)) {
+                        return@runTransaction false
+                    }
+                    val snap = tx.get(groupRef)
+                    if (!snap.exists()) return@runTransaction false
+                    val base = parseFirestoreGroupDoc(
+                        snap.id, snap.data
+                    ) ?: return@runTransaction false
+                    if (base.members.none {
+                            it.userId == actorUserId
+                        }
+                    ) {
+                        return@runTransaction false
+                    }
+                    val effectiveCreator = healedCreatorUserId(base)
+                    if (effectiveCreator.isBlank()) {
+                        return@runTransaction false
+                    }
+                    if (base.creatorUserId == effectiveCreator) {
+                        // Concurrent heal already landed.
+                        return@runTransaction true
+                    }
+                    tx.update(
+                        groupRef,
+                        mapOf<String, Any?>(
+                            "creatorUserId" to effectiveCreator,
+                            "ownerUserIds" to
+                                base.effectiveOwnerUserIds(),
+                            "updatedAtMillis" to maxOf(
+                                base.updatedAtMillis + 1L,
+                                System.currentTimeMillis()
+                            )
+                        )
+                    )
+                    true
+                }.await()
+            }
+        }
+        return result.fold(
+            onSuccess = { landed ->
+                if (landed == true) CreatorHealOutcome.Landed
+                else CreatorHealOutcome.Failed
+            },
+            onFailure = { err ->
+                Log.i(
+                    LOG_TAG,
+                    "Group ${snapshot.id} creator heal deferred (${err.message})"
+                )
+                if ((err as? FirebaseFirestoreException)?.code ==
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                    actorStillSignedIn(actorUserId)
+                ) {
+                    CreatorHealOutcome.Denied
+                } else {
+                    CreatorHealOutcome.Failed
+                }
+            }
+        )
     }
 
     /** Share verdict for a publish result (pure, for tests). */
@@ -9319,7 +9719,8 @@ object GroupRepository {
         InvitePublishResult.GroupGone ->
             ShareInviteOutcome.BlockedNotMember
         InvitePublishResult.NotCreatorMember,
-        InvitePublishResult.Unproven ->
+        InvitePublishResult.Unproven,
+        InvitePublishResult.CreatorHealNeeded ->
             ShareInviteOutcome.Unpublished
     }
 
@@ -9374,19 +9775,29 @@ object GroupRepository {
         ) {
             return false
         }
+        // Round 16 Area B P3-9: a blank actor resolves to
+        // the signed-in account BEFORE marking, so the
+        // pending entry (and its denied backoff) key to a
+        // real account the refresh retry will run for.
+        // Signed out, the blank entry stands and the next
+        // signed-in refresh adopts it (see the retry).
+        val resolvedActorUserId = actorUserId.ifBlank {
+            runCatching { Firebase.auth.currentUser?.uid }
+                .getOrNull().orEmpty()
+        }
         // Round 3 Area B P2-7: pending-tracked BEFORE the attempt
         // (crash safety), cleared only when the delete lands or is
         // proven void. Refresh retries it; hasPendingGroupOps
         // wakes SyncWorker for it.
-        markPendingInviteDelete(context, code, groupId, actorUserId, pending = true)
+        markPendingInviteDelete(context, code, groupId, resolvedActorUserId, pending = true)
         if (!GROUPS_CLOUD_SYNC_ENABLED) return false
         val db = firestoreOrNull(context) ?: return false
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return false
         if (authUser.uid.isBlank()) return false
         // Round 13 P2: when an actor is named, only that
         // account may land/void the delete.
-        if (actorUserId.isNotBlank() &&
-            !actorStillSignedIn(actorUserId)
+        if (resolvedActorUserId.isNotBlank() &&
+            !actorStillSignedIn(resolvedActorUserId)
         ) {
             return false
         }
@@ -9403,8 +9814,8 @@ object GroupRepository {
                 // cache-hit guard, Round 5 P2, is subsumed)
                 // and the actor is re-fenced per retry.
                 db.runTransaction { tx ->
-                    if (actorUserId.isNotBlank() &&
-                        !actorStillSignedIn(actorUserId)
+                    if (resolvedActorUserId.isNotBlank() &&
+                        !actorStillSignedIn(resolvedActorUserId)
                     ) {
                         return@runTransaction false
                     }
@@ -9434,12 +9845,15 @@ object GroupRepository {
             if ((err as? FirebaseFirestoreException)?.code ==
                 FirebaseFirestoreException.Code.PERMISSION_DENIED
             ) {
-                recordPendingOpDenied(context, "invitedelete|$groupId|$actorUserId")
+                recordPendingOpDenied(context, "invitedelete|$groupId|$resolvedActorUserId")
             }
         }.getOrDefault(false)
         if (result) {
-            markPendingInviteDelete(context, code, groupId, actorUserId, pending = false)
-            clearPendingOpBackoff(context, "invitedelete|$groupId|$actorUserId")
+            markPendingInviteDelete(context, code, groupId, resolvedActorUserId, pending = false)
+            clearPendingOpBackoff(context, "invitedelete|$groupId|$resolvedActorUserId")
+            // A blank-actor backoff from before the resolve
+            // fix must not outlive the landed delete.
+            clearPendingOpBackoff(context, "invitedelete|$groupId|")
         }
         return result
     }
@@ -11401,10 +11815,23 @@ object GroupRepository {
     // (period math on garbage), or unbounded strings/lists
     // into the registry.
     internal fun isValidGroupDateKey(key: String): Boolean {
+        // Round 16 Area B P3-7: CANONICAL yyyy-MM-dd only.
+        // LocalDate.parse also accepts signed years
+        // ("+2026-01-01", "-001-01-01"); stored verbatim in
+        // a custom target period, the rules' date-key regex
+        // denied every cloud write and the period retried
+        // forever. Digits + dashes in the exact positions,
+        // a real date, and a parse round-trip to the same
+        // string (the shape every writer/reader assumes).
         if (key.length != 10 || key[4] != '-' || key[7] != '-') return false
+        if (!key.indices.all { i ->
+                i == 4 || i == 7 || key[i] in '0'..'9'
+            }
+        ) {
+            return false
+        }
         return runCatching {
-            java.time.LocalDate.parse(key)
-            true
+            java.time.LocalDate.parse(key).toString() == key
         }.getOrDefault(false)
     }
 
@@ -11449,6 +11876,10 @@ object GroupRepository {
 
     private fun parseFirestoreGroupDoc(docId: String, data: Map<String, Any?>?): GroupItem? {
         if (data == null) return null
+        // Round 16 P2-2: the doc id itself must be a valid
+        // id shape — it keys the registry and every pending
+        // entry derived from this parse.
+        if (!isValidFirestoreId(docId)) return null
         // Round 5 Area B P1: defensive parse. A tampered /
         // legacy / partially-healed doc must never crash the
         // parse (the old unchecked List<Map<...>> cast threw
@@ -11476,11 +11907,22 @@ object GroupRepository {
         val targetPeriodKind = GroupPeriodKind.fromWire(data["targetPeriodKind"] as? String)
         val targetPeriodStartDateKey = boundedDateKey(data["targetPeriodStartDateKey"] as? String)
         val targetPeriodEndDateKey = boundedDateKey(data["targetPeriodEndDateKey"] as? String)
-        val creatorUserId = (data["creatorUserId"] as? String)?.trim().orEmpty().take(128)
+        // Round 16 Area B P2-2: ID SHAPE, never truncate.
+        // The old take(128) cut an over-long creator/owner
+        // id into a DIFFERENT (aliasing) account id, and a
+        // malformed shape ('|', '/', whitespace) corrupted
+        // every keyed store it entered — the local/backup
+        // parse (Round 15 P3-2) already refused these; the
+        // cloud parse must match. An invalid creator blanks
+        // (healedCreatorUserId installs the earliest member
+        // on the next write); invalid owners/members/
+        // memberIds drop.
+        val creatorUserId = (data["creatorUserId"] as? String)?.trim()
+            ?.takeIf { isValidFirestoreId(it) }.orEmpty()
         val rawOwnerUserIds = (data["ownerUserIds"] as? List<*>)
             ?.take(1_000)
             ?.mapNotNull {
-                (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() }?.take(128)
+                (it as? String)?.trim()?.takeIf { s -> isValidFirestoreId(s) }
             }
             .orEmpty()
         val serverTotalCount = (data["serverTotalCount"] as? Number)?.toLong()
@@ -11496,7 +11938,7 @@ object GroupRepository {
         val parsedMembers = rawMembers.mapNotNull { rawRow ->
             val m = rawRow as? Map<*, *> ?: return@mapNotNull null
             val uid = (m["userId"] as? String)?.trim().orEmpty()
-            if (uid.isEmpty() || uid.length > 128) return@mapNotNull null
+            if (!isValidFirestoreId(uid)) return@mapNotNull null
             GroupMemberProgress(
                 userId = uid,
                 displayName = (m["displayName"] as? String)?.trim()
@@ -11538,7 +11980,7 @@ object GroupRepository {
         val memberIds = (data["memberIds"] as? List<*>)
             ?.take(10_000)
             ?.mapNotNull {
-                (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() && s.length <= 128 }
+                (it as? String)?.trim()?.takeIf { s -> isValidFirestoreId(s) }
             }
             ?.distinct()
             .orEmpty()
@@ -11818,9 +12260,21 @@ object GroupRepository {
                 }
         }
         val memberIds = members.mapTo(mutableSetOf()) { it.userId }
+        // Round 16 Area B P3-5: judge each field by its OWN
+        // stamp on both sides. The old comparison (local
+        // stamp vs the backup's whole-group updatedAtMillis)
+        // lost a backup field whose stamp was newer than
+        // the local field's whenever any OTHER local field
+        // had bumped the group later — and the restore gate
+        // never even ran the merge then (see below). A side
+        // with no stamp for the field falls back to its
+        // group updatedAtMillis as the value's time proxy.
+        fun fieldTime(group: GroupItem, field: String): Long =
+            group.fieldStamp(field).takeIf { it > 0L }
+                ?: group.updatedAtMillis
         fun localFieldWins(field: String): Boolean =
             local != null &&
-                local.fieldStamp(field) > backup.updatedAtMillis
+                fieldTime(local, field) >= fieldTime(backup, field)
         // Round 15 P3-7: stamp = the kept value's own stamp.
         // Owners always stay local when a local copy exists,
         // so their stamp is the local one; an adopted backup
@@ -11830,14 +12284,9 @@ object GroupRepository {
                 (localFieldWins(field) ||
                     field == GroupFieldStamps.OWNERS)
             if (localKept) {
-                val localStamp = local?.fieldStamp(field) ?: 0L
-                if (localStamp > 0L) localStamp
-                else backup.updatedAtMillis
+                fieldTime(local!!, field)
             } else {
-                maxOf(
-                    backup.fieldStamp(field),
-                    backup.updatedAtMillis
-                )
+                fieldTime(backup, field)
             }
         }.filterValues { it > 0L }
         val owners = (local?.effectiveOwnerUserIds()
@@ -11927,8 +12376,24 @@ object GroupRepository {
             val isNewSlot = local == null ||
                 local.members.none { it.userId == userId }
             if (isNewSlot && slotsUsed >= GroupLogic.MAX_GROUPS_PER_USER) return@forEach
-            if (local == null || backup.updatedAtMillis > local.updatedAtMillis) {
-                if (isNewSlot) slotsUsed++
+            // Round 16 P3-5: the merge runs when the backup
+            // carries ANYTHING newer — a field stamp or a
+            // member row — not only when its whole-group
+            // updatedAtMillis beats the local one. The old
+            // gate dropped a newer backup name/target/row
+            // whenever an unrelated local change was newer.
+            val backupHasNewer = local == null ||
+                backup.updatedAtMillis > local.updatedAtMillis ||
+                GroupFieldStamps.ALL.any { field ->
+                    backup.fieldStamp(field) > local.fieldStamp(field)
+                } ||
+                backup.members.any { backupRow ->
+                    val localRow = local.members
+                        .firstOrNull { it.userId == backupRow.userId }
+                    localRow != null &&
+                        backupRow.updatedAtMillis > localRow.updatedAtMillis
+                }
+            if (backupHasNewer) {
                 // Round 14 P2-8: member-wise merge, never the
                 // wholesale backup (see mergeBackupGroup).
                 val merged = mergeBackupGroup(
@@ -11937,8 +12402,14 @@ object GroupRepository {
                         .orEmpty()
                 )
                 if (merged.members.none { it.userId == userId }) {
+                    // Round 16 P3-5: no slot is consumed by a
+                    // group that does not restore — the old
+                    // increment ran before this check, so a
+                    // merged-out group ate a max-5 slot and
+                    // later backup groups were refused.
                     return@forEach
                 }
+                if (isNewSlot) slotsUsed++
                 all[backup.id] = merged
                 // Fix 188 + Round 13 P3: restored rows are not
                 // what this phone last synced — drop EVERY

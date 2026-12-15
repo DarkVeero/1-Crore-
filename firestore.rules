@@ -797,8 +797,22 @@ service cloud.firestore {
       // delete it (the member who deleted the group is often not
       // the invite's recorded creator after a transfer, and the
       // pending invite-delete retry must be able to land).
+      // Round 16 Area B P3-4 (DEPLOY PENDING): a MALFORMED
+      // invite doc is deletable by any signed-in cleanup.
+      // groupId missing / non-string / blank / not a valid
+      // id shape (or a code that is not a well-formed
+      // invite code) resolves to nothing — the client
+      // treats it as a squatting collision and mints a
+      // fresh code — but the old delete rule evaluated
+      // exists(/groups/$(resource.data.groupId)) on the
+      // malformed value, errored, and denied forever, so
+      // the dead doc could never be cleaned up. A
+      // well-formed invite pointing at a LIVE group keeps
+      // the current-creator-only rule below.
       allow delete: if isSignedIn() &&
-                       (!exists(/databases/$(database)/documents/groups/$(resource.data.groupId)) ||
+                       (!(code.size() == 6 && code.matches('^[A-Z0-9]{6}$')) ||
+                        !isValidId(resource.data.get('groupId', '')) ||
+                        !exists(/databases/$(database)/documents/groups/$(resource.data.groupId)) ||
                         get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid);
     }
   }
