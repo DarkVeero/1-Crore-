@@ -311,6 +311,29 @@ internal fun boundedPendingCodeKey(raw: String?): String? {
     return trimmed.uppercase(java.util.Locale.US)
 }
 
+/**
+ * Round 44 Area B F2: canonical uid from a STORED
+ * entry part ("CODE|uid|stamp"), or null when it
+ * cannot be a real uid. The trimmed length is
+ * judged (a real uid is <= 128; padding around it
+ * is not part of the uid), matching the kept-
+ * notice owner gate. Span-judged: the raw part is
+ * length-capped first (entry parts are already
+ * <= 256), the whitespace span is walked from both
+ * ends, and only a span that passes is copied out
+ * — a mega part is never trim-copied whole. Pure
+ * for tests.
+ */
+internal fun boundedStoredUidOrNull(raw: String): String? {
+    if (raw.length > MAX_PADDED_ID_CHARS) return null
+    var start = 0
+    var end = raw.length
+    while (start < end && raw[start].isWhitespace()) start++
+    while (end > start && raw[end - 1].isWhitespace()) end--
+    if (end - start > 128) return null
+    return raw.substring(start, end)
+}
+
 fun shouldClearPendingInviteForAccount(
     storedCode: String?,
     expectedCode: String,
@@ -444,8 +467,12 @@ fun isClipboardDismissalActive(
         // verbatim compare never matched it, so the
         // clipboard prompt re-asked forever. The entry
         // uid trims like the actor uid.
+        // Round 44 Area B F2: the entry uid is judged
+        // by its trimmed span (<= 128, kept-notice
+        // parity) — the same judge the prune uses, so
+        // an entry active here also survives a prune.
         if (boundedPendingCodeKey(parts[0]) == normalized &&
-            parts[1].trim() == uid &&
+            boundedStoredUidOrNull(parts[1]) == uid &&
             dismissedAt > 0L && dismissedAt <= nowMillis &&
             nowMillis - dismissedAt <=
             PendingInviteStore.PENDING_INVITE_TTL_MILLIS
@@ -577,10 +604,18 @@ object PendingInviteStore {
             if (entry.length > MAX_KEPT_NOTICE_ENTRY_CHARS) continue
             val parts = entry.split("|")
             if (parts.size != 3) continue
-            if (!InviteLink.isValidInviteCode(parts[0])) {
-                continue
-            }
-            if (parts[1].trim().length > 128) continue
+            // Round 44 Area B F1: canonicalize on read.
+            // The code was validated (lowercase/padded
+            // accepted) but stored verbatim, so the
+            // exact compares in save-clear / clearKept
+            // missed it (stale toast after join), abc234
+            // + ABC234 deduped as two cap slots, and
+            // consume handed the padded form to the
+            // toast. Owner span-judged the same way.
+            val canonicalCode =
+                boundedPendingCodeKey(parts[0]) ?: continue
+            val owner =
+                boundedStoredUidOrNull(parts[1]) ?: continue
             val parsedAt = parts[2].toLongOrNull()
             val at = if (parsedAt == null ||
                 parsedAt <= 0L || parsedAt > nowMillis
@@ -592,7 +627,7 @@ object PendingInviteStore {
             // Dedupe during the scan, newest per
             // (owner, code) — duplicates never crowd
             // distinct live notices out of the bound.
-            val notice = KeptNotice(parts[0], parts[1].trim(), at)
+            val notice = KeptNotice(canonicalCode, owner, at)
             val key = notice.owner to notice.code
             val existing = newestByOwnerCode[key]
             if (existing == null || at > existing.atMillis) {
@@ -607,10 +642,14 @@ object PendingInviteStore {
         }
         notices += newestByOwnerCode.values
         // Legacy single slot migrates in.
-        val legacyCode = prefs.safeGetStringPreserving(KEY_KEPT_NOTICE_CODE, null)
-        if (legacyCode != null &&
-            InviteLink.isValidInviteCode(legacyCode)
-        ) {
+        // Round 44 Area B F1: canonicalized like the
+        // set entries — a verbatim legacy abc234 /
+        // padded code missed the same exact clears
+        // and reached the toast verbatim.
+        val legacyCode = boundedPendingCodeKey(
+            prefs.safeGetStringPreserving(KEY_KEPT_NOTICE_CODE, null)
+        )
+        if (legacyCode != null) {
             // Round 42 Area B N2: mega legacy owner
             // length-judged before trim; it reads as
             // the corrupt-owner sentinel below.
@@ -626,10 +665,18 @@ object PendingInviteStore {
             // behind a sentinel owner until it expires,
             // like the pending-invite binding.
             val rawOwner = prefs.rawPrefValue(KEY_KEPT_NOTICE_USER_ID)
+            // Round 44 Area B audit: a trimmed owner
+            // past the real-uid bound (128) is corrupt
+            // the same way — the set read would drop
+            // its encoded entry on the next touch, so
+            // hide it behind the sentinel instead of
+            // writing a doomed entry that can crowd
+            // the notice caps first.
             val legacyOwner = if ((rawOwner != null &&
                     rawOwner !is String &&
                     recoveredOwner.isBlank()) ||
-                recoveredOwnerRaw.length > MAX_PADDED_ID_CHARS
+                recoveredOwnerRaw.length > MAX_PADDED_ID_CHARS ||
+                recoveredOwner.length > 128
             ) {
                 " corrupt-owner"
             } else {
@@ -821,7 +868,15 @@ object PendingInviteStore {
             // notice; other accounts' notices survive.
             val notices = readKeptNotices(prefs, nowMillis)
             notices.removeAll { it.owner == actorUid }
-            notices += KeptNotice(normalized, actorUid, nowMillis)
+            // Round 44 Area B audit: an actor uid past
+            // the real-uid bound (128 trimmed) can
+            // never be read back as a notice owner
+            // (read gate) — writing it only crowds the
+            // notice caps before the next read drops
+            // it. The KEPT result still surfaces.
+            if (actorUid.length <= 128) {
+                notices += KeptNotice(normalized, actorUid, nowMillis)
+            }
             writeKeptNotices(prefs.edit(), notices).commit()
             return PendingInviteSaveResult.KEPT_OTHER_ACCOUNT
         }
@@ -963,11 +1018,18 @@ object PendingInviteStore {
             }
             return null
         }
-        val code = recoveredCode
         // Round 6 P2: a malformed stored code (legacy save,
         // tampered prefs) can never join — drop it instead of
         // retrying it on every cold start forever.
-        if (!InviteLink.isValidInviteCode(code)) {
+        // Round 44 Area B audit: peek returns the
+        // CANONICAL code, never the verbatim stored
+        // form — callers compare it exactly (re-peek
+        // equality, settled-vs-clipboard), and a
+        // padded/lowercase return mismatched the
+        // canonical clipboard code, re-prompting for
+        // a group already joined.
+        val code = boundedPendingCodeKey(recoveredCode)
+        if (code == null) {
             clearPendingInviteSlot(prefs)
             return null
         }
@@ -1127,8 +1189,18 @@ object PendingInviteStore {
             if (entry.length > MAX_KEPT_NOTICE_ENTRY_CHARS) continue
             val parts = entry.split("|")
             if (parts.size != 3) continue
-            if (!InviteLink.isValidInviteCode(parts[0])) continue
-            if (parts[1].length > 128) continue
+            // Round 44 Area B F2: judge the uid by its
+            // trimmed span (<= 128, kept-notice parity),
+            // not its raw padded length. The raw gate
+            // erased an entry isClipboardDismissal-
+            // Active had just matched (padded uid), so
+            // the next mark/read-prune whole-set write
+            // dropped it and the prompt repeated.
+            // Span-judged — no mega trim copy.
+            val canonicalCode =
+                boundedPendingCodeKey(parts[0]) ?: continue
+            val owner =
+                boundedStoredUidOrNull(parts[1]) ?: continue
             val at = parts[2].toLongOrNull() ?: continue
             if (at <= 0L || at > nowMillis ||
                 nowMillis - at > PENDING_INVITE_TTL_MILLIS
@@ -1139,11 +1211,15 @@ object PendingInviteStore {
             // canonical code + trimmed uid, so a
             // lowercase and an uppercase entry for the
             // same dismissal are one, not two cap slots.
-            val key = (boundedPendingCodeKey(parts[0])
-                ?: parts[0]) to parts[1].trim()
+            // Round 44 Area B audit: the retained entry
+            // is re-encoded canonical (code + uid), so
+            // the healed store compares exact everywhere
+            // instead of carrying the verbatim form on.
+            val key = canonicalCode to owner
             val existing = newestByKey[key]
             if (existing == null || at > existing.second) {
-                newestByKey[key] = entry to at
+                newestByKey[key] =
+                    "$canonicalCode|$owner|$at" to at
             }
         }
         val pruned = newestByKey.values
@@ -1174,6 +1250,12 @@ object PendingInviteStore {
             code, InviteLink.MAX_PADDED_CODE_CHARS
         ).orEmpty().uppercase(java.util.Locale.US)
         val uid = userId.trim()
+        // Round 44 Area B audit: a trimmed uid past
+        // the real-uid bound (128) can never survive
+        // the prune/read gates — storing it wrote a
+        // doomed entry (and pruned the whole set for
+        // nothing). Parity with the stored judge.
+        if (uid.length > 128) return
         // Prune expired/corrupt entries and cap on
         // write so the set stays bounded (N5).
         // Round 42 Area B N4: beyond-scan entries are
@@ -1197,7 +1279,7 @@ object PendingInviteStore {
             // the exact-uppercase form.
             parts.size == 3 &&
                 boundedPendingCodeKey(parts[0]) == normalized &&
-                parts[1].trim() == uid
+                boundedStoredUidOrNull(parts[1]) == uid
         }.toMutableSet()
         kept.add("$normalized|$uid|$nowMillis")
         prefs.edit()

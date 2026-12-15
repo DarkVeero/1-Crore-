@@ -380,9 +380,11 @@ class GroupRound43AreaBTest {
             .putString("pending_bound_user_id", "a")
             .commit()
         // Peek accepts the padded/lowercase stored
-        // code (join succeeds on it)...
+        // code (join succeeds on it) and returns it
+        // canonical (Round 44 audit — verbatim return
+        // mismatched exact caller compares)...
         assertEquals(
-            " abc234 ",
+            "ABC234",
             PendingInviteStore.peek(context, "a", now + 1)
         )
         // ...and the post-join clear now removes it,
@@ -427,7 +429,9 @@ class GroupRound43AreaBTest {
                 now
             )
         assertEquals(1, pruned.size)
-        assertTrue(pruned.single().startsWith("abc234|"))
+        // Round 44 audit: retained entry re-encoded
+        // canonical, not carried verbatim.
+        assertTrue(pruned.single().startsWith("ABC234|"))
     }
 
     // ---- F4 chip label + khas full-link copy ----
