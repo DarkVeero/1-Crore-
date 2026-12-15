@@ -442,9 +442,12 @@ fun finishedIsoWeeks(
             val (start, end) = isoWeekRangeForKey(weekKey) ?: return@mapNotNull null
             val sortedDays = days.sortedByDescending { it.first }
             val weekNumber = weekKey.substringAfter("-W").toIntOrNull() ?: 0
+            // Round 9 Area B P3: the year is the ISO week-based
+            // year from the key — 2025-W01 starts 30 Dec 2024,
+            // and start.year labelled it 2024.
             FinishedPeriod(
                 label = weekRangeLabel(start, end),
-                sublabel = "Week $weekNumber · ${start.year} · ${if (sortedDays.size == 1) "1 day" else "${sortedDays.size} days"}",
+                sublabel = "Week $weekNumber · ${weekKey.substringBefore("-W")} · ${if (sortedDays.size == 1) "1 day" else "${sortedDays.size} days"}",
                 total = sortedDays.sumOf { it.second },
                 days = sortedDays
             )

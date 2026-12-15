@@ -494,7 +494,7 @@ class ExampleRobolectricTest {
         assertTrue(com.example.groups.GroupRepository.getPendingDeleteSyncIdsForTest(context).contains(group.id))
         assertEquals(
             listOf(userId),
-            com.example.groups.GroupRepository.getPendingDeleteMembersForTest(context, group.id)
+            com.example.groups.GroupRepository.getPendingDeleteMembersForTest(context, group.id, userId)
         )
     }
 

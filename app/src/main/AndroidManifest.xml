@@ -13,6 +13,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!-- Round 9 Area B Share P3: package visibility (targetSdk 36)
+         — getPackageInfo("com.whatsapp") needs this declaration
+         or WhatsApp detection always reads not-installed. -->
+    <queries>
+        <package android:name="com.whatsapp" />
+    </queries>
+
     <application
         android:name=".OneCroreApp"
         android:allowBackup="true"

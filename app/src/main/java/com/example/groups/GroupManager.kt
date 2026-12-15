@@ -12,11 +12,18 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Source
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -331,6 +338,20 @@ object GroupCelebrationStore {
     }
 }
 
+/**
+ * Round 9 Area B Share P2: what a Share-invite tap may do.
+ * [Published] — the link/code resolves. [Unpublished] — the
+ * publish did not land (offline / not creator / timeout) but
+ * the code is this group's own: share with a warning, the
+ * pending retry heals it. [BlockedCollision] — the code is
+ * KNOWN to belong to another group (or a regeneration may
+ * have committed a fresh code this phone has not adopted):
+ * sharing would send people into the wrong group, so the
+ * share is blocked. [AlreadySharing] — a publish for this
+ * group is already in flight.
+ */
+enum class ShareInviteOutcome { Published, Unpublished, BlockedCollision, AlreadySharing }
+
 object GroupRepository {
 
     // Round 7 Area A P1: account-deletion guard for the group
@@ -475,6 +496,21 @@ object GroupRepository {
 
     @Volatile
     private var lastSharedInviteMessageForTest: String? = null
+
+    // Round 9 Area B Share P3: share busy state lives in the
+    // repository, not in a remember(group.id) on the detail
+    // screen — leaving and re-entering reset it and allowed a
+    // second publish, and leaving cancelled the publish
+    // possibly before its pending flag was marked. The
+    // publish runs in this scope (survives the screen), the
+    // pending flag is marked before it starts, and the busy
+    // set clears only when it settles.
+    private val sharePublishScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _shareInviteBusyGroupIds =
+        MutableStateFlow<Set<String>>(emptySet())
+    val shareInviteBusyGroupIds: StateFlow<Set<String>> =
+        _shareInviteBusyGroupIds.asStateFlow()
 
     private val activeGroupListenersForTest = java.util.concurrent.atomic.AtomicInteger(0)
     private val cloudGroupWritesForTest = java.util.concurrent.atomic.AtomicInteger(0)
@@ -955,9 +991,24 @@ object GroupRepository {
             }
         }
         if (!keepPendingDelete) {
-            editor.remove(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId)
-            editor.remove(KEY_PENDING_DELETE_INVITE_PREFIX + groupId)
-            editor.remove(KEY_PENDING_DELETE_KIND_PREFIX + groupId)
+            // Round 9 Area B P2-2: aux values are user-keyed —
+            // drop the legacy bare form AND every user's keyed
+            // form, or a stale kind/invite/members set outlives
+            // the group and a recreated id inherits it.
+            val auxPrefixes = listOf(
+                KEY_PENDING_DELETE_MEMBERS_PREFIX,
+                KEY_PENDING_DELETE_INVITE_PREFIX,
+                KEY_PENDING_DELETE_KIND_PREFIX
+            )
+            prefs.all.keys.forEach { prefKey ->
+                if (auxPrefixes.any { prefix ->
+                        prefKey == prefix + groupId ||
+                            prefKey.startsWith("$prefix$groupId|")
+                    }
+                ) {
+                    editor.remove(prefKey)
+                }
+            }
         }
         editor.apply()
     }
@@ -1323,64 +1374,111 @@ object GroupRepository {
         markPendingEntry(context, KEY_PENDING_DELETE_SYNC_IDS, groupId, userId, pending)
     }
 
-    // P2-7: invite code persisted with a pending delete, deleted
-    // only after the cloud group delete lands.
-    private fun markPendingDeleteInvite(context: Context, groupId: String, inviteCode: String) {
+    // Round 9 Area B P2-2: pending-delete AUX values (kind /
+    // invite / members) are USER-KEYED like every other pending
+    // value (pendingValueKey). Keyed by groupId only, account
+    // B's delete overwrote account A's aux on the same phone —
+    // A's "leave" retry then read B's kind and deleted the
+    // group for everyone (or B's delete read A's "leave" and
+    // only removed B). Legacy bare keys are read/cleared ONLY
+    // when resolving a legacy bare pending-delete entry
+    // ([allowLegacy] — its actor is unknown and the retry's
+    // owner/sole-member guard has already run); a known user's
+    // write/clear never touches the legacy key, which may be
+    // another account's still-owed aux.
+    internal fun markPendingDeleteInvite(
+        context: Context, groupId: String, inviteCode: String,
+        userId: String = "", clearLegacy: Boolean = false
+    ) {
         if (groupId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
         if (inviteCode.isBlank()) {
-            prefs.edit().remove(KEY_PENDING_DELETE_INVITE_PREFIX + groupId).apply()
+            editor.remove(pendingValueKey(KEY_PENDING_DELETE_INVITE_PREFIX, groupId, userId))
+            if (clearLegacy) editor.remove(KEY_PENDING_DELETE_INVITE_PREFIX + groupId)
         } else {
-            prefs.edit().putString(KEY_PENDING_DELETE_INVITE_PREFIX + groupId, inviteCode).apply()
+            editor.putString(pendingValueKey(KEY_PENDING_DELETE_INVITE_PREFIX, groupId, userId), inviteCode)
         }
+        editor.apply()
     }
 
-    private fun readPendingDeleteInvite(context: Context, groupId: String): String =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PENDING_DELETE_INVITE_PREFIX + groupId, null).orEmpty()
+    internal fun readPendingDeleteInvite(
+        context: Context, groupId: String,
+        userId: String = "", allowLegacy: Boolean = false
+    ): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(pendingValueKey(KEY_PENDING_DELETE_INVITE_PREFIX, groupId, userId), null)
+            ?: if (allowLegacy) prefs.getString(KEY_PENDING_DELETE_INVITE_PREFIX + groupId, null).orEmpty() else ""
+    }
 
     // Fix 322 Step 11: the member list a pending group delete must clean
     // up — the group is gone locally by retry time, so the retry cannot
     // re-read its members. Persisted with the flag, cleared when the
     // retry lands. Groups deleted before 142 persisted no list, so
     // their retry reads empty and deletes the group doc only.
-    private fun markPendingDeleteMembers(context: Context, groupId: String, memberUserIds: List<String>) {
+    internal fun markPendingDeleteMembers(
+        context: Context, groupId: String, memberUserIds: List<String>,
+        userId: String = "", clearLegacy: Boolean = false
+    ) {
         if (groupId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
         if (memberUserIds.isEmpty()) {
-            prefs.edit().remove(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId).apply()
+            editor.remove(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId))
+            if (clearLegacy) editor.remove(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId)
         } else {
-            prefs.edit().putStringSet(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId, memberUserIds.toSet()).apply()
+            editor.putStringSet(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId), memberUserIds.toSet())
         }
+        editor.apply()
     }
 
-    private fun readPendingDeleteMembers(context: Context, groupId: String): List<String> {
+    internal fun readPendingDeleteMembers(
+        context: Context, groupId: String,
+        userId: String = "", allowLegacy: Boolean = false
+    ): List<String> {
         if (groupId.isBlank()) return emptyList()
-        return context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getStringSet(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId, emptySet())
-            ?.toList().orEmpty()
-    }
-
-    // Fix 322 Step 11: test hooks — the pending-delete flag + member list.
-    private fun markPendingDeleteKind(context: Context, groupId: String, kind: String) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (kind.isBlank()) {
-            prefs.edit().remove(KEY_PENDING_DELETE_KIND_PREFIX + groupId).apply()
+        val keyed = prefs.getStringSet(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId), null)
+        if (keyed != null) return keyed.toList()
+        return if (allowLegacy) {
+            prefs.getStringSet(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId, emptySet())?.toList().orEmpty()
         } else {
-            prefs.edit().putString(KEY_PENDING_DELETE_KIND_PREFIX + groupId, kind).apply()
+            emptyList()
         }
     }
 
-    private fun readPendingDeleteKind(context: Context, groupId: String): String =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_PENDING_DELETE_KIND_PREFIX + groupId, null).orEmpty()
+    internal fun markPendingDeleteKind(
+        context: Context, groupId: String, kind: String,
+        userId: String = "", clearLegacy: Boolean = false
+    ) {
+        if (groupId.isBlank()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        if (kind.isBlank()) {
+            editor.remove(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId))
+            if (clearLegacy) editor.remove(KEY_PENDING_DELETE_KIND_PREFIX + groupId)
+        } else {
+            editor.putString(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId), kind)
+        }
+        editor.apply()
+    }
+
+    internal fun readPendingDeleteKind(
+        context: Context, groupId: String,
+        userId: String = "", allowLegacy: Boolean = false
+    ): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(pendingValueKey(KEY_PENDING_DELETE_KIND_PREFIX, groupId, userId), null)
+            ?: if (allowLegacy) prefs.getString(KEY_PENDING_DELETE_KIND_PREFIX + groupId, null).orEmpty() else ""
+    }
 
     internal fun getPendingDeleteSyncIdsForTest(context: Context): Set<String> =
         readStringSet(context, KEY_PENDING_DELETE_SYNC_IDS)
 
-    internal fun getPendingDeleteMembersForTest(context: Context, groupId: String): List<String> =
-        readPendingDeleteMembers(context, groupId)
+    internal fun getPendingDeleteMembersForTest(
+        context: Context, groupId: String, userId: String = ""
+    ): List<String> =
+        readPendingDeleteMembers(context, groupId, userId, allowLegacy = userId.isBlank())
 
     // P1-3: pending VALUE prefs are user-keyed like the entry sets
     // (prefix + groupId + "|" + userId); the legacy bare key is the
@@ -1722,7 +1820,7 @@ object GroupRepository {
                             // and a foreground flush mirrored.
                             runCatching { mirrorMemberHistoryForGroup(context, userId, groupId) }
                                 .onFailure { err ->
-                                    if (err is CancellationException) throw err
+                                    if (err is CancellationException && err !is TimeoutCancellationException) throw err
                                 }
                         }
                         // Fix 315: removed from the cloud group — the
@@ -1980,7 +2078,7 @@ object GroupRepository {
         val days = userLedger.getOrPut(groupId) { linkedMapOf() }
         val existing = days[todayDateKey] ?: 0L
         if (todayCount <= existing) return
-        days[todayDateKey] = todayCount
+        days[todayDateKey] = todayCount.coerceAtMost(MAX_GROUP_DAY_COUNT)
         writeGroupDailyLedger(context, ledger)
         }
     }
@@ -2082,7 +2180,10 @@ object GroupRepository {
         val ledger = readGroupDailyLedger(context)
         val userLedger = ledger.getOrPut(userId) { linkedMapOf() }
         val days = userLedger.getOrPut(groupId) { linkedMapOf() }
-        val updated = (days[dateKey] ?: 0L) + delta
+        // Round 9 Area B P3: never store a day the ledger read
+        // would drop (> MAX_GROUP_DAY_COUNT).
+        val updated = ((days[dateKey] ?: 0L) + delta)
+            .coerceIn(0L, MAX_GROUP_DAY_COUNT)
         if (updated > 0L) days[dateKey] = updated else days.remove(dateKey)
         if (days.isEmpty()) userLedger.remove(groupId)
         if (userLedger.isEmpty()) ledger.remove(userId)
@@ -3452,9 +3553,9 @@ object GroupRepository {
             // gone) — finish as a self-leave, never park a
             // pending delete that restores the group later.
             markPendingDeleteSync(context, groupId, pending = false, userId = actorUserId)
-            markPendingDeleteMembers(context, groupId, emptyList())
-            markPendingDeleteInvite(context, groupId, "")
-            markPendingDeleteKind(context, groupId, "")
+            markPendingDeleteMembers(context, groupId, emptyList(), actorUserId)
+            markPendingDeleteInvite(context, groupId, "", actorUserId)
+            markPendingDeleteKind(context, groupId, "", actorUserId)
             if (outcome.cloudGroup.members.any { it.userId == actorUserId }) {
                 if (requireCloudDelete) {
                     val removed = removeMemberInFirestoreTransactionBestEffort(
@@ -3482,9 +3583,9 @@ object GroupRepository {
                 context, groupId, outcome.cloudGroup.effectiveOwnerUserIds()
             )
             markPendingDeleteSync(context, groupId, pending = false, userId = actorUserId)
-            markPendingDeleteMembers(context, groupId, emptyList())
-            markPendingDeleteInvite(context, groupId, "")
-            markPendingDeleteKind(context, groupId, "")
+            markPendingDeleteMembers(context, groupId, emptyList(), actorUserId)
+            markPendingDeleteInvite(context, groupId, "", actorUserId)
+            markPendingDeleteKind(context, groupId, "", actorUserId)
             return false
         }
         if (outcome is GroupDeleteOutcome.NotSoleMember) {
@@ -3493,9 +3594,9 @@ object GroupRepository {
             // leave if that fails), keep the group copy with
             // the remaining members, clear any pending delete.
             markPendingDeleteSync(context, groupId, pending = false, userId = actorUserId)
-            markPendingDeleteMembers(context, groupId, emptyList())
-            markPendingDeleteInvite(context, groupId, "")
-            markPendingDeleteKind(context, groupId, "")
+            markPendingDeleteMembers(context, groupId, emptyList(), actorUserId)
+            markPendingDeleteInvite(context, groupId, "", actorUserId)
+            markPendingDeleteKind(context, groupId, "", actorUserId)
             if (requireCloudDelete) {
                 val removed = removeMemberInFirestoreTransactionBestEffort(
                     context, groupId, actorUserId, System.currentTimeMillis()
@@ -3519,12 +3620,12 @@ object GroupRepository {
         if (requireCloudDelete && !cloudDeleted) return false
         markGroupDeletedLocally(context, groupId, actorUserId)
         markPendingDeleteSync(context, groupId, pending = !cloudDeleted, userId = actorUserId)
-        markPendingDeleteKind(context, groupId, if (cloudDeleted) "" else pendingDeleteKind)
+        markPendingDeleteKind(context, groupId, if (cloudDeleted) "" else pendingDeleteKind, actorUserId)
         // Fix 322 Step 11: persist the member list (and now the
         // invite code, P2-7) with the pending flag — the retry
         // cannot re-read them once the group is gone locally.
-        markPendingDeleteMembers(context, groupId, if (cloudDeleted) emptyList() else memberUserIds)
-        markPendingDeleteInvite(context, groupId, if (cloudDeleted) "" else inviteCode)
+        markPendingDeleteMembers(context, groupId, if (cloudDeleted) emptyList() else memberUserIds, actorUserId)
+        markPendingDeleteInvite(context, groupId, if (cloudDeleted) "" else inviteCode, actorUserId)
         if (outcome == GroupDeleteOutcome.Denied) {
             recordPendingOpDenied(context, "delete|$groupId|$actorUserId")
         }
@@ -3550,9 +3651,9 @@ object GroupRepository {
             // removeGroupLocally preserves the pending delete;
             // re-assert kind/members/invite it may have pruned.
             markPendingDeleteSync(context, groupId, pending = true, userId = actorUserId)
-            markPendingDeleteKind(context, groupId, pendingDeleteKind)
-            markPendingDeleteMembers(context, groupId, memberUserIds)
-            markPendingDeleteInvite(context, groupId, inviteCode)
+            markPendingDeleteKind(context, groupId, pendingDeleteKind, actorUserId)
+            markPendingDeleteMembers(context, groupId, memberUserIds, actorUserId)
+            markPendingDeleteInvite(context, groupId, inviteCode, actorUserId)
         }
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
         if (cloudDeleted && inviteCode.isNotBlank()) {
@@ -4653,6 +4754,14 @@ object GroupRepository {
                     .set(data).await()
             }
             true
+        } catch (_: TimeoutCancellationException) {
+            // Round 9 Area B P2-1: the 8s op timeout is a
+            // TRANSIENT failure, not caller cancellation —
+            // TimeoutCancellationException IS a
+            // CancellationException, so the old catch order
+            // rethrew it and wedged every caller (history
+            // loading forever, mirror never marked pending).
+            false
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -4734,6 +4843,16 @@ object GroupRepository {
                     updatedAtMillis = boundedTimestamp(
                         (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
                     )
+                )
+            )
+        } catch (_: TimeoutCancellationException) {
+            // Round 9 Area B P2-1: slow network = transient
+            // failure (Retry), never an escaping cancellation
+            // (see pushMemberHistoryToCloud).
+            Result.failure(
+                MemberHistoryFetchException(
+                    permanent = false,
+                    message = "Could not load history. Check your connection and try again."
                 )
             )
         } catch (e: CancellationException) {
@@ -4949,6 +5068,29 @@ object GroupRepository {
         return String.format(Locale.US, "%04d-W%02d", year, week)
     }
 
+    // Round 9 Area B P3 (day cap at add time): one day / one
+    // week can never exceed 100,000,000 — the bound the ledger
+    // read (drops the day), the registry parse (caps the row)
+    // and the history push (coerces) already enforce. Repeated
+    // + Custom adds used to push past it, so the day vanished
+    // from the ledger while members[] kept a capped row and
+    // the three stores disagreed. A positive delta is clamped
+    // to the smallest headroom across today / week / ledger
+    // day (same clamp the personal counter applies); reduces
+    // pass through (floored at 0 per field as before).
+    internal const val MAX_GROUP_DAY_COUNT = 100_000_000L
+
+    internal fun cappedGroupCountDelta(
+        delta: Long,
+        currentValues: List<Long>
+    ): Long {
+        if (delta <= 0L) return delta
+        val headroom = currentValues.minOfOrNull {
+            (MAX_GROUP_DAY_COUNT - it.coerceAtLeast(0L)).coerceAtLeast(0L)
+        } ?: MAX_GROUP_DAY_COUNT
+        return minOf(delta, headroom)
+    }
+
     /**
      * Adds or reduces a count strictly inside the specified MAIN_DUROOD group for [userId].
      * Positive [delta] adds to this group's today + weekly + lifetime counts; negative [delta]
@@ -5019,15 +5161,26 @@ object GroupRepository {
         val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
         val hasMember = group.members.any { it.userId == userId }
         val resolvedNow = maxOf(group.updatedAtMillis + 1L, nowMillis)
+        // Round 9 Area B P3: the delta actually applied, capped
+        // at add time (see cappedGroupCountDelta) — the ledger
+        // day joins today/week so all three stores agree.
+        var appliedDelta = delta
         val newMembers = if (hasMember) {
             group.members.map { member ->
                 if (member.userId == userId) {
                     val existingToday = if (member.todayDateKey == todayDateKey) member.todayCount else 0L
-                    val newToday = (existingToday + delta).coerceAtLeast(0L)
                     val currentWeekKey = currentWeekKey()
                     val baseWeekly = if (member.weeklyDateKey == currentWeekKey) member.weeklyCount else 0L
-                    val newWeekly = (baseWeekly + delta).coerceAtLeast(0L)
-                    val newLifetime = (member.lifetimeTotalCount + delta).coerceAtLeast(0L)
+                    val ledgerToday = readGroupDailyLedgerForGroup(context, groupId, userId)[todayDateKey] ?: 0L
+                    appliedDelta = cappedGroupCountDelta(
+                        delta, listOf(existingToday, baseWeekly, ledgerToday)
+                    )
+                    val newToday = (existingToday + appliedDelta)
+                        .coerceIn(0L, MAX_GROUP_DAY_COUNT)
+                    val newWeekly = (baseWeekly + appliedDelta)
+                        .coerceIn(0L, MAX_GROUP_DAY_COUNT)
+                    val newLifetime = (member.lifetimeTotalCount + appliedDelta)
+                        .coerceIn(0L, 1_000_000_000_000L)
                     member.copy(
                         displayName = cleanName,
                         todayCount = newToday,
@@ -5058,7 +5211,7 @@ object GroupRepository {
         writeAllGroups(context, allGroups)
         // Fix 320: the group's own daily ledger — only counts added or
         // reduced inside THIS group land here. Personal Durood never does.
-        adjustGroupDailyLedgerLocked(context, groupId, todayDateKey, delta, userId)
+        adjustGroupDailyLedgerLocked(context, groupId, todayDateKey, appliedDelta, userId)
         // Fix 137 (Round 9 L1-P1-1): a group contribution is durably
         // dirty the moment it lands locally — the old code only added it
         // to the ViewModel's in-memory set, which died with the process,
@@ -5075,7 +5228,7 @@ object GroupRepository {
                 clearGroupDirtyForSync(context, groupId, userId)
                 // P2-11: mirror history alongside the stats.
                 runCatching { mirrorMemberHistoryForGroup(context, userId, groupId) }
-                    .onFailure { err -> if (err is CancellationException) throw err }
+                    .onFailure { err -> if (err is CancellationException && err !is TimeoutCancellationException) throw err }
             }
         }
         return Result.success(updatedGroup)
@@ -5151,12 +5304,20 @@ object GroupRepository {
                 val existingToday = if (member.todayDateKey == todayDateKey) member.todayCount else 0L
                 val currentWeekKey = currentWeekKey()
                 val baseWeekly = if (member.weeklyDateKey == currentWeekKey) member.weeklyCount else 0L
+                // Round 9 Area B P3: same add-time cap as the
+                // Main Durood path (see cappedGroupCountDelta).
+                val appliedDelta = cappedGroupCountDelta(
+                    delta, listOf(existingToday, baseWeekly)
+                )
                 member.copy(
                     displayName = cleanName,
-                    todayCount = (existingToday + delta).coerceAtLeast(0L),
+                    todayCount = (existingToday + appliedDelta)
+                        .coerceIn(0L, MAX_GROUP_DAY_COUNT),
                     todayDateKey = todayDateKey,
-                    lifetimeTotalCount = (member.lifetimeTotalCount + delta).coerceAtLeast(0L),
-                    weeklyCount = (baseWeekly + delta).coerceAtLeast(0L),
+                    lifetimeTotalCount = (member.lifetimeTotalCount + appliedDelta)
+                        .coerceIn(0L, 1_000_000_000_000L),
+                    weeklyCount = (baseWeekly + appliedDelta)
+                        .coerceIn(0L, MAX_GROUP_DAY_COUNT),
                 updatedAtMillis = maxOf(group.updatedAtMillis + 1L, nowMillis),
                     weeklyDateKey = currentWeekKey,
                     statsRowSynthesized = false
@@ -5707,17 +5868,17 @@ object GroupRepository {
             // Round 6 P1: a "leave"-kind pending delete only
             // removes the actor; the group dies only if the
             // transaction confirms they were truly last.
-            val deleteKind = readPendingDeleteKind(context, pendingId)
+            val deleteKind = readPendingDeleteKind(context, pendingId, userId, allowLegacy = entryOwner == null)
             when (val outcome = deleteGroupInFirestoreBestEffort(
-                context, pendingId, readPendingDeleteMembers(context, pendingId),
+                context, pendingId, readPendingDeleteMembers(context, pendingId, userId, allowLegacy = entryOwner == null),
                 requireSoleMember = deleteKind == "leave"
             )) {
                 GroupDeleteOutcome.Deleted -> {
-                    val inviteCode = readPendingDeleteInvite(context, pendingId)
+                    val inviteCode = readPendingDeleteInvite(context, pendingId, userId, allowLegacy = entryOwner == null)
                     markPendingDeleteSync(context, pendingId, pending = false, userId = userId)
-                    markPendingDeleteMembers(context, pendingId, emptyList())
-                    markPendingDeleteInvite(context, pendingId, "")
-                    markPendingDeleteKind(context, pendingId, "")
+                    markPendingDeleteMembers(context, pendingId, emptyList(), userId, clearLegacy = entryOwner == null)
+                    markPendingDeleteInvite(context, pendingId, "", userId, clearLegacy = entryOwner == null)
+                    markPendingDeleteKind(context, pendingId, "", userId, clearLegacy = entryOwner == null)
                     clearPendingOpBackoff(context, "delete|$pendingId|$userId")
                     if (inviteCode.isNotBlank()) {
                         deleteGroupInviteBestEffort(context, inviteCode, pendingId, userId)
@@ -5725,9 +5886,9 @@ object GroupRepository {
                 }
                 is GroupDeleteOutcome.NotOwnerInCloud -> {
                     markPendingDeleteSync(context, pendingId, pending = false, userId = userId)
-                    markPendingDeleteMembers(context, pendingId, emptyList())
-                    markPendingDeleteInvite(context, pendingId, "")
-                    markPendingDeleteKind(context, pendingId, "")
+                    markPendingDeleteMembers(context, pendingId, emptyList(), userId, clearLegacy = entryOwner == null)
+                    markPendingDeleteInvite(context, pendingId, "", userId, clearLegacy = entryOwner == null)
+                    markPendingDeleteKind(context, pendingId, "", userId, clearLegacy = entryOwner == null)
                     if (deleteKind == "leave") {
                         // Round 7 P2: this was a last-member
                         // LEAVE, not an owner delete — NotOwner
@@ -5760,9 +5921,9 @@ object GroupRepository {
                     // Leave-kind delete, others present: remove
                     // only the actor; the invite stays live.
                     markPendingDeleteSync(context, pendingId, pending = false, userId = userId)
-                    markPendingDeleteMembers(context, pendingId, emptyList())
-                    markPendingDeleteInvite(context, pendingId, "")
-                    markPendingDeleteKind(context, pendingId, "")
+                    markPendingDeleteMembers(context, pendingId, emptyList(), userId, clearLegacy = entryOwner == null)
+                    markPendingDeleteInvite(context, pendingId, "", userId, clearLegacy = entryOwner == null)
+                    markPendingDeleteKind(context, pendingId, "", userId, clearLegacy = entryOwner == null)
                     markPendingLeaveSync(context, pendingId, userId, pending = true)
                     if (removeMemberInFirestoreTransactionBestEffort(
                             context, pendingId, userId, System.currentTimeMillis()
@@ -6095,7 +6256,21 @@ object GroupRepository {
         // landed earlier, mirror fetch/push failed). The mirror
         // marks/clears its own flag.
         for ((pendingId, _) in entriesForUser(KEY_PENDING_MIRROR_SYNC_IDS)) {
-            mirrorMemberHistoryForGroup(context, userId, pendingId)
+            // Round 9 Area B P2-1: one group's mirror failure
+            // (timeout included) must not abort the whole
+            // refresh — the mirror stays owed for the next run.
+            try {
+                mirrorMemberHistoryForGroup(context, userId, pendingId)
+            } catch (e: CancellationException) {
+                if (e is TimeoutCancellationException) {
+                    markPendingMirrorSync(context, pendingId, userId, pending = true)
+                } else {
+                    throw e
+                }
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Member history mirror retry failed for $pendingId", e)
+                markPendingMirrorSync(context, pendingId, userId, pending = true)
+            }
         }
 
         // P2-7: retry still-owed invite-doc deletes for this user.
@@ -6361,23 +6536,56 @@ object GroupRepository {
     }
 
     /**
-     * Returns whether the invite lookup is published (the shared
-     * link/code resolves). Round 3 Area B P3-12: the caller WARNS
-     * when it is not — the old Unit return shared a possibly dead
-     * link silently. The share itself is never blocked.
+     * Publishes the invite lookup, then shares. Round 9 Area B
+     * Share P2: a KNOWN collision blocks the share — the old
+     * Boolean shared the current local code even when the
+     * publish had just proven it belongs to another group,
+     * sending invitees into that group. Unpublished (offline /
+     * not creator / timeout) still shares with a warning: the
+     * code is this group's own and the pending retry heals it.
+     * P3: the publish runs in [sharePublishScope] with the
+     * pending flag marked first, so leaving the screen neither
+     * cancels it before the flag lands nor frees the busy
+     * guard for a second publish on re-entry.
      */
     suspend fun launchMergedWhatsAppInvite(
         context: Context,
         group: GroupItem
-    ): Boolean {
-        // P2-5: publish the invite lookup BEFORE sharing, so the
-        // link/code in the message resolves for the receiver. A
-        // failed publish stays pending for the refresh retry; the
-        // share itself is never blocked. (Share invite button kept
-        // per owner decision — flagged in the Round 2 report.)
-        // P3-14: a collision regenerates the code inside the
-        // publish, so share the CURRENT local copy's code.
-        val published = writeGroupInviteBestEffort(context, group)
+    ): ShareInviteOutcome {
+        val claimed = synchronized(registryLock) {
+            if (group.id in _shareInviteBusyGroupIds.value) {
+                false
+            } else {
+                _shareInviteBusyGroupIds.update { it + group.id }
+                true
+            }
+        }
+        if (!claimed) return ShareInviteOutcome.AlreadySharing
+        val appContext = context.applicationContext
+        val publish = sharePublishScope.async {
+            try {
+                // Owed from the first instant: a process death
+                // mid-publish still retries on refresh. A landed
+                // publish clears it (clearAllPendingInvitePublish).
+                markPendingInvitePublishSync(
+                    appContext, group.id, pending = true,
+                    userId = group.creatorUserId
+                )
+                runCatching { writeGroupInviteOutcome(appContext, group) }
+                    .getOrElse { err ->
+                        Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
+                        ShareInviteOutcome.Unpublished
+                    }
+            } finally {
+                _shareInviteBusyGroupIds.update { it - group.id }
+            }
+        }
+        val outcome = publish.await()
+        if (outcome == ShareInviteOutcome.BlockedCollision) {
+            return outcome
+        }
+        // P3-14: a collision regeneration may have minted a
+        // fresh code — share the CURRENT local copy's code.
         val currentGroup = getGroupById(context, group.id) ?: group
         val message = GroupLogic.buildMergedWhatsAppInviteMessage(group = currentGroup)
         lastSharedInviteMessageForTest = message
@@ -6415,7 +6623,7 @@ object GroupRepository {
                 context.startActivity(chooser)
             }
         }
-        return published
+        return outcome
     }
 
     private sealed interface InviteLookupOutcome {
@@ -6623,8 +6831,20 @@ object GroupRepository {
         context: Context,
         group: GroupItem,
         collisionAttempts: Int = 0
-    ): Boolean {
-        if (!GROUPS_CLOUD_SYNC_ENABLED) return false
+    ): Boolean =
+        writeGroupInviteOutcome(context, group, collisionAttempts) ==
+            ShareInviteOutcome.Published
+
+    // Round 9 Area B Share P2: the outcome form — a known
+    // collision (including a regeneration that failed or may
+    // have committed a fresh code this phone has not adopted)
+    // is BlockedCollision, never a shareable false.
+    private suspend fun writeGroupInviteOutcome(
+        context: Context,
+        group: GroupItem,
+        collisionAttempts: Int = 0
+    ): ShareInviteOutcome {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return ShareInviteOutcome.Unpublished
         // Round 8 Share S4: every early return below still
         // MARKS the publish pending (keyed to the creator).
         // The old bare `return false` shared a dead link with
@@ -6636,21 +6856,21 @@ object GroupRepository {
             markPendingInvitePublishSync(
                 context, group.id, pending = true, userId = group.creatorUserId
             )
-            return false
+            return ShareInviteOutcome.Unpublished
         }
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull()
         if (authUser == null || authUser.uid.isBlank()) {
             markPendingInvitePublishSync(
                 context, group.id, pending = true, userId = group.creatorUserId
             )
-            return false
+            return ShareInviteOutcome.Unpublished
         }
         val code = GroupLogic.normalizeInviteCode(group.inviteCode)
         if (code.length != 6) {
             markPendingInvitePublishSync(
                 context, group.id, pending = true, userId = group.creatorUserId
             )
-            return false
+            return ShareInviteOutcome.Unpublished
         }
         val docRef = db.collection("group_invites").document(code)
         val result = runCatching {
@@ -6729,7 +6949,7 @@ object GroupRepository {
                         // entry (+ backoff), not just the
                         // current creator's.
                         clearAllPendingInvitePublish(context, group.id)
-                        true
+                        ShareInviteOutcome.Published
                     }
                     InvitePublishResult.Collision -> {
                         // Round 3 Area B P3-14: the code belongs to
@@ -6750,17 +6970,20 @@ object GroupRepository {
                                 context, group.id, pending = true,
                                 userId = group.creatorUserId
                             )
-                            false
+                            // Known collision, no fresh code:
+                            // the local code is another
+                            // group's — never share it.
+                            ShareInviteOutcome.BlockedCollision
                         }
                     }
                     InvitePublishResult.NotCreator, InvitePublishResult.Unproven -> {
                         markPendingInvitePublishSync(context, group.id, pending = true, userId = group.creatorUserId)
-                        false
+                        ShareInviteOutcome.Unpublished
                     }
                     null -> {
                         // Timeout: unknown whether it landed.
                         markPendingInvitePublishSync(context, group.id, pending = true, userId = group.creatorUserId)
-                        false
+                        ShareInviteOutcome.Unpublished
                     }
                 }
             },
@@ -6772,7 +6995,7 @@ object GroupRepository {
                 ) {
                     recordPendingOpDenied(context, "invite|${group.id}|${group.creatorUserId}")
                 }
-                false
+                ShareInviteOutcome.Unpublished
             }
         )
     }
@@ -6783,13 +7006,17 @@ object GroupRepository {
      * (cache-miss is an Error now, never a false NotFound, P2-8),
      * written to the group doc on the owner arm, mirrored into the
      * local registry, then published. Any failure leaves the
-     * publish pending for the refresh retry.
+     * publish pending for the refresh retry and reports
+     * BlockedCollision: until a fresh code is adopted locally,
+     * the local code is the colliding one (or a committed
+     * fresh code this phone has not seen — the timeout arm),
+     * so it must never be shared.
      */
     private suspend fun regenerateInviteCodeAfterCollision(
         context: Context,
         group: GroupItem,
         collisionAttempts: Int
-    ): Boolean {
+    ): ShareInviteOutcome {
         val existingCodes = readAllGroups(context).values
             .map { GroupLogic.normalizeInviteCode(it.inviteCode) }.toSet()
         var freshCode = GroupLogic.generateInviteCode()
@@ -6807,7 +7034,7 @@ object GroupRepository {
                     markPendingInvitePublishSync(
                         context, group.id, pending = true, userId = group.creatorUserId
                     )
-                    return false
+                    return ShareInviteOutcome.BlockedCollision
                 }
             }
         }
@@ -6815,7 +7042,7 @@ object GroupRepository {
             markPendingInvitePublishSync(
                 context, group.id, pending = true, userId = group.creatorUserId
             )
-            return false
+            return ShareInviteOutcome.BlockedCollision
         }
         val updated = updateGroupInviteCodeInFirestore(
             context, group.id, group.inviteCode, freshCode
@@ -6823,7 +7050,7 @@ object GroupRepository {
             markPendingInvitePublishSync(
                 context, group.id, pending = true, userId = group.creatorUserId
             )
-            return false
+            return ShareInviteOutcome.BlockedCollision
         }
         // Mirror into the local registry when present (preserve the
         // local member rows — only the code changes).
@@ -6839,7 +7066,7 @@ object GroupRepository {
             }
         }
         val localNow = getGroupById(context, group.id) ?: updated
-        return writeGroupInviteBestEffort(context, localNow, collisionAttempts + 1)
+        return writeGroupInviteOutcome(context, localNow, collisionAttempts + 1)
     }
 
     /** Owner-arm inviteCode change; null when it did not land. */
@@ -8801,6 +9028,7 @@ object GroupRepository {
 
     fun resetForTest(context: Context) {
         lastSharedInviteMessageForTest = null
+        _shareInviteBusyGroupIds.value = emptySet()
         activeGroupListenersForTest.set(0)
         cloudGroupWritesForTest.set(0)
         singleGroupRefreshesForTest.set(0)

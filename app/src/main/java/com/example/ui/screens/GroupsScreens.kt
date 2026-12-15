@@ -106,6 +106,7 @@ import com.example.groups.GroupPeriodKind
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MAX_GROUP_OWNERS
+import com.example.groups.ShareInviteOutcome
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.memberPeriodCountForDisplay
 import com.example.groups.periodTotals
@@ -1178,37 +1179,41 @@ fun GroupDetailScreen(
             // (previously dead) launchMergedWhatsAppInvite. Shown for
             // every group type; anyone holding the link/code can join.
             val shareScope = rememberCoroutineScope()
-            // Round 8 Share S4 (busy guard): a double tap used
-            // to launch two publishes + two choosers. The
-            // button disables and the click re-checks until
-            // the publish + chooser launch settles.
-            var shareInviteBusy by remember(group.id) {
-                mutableStateOf(false)
-            }
+            // Round 9 Area B Share P3: busy state is the
+            // repository's (survives leaving/re-entering; the
+            // publish itself runs in the repository scope).
+            val shareBusyGroupIds by GroupRepository
+                .shareInviteBusyGroupIds.collectAsStateWithLifecycle()
+            val shareInviteBusy = group.id in shareBusyGroupIds
             WhiteBorderPillButton(
                 text = if (shareInviteBusy) "Sharing..." else "Share invite",
                 enabled = !shareInviteBusy,
                 onClick = {
                     if (shareInviteBusy) return@WhiteBorderPillButton
-                    shareInviteBusy = true
                     shareScope.launch {
-                        try {
-                            // Round 3 Area B P3-12: warn when the
-                            // invite lookup could not be published
-                            // — the shared link may not resolve yet
-                            // (it retries on refresh). The share
-                            // still goes out.
-                            val published = GroupRepository
-                                .launchMergedWhatsAppInvite(context, group)
-                            if (!published) {
+                        // Round 3 Area B P3-12: warn when the
+                        // invite lookup could not be published
+                        // — the shared link may not resolve yet
+                        // (it retries on refresh). The share
+                        // still goes out. Round 9 Share P2: a
+                        // known code collision BLOCKS the share
+                        // (the code belongs to another group).
+                        when (GroupRepository
+                            .launchMergedWhatsAppInvite(context, group)) {
+                            ShareInviteOutcome.Unpublished ->
                                 Toast.makeText(
                                     context,
                                     "Invite link may not work yet — it will sync automatically. Share again after reconnecting if it does not open.",
                                     Toast.LENGTH_LONG
                                 ).show()
-                            }
-                        } finally {
-                            shareInviteBusy = false
+                            ShareInviteOutcome.BlockedCollision ->
+                                Toast.makeText(
+                                    context,
+                                    "This invite code could not be shared. Please try again after reconnecting.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            ShareInviteOutcome.Published,
+                            ShareInviteOutcome.AlreadySharing -> Unit
                         }
                     }
                 },
@@ -1340,7 +1345,16 @@ fun GroupDetailScreen(
                             // Fix 244: owners can also remove a member from
                             // the group (never themselves — Fix 320: an
                             // owner cannot remove or leave himself).
-                            if (isOwner && ((memberIsOwner || !ownersFull) || member.userId != currentUserId)) {
+                            // Round 9 Area B P3: a sole owner is
+                            // never offered "Remove owner" on
+                            // their own row (it can only fail —
+                            // a group must keep an owner).
+                            val showRemoveMemberAction =
+                                member.userId != currentUserId
+                            val showOwnerAction =
+                                (memberIsOwner && ownerIds.size > 1) ||
+                                    (!memberIsOwner && !ownersFull)
+                            if (isOwner && (showRemoveMemberAction || showOwnerAction)) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1353,13 +1367,14 @@ fun GroupDetailScreen(
                                     // tap — the old plain Text + clickable
                                     // gave no feedback at all.
                                     val ownerActionBusy = ownerActionBusyUserId == member.userId
-                                    if (member.userId != currentUserId) {
+                                    if (showRemoveMemberAction) {
                                         Text(
                                             text = if (ownerActionBusy) "Saving…" else "Remove member",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier
+                                                .minimumInteractiveComponentSize()
                                                 .clickable(enabled = !ownerActionBusy) {
                                                     pendingRemoveMember = PendingMemberRemoval(
                                                         memberUserId = member.userId,
@@ -1369,13 +1384,14 @@ fun GroupDetailScreen(
                                                 .testTag("group_remove_member_${member.userId}")
                                         )
                                     }
-                                    if (memberIsOwner || !ownersFull) {
+                                    if (showOwnerAction) {
                                         Text(
                                             text = if (ownerActionBusy) "Saving…" else if (memberIsOwner) "Remove owner" else "Make owner",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (ownerActionBusy) palette.onCanvasSubtext else palette.accent,
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier
+                                                .minimumInteractiveComponentSize()
                                                 .clickable(enabled = !ownerActionBusy) {
                                                     // Fix 155 (Round 10
                                                     // L2-P3-1): no direct

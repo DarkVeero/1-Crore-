@@ -311,14 +311,20 @@ object GroupLogic {
     // Round 6 Area B P3 (URI parse strict): only OUR invite
     // host resolves a pasted link — the old any-host pattern
     // extracted a "code" from any site's /join/ path.
+    // Round 9 Area B Share P3: the boundary also rejects a
+    // hyphen or extra path segment — /join/ABC234-XYZ and
+    // /join/ABC234/extra are not this group's link (the old
+    // lookahead accepted the ABC234 prefix of both).
     private val HTTPS_JOIN_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9])""")
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
     private val SCHEME_JOIN_LINK =
-        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9])""")
-    // One code TOKEN after "Invite Code:" — the old greedy capture ate
-    // every following word of a pasted share message into the code.
+        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
+    // Exactly six alphanumeric characters after "Invite Code:"
+    // — a hyphenated ABC-234 no longer normalizes into a valid
+    // code here (the link/landing shape is strict; a bare
+    // hand-typed code still normalizes below).
     private val INVITE_CODE_LABEL =
-        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-]{2,14})""")
+        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-])""")
 
     fun normalizeInviteCode(raw: String): String {
         return raw.trim()
@@ -330,15 +336,19 @@ object GroupLogic {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         // Invite link pasted into the manual join box (or anywhere in a
-        // pasted share message) resolves to its code.
-        HTTPS_JOIN_LINK.find(trimmed)
+        // pasted share message) resolves to its code. Round 9
+        // Share P3: the LAST match wins — the share message
+        // starts with the group NAME, and a name containing a
+        // fake link / "Invite Code:" line used to extract the
+        // fake code ahead of the genuine one below it.
+        HTTPS_JOIN_LINK.findAll(trimmed).lastOrNull()
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
             ?.takeIf { it.length == 6 }?.let { return it }
-        SCHEME_JOIN_LINK.find(trimmed)
+        SCHEME_JOIN_LINK.findAll(trimmed).lastOrNull()
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
             ?.takeIf { it.length == 6 }?.let { return it }
         val afterColon = INVITE_CODE_LABEL
-            .find(trimmed)
+            .findAll(trimmed).lastOrNull()
             ?.groupValues
             ?.getOrNull(1)
             ?.let(::normalizeInviteCode)

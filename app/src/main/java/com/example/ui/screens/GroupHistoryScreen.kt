@@ -55,6 +55,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 // Fix 323 Item A (9 Dec 2026, owner order): the GROUP's history is
 // TOTALS ONLY, in the main History screen's style — daily rows inside
@@ -107,6 +108,19 @@ fun buildCombinedGroupDays(
         }
         .sortedByDescending { it.dateKey }
 }
+
+/**
+ * Round 9 Area B P2-3: how much of the members[] ISO-week
+ * floor is MISSING from the day rows. Only this excess may
+ * lift a header, and only the header containing today: the
+ * grouping partitions by calendar month / week-of-month
+ * chunks, so lifting the current month (or chunk) header to
+ * the FULL ISO-week total double-counted the part of the
+ * week that falls in the neighbouring partition — headers
+ * summed to more than the days under them.
+ */
+fun groupHistoryWeekFloorExcess(weekFloor: Long, isoWeekDaySum: Long): Long =
+    (weekFloor - isoWeekDaySum).coerceAtLeast(0L)
 
 // Fix 324 Item 6 (G2): history tabs — This week / This month /
 // Custom filter the already-loaded days (no new reads). Tab state is
@@ -191,7 +205,7 @@ fun GroupHistoryScreen(
         mutableStateOf(setOf(HistoryWeekKey(currentYearMonth, weekOfMonth(currentDate))))
     }
 
-    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, expandedWeeks, currentDate, weekFloor, selectedTab) {
+    val listItems = remember(monthsMap, ungroupedDays, expandedMonths, expandedYears, expandedWeeks, currentDate, weekFloor, sortedDays, selectedTab) {
         val built = buildHistoryListItems(
             monthsMap = monthsMap,
             ungroupedDays = ungroupedDays,
@@ -200,19 +214,31 @@ fun GroupHistoryScreen(
             expandedWeeks = expandedWeeks,
             currentYear = currentDate.year
         )
-        // members[] floor at render time: the current month and the
-        // current week-of-month headers can never read less than the
-        // sum of members' effectiveWeeklyCount. A parent total must
-        // never read less than its child week. Skipped for Custom —
-        // a partial range must not be lifted to the full week's total.
+        // members[] floor at render time (Round 9 Area B P2-3):
+        // only the excess missing from the ISO week's day rows
+        // lifts a header, and only today's month / week-of-month
+        // chunk — the partition the missing counts are
+        // attributed to. Skipped for Custom — a partial range
+        // must not be lifted by the full week's floor.
         if (weekFloor <= 0L || selectedTab == GroupHistoryTab.CUSTOM) return@remember built
+        val (isoWeekStart, isoWeekEnd) = isoWeekRange(currentDate)
+        val isoWeekDaySum = sortedDays.sumOf { day ->
+            val date = runCatching { LocalDate.parse(day.dateKey) }.getOrNull()
+            if (date != null && !date.isBefore(isoWeekStart) && !date.isAfter(isoWeekEnd)) {
+                day.count.coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        }
+        val excess = groupHistoryWeekFloorExcess(weekFloor, isoWeekDaySum)
+        if (excess <= 0L) return@remember built
         val currentWeek = weekOfMonth(currentDate)
         built.map { item ->
             when (item) {
                 is HistoryListItem.MonthHeader ->
-                    if (item.yearMonth == currentYearMonth) item.copy(total = maxOf(item.total, weekFloor)) else item
+                    if (item.yearMonth == currentYearMonth) item.copy(total = item.total + excess) else item
                 is HistoryListItem.WeekHeader ->
-                    if (item.yearMonth == currentYearMonth && item.week == currentWeek) item.copy(total = maxOf(item.total, weekFloor)) else item
+                    if (item.yearMonth == currentYearMonth && item.week == currentWeek) item.copy(total = item.total + excess) else item
                 else -> item
             }
         }
@@ -338,6 +364,19 @@ fun GroupHistoryScreen(
             }
 
             if (group == null) {
+                // Round 9 Area B P3: same grace as the detail
+                // screen — a transient null (refresh rewrite)
+                // must not kick the user out, but a group
+                // deleted while its history is open must not
+                // spin forever either.
+                var didAutoReturn by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    delay(1500L)
+                    if (!didAutoReturn) {
+                        didAutoReturn = true
+                        onBack()
+                    }
+                }
                 Box(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
@@ -386,6 +425,24 @@ fun GroupHistoryScreen(
                             color = palette.onCardSubtext
                         )
                     }
+                }
+                // Round 9 Area B P3: histories loaded but no
+                // visible days (e.g. this week empty) with a
+                // load error — the error + Retry used to be
+                // hidden behind "No counts yet".
+                if (errorMessage != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    BlackPillButton(
+                        text = "Retry",
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("group_history_retry_button")
+                    )
                 }
             } else {
                 Surface(

@@ -372,9 +372,18 @@ service cloud.firestore {
              (!('targetPeriodStartDateKey' in data) || (data.targetPeriodStartDateKey is string && (data.targetPeriodStartDateKey == '' || isValidDateKey(data.targetPeriodStartDateKey)))) &&
              (!('targetPeriodEndDateKey' in data) || (data.targetPeriodEndDateKey is string && (data.targetPeriodEndDateKey == '' || isValidDateKey(data.targetPeriodEndDateKey)))) &&
              data.creatorUserId is string && data.creatorUserId.size() >= 1 &&
+             data.creatorUserId.size() <= 128 &&
              data.ownerUserIds is list && data.ownerUserIds.size() >= 1 && data.ownerUserIds.size() <= 5 &&
              data.ownerUserIds.toSet().size() == data.ownerUserIds.size() &&
+             // Round 9 Area B (DEPLOY PENDING): bound the
+             // membership list (the client parse caps rows at
+             // 10000 too). Rules cannot iterate members[] /
+             // memberIds entries or a days map's values, and
+             // cannot count a user's groups (max-5) without a
+             // counter doc — those stay client-enforced; see
+             // the Round 9 report.
              data.memberIds is list && data.memberIds.size() >= 1 &&
+             data.memberIds.size() <= 10000 &&
              // Round 4 Area B P1: incoming memberIds are deduped
              // (the client reconciles members[] against memberIds
              // on parse). Round 5 P1: the update arms additionally
@@ -736,7 +745,12 @@ service cloud.firestore {
     // No listing: codes are resolved one at a time, never enumerated.
     // An invite may only be created for a group the requester created.
     match /group_invites/{code} {
-      allow get: if isSignedIn();
+      // Round 9 Area B (DEPLOY PENDING): the code shape is
+      // checked on read too — the code is the capability and
+      // a non-member must resolve it to join, so get stays
+      // signed-in, but only for a well-formed code.
+      allow get: if isSignedIn() &&
+                    code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
       allow list: if false;
       // P3-18 (DEPLOY PENDING): after a creator transfer the invite
       // doc's creatorUserId is stale (delete rights point at the

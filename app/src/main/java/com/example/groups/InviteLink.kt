@@ -29,7 +29,14 @@ object InviteLink {
     // different (or invented) code.
     private fun validCode(raw: String?): String? {
         val value = raw?.trim().orEmpty()
-        if (value.length != 6 || !value.all { it.isLetterOrDigit() }) return null
+        // Round 9 Area B P3: ASCII only — Char.isLetterOrDigit
+        // accepted É/ß, which then failed the join (rules and
+        // the landing page are [A-Za-z0-9]{6}).
+        if (value.length != 6 ||
+            !value.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' }
+        ) {
+            return null
+        }
         return value.uppercase(java.util.Locale.US)
     }
 
@@ -56,20 +63,29 @@ object InviteLink {
         val lowerPath = pathPart.lowercase(java.util.Locale.US)
         val httpsPrefix = "https://$HOST"
         val schemePrefix = "$SCHEME://join"
+        // Round 9 Area B P3: empty segments are NOT filtered —
+        // /join/ABC234/ and /join//ABC234 are malformed, exactly
+        // as the landing page's strict path regex treats them.
+        // The old filter silently accepted both as /join/ABC234.
         val segments: List<String> = when {
             lowerPath == httpsPrefix || lowerPath.startsWith("$httpsPrefix/") ->
                 pathPart.removePrefix(pathPart.substring(0, httpsPrefix.length))
-                    .split('/').filter { it.isNotEmpty() }
+                    .removePrefix("/").split('/')
             lowerPath == schemePrefix || lowerPath.startsWith("$schemePrefix/") ->
                 listOf("join") + pathPart
                     .removePrefix(pathPart.substring(0, schemePrefix.length))
-                    .split('/').filter { it.isNotEmpty() }
+                    .removePrefix("/").split('/')
             else -> return null
         }
         if (segments.size == 2 && segments[0] == "join") {
             return validCode(segments[1])
         }
-        if (segments.size == 1 && segments[0] == "join" && query.isNotEmpty()) {
+        // /join?code= and /join/?code= (the landing page accepts
+        // both); a trailing slash after a CODE stays rejected.
+        if (((segments.size == 1 && segments[0] == "join") ||
+                (segments.size == 2 && segments[0] == "join" && segments[1].isEmpty())) &&
+            query.isNotEmpty()
+        ) {
             val codeValues = query.split('&').mapNotNull { pair ->
                 pair.substringAfter("code=", "").takeIf { pair.startsWith("code=") }
             }

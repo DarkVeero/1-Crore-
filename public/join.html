@@ -79,7 +79,12 @@
   }
   function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text).catch(function () {});
+      // Round 9 Share P3: a clipboard promise that never
+      // settles must not hold the download hostage forever.
+      return Promise.race([
+        navigator.clipboard.writeText(text).catch(function () {}),
+        new Promise(function (resolve) { setTimeout(resolve, 1500); })
+      ]);
     }
     var ta = document.createElement("textarea");
     ta.value = text; document.body.appendChild(ta); ta.select();
@@ -97,10 +102,20 @@
   // visible again, so the not-installed flow still works.)
   var appOpened = false;
   var wasHidden = false;
+  var intentAttempted = false;
   var autoTimers = [];
   function cancelAuto() {
     autoTimers.forEach(function (t) { clearTimeout(t); });
     autoTimers = [];
+  }
+  function persistOpened() {
+    // Round 9 Share P2: persist at the moment the app is
+    // opened (Open tap / pagehide after the intent), not
+    // only on hidden->visible — a tab discarded while the
+    // app was in front restored without the flag and
+    // auto-downloaded over the already-opened invite.
+    if (!code) return;
+    try { sessionStorage.setItem("inviteOpened:" + code, "1"); } catch (e) {}
   }
   function markOpened() {
     appOpened = true;
@@ -112,13 +127,21 @@
       markOpened();
     } else if (wasHidden) {
       // Back from the app: remember for this tab session.
-      try { sessionStorage.setItem("inviteOpened:" + code, "1"); } catch (e) {}
+      persistOpened();
       if (code) statusEl.textContent = "";
     }
   });
-  window.addEventListener("pagehide", markOpened);
+  window.addEventListener("pagehide", function () {
+    // Only a hide that follows an open attempt counts as
+    // opened (intent fired / Open tapped); a plain tab
+    // close or navigation before any attempt must not mark
+    // the invite opened for a later restore.
+    if (intentAttempted || wasHidden) persistOpened();
+    markOpened();
+  });
   openEl.addEventListener("click", function (event) {
     if (!code) { event.preventDefault(); return; }
+    persistOpened();
     markOpened();
   });
   // Deferred join: copy the invite link BEFORE the download
@@ -176,7 +199,10 @@
     } else {
       try { sessionStorage.setItem(triedKey, "1"); } catch (e) {}
       autoTimers.push(setTimeout(function () {
-        if (!appOpened && !document.hidden) location.href = intentUrl;
+        if (!appOpened && !document.hidden) {
+          intentAttempted = true;
+          location.href = intentUrl;
+        }
       }, 600));
       autoTimers.push(setTimeout(autoDownload, 3000));
     }
