@@ -43,7 +43,10 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
         // fetch text exactly as in the scorer.
         stripArabicDiacritics(
             normalizeUrduDigits(raw.trim().lowercase())
-        ).takeIf { it.isNotEmpty() && it != "null" }
+        // Round 29 Area C (P3): trim again after the fold —
+        // ornate parentheses / stop marks at a keyword's
+        // edges fold to spaces.
+        ).trim().takeIf { it.isNotEmpty() && it != "null" }
     }.distinct()
 
 /**
@@ -88,30 +91,59 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
  * the plain joined form; removing it BEFORE the split
  * (every caller folds first) makes ZWNJ and plain
  * spellings one token on both sides.
+ *
+ * Round 29 Area C (P3): ZWJ (U+200D) is removed the same
+ * way — a ZWJ-joined word shattered identically. The
+ * Arabic presentation-form ligatures present in the
+ * starter data expand to their folded letters: ﷲ
+ * (U+FDF2, x237) -> اللہ, so a ﷲ query meets the spelled
+ * الله; ﷺ (U+FDFA, x635) -> صلوہ, the folded generic
+ * salat token (صلوٰة/صلوۃ fold to the same صلوہ and are
+ * already generic in QaRepository) — expanding ﷺ to the
+ * full صلى الله عليه وسلم phrase instead would hand
+ * every entry carrying the honorific four distinctive
+ * tokens and flood a one-word ﷺ query, while the single
+ * generic token keeps it exactly as discriminating as
+ * "salat" and still lets a distinctive second word find
+ * its entry. The other presentation forms in the data
+ * are punctuation-like — the ornate parentheses ﴿/﴾
+ * (U+FD3F/U+FD3E, x45 each) and the Quranic stop marks
+ * U+FC33/U+FCD3 at verse ends — and fold to a space so
+ * a keyword wrapped in them is not glued to them in
+ * the fetch text (expanding the stop marks to their
+ * letter names قح/نح would invent a searchable token).
  */
 internal fun stripArabicDiacritics(text: String): String =
-    text.mapNotNull { ch ->
-        when {
-            ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
-                ch.code == 0x0670 || // superscript alef
-                ch.code == 0x0640 || // tatweel (kashida)
-                ch.code in 0x06D6..0x06DC || // Quranic marks
-                ch.code in 0x06DF..0x06E4 ||
-                ch.code in 0x06E7..0x06E8 ||
-                ch.code in 0x06EA..0x06ED ||
-                ch.code == 0x200C -> null // ZWNJ (Round 28)
-            // Round 24 Area C (P2): variant folds (see above).
-            ch == '\u0643' -> '\u06A9' // ك -> ک
-            ch == '\u064A' || ch == '\u0649' -> '\u06CC' // ي / ى -> ی
-            ch == '\u0647' || ch == '\u0629' ||
-                ch == '\u06C3' -> '\u06C1' // ه / ة / ۃ -> ہ
-            ch == '\u0622' || ch == '\u0623' ||
-                ch == '\u0625' || ch == '\u0671' ||
-                ch == '\u0626' -> '\u0627' // آ/أ/إ/ٱ/ئ -> ا (ئ: Round 28)
-            ch == '\u0624' -> '\u0648' // ؤ -> و (Round 28)
-            else -> ch
+    buildString(text.length) {
+        for (ch in text) {
+            when {
+                ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
+                    ch.code == 0x0670 || // superscript alef
+                    ch.code == 0x0640 || // tatweel (kashida)
+                    ch.code in 0x06D6..0x06DC || // Quranic marks
+                    ch.code in 0x06DF..0x06E4 ||
+                    ch.code in 0x06E7..0x06E8 ||
+                    ch.code in 0x06EA..0x06ED ||
+                    ch.code == 0x200C || // ZWNJ (Round 28)
+                    ch.code == 0x200D -> Unit // ZWJ (Round 29)
+                // Round 29 Area C (P3): presentation forms.
+                ch == '\uFDF2' -> append("\u0627\u0644\u0644\u06C1") // ﷲ -> اللہ
+                ch == '\uFDFA' -> append("\u0635\u0644\u0648\u06C1") // ﷺ -> صلوہ
+                ch == '\uFC33' || ch == '\uFCD3' || // Quranic stop marks
+                    ch == '\uFD3F' || ch == '\uFD3E' -> append(' ') // ﴿ ﴾
+                // Round 24 Area C (P2): variant folds (see above).
+                ch == '\u0643' -> append('\u06A9') // ك -> ک
+                ch == '\u064A' || ch == '\u0649' -> append('\u06CC') // ي / ى -> ی
+                ch == '\u0647' || ch == '\u0629' ||
+                    ch == '\u06C3' -> append('\u06C1') // ه / ة / ۃ -> ہ
+                ch == '\u0622' || ch == '\u0623' ||
+                    ch == '\u0625' || ch == '\u0671' ||
+                    ch == '\u0626' -> append('\u0627') // آ/أ/إ/ٱ/ئ -> ا (ئ: Round 28)
+                ch == '\u0624' -> append('\u0648') // ؤ -> و (Round 28)
+                else -> append(ch)
+            }
         }
-    }.joinToString("")
+    }
 
 // Round 17 Area C (P3): the ONE search-token skeleton, shared
 // by the query side (QaRepository.normalizeToken) and the
@@ -442,6 +474,11 @@ internal fun normalizeUrduDigits(raw: String): String =
         when (ch) {
             in '۰'..'۹' -> ('0' + (ch - '۰'))
             in '٠'..'٩' -> ('0' + (ch - '٠'))
+            // Round 29 Area C (P3): fullwidth digits fold
+            // too — the schedule day fields admitted them
+            // via Char.isDigit() and then failed
+            // toIntOrNull() with a misleading error.
+            in '０'..'９' -> ('0' + (ch - '０'))
             else -> ch
         }
     }.joinToString("")

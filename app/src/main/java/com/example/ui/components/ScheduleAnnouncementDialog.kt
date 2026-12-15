@@ -59,6 +59,7 @@ import com.example.announcements.MAX_ANNOUNCEMENT_BUTTON_LENGTH
 import com.example.announcements.MAX_ANNOUNCEMENT_TITLE_LENGTH
 import com.example.announcements.MAX_ANNOUNCEMENT_URL_LENGTH
 import com.example.announcements.isValidHttpUrlWithHost
+import com.example.data.local.normalizeUrduDigits
 import com.example.qa.truncateSurrogateSafe
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.appOutlinedTextFieldColors
@@ -350,7 +351,7 @@ fun ScheduleAnnouncementDialog(
                     OutlinedTextField(
                         value = inactiveDaysInput,
                         onValueChange = { raw ->
-                            inactiveDaysInput = raw.filter { it.isDigit() }.take(3)
+                            inactiveDaysInput = announcementDayCountInput(raw)
                             validationError = null
                         },
                         label = { Text("Inactive Days Threshold (default 3, max 365)") },
@@ -697,7 +698,7 @@ fun ScheduleAnnouncementDialog(
                 OutlinedTextField(
                     value = durationDaysInput,
                     onValueChange = { raw ->
-                        durationDaysInput = raw.filter { it.isDigit() }.take(3)
+                        durationDaysInput = announcementDayCountInput(raw)
                         validationError = null
                     },
                     label = { Text("Duration in days (default 7, max 365)") },
@@ -1046,6 +1047,18 @@ internal fun isValidHttpUrl(url: String): Boolean =
     isValidHttpUrlWithHost(url)
 
 /**
+ * Round 29 Area C (P3): the day-count fields fold
+ * Urdu/Arabic-Indic/fullwidth digits to ASCII on input
+ * (the shared search fold) — Char.isDigit() admitted
+ * ۹۹۹/٧/７ verbatim and the validators then failed
+ * toIntOrNull() with a misleading "must be at least 1".
+ * Folded on entry, ۹۹۹ shows as 999 and meets the honest
+ * max-365 error; ٧ shows as a valid 7.
+ */
+internal fun announcementDayCountInput(raw: String): String =
+    normalizeUrduDigits(raw).filter { it in '0'..'9' }.take(3)
+
+/**
  * Round 28 Area C (P3): the day-count fields accept three
  * digits (999) but the builder silently clamped duration
  * and inactive-days to 365 (and duration 0 to 1) — the
@@ -1058,7 +1071,12 @@ internal fun isValidHttpUrl(url: String): Boolean =
  * Blank duration is still the documented default (7).
  */
 internal fun announcementInactiveDaysFieldError(input: String): String? {
-    val days = input.trim().toIntOrNull()
+    // Round 29 Area C (P3): fold Urdu/Arabic-Indic/
+    // fullwidth digits first — ۹۹۹ admitted by the input
+    // filter failed toIntOrNull() and reported a
+    // misleading "at least 1" instead of the max error;
+    // ٧ is a valid 7.
+    val days = normalizeUrduDigits(input.trim()).toIntOrNull()
     return when {
         days == null || days < 1 -> "Inactive days must be at least 1."
         days > AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD ->
@@ -1068,7 +1086,7 @@ internal fun announcementInactiveDaysFieldError(input: String): String? {
 }
 
 internal fun announcementDurationDaysFieldError(input: String): String? {
-    val clean = input.trim()
+    val clean = normalizeUrduDigits(input.trim())
     if (clean.isEmpty()) return null // blank = default 7
     val days = clean.toIntOrNull()
     return when {

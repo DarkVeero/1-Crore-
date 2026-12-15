@@ -1441,7 +1441,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
         }.joinToString("")
         var base = digitsNormalised
-            .replace(Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*\\d+"), "")
+            // Round 29 Area C (P3): strip a decimal volume
+            // whole — "Jild 2.5" left ".5" behind and the 5
+            // rode into the base key ("bahar5|").
+            .replace(
+                Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
+                ""
+            )
         // A trailing bare number ("Bahar-e-Shariat 1", "بہار شریعت ۲"
         // — digits already normalised above) is a volume suffix, not
         // part of the title — strip it, but ONLY when a volume was
@@ -1468,8 +1474,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // entirely and every volume came back unordered. Latin + Urdu digits.
     internal fun requestedVolume(query: String): Int? {
         val normalized = normalizeUrduDigits(query)
-        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+)").find(normalized)
-            ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
+        // Round 29 Area C (P3): capture a decimal whole,
+        // like the Round 28 stored side — "Jild 2.5" used
+        // to truncate to volume 2. A fractional request is
+        // unparseable as a volume: no volume constraint
+        // (search proceeds over all volumes), never a
+        // silent volume 2. "Jild 2.0" is volume 2, exactly
+        // as stored.
+        val match = Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume)").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -1486,10 +1499,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // group 2 — picking group 2 first read "jild" as the
         // number and returned null. Take the numeric group,
         // whichever side of the volume word it sits on.
-        val digits = match?.groupValues?.drop(1)
-            ?.firstOrNull { it.isNotEmpty() && it.all { c -> c.isDigit() } }
-        return digits?.toLongOrNull()
-            ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
+        return parseQueryVolumeMatch(match)
     }
 
     // Round 16 Area C (P3-3): the bare-volume match for
@@ -1503,11 +1513,36 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "saal", "year", "darja", "class", "سال", "درجہ", "جماعت"
         )
         if (darjaOrYearWords.any { containsWordTrigger(lower, it) }) return null
-        val match = Regex("""(?:^|\s)(\d{1,4})\s*$""")
+        // Round 29 Area C (P3): a trailing decimal is
+        // captured whole — "Bahar-e-Shariat 2.5" matched
+        // the bare 5 and filtered to volume 5.
+        val match = Regex("""(?:^|\s)(\d{1,4}(?:\.\d+)?)\s*$""")
             .find(normalizedQuery.trim()) ?: return null
         val namePart = normalizedQuery.trim().substring(0, match.range.first)
         if (namePart.none { it.isLetter() }) return null
         return match
+    }
+
+    // Round 29 Area C (P3): the numeric group of a volume
+    // query match, judged whole like the stored side
+    // (Round 28): integral decimal (2.0) is that volume,
+    // fractional (2.5) is no volume at all — the caller
+    // proceeds unconstrained, never truncated to 2 (or,
+    // bare-trailing, to the 5 after the dot). Bounded as
+    // before (Round 14): overflow / 0 read as no volume.
+    private fun parseQueryVolumeMatch(match: MatchResult?): Int? {
+        val digits = match?.groupValues?.drop(1)
+            ?.firstOrNull { group ->
+                group.isNotEmpty() &&
+                    group.all { c -> c.isDigit() || c == '.' } &&
+                    group.any { c -> c.isDigit() }
+            } ?: return null
+        val number = digits.toLongOrNull()
+            ?: digits.toDoubleOrNull()
+                ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
+                ?.toLong()
+        return number
+            ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }
 
     // Fix 277 (B-NEW-4): keep only the requested volume when at least
@@ -1544,8 +1579,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3; no number -> all.
     internal fun firstVolumesCount(query: String): Int? {
         val normalized = normalizeUrduDigits(query)
-        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+)").find(normalized)
-            ?: Regex("(?i)(\\d+)\\s*(jild|جلد|volume)").find(normalized)
+        // Round 29 Area C (P3): decimal captured whole —
+        // "pehli 2.5 jild" truncated to first 2; a
+        // fractional count is unparseable (null = all
+        // volumes, the no-number meaning), never first 2.
+        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume)").find(normalized)
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
         // and "jild 0" filtered to a volume that cannot exist.
@@ -1554,10 +1593,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // group 2 — picking group 2 first read "jild" as the
         // number and returned null. Take the numeric group,
         // whichever side of the volume word it sits on.
-        val digits = match?.groupValues?.drop(1)
-            ?.firstOrNull { it.isNotEmpty() && it.all { c -> c.isDigit() } }
-        return digits?.toLongOrNull()
-            ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
+        return parseQueryVolumeMatch(match)
     }
 
     // Fix 270: a set is the named book's volumes only (not its sharh /

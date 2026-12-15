@@ -219,8 +219,17 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // raw set below is the genericity judge; the
         // skeleton set only marks which skeletons need the
         // raw check (see scoreQaEntries).
+        // Round 29 Area C (P3): durud (and its darud/dorud
+        // spellings) skeletonize to the same drd but were
+        // missing here, so the non-generic-collision
+        // exception counted the raw keyword "durud" — carried
+        // by most Durood entries — as distinctive signal and
+        // a one-word "durud" query flooded through the
+        // single-keyword floor exactly as "durood" did before
+        // Round 19. dard stays out: a real word, not generic.
         private val GENERIC_MATCH_RAW_TOKENS = listOf(
-            "durood", "darood", "dorood", "fazilat", "fazeelat",
+            "durood", "darood", "dorood", "durud", "darud",
+            "dorud", "fazilat", "fazeelat",
             "fazail", "sharif", "shareef", "pak", "salat",
             "salaat", "salawat", "salam", "salaam", "virtue",
             "blessing", "blessings",

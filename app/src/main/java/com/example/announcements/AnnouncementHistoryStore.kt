@@ -217,10 +217,26 @@ object AnnouncementHistoryStore {
         } else {
             recordedAtMillis
         }
-        val mergedItem = if (previous != null && announcement.body.isBlank()) {
-            previous.announcement
-        } else {
-            announcement
+        // Round 29 Area C (P3): a blank body means "body
+        // unchanged" (a title-only newer version, or a
+        // status re-record), never "resurrect the whole
+        // previous copy". The old merge kept the previous
+        // title/window/audience/button/updatedAtMillis
+        // while advancing recordedAtMillis/status, so a
+        // title-only edit never showed its new title. A
+        // title-carrying version that is not older than
+        // the stored one now wins every field it carries
+        // and borrows only the previous body; a blank
+        // title+body re-record (pure status upgrade) and
+        // an older version keep the previous copy whole.
+        val mergedItem = when {
+            previous == null -> announcement
+            announcement.body.isNotBlank() -> announcement
+            announcement.title.isBlank() -> previous.announcement
+            announcement.updatedAtMillis <
+                previous.announcement.updatedAtMillis ->
+                previous.announcement
+            else -> announcement.copy(body = previous.announcement.body)
         }
         val newEntry = AnnouncementHistoryEntry(
             announcement = mergedItem,

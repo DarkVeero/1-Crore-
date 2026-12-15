@@ -92,8 +92,13 @@ import com.example.ui.theme.PureBlack
 // text or carrying a bidi mark opened a wrong path.
 // They stop the match too; real non-ASCII path letters
 // (IDN-style paths) are NOT banned and stay in the match.
+// Round 29 Area C (P3): the fullwidth OPENING brackets
+// （［｛ were missing (only the closers stopped the
+// match), so https://example.com（note） linkified
+// through （note; the remaining format characters
+// U+2061-U+2064 and U+206A-U+206F rode inside too.
 private val URL_REGEX = Regex(
-    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060\u034F\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\uFF09\uFF3D\uFF5D\uFF5C\uFF3C\uFF3E\u3001]+""",
+    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\uFF0C\u3002\uFF1F\uFF01\uFF1B\uFF1A\uFF08\uFF09\uFF3B\uFF3D\uFF5B\uFF5D\uFF5C\uFF3C\uFF3E\u3001]+""",
     RegexOption.IGNORE_CASE
 )
 

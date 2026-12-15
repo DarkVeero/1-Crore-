@@ -319,6 +319,37 @@ object AnnouncementNotificationHelper {
         }
     }
 
+    /**
+     * Round 29 Area C (P3): retract EVERY posted
+     * announcement tray item, not only the ids still in
+     * the schedule store. Sign-out teardown cancelled
+     * store ids, but a posted item whose copy had left
+     * the store (cap-evicted at post time, pruned after
+     * dispatch) survived sign-out/delete — its title/body
+     * (audience-targeted: inactive / daily-target
+     * incomplete) and its tap intent stayed in the tray
+     * for the next account, the reminder tray's old hole.
+     * Identity is the announcement channel (API 26+,
+     * which also catches legacy untagged hash-id copies)
+     * or the tagged id-4000 form; other notifications
+     * (reminders 2001/2002) are untouched.
+     */
+    fun cancelAllTrayNotifications(context: Context) {
+        runCatching {
+            val nm = context.applicationContext
+                .getSystemService(Context.NOTIFICATION_SERVICE)
+                as? NotificationManager ?: return
+            for (active in nm.activeNotifications) {
+                val isAnnouncement =
+                    (active.id == ANNOUNCEMENT_TRAY_NOTIFICATION_ID &&
+                        active.tag?.startsWith("announcement:") == true) ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            active.notification.channelId == CHANNEL_ID)
+                if (isAnnouncement) nm.cancel(active.tag, active.id)
+            }
+        }
+    }
+
     fun extractLaunchRequestFromIntent(intent: Intent?): AnnouncementLaunchRequest? {
         if (intent == null) return null
         val extras = intent.extras ?: return null

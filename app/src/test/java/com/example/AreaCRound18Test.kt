@@ -308,8 +308,14 @@ class AreaCRound18Test {
                 }
             )
         }
-        // The parser side: those forms are open-ended.
-        listOf<Any?>(0L, -5L, true, false, null).forEach { raw ->
+        // The parser side: Round 29 Area C superseded the
+        // open-ended-malformed reading — an explicit
+        // present-but-non-positive/malformed end is now
+        // expired (0), fail closed; only an absent (null)
+        // end stays open-ended. The scoped fetch above
+        // still covers those docs so the parser sees and
+        // expires them.
+        listOf<Any?>(0L, -5L, true, false).forEach { raw ->
             val parsed = AnnouncementParser
                 .parseAnnouncementDocument(
                     id = "a1",
@@ -320,10 +326,19 @@ class AreaCRound18Test {
                     ),
                     allowInactiveOrExpired = true
                 )
-            assertEquals(
-                Long.MAX_VALUE, parsed?.endAtMillis
-            )
+            assertEquals(0L, parsed?.endAtMillis)
         }
+        val absent = AnnouncementParser
+            .parseAnnouncementDocument(
+                id = "a1",
+                data = mapOf(
+                    "title" to "T", "body" to "B",
+                    "startAtMillis" to now - day,
+                    "endAtMillis" to null
+                ),
+                allowInactiveOrExpired = true
+            )
+        assertEquals(Long.MAX_VALUE, absent?.endAtMillis)
     }
 
     // P3-3: one fazilat keyword returns the Durood entry;

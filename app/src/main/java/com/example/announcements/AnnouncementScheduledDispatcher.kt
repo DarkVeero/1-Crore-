@@ -193,6 +193,15 @@ object AnnouncementScheduledDispatcher {
         allIds.forEach {
             AnnouncementNotificationHelper.cancelTrayNotification(appContext, it)
         }
+        // Round 29 Area C (P3): plus every announcement
+        // tray item still posted whose id is no longer in
+        // the store (cap-evicted / pruned after dispatch)
+        // — the per-id cancels above could not name it,
+        // so it survived into the next account's tray.
+        // Delete reaches here through signOutUser's
+        // teardown, like the reminder cancelAll.
+        AnnouncementNotificationHelper
+            .cancelAllTrayNotifications(appContext)
     }
 
     // Round 11 Area C (P3-2): fresh tombstone read for one item.

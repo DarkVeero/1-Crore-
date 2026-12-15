@@ -1051,7 +1051,15 @@ object AnnouncementParser {
             defaultMillis = Long.MAX_VALUE,
             // Round 14 Area C (P3-1): ONLY the end keeps the
             // open-ended Long.MAX_VALUE sentinel.
-            preserveOpenEnded = true
+            preserveOpenEnded = true,
+            // Round 29 Area C (P3): fail closed — an
+            // explicit present-but-non-positive/malformed
+            // end is expired (0), not open-ended forever.
+            // Only an ABSENT end keeps the sentinel. (This
+            // supersedes the Round 18 open-ended-malformed
+            // reading; the scoped fetch still covers those
+            // docs, the parser now expires them.)
+            failClosedWhenPresent = true
         )
         if (!allowInactiveOrExpired && endAtMillis < effectiveStartMillis) return null
 
@@ -1421,10 +1429,22 @@ object AnnouncementParser {
     // due now. An explicit zero with NO valid alias keeps
     // its old meaning (the first present candidate parses
     // with the real default).
+    // Round 29 Area C (P3): [failClosedWhenPresent] (the
+    // end field only) breaks that last rule on purpose:
+    // an explicit endAt/endAtMillis of 0/negative (or a
+    // malformed present value) with no valid alias is
+    // EXPIRED (0), never the open-ended default — a
+    // malformed end used to stay eligible forever. An
+    // absent end still takes the open-ended default, and
+    // a valid alias beside a malformed primary still
+    // wins. Start/scheduled keep the old meaning: an
+    // explicit 0 there is "due now", the same as absent,
+    // and a future scheduledAt still gates via maxOf.
     internal fun parseTimestampAlias(
         values: List<Any?>,
         defaultMillis: Long,
-        preserveOpenEnded: Boolean = false
+        preserveOpenEnded: Boolean = false,
+        failClosedWhenPresent: Boolean = false
     ): Long {
         val present = values.filter { raw ->
             raw != null && !(raw is String && raw.isBlank())
@@ -1437,8 +1457,11 @@ object AnnouncementParser {
             )
             if (parsed != Long.MIN_VALUE && parsed > 0L) return parsed
         }
-        val first = present.firstOrNull() ?: return defaultMillis
-        return parseTimestampMillis(first, defaultMillis, preserveOpenEnded)
+        if (present.isEmpty()) return defaultMillis
+        if (failClosedWhenPresent) return 0L
+        return parseTimestampMillis(
+            present.first(), defaultMillis, preserveOpenEnded
+        )
     }
 
     // Round 14 Area C (P3-3): strict boolean — urgent bypasses
