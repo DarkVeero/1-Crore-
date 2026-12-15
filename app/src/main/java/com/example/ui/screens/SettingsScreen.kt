@@ -1798,6 +1798,27 @@ internal fun editPlanYearsInputInvalid(
         editPlanYearsOutOfRange(yearsInput, remainingCount)
 }
 
+/**
+ * Round 22 Area A P3-1: Save gate for EditPlan. It must
+ * NOT re-check the raw years text for out-of-range: the
+ * years field often holds a COMPUTED, 2-decimal formatted
+ * value, and with a small remaining count that rounding
+ * reads back as out of range — remaining 10 at 1/day
+ * formats to "0.03" years, which implies 0.91/day, so
+ * the old `!yearsOutOfRange` gate disabled Save on open
+ * with no error shown. A years value the user actually
+ * TYPED out of range already sets yearsEditInvalid (via
+ * editPlanYearsInputInvalid in onValueChange), so that
+ * flag alone blocks Save; the computed value never does.
+ */
+internal fun editPlanSaveEnabled(
+    parsedDaily: Int,
+    dailyOverMax: Boolean,
+    yearsEditInvalid: Boolean,
+    targetComplete: Boolean
+): Boolean = parsedDaily > 0 && !dailyOverMax &&
+    (!yearsEditInvalid || targetComplete)
+
 @Composable
 private fun EditPlanDialog(
     initialDailyTarget: Int,
@@ -1966,9 +1987,16 @@ private fun EditPlanDialog(
                 }
                 BlackPillButton(
                     text = "Save",
-                    enabled = parsedDaily > 0 && !dailyOverMax &&
-                        !yearsOutOfRange &&
-                        (!yearsEditInvalid || targetComplete),
+                    // P3-1: no raw !yearsOutOfRange gate —
+                    // computed formatted years (remaining
+                    // 10, 1/day -> "0.03") read back out
+                    // of range and blocked Save silently;
+                    // typed-invalid years already block
+                    // via yearsEditInvalid.
+                    enabled = editPlanSaveEnabled(
+                        parsedDaily, dailyOverMax,
+                        yearsEditInvalid, targetComplete
+                    ),
                     onClick = { onSave(parsedDaily) }
                 )
             }

@@ -654,6 +654,29 @@ private fun CreateOrEditCustomCounterDialog(
         (targetInput.toLongOrNull() ?: 0L) > 100_000_000L
     val countOverMax =
         (countInput.toLongOrNull() ?: 0L) > 100_000_000L
+    // Round 22 Area A P3-2: touched-only errors — the
+    // create dialog used to open with blank name/target
+    // already red. An error shows once its field was
+    // edited or Save was attempted while invalid.
+    var nameTouched by remember(initialName) { mutableStateOf(false) }
+    var targetTouched by remember(initialTarget) { mutableStateOf(false) }
+    var countTouched by remember(initialCount) { mutableStateOf(false) }
+    var submitAttempted by remember { mutableStateOf(false) }
+    val attemptInteraction = remember { MutableInteractionSource() }
+    val showNameError = showFieldError(
+        cleanName.isEmpty(), nameTouched, submitAttempted
+    )
+    val showTargetError = showFieldError(
+        targetOverMax || targetInput.isBlank() ||
+            targetInput.toLongOrNull() == 0L,
+        targetTouched, submitAttempted
+    )
+    val showCountError = showFieldError(
+        countOverMax || countInput.isBlank(),
+        countTouched, submitAttempted
+    )
+    val saveEnabled = cleanName.isNotEmpty() &&
+        parsedTarget != null && parsedCount != null
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -670,12 +693,16 @@ private fun CreateOrEditCustomCounterDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = nameInput,
-                    onValueChange = { if (it.trim().length <= 80 || it.length < nameInput.length) nameInput = it },
+                    onValueChange = {
+                        nameTouched = true
+                        if (it.trim().length <= 80 || it.length < nameInput.length) nameInput = it
+                    },
                     label = { Text("Counter Name") },
                     // P3-7: blank name explains the
-                    // disabled Save.
-                    isError = cleanName.isEmpty(),
-                    supportingText = if (cleanName.isEmpty()) {
+                    // disabled Save; P3-2: only once
+                    // touched / Save attempted.
+                    isError = showNameError,
+                    supportingText = if (showNameError) {
                         { Text("Enter a counter name.") }
                     } else {
                         null
@@ -688,12 +715,14 @@ private fun CreateOrEditCustomCounterDialog(
                 )
                 OutlinedTextField(
                     value = targetInput,
-                    onValueChange = { raw -> targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
+                    onValueChange = { raw ->
+                        targetTouched = true
+                        targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                    },
                     label = { Text("Target Count") },
-                    isError = targetOverMax ||
-                        targetInput.isBlank() ||
-                        targetInput.toLongOrNull() == 0L,
+                    isError = showTargetError,
                     supportingText = when {
+                        !showTargetError -> null
                         targetOverMax -> {
                             { Text("Maximum is 100,000,000.") }
                         }
@@ -717,11 +746,14 @@ private fun CreateOrEditCustomCounterDialog(
                 if (initialCount != null) {
                     OutlinedTextField(
                         value = countInput,
-                        onValueChange = { raw -> countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
+                        onValueChange = { raw ->
+                            countTouched = true
+                            countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                        },
                         label = { Text("Current Count") },
-                        isError = countOverMax ||
-                            countInput.isBlank(),
+                        isError = showCountError,
                         supportingText = when {
+                            !showCountError -> null
                             countOverMax -> {
                                 { Text("Maximum is 100,000,000.") }
                             }
@@ -745,16 +777,27 @@ private fun CreateOrEditCustomCounterDialog(
                 TextButton(onClick = onDismiss) {
                     Text("Cancel", color = palette.onCardSubtext)
                 }
-                BlackPillButton(
-                    text = confirmLabel,
-                    enabled = cleanName.isNotEmpty() && parsedTarget != null && parsedCount != null,
-                    onClick = {
-                        if (cleanName.isNotEmpty() && parsedTarget != null && parsedCount != null) {
-                            onSave(cleanName, parsedTarget, parsedCount)
-                        }
-                    },
-                    modifier = Modifier.testTag("save_custom_counter_button")
-                )
+                // P3-2: disabled Save still takes the tap
+                // as a submit attempt via the wrapper, so
+                // untouched blank fields reveal why.
+                Box(
+                    modifier = Modifier.clickable(
+                        interactionSource = attemptInteraction,
+                        indication = null,
+                        enabled = !saveEnabled
+                    ) { submitAttempted = true }
+                ) {
+                    BlackPillButton(
+                        text = confirmLabel,
+                        enabled = saveEnabled,
+                        onClick = {
+                            if (cleanName.isNotEmpty() && parsedTarget != null && parsedCount != null) {
+                                onSave(cleanName, parsedTarget, parsedCount)
+                            }
+                        },
+                        modifier = Modifier.testTag("save_custom_counter_button")
+                    )
+                }
             }
         }
     )

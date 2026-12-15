@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -82,6 +84,23 @@ internal fun setupYearsInputInvalid(yearsInput: String): Boolean {
         setupYearsOutOfRange(yearsInput)
 }
 
+/**
+ * Round 22 Area A P3-2: touched-only field errors. A
+ * blank/invalid field must not open red with an error
+ * message before the user has done anything (Custom
+ * create, Log a Date and Setup all did). The error —
+ * which explains why Save/Start is disabled — shows
+ * only once the field itself was edited (touched) or a
+ * submit was attempted with it still invalid. The
+ * disabled confirm button stays tappable through a
+ * wrapper so that attempt can reveal the errors.
+ */
+internal fun showFieldError(
+    invalid: Boolean,
+    touched: Boolean,
+    submitAttempted: Boolean
+): Boolean = invalid && (touched || submitAttempted)
+
 /** P3-4 summary daily line: the TYPED daily value, never
  *  the clamped one; invalid years edit shows invalid. */
 internal fun setupSummaryDailyText(
@@ -120,6 +139,13 @@ fun SetupScreen(
     // value drives, years reformats); a computed "0.00"
     // years at max daily never sets it.
     var yearsEditInvalid by remember { mutableStateOf(false) }
+    // P3-2: touched-only errors — a blank name must not
+    // open red; its error shows after the field is
+    // edited or Start is attempted while invalid.
+    var nameTouched by remember { mutableStateOf(false) }
+    var dailyTouched by remember { mutableStateOf(false) }
+    var submitAttempted by remember { mutableStateOf(false) }
+    val attemptInteraction = remember { MutableInteractionSource() }
     // C-P3-2: typed 0 must stay 0 (Start disabled) — the old coerceIn
     // turned 0 into 1 and enabled Start with a 1/day plan.
     val parsedDaily = dailyInput.toIntOrNull()?.takeIf { it > 0 }?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
@@ -132,6 +158,25 @@ fun SetupScreen(
     } else {
         0.0
     }
+    // P3-2: which errors are visible yet (touched-only).
+    // Years already is: yearsEditInvalid only ever sets
+    // from a typed years edit.
+    val showNameError = showFieldError(
+        nameInput.isBlank() || nameInput.trim().length > 60,
+        nameTouched, submitAttempted
+    )
+    val showDailyError = showFieldError(
+        dailyOverMax || dailyInput.isBlank() ||
+            dailyInput.toLongOrNull() == 0L,
+        dailyTouched, submitAttempted
+    )
+    // P3-1 twin: no raw !yearsOutOfRange gate — a typed
+    // out-of-range years already sets yearsEditInvalid,
+    // and a computed formatted years must never block.
+    val startEnabled = parsedDaily > 0 && !dailyOverMax &&
+        !yearsEditInvalid &&
+        nameInput.isNotBlank() &&
+        nameInput.trim().length <= 60
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
@@ -189,15 +234,19 @@ fun SetupScreen(
                         // warning below says it must come down to
                         // 60 before Start (no silent truncation).
                         onValueChange = {
+                            nameTouched = true
                             if (it.trim().length <= 60 || it.length < nameInput.length) {
                                 nameInput = it
                             }
                         },
                         label = { Text("Your Name (Display Name)") },
                         singleLine = true,
-                        isError = nameInput.isBlank() ||
-                            nameInput.trim().length > 60,
+                        // P3-2: red + explanation only once
+                        // touched or Start attempted — a
+                        // blank name does not open red.
+                        isError = showNameError,
                         supportingText = when {
+                            !showNameError -> null
                             // P3-7: blank name explains
                             // the disabled Start.
                             nameInput.isBlank() -> {
@@ -291,6 +340,7 @@ fun SetupScreen(
                             val filtered = GroupLogic
                                 .normalizeDigitInput(raw)
                                 .filter { it.isDigit() }.take(12)
+                            dailyTouched = true
                             dailyInput = filtered
                             yearsEditInvalid = false
                             val daily = filtered.toLongOrNull()
@@ -301,6 +351,8 @@ fun SetupScreen(
                         },
                         label = { Text("Daily Target") },
                         supportingText = when {
+                            // P3-2: touched-only error.
+                            !showDailyError -> null
                             dailyOverMax -> {
                                 {
                                     Text(
@@ -329,9 +381,7 @@ fun SetupScreen(
                             }
                             else -> null
                         },
-                        isError = dailyOverMax ||
-                            dailyInput.isBlank() ||
-                            dailyInput.toLongOrNull() == 0L,
+                        isError = showDailyError,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = appOutlinedTextFieldColors(),
@@ -414,19 +464,29 @@ fun SetupScreen(
                 }
             }
 
-            BlackPillButton(
-                text = "Start Journey",
-                enabled = parsedDaily > 0 && !dailyOverMax &&
-                    !yearsOutOfRange && !yearsEditInvalid &&
-                    nameInput.isNotBlank() &&
-                    nameInput.trim().length <= 60,
-                onClick = {
-                    onCompleteSetup(nameInput.trim(), parsedDaily)
-                },
+            // P3-2: while Start is disabled the wrapper
+            // still takes the tap as a submit attempt, so
+            // the untouched invalid fields reveal why.
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("setup_start_button")
-            )
+                    .clickable(
+                        interactionSource = attemptInteraction,
+                        indication = null,
+                        enabled = !startEnabled
+                    ) { submitAttempted = true }
+            ) {
+                BlackPillButton(
+                    text = "Start Journey",
+                    enabled = startEnabled,
+                    onClick = {
+                        onCompleteSetup(nameInput.trim(), parsedDaily)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("setup_start_button")
+                )
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -554,6 +556,22 @@ private fun AddPastDateDialog(
     val existingCount = existingByDate[dateInput.trim()] ?: 0L
     val isMeaningfulSave = parsedCount != null &&
         (parsedCount > 0L || existingCount > 0L)
+    // Round 22 Area A P3-2: touched-only errors — the
+    // dialog used to open with the blank count already
+    // red. An error shows once its field was edited or
+    // Save was attempted while invalid.
+    var dateTouched by remember(today) { mutableStateOf(false) }
+    var countTouched by remember { mutableStateOf(false) }
+    var submitAttempted by remember { mutableStateOf(false) }
+    val attemptInteraction = remember { MutableInteractionSource() }
+    val showDateError = showFieldError(
+        dateError != null, dateTouched, submitAttempted
+    )
+    val showCountError = showFieldError(
+        countOverMax || countInput.isBlank(),
+        countTouched, submitAttempted
+    )
+    val saveEnabled = validDate && isMeaningfulSave
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -576,13 +594,18 @@ private fun AddPastDateDialog(
                     // different valid date. Urdu digits
                     // normalize (P3-4).
                     onValueChange = {
+                        dateTouched = true
                         dateInput = GroupLogic
                             .normalizeDigitInput(it)
                     },
                     label = { Text("Date (YYYY-MM-DD)") },
-                    isError = dateError != null,
-                    supportingText = dateError?.let { error ->
-                        { Text(error) }
+                    isError = showDateError,
+                    supportingText = if (showDateError) {
+                        dateError?.let { error ->
+                            { Text(error) }
+                        }
+                    } else {
+                        null
                     },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
@@ -590,9 +613,13 @@ private fun AddPastDateDialog(
                 )
                 OutlinedTextField(
                     value = countInput,
-                    onValueChange = { raw -> countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
-                    isError = countOverMax || countInput.isBlank(),
+                    onValueChange = { raw ->
+                        countTouched = true
+                        countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                    },
+                    isError = showCountError,
                     supportingText = when {
+                        !showCountError -> null
                         countOverMax -> {
                             { Text("Maximum is 100,000,000.") }
                         }
@@ -610,7 +637,9 @@ private fun AddPastDateDialog(
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (parsedCount == 0L && existingCount == 0L) {
+                if (parsedCount == 0L && existingCount == 0L &&
+                    (countTouched || submitAttempted)
+                ) {
                     Text(
                         text = "Enter a count above 0 to log this date.",
                         style = MaterialTheme.typography.bodySmall,
@@ -624,15 +653,26 @@ private fun AddPastDateDialog(
                 TextButton(onClick = onDismiss) {
                     Text("Cancel", color = palette.onCardSubtext)
                 }
-                BlackPillButton(
-                    text = "Save",
-                    enabled = validDate && isMeaningfulSave,
-                    onClick = {
-                        if (validDate && isMeaningfulSave && parsedCount != null) {
-                            onSave(dateInput.trim(), parsedCount)
+                // P3-2: disabled Save still takes the tap
+                // as a submit attempt via the wrapper, so
+                // the untouched blank count reveals why.
+                Box(
+                    modifier = Modifier.clickable(
+                        interactionSource = attemptInteraction,
+                        indication = null,
+                        enabled = !saveEnabled
+                    ) { submitAttempted = true }
+                ) {
+                    BlackPillButton(
+                        text = "Save",
+                        enabled = saveEnabled,
+                        onClick = {
+                            if (validDate && isMeaningfulSave && parsedCount != null) {
+                                onSave(dateInput.trim(), parsedCount)
+                            }
                         }
-                    }
-                )
+                    )
+                }
             }
         }
     )
