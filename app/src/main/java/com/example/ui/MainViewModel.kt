@@ -2509,6 +2509,20 @@ class MainViewModel(
         }
     }
 
+    // Round 9 Area C (P2-2): the stored copy is another
+    // account's preserved pending work — this account's tap /
+    // refresh must neither show it nor destroy it. It stays
+    // for its owner (whose retry meets the cloud state).
+    private fun isOtherAccountPendingCopy(announcementId: String): Boolean {
+        val stored = AnnouncementScheduleStore
+            .getAnnouncementById(appContext, announcementId) ?: return false
+        if (!stored.isPendingWork) return false
+        val owner = AnnouncementScheduleStore.pendingOwnerOf(
+            stored, AnnouncementScheduleStore.pendingOwnerUserId(appContext)
+        )
+        return owner != null && owner != currentUserId
+    }
+
     fun deleteAnnouncement(
         item: AnnouncementItem,
         onComplete: ((Boolean, String) -> Unit)? = null
@@ -2826,10 +2840,10 @@ class MainViewModel(
                 // Round 6 Area C (P2): except when a pending unpause
                 // stamped newer than this cloud pause wins — its tray
                 // copy is the live one.
-                val pendingUnpauseIsNewer = stored.active &&
-                    (!stored.cloudPublished || stored.needsRepush) &&
-                    cloudItem.updatedAtMillis > 0L &&
-                    stored.updatedAtMillis > cloudItem.updatedAtMillis
+                // Round 9 Area C (P2-3): includes the
+                // production version-0 pending copy.
+                val pendingUnpauseIsNewer = AnnouncementScheduleStore
+                    .isPendingIntentNewerThanPause(stored, cloudItem.updatedAtMillis)
                 if (!pendingUnpauseIsNewer) {
                     cancelTrayNotification(cloudItem.id)
                 }
@@ -2890,7 +2904,11 @@ class MainViewModel(
         val fetchResult = fetchFn(nowMillis)
         if (isDirectAnnouncementFlow.value || refreshToken != announcementRefreshToken.get()) return
 
-        val localActive = AnnouncementScheduleStore.getActiveAnnouncementsAt(appContext, nowMillis)
+        // Round 9 Area C (P2-1): popup candidates partitioned
+        // by owner — another account's preserved pending
+        // announcement must not pop up here.
+        val localActive = AnnouncementScheduleStore
+            .getActiveAnnouncementsAtForUser(appContext, nowMillis, currentUserId)
         val milestoneCandidates = MilestoneAnnouncementManager.getEligibleMilestoneCandidates(
             context = appContext,
             userId = currentUserId,
@@ -2978,7 +2996,12 @@ class MainViewModel(
                     userId = currentUserId,
                     announcementId = deletedId
                 )
-                AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, deletedId)
+                // Round 9 Area C (P2-2): never destroy another
+                // account's preserved pending copy here.
+                if (!isOtherAccountPendingCopy(deletedId)) {
+                    AnnouncementScheduledDispatcher
+                        .cancelScheduledAnnouncement(appContext, deletedId)
+                }
             }
             if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
                 isCurrentAnnouncementShownRecorded = false
@@ -3087,7 +3110,8 @@ class MainViewModel(
                     latestCloudAnnouncementsForHistory = null
                     lastHistoryCloudFetchMillis = System.currentTimeMillis()
                     applyMergedAnnouncementHistory(cloudAnnouncements = null)
-                    val localActive = AnnouncementScheduleStore.getActiveAnnouncementsAt(appContext, now)
+                    val localActive = AnnouncementScheduleStore
+                        .getActiveAnnouncementsAtForUser(appContext, now, currentUserId)
                     if (localActive.isEmpty() && milestoneCandidates.isEmpty()) {
                         activeAnnouncementFlow.value = null
                     }
@@ -3112,7 +3136,10 @@ class MainViewModel(
                             userId = currentUserId,
                             announcementId = deletedId
                         )
-                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(appContext, deletedId)
+                        if (!isOtherAccountPendingCopy(deletedId)) {
+                            AnnouncementScheduledDispatcher
+                                .cancelScheduledAnnouncement(appContext, deletedId)
+                        }
                     }
                     if (activeAnnouncementFlow.value?.id in fetchResult.deletedIds) {
                         isCurrentAnnouncementShownRecorded = false
@@ -3123,7 +3150,8 @@ class MainViewModel(
                 // performAnnouncementRefresh — the retry runs precisely
                 // when the first fetch failed.
                 syncScheduleStoreWithCloud(fetchResult.items, now, fetchResult.futureItems)
-                val localActive = AnnouncementScheduleStore.getActiveAnnouncementsAt(appContext, now)
+                val localActive = AnnouncementScheduleStore
+                    .getActiveAnnouncementsAtForUser(appContext, now, currentUserId)
                 val mergedCandidates = buildList {
                     val seenIds = mutableSetOf<String>()
                     val deletedIds = fetchResult.deletedIds.toSet()
@@ -3249,6 +3277,12 @@ class MainViewModel(
                     isDirectAnnouncementFlow.value = false
                     activeAnnouncementFlow.value = null
                 }
+                // Round 9 Area C (P2-2): another account's
+                // preserved pending copy is not this tap's to
+                // tombstone, overwrite or re-arm — only the
+                // popup/queue cleanup below applies.
+                val otherAccountPending =
+                    isOtherAccountPendingCopy(request.announcementId)
                 // Round 3 Area C: a milestone is never tombstoned
                 // by a tap refusal — its history entry is permanent
                 // and completion is tracked separately.
@@ -3261,9 +3295,11 @@ class MainViewModel(
                                 .cancel(item.id.hashCode() + 4000)
                         }
                     }
-                    AnnouncementScheduleStore.removeAnnouncement(
-                        appContext, request.announcementId, item.updatedAtMillis
-                    )
+                    if (!otherAccountPending) {
+                        AnnouncementScheduleStore.removeAnnouncement(
+                            appContext, request.announcementId, item.updatedAtMillis
+                        )
+                    }
                     // Round 5 Area C (P2): expiry purge — versioned
                     // tombstone, so an owner extension of this same
                     // doc (newer version) can still be delivered.
@@ -3277,7 +3313,7 @@ class MainViewModel(
                         expiryVersionMillis = item.updatedAtMillis,
                         isExpiryPurge = true
                     )
-                } else {
+                } else if (!otherAccountPending) {
                     // Keep the freshest copy so an unpause / the start
                     // time / rejoining the audience shows current
                     // content; preservePendingLocalEdit protects an
@@ -3337,7 +3373,30 @@ class MainViewModel(
                 }
             }
 
-            val localSaved = AnnouncementScheduleStore.getAnnouncementById(appContext, request.announcementId)
+            // Round 9 Area C (P2-2): owner-check the tray tap.
+            // The stored copy may be another account's preserved
+            // pending announcement (its tray copy survived
+            // sign-out before this round) — showing it here
+            // leaked it to this account, and the refusal /
+            // missing branches below destroyed it. A copy that
+            // is not dispatchable for this user is treated as
+            // absent locally; the live cloud copy below may
+            // still show (announcements are global once
+            // published), and destructive branches re-check
+            // isOtherAccountPendingCopy before touching the
+            // store. Milestones are exempt: generic content,
+            // per-user completion tracked separately.
+            val storedLocalSaved = AnnouncementScheduleStore
+                .getAnnouncementById(appContext, request.announcementId)
+            val localSaved = storedLocalSaved?.takeIf { stored ->
+                MilestoneAnnouncementManager
+                    .hasMilestoneIdPrefix(request.announcementId) ||
+                    AnnouncementScheduleStore.isItemDispatchableForUser(
+                        stored, currentUserId,
+                        AnnouncementScheduleStore.storeOwnerUserId(appContext),
+                        AnnouncementScheduleStore.pendingOwnerUserId(appContext)
+                    )
+            }
             val hasFallbackContent = !request.fallbackTitle.isNullOrBlank() || !request.fallbackBody.isNullOrBlank()
             // Fix 119 (Round 7 A-P2-2): a paused local copy must not flash
             // on screen from a tray tap — the fetch below is authoritative.
@@ -3497,7 +3556,12 @@ class MainViewModel(
                 dropQueuedActionWithFeedback(
                     "This announcement is no longer available."
                 )
-                AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId)
+                // Round 9 Area C (P2-2): another account's
+                // preserved pending copy survives this tap.
+                if (!isOtherAccountPendingCopy(request.announcementId)) {
+                    AnnouncementScheduleStore
+                        .removeAnnouncement(appContext, request.announcementId)
+                }
                 // Fix R3-A-P2-4 (Round 3): the deleted content was already
                 // put on screen and recorded SHOWN above, before the server
                 // check ran — purge the history entry too, or the deleted

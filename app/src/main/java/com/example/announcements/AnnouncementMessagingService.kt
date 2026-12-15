@@ -49,6 +49,42 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         }
     }
 
+    // Round 9 Area C (P3-5): the same owner guard the parsed
+    // announcement branch runs, for the delete/pause retract
+    // branches that bypassed it. The Firebase check at receipt
+    // does not cover the signed-out marker (sign-out in
+    // progress, Firebase user not yet cleared), account
+    // deletion, or an account switch — a retract landing then
+    // removed/paused copies and rewrote history under the
+    // wrong account (resolveUserId fallback). Blocked = drop
+    // the retract; the clear inside ensureStoreOwner is the
+    // teardown, and the cloud fetch after re-login re-syncs.
+    private fun fcmOwnerGuardPasses(forDispatch: Boolean = true): Boolean {
+        val uid = Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: return false
+        val check = AnnouncementScheduledDispatcher.ensureStoreOwner(
+            applicationContext, forDispatch = forDispatch
+        )
+        return check is AnnouncementScheduledDispatcher.StoreOwnerCheck.Allowed &&
+            (check.userId == null || check.userId == uid)
+    }
+
+    // Round 9 Area C (P3-5): the stored copy is another
+    // account's preserved pending work — a retract under this
+    // account must not destroy it.
+    private fun isOtherAccountPendingCopy(announcementId: String): Boolean {
+        val stored = AnnouncementScheduleStore
+            .getAnnouncementById(applicationContext, announcementId)
+            ?: return false
+        if (!stored.isPendingWork) return false
+        val uid = Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        val owner = AnnouncementScheduleStore.pendingOwnerOf(
+            stored,
+            AnnouncementScheduleStore.pendingOwnerUserId(applicationContext)
+        )
+        return owner != null && owner != uid
+    }
+
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         // Fix R5-S-P2-1 (Round 5): never process pushes with no signed-in
@@ -77,9 +113,14 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // closed. Handle it before the announcement parse (a tombstoned doc
         // parses to nothing, so the parse path would just drop it silently).
         if (message.data["type"] == "announcement_deleted") {
+            // Round 9 Area C (P3-5): owner guard, same as the
+            // parsed branch below.
+            if (!fcmOwnerGuardPasses()) return
             val deletedId = (message.data["announcementId"] ?: message.data["id"])
                 ?.trim().orEmpty()
             if (deletedId.isNotBlank()) {
+                val otherAccountPending = isOtherAccountPendingCopy(deletedId)
+                val retractUid = Firebase.auth.currentUser?.uid.orEmpty()
                 // Fix (Round 11 C-NEW-6): persist the retract SYNCHRONOUSLY
                 // before launching the coroutine — no goAsync() on
                 // FirebaseMessagingService here, so a process death after
@@ -92,10 +133,12 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                 // process; its removeAnnouncement is a repeat removal and
                 // re-marks the same dispatch guard instead of clearing it.
                 runCatching { cancelTrayNotification(applicationContext, deletedId) }
-                runCatching {
-                    AnnouncementScheduleStore.removeAnnouncement(
-                        applicationContext, deletedId, syncCommit = true
-                    )
+                if (!otherAccountPending) {
+                    runCatching {
+                        AnnouncementScheduleStore.removeAnnouncement(
+                            applicationContext, deletedId, syncCommit = true
+                        )
+                    }
                 }
                 serviceScope.launch {
                     // Fix 119 (Round 7 A-P2-2): the tray notification stays
@@ -104,10 +147,12 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     // post path (AnnouncementNotificationHelper).
                     cancelTrayNotification(applicationContext, deletedId)
                     runCatching {
-                        val userId = WidgetAndFloatingBridge.resolveUserId(applicationContext)
+                        // Round 9 Area C (P3-5): this account's
+                        // history only — never the resolveUserId
+                        // fallback account.
                         AnnouncementHistoryStore.removeAnnouncementById(
                             context = applicationContext,
-                            userId = userId,
+                            userId = retractUid,
                             announcementId = deletedId
                         )
                     }
@@ -115,9 +160,14 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                     // one unguarded line in the branch — a throw here
                     // crashed the process on push receipt.
                     runCatching {
-                        AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
-                            applicationContext, deletedId
-                        )
+                        if (otherAccountPending) {
+                            AnnouncementScheduledDispatcher
+                                .cancelAlarmOnly(applicationContext, deletedId)
+                        } else {
+                            AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
+                                applicationContext, deletedId
+                            )
+                        }
                     }
                 }
             }
@@ -128,6 +178,9 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // and dismiss an on-screen popup, but keep the history entry (the
         // doc still exists; it reappears on unpause).
         if (message.data["type"] == "announcement_paused") {
+            // Round 9 Area C (P3-5): owner guard, same as the
+            // parsed branch below.
+            if (!fcmOwnerGuardPasses()) return
             val pausedId = (message.data["announcementId"] ?: message.data["id"])
                 ?.trim().orEmpty()
             // Round 6 Area C (P2): carry the pause's version when
@@ -141,10 +194,10 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             } ?: 0L
             val storedForPause = if (pausedId.isBlank()) null else
                 AnnouncementScheduleStore.getAnnouncementById(applicationContext, pausedId)
-            val pendingUnpauseIsNewer = storedForPause != null && storedForPause.active &&
-                (!storedForPause.cloudPublished || storedForPause.needsRepush) &&
-                pauseVersionMillis > 0L &&
-                storedForPause.updatedAtMillis > pauseVersionMillis
+            // Round 9 Area C (P2-3): includes the production
+            // version-0 pending copy.
+            val pendingUnpauseIsNewer = AnnouncementScheduleStore
+                .isPendingIntentNewerThanPause(storedForPause, pauseVersionMillis)
             if (pausedId.isNotBlank() && !pendingUnpauseIsNewer) {
                 // Fix (Round 11 C-NEW-6): same synchronous retract as the
                 // delete branch above — the pause must survive process
@@ -208,6 +261,27 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // dropped here (and any stored copy removed), exactly
         // like the delete branch above.
         val currentUserId = Firebase.auth.currentUser?.uid.orEmpty()
+        // Round 9 Area C (P3-5): the owner guard runs BEFORE
+        // the tombstone removal below too — it used to sit
+        // after it, so a stale delivery under a signed-out /
+        // switched session still removed the stored copy.
+        // Round 8 Area C (P2): owner guard before the synchronous
+        // save/enqueue below — the Firebase check at receipt does
+        // not cover the signed-out marker (sign-out in progress,
+        // Firebase user not yet cleared) or an account switch
+        // (the copy landed in the previous account's store and
+        // the retry worker armed for it). Blocked = drop the
+        // receipt; the clear inside ensureStoreOwner is the
+        // teardown. The handler re-checks inside its lock.
+        val ownerCheck = AnnouncementScheduledDispatcher.ensureStoreOwner(
+            applicationContext,
+            forDispatch = !parsedItem.isScheduledForFuture(System.currentTimeMillis())
+        )
+        if (ownerCheck is AnnouncementScheduledDispatcher.StoreOwnerCheck.Blocked) return
+        val ownerUid = (ownerCheck as AnnouncementScheduledDispatcher.StoreOwnerCheck.Allowed)
+            .userId
+        if (ownerUid != null && ownerUid != currentUserId) return
+
         // Round 5 Area C (P2): version-aware — an expiry tombstone
         // blocks only its own-or-older version; the owner's extended
         // newer version is delivered. A blocked stale delivery also
@@ -230,32 +304,17 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
                 )
             ) {
                 runCatching { cancelTrayNotification(applicationContext, parsedItem.id) }
-                runCatching {
-                    AnnouncementScheduleStore.removeAnnouncement(
-                        applicationContext, parsedItem.id,
-                        parsedItem.updatedAtMillis, syncCommit = true
-                    )
+                if (!isOtherAccountPendingCopy(parsedItem.id)) {
+                    runCatching {
+                        AnnouncementScheduleStore.removeAnnouncement(
+                            applicationContext, parsedItem.id,
+                            parsedItem.updatedAtMillis, syncCommit = true
+                        )
+                    }
                 }
             }
             return
         }
-
-        // Round 8 Area C (P2): owner guard before the synchronous
-        // save/enqueue below — the Firebase check at receipt does
-        // not cover the signed-out marker (sign-out in progress,
-        // Firebase user not yet cleared) or an account switch
-        // (the copy landed in the previous account's store and
-        // the retry worker armed for it). Blocked = drop the
-        // receipt; the clear inside ensureStoreOwner is the
-        // teardown. The handler re-checks inside its lock.
-        val ownerCheck = AnnouncementScheduledDispatcher.ensureStoreOwner(
-            applicationContext,
-            forDispatch = !parsedItem.isScheduledForFuture(System.currentTimeMillis())
-        )
-        if (ownerCheck is AnnouncementScheduledDispatcher.StoreOwnerCheck.Blocked) return
-        val ownerUid = (ownerCheck as AnnouncementScheduledDispatcher.StoreOwnerCheck.Allowed)
-            .userId
-        if (ownerUid != null && ownerUid != currentUserId) return
 
         // Fix 165 (Round 10 L4-P2-1): persist the receipt synchronously,
         // BEFORE the coroutine below — the handler runs on an IO
@@ -331,10 +390,20 @@ class AnnouncementFcmRetryWorker(
                 // ensureStoreOwner rule); the delete-failure path
                 // reschedules, and a successful delete signs out
                 // through signOutUser's teardown.
-                if (!WidgetAndFloatingBridge.isDeletionInProgress(applicationContext)) {
-                    AnnouncementScheduledDispatcher
-                        .clearScheduledAnnouncementsForSignOut(applicationContext)
+                // Round 9 Area C (P3-7): during deletion the
+                // one-shot retry is NOT consumed — Result.retry
+                // keeps it alive past the delete outcome: after
+                // a failure it dispatches for the restored
+                // owner (partitioned by the dispatch guard);
+                // after a success the signed-out teardown below
+                // clears and finishes it. Returning success
+                // here silently dropped the FCM retry (and its
+                // midnight arm) for a cap-blocked receipt.
+                if (WidgetAndFloatingBridge.isDeletionInProgress(applicationContext)) {
+                    return@runCatching Result.retry()
                 }
+                AnnouncementScheduledDispatcher
+                    .clearScheduledAnnouncementsForSignOut(applicationContext)
                 return@runCatching Result.success()
             }
             // Round 1 Area C: the retry is per announcement id (see
@@ -371,12 +440,15 @@ class AnnouncementFcmRetryWorker(
         if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
         val now = System.currentTimeMillis()
         val retryId = inputData.getString(KEY_ANNOUNCEMENT_ID)
-        val stillDue = AnnouncementScheduleStore.getAllAnnouncements(appContext).any { item ->
-            (retryId == null || item.id == retryId) &&
-                !item.isUrgent &&
-                !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis) &&
-                now in item.effectiveStartAtMillis..item.endAtMillis
-        }
+        // Round 9 Area C (P3-7): partition by owner — only the
+        // signed-in account's own still-due items arm the
+        // midnight retry, and the cap below is that account's.
+        // No signed-in uid, no arm (never the fallback user).
+        val uid = Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: return
+        val stillDue = AnnouncementScheduleStore.hasStillDueForMidnightRetry(
+            appContext, uid, retryId, now
+        )
         if (!stillDue) return
         // Round 13 R12-C-6: a failed audience resolution used to drop the
         // midnight arm silently (runCatching ... getOrNull() ?: return, no
@@ -389,6 +461,7 @@ class AnnouncementFcmRetryWorker(
         val audienceContext = runCatching {
             AnnouncementScheduledDispatcher.resolveAudienceContextFromDatabase(
                 context = appContext,
+                userIdOverride = uid,
                 nowMillis = now
             )
         }.onFailure { e ->

@@ -972,6 +972,22 @@ object AnnouncementScheduleStore {
             ) {
                 return
             }
+            // Round 9 Area C (P3-6): version compare — a stale
+            // cloud/push copy (older version, different content)
+            // must not overwrite a newer stored copy. Repeated
+            // armFuture/sync saves of an out-of-date fetch used
+            // to roll the stored copy back with no compare at
+            // all. Same content at an older version still saves
+            // (the provisional local publish stamp is replaced
+            // by the real server version); an unstamped incoming
+            // copy (version 0) keeps the old behaviour.
+            if (existing != null && !existing.isPendingWork &&
+                item.updatedAtMillis > 0L &&
+                item.updatedAtMillis < existing.updatedAtMillis &&
+                !sameAnnouncementContent(existing, item)
+            ) {
+                return
+            }
         }
         // Round 8 Area C (P2): an unstamped pending item saved
         // under a known store owner adopts that owner — pending
@@ -994,6 +1010,16 @@ object AnnouncementScheduleStore {
                 (legacyPendingOwner == null || legacyPendingOwner == storeOwner) ->
                 item.copy(pendingOwnerUserId = storeOwner)
             else -> item
+        }
+        // Round 9 Area C (P3-6): an identical re-save is a
+        // no-op. armFuture/sync re-save the same future items
+        // on every refresh, and each save re-ran the cap +
+        // dispatched prune — repeated saves churned evictions
+        // of OTHER items for no change at all.
+        if (getAllAnnouncements(context).firstOrNull { it.id == effectiveItem.id } ==
+            effectiveItem
+        ) {
+            return
         }
         val candidates = (getAllAnnouncements(context).filterNot { it.id == effectiveItem.id }
             // Drop items whose window already ended — they can never show again.
@@ -1055,22 +1081,49 @@ object AnnouncementScheduleStore {
         }
     }
 
+    // Round 9 Area C (P3-6): content equality ignoring the
+    // version stamp and the local-only pending flags/owner —
+    // see the stale-version guard in saveAnnouncement.
+    internal fun sameAnnouncementContent(
+        a: AnnouncementItem,
+        b: AnnouncementItem
+    ): Boolean = a.copy(
+        updatedAtMillis = 0L, cloudPublished = true,
+        needsRepush = false, pendingOwnerUserId = ""
+    ) == b.copy(
+        updatedAtMillis = 0L, cloudPublished = true,
+        needsRepush = false, pendingOwnerUserId = ""
+    )
+
     // Round 2 Area C: pending items are exempt from cap eviction —
     // they still owe the cloud a write, so dropping one loses an
     // unpublished announcement / offline edit for good. All pending
     // items stay (even past the cap); the remaining slots fill with
     // the newest non-pending items.
+    // Round 9 Area C (P3-6): "newest" meant latest START, so
+    // far-future items outranked due-now ones — repeated
+    // armFuture saves evicted the announcement that was due
+    // today to keep one starting next month. Slots now fill
+    // due-first (newest start among due), then future
+    // soonest-first, then expired.
     internal fun capStoredAnnouncements(
         items: List<AnnouncementItem>,
-        maxItems: Int
+        maxItems: Int,
+        nowMillis: Long = System.currentTimeMillis()
     ): List<AnnouncementItem> {
         val sorted = items.sortedByDescending { it.effectiveStartAtMillis }
         if (sorted.size <= maxItems) return sorted
         val pending = sorted.filter { !it.cloudPublished || it.needsRepush }
         val slotsForRest = (maxItems - pending.size).coerceAtLeast(0)
         val rest = sorted.filter { it.cloudPublished && !it.needsRepush }
-            .take(slotsForRest)
-        return (pending + rest).sortedByDescending { it.effectiveStartAtMillis }
+        val due = rest.filter {
+            nowMillis in it.effectiveStartAtMillis..it.endAtMillis
+        }
+        val future = rest.filter { it.effectiveStartAtMillis > nowMillis }
+            .sortedBy { it.effectiveStartAtMillis }
+        val expired = rest.filter { it.endAtMillis < nowMillis }
+        val keptRest = (due + future + expired).take(slotsForRest)
+        return (pending + keptRest).sortedByDescending { it.effectiveStartAtMillis }
     }
 
     /** Deletes announcements whose window already ended — except items
@@ -1123,6 +1176,78 @@ object AnnouncementScheduleStore {
     fun getActiveAnnouncementsAt(context: Context, nowMillis: Long): List<AnnouncementItem> {
         return getAllAnnouncements(context).filter { item ->
             nowMillis in item.effectiveStartAtMillis..item.endAtMillis
+        }
+    }
+
+    /**
+     * Round 9 Area C (P2-1): Home popup candidates partitioned
+     * by owner. getActiveAnnouncementsAt is account-blind, so
+     * owner A's preserved unpublished announcement popped up
+     * on account B's Home (and B's dismiss/action recorded
+     * against it). Only items dispatchable for [userId]
+     * (isItemDispatchableForUser) are popup candidates.
+     */
+    fun getActiveAnnouncementsAtForUser(
+        context: Context,
+        nowMillis: Long,
+        userId: String?
+    ): List<AnnouncementItem> {
+        val storeOwner = storeOwnerUserId(context)
+        val pendingOwner = pendingOwnerUserId(context)
+        return getActiveAnnouncementsAt(context, nowMillis).filter { item ->
+            isItemDispatchableForUser(item, userId, storeOwner, pendingOwner)
+        }
+    }
+
+    /**
+     * Round 9 Area C (P2-3): is [stored] a pending ACTIVE
+     * intent (unpause/edit) that a pause stamped
+     * [pauseVersionMillis] must not clobber? Production
+     * pending copies carried version 0 (the form never
+     * stamped updatedAt), so the old `stored > pause`
+     * compare never fired and every cloud pause destroyed
+     * the pending unpause. The publish path now stamps a
+     * provisional version, and a legacy unstamped pending
+     * copy is treated as newer intent than a versioned
+     * pause: preserving it costs at most a re-pause, while
+     * clobbering loses the owner's edit for good. An
+     * unversioned pause (0) still retracts — no proof of
+     * order either way, and a pause must retract.
+     */
+    fun isPendingIntentNewerThanPause(
+        stored: AnnouncementItem?,
+        pauseVersionMillis: Long
+    ): Boolean = stored != null && stored.active &&
+        stored.isPendingWork &&
+        pauseVersionMillis > 0L &&
+        (stored.updatedAtMillis == 0L ||
+            stored.updatedAtMillis > pauseVersionMillis)
+
+    /**
+     * Round 9 Area C (P3-7): midnight-retry still-due check,
+     * partitioned by owner. The worker's inline check was
+     * account-blind (another account's preserved pending item
+     * armed a midnight retry into this session, judged
+     * against the fallback user's cap) and ignored `active`
+     * (a paused item armed it too). Only this user's active,
+     * non-urgent, due, undispatched items count.
+     */
+    fun hasStillDueForMidnightRetry(
+        context: Context,
+        userId: String?,
+        announcementId: String?,
+        nowMillis: Long
+    ): Boolean {
+        val uid = userId?.takeIf { it.isNotBlank() } ?: return false
+        val storeOwner = storeOwnerUserId(context)
+        val pendingOwner = pendingOwnerUserId(context)
+        return getAllAnnouncements(context).any { item ->
+            (announcementId == null || item.id == announcementId) &&
+                item.active &&
+                !item.isUrgent &&
+                isItemDispatchableForUser(item, uid, storeOwner, pendingOwner) &&
+                !wasPushDispatched(context, item.id, item.updatedAtMillis) &&
+                nowMillis in item.effectiveStartAtMillis..item.endAtMillis
         }
     }
 
@@ -1258,10 +1383,9 @@ object AnnouncementScheduleStore {
         // An unknown pause version (0) keeps the old behaviour:
         // without a version there is no proof the pending copy is
         // newer, and a pause must still retract.
-        if (stored != null && stored.active &&
-            (!stored.cloudPublished || stored.needsRepush) &&
-            versionMillis > 0L && stored.updatedAtMillis > versionMillis
-        ) {
+        // Round 9 Area C (P2-3): isPendingIntentNewerThanPause
+        // also covers the production version-0 pending copy.
+        if (isPendingIntentNewerThanPause(stored, versionMillis)) {
             return@withLock true
         }
         if (stored != null && (!stored.cloudPublished || stored.needsRepush)) {

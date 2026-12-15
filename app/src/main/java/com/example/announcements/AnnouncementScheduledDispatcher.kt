@@ -175,25 +175,40 @@ object AnnouncementScheduledDispatcher {
         val allIds = AnnouncementScheduleStore.getAllAnnouncements(appContext).map { it.id }
         // Round 8 Area C (P3): the signing-out uid stamps any
         // unstamped pending work the clear preserves.
-        val removedIds = AnnouncementScheduleStore
+        AnnouncementScheduleStore
             .clearForSignOutOrAccountSwitch(appContext, signingOutUserId)
         allIds.forEach { cancelAlarmOnly(appContext, it) }
         clearAllRetryAttempts(appContext)
         AnnouncementFcmRetryWorker.cancelAll(appContext, allIds)
-        if (removedIds.isNotEmpty()) {
+        // Round 9 Area C (P2-2): cancel the tray copy of EVERY
+        // stored item, kept pending ones included. Only removed
+        // (published) ids were cancelled, so a pending item's
+        // tray notification survived sign-out and the next
+        // account could tap it — showing/destroying the
+        // previous account's pending announcement. The tray
+        // cannot be partitioned per account; clearing is the
+        // partition.
+        if (allIds.isNotEmpty()) {
             runCatching {
                 val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE)
                     as? android.app.NotificationManager
-                removedIds.forEach { nm?.cancel(it.hashCode() + 4000) }
+                allIds.forEach { nm?.cancel(it.hashCode() + 4000) }
             }
         }
     }
 
+    /**
+     * Returns true only when the stored copy was actually
+     * armed (future alarm set) or handed to dispatch (due).
+     * Round 9 Area C (P3-6): armFuture counted every item it
+     * handed here, including blocked/evicted/other-account
+     * ones that armed nothing.
+     */
     fun scheduleOrDispatchAnnouncement(
         context: Context,
         item: AnnouncementItem,
         nowMillis: Long = System.currentTimeMillis()
-    ) {
+    ): Boolean {
         val appContext = context.applicationContext
         // Round 7 Area C (P2): never save/arm signed out, and a
         // switch clears the previous account's copies first.
@@ -206,7 +221,7 @@ object AnnouncementScheduledDispatcher {
         // stored paused copy + blocked dispatch carry it until
         // the delete-failure reschedule.
         val ownerCheck = ensureStoreOwner(appContext, forDispatch = false)
-        if (ownerCheck is StoreOwnerCheck.Blocked) return
+        if (ownerCheck is StoreOwnerCheck.Blocked) return false
         // Fix R5-S-P3-3 (Round 5): a paused announcement gets no alarm —
         // and any alarm set before the pause is cancelled, or it would
         // still fire at its scheduled time.
@@ -217,8 +232,10 @@ object AnnouncementScheduledDispatcher {
             // copy, so pausing offline (the repository saves the
             // pending paused edit, then calls here) destroyed the
             // very edit that still owed the cloud a write.
-            pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
-            return
+            // A pending unpause newer than this pause re-arms
+            // inside pauseScheduledAnnouncement; that armed
+            // result is this call's result.
+            return pauseScheduledAnnouncement(appContext, item.id, item.updatedAtMillis)
         }
         // Fix R5-S-P3-1 (Round 5): a push must not overwrite a pending
         // local edit of the same announcement.
@@ -230,16 +247,28 @@ object AnnouncementScheduledDispatcher {
         // dispatchable for this account even when the preserved
         // pending edit it could not overwrite is not.
         val ownerUid = (ownerCheck as StoreOwnerCheck.Allowed).userId
+        // Round 9 Area C (P3-6): judge the copy that actually
+        // landed in the store. The cap can evict the just-saved
+        // item (store full of pending work) — arming an alarm
+        // for an id that is not stored fires into nothing, and
+        // counting it as armed was false accounting.
         val storedItem = AnnouncementScheduleStore.getAnnouncementById(appContext, item.id)
-            ?: item
+            ?: return false
         if (ownerUid != null && !AnnouncementScheduleStore.isItemDispatchableForUser(
                 storedItem, ownerUid,
                 AnnouncementScheduleStore.storeOwnerUserId(appContext),
                 AnnouncementScheduleStore.pendingOwnerUserId(appContext)
             )
         ) {
-            return
+            return false
         }
+        // A preserved pending PAUSE is the stored intent — the
+        // incoming active copy must not arm an alarm for it.
+        if (!storedItem.active) {
+            cancelAlarmOnly(appContext, item.id)
+            return false
+        }
+        if (nowMillis > storedItem.endAtMillis) return false
         // Arm for the stored copy's start (a preserved pending
         // edit may have moved it), not the incoming copy's.
         val triggerAt = storedItem.effectiveStartAtMillis
@@ -257,6 +286,7 @@ object AnnouncementScheduledDispatcher {
             // in-process timer only created a double-dispatch race.
             scheduleAlarmManagerTrigger(appContext, item.id, triggerAt)
         }
+        return true
     }
 
     /**
@@ -272,7 +302,14 @@ object AnnouncementScheduledDispatcher {
      * scheduleOrDispatchAnnouncement (owner guard + pending-edit
      * preservation + alarm); a paused future item only retracts
      * a stored copy, never mints one. Returns how many active
-     * future items were handed to the scheduler.
+     * future items were actually armed.
+     * Round 9 Area C (P2-3/P3-6): the owner guard runs at
+     * entry — the paused branch used to retract/clobber a
+     * stored pending unpause with no guard at all (signed
+     * out, mid-deletion, or under another account) — and the
+     * count only includes items the scheduler really armed
+     * (blocked, evicted, other-account and preserved-pause
+     * items armed nothing but were counted).
      */
     fun armFutureCloudAnnouncements(
         context: Context,
@@ -280,6 +317,11 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ): Int {
         val appContext = context.applicationContext
+        if (ensureStoreOwner(appContext, forDispatch = false)
+            is StoreOwnerCheck.Blocked
+        ) {
+            return 0
+        }
         var armed = 0
         for (item in futureItems) {
             if (item.effectiveStartAtMillis <= nowMillis) continue
@@ -289,8 +331,9 @@ object AnnouncementScheduledDispatcher {
                 }
                 continue
             }
-            scheduleOrDispatchAnnouncement(appContext, item, nowMillis)
-            armed++
+            if (scheduleOrDispatchAnnouncement(appContext, item, nowMillis)) {
+                armed++
+            }
         }
         return armed
     }
@@ -409,31 +452,33 @@ object AnnouncementScheduledDispatcher {
     // is the caller's job, and a pending offline edit survives
     // (marked paused) instead of being deleted with the stored
     // copy. FCM retract + cloud-sync pause route here too.
+    /** Returns true only when a newer pending unpause was
+     *  re-armed instead of paused (Round 9 Area C P3-6
+     *  accounting); a landed pause returns false. */
     fun pauseScheduledAnnouncement(
         context: Context,
         announcementId: String,
         versionMillis: Long = 0L,
         syncCommit: Boolean = false
-    ) {
-        if (announcementId.isBlank()) return
+    ): Boolean {
+        if (announcementId.isBlank()) return false
         val appContext = context.applicationContext
         // Round 6 Area C (P2): a pending unpause newer than this
         // pause wins (see removeAnnouncementPreservingPending) —
         // cancelling its alarm here would strand it until the next
         // app open even though the copy itself was preserved.
         // Re-arm/dispatch it instead of pausing.
+        // Round 9 Area C (P2-3): the compare now also covers
+        // the production version-0 pending copy.
         val stored = AnnouncementScheduleStore.getAnnouncementById(appContext, announcementId)
-        if (stored != null && stored.active &&
-            (!stored.cloudPublished || stored.needsRepush) &&
-            versionMillis > 0L && stored.updatedAtMillis > versionMillis
-        ) {
-            scheduleOrDispatchAnnouncement(appContext, stored)
-            return
+        if (AnnouncementScheduleStore.isPendingIntentNewerThanPause(stored, versionMillis)) {
+            return scheduleOrDispatchAnnouncement(appContext, stored!!)
         }
         AnnouncementScheduleStore.removeAnnouncementPreservingPending(
             appContext, announcementId, versionMillis, syncCommit
         )
         cancelAlarmOnly(appContext, announcementId)
+        return false
     }
 
     // AlarmManager cancel only — the stored copy is untouched.

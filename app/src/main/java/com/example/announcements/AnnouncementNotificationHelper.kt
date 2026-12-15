@@ -558,9 +558,21 @@ object AnnouncementNotificationHelper {
                     tombstoneEntries, item.id, storedVersion
                 )
             ) {
-                AnnouncementScheduleStore.removeAnnouncement(
-                    appContext, item.id, item.updatedAtMillis
-                )
+                // Round 9 Area C (P3-5): never destroy another
+                // account's preserved pending copy here.
+                val storedCopy = AnnouncementScheduleStore
+                    .getAnnouncementById(appContext, item.id)
+                val pendingOwner = storedCopy?.takeIf { it.isPendingWork }?.let {
+                    AnnouncementScheduleStore.pendingOwnerOf(
+                        it,
+                        AnnouncementScheduleStore.pendingOwnerUserId(appContext)
+                    )
+                }
+                if (pendingOwner == null || pendingOwner == resolvedUserId) {
+                    AnnouncementScheduleStore.removeAnnouncement(
+                        appContext, item.id, item.updatedAtMillis
+                    )
+                }
             }
             return false
         }

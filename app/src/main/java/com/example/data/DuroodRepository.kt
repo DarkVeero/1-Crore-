@@ -4178,7 +4178,31 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // the edit is dead and the caller must say so (A-P3-6).
     private enum class PushMarkerClearResult { CLEARED, NO_MARKER, FAILED, DELETED }
 
-    private suspend fun clearPushMarkerIfPresent(announcementId: String): PushMarkerClearResult {
+    // Round 9 Area C (P2-4): auth identity for announcement
+    // writes. A publish/retry/delete captures the uid at entry
+    // and re-checks it before/after every network step — an
+    // account switch mid-flight used to finish the write
+    // under the new account (pending owner stamped with B,
+    // marker cleared as B, dispatch armed for B) or publish
+    // A's pending work as B. On a switch the operation aborts
+    // cleanly: local pending work stays stamped with its
+    // owner and the retry loop finishes it when they return.
+    private fun currentAuthUid(): String? =
+        runCatching { auth.currentUser?.uid }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+
+    private fun authStillCurrent(expectedUid: String?): Boolean =
+        expectedUid != null && currentAuthUid() == expectedUid
+
+    private suspend fun clearPushMarkerIfPresent(
+        announcementId: String,
+        expectedUid: String? = null
+    ): PushMarkerClearResult {
+        // Round 9 Area C (P2-4): no network step under a
+        // different account than the one that started the write.
+        if (expectedUid != null && !authStillCurrent(expectedUid)) {
+            return PushMarkerClearResult.FAILED
+        }
         // Fix R4-A-P2-1 (Round 4): read the cloud doc from the SERVER (never
         // cache — a stale cached doc must never decide a re-push).
         val snap = runCatching {
@@ -4200,6 +4224,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // marker alone, or it would re-push a duplicate.
             return PushMarkerClearResult.NO_MARKER
         }
+        if (expectedUid != null && !authStillCurrent(expectedUid)) {
+            return PushMarkerClearResult.FAILED
+        }
         val cleared = runCatching {
             withTimeoutOrNull(4_000L) {
                 firestore.collection("announcements")
@@ -4219,8 +4246,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         context: Context,
         item: AnnouncementItem,
         nowMillis: Long = System.currentTimeMillis()
+    ): Result<AnnouncementItem> = announcementWriteMutex.withLock {
+        scheduleOrPublishAnnouncementLocked(context, item, nowMillis)
+    }
+
+    private suspend fun scheduleOrPublishAnnouncementLocked(
+        context: Context,
+        item: AnnouncementItem,
+        nowMillis: Long
     ): Result<AnnouncementItem> {
         val appContext = context.applicationContext
+        // Round 9 Area C (P2-4): capture the author uid at
+        // entry; every network step below re-checks it.
+        val startUid = currentAuthUid()
         // Round 6 Area A P1: no announcement write during
         // account deletion (it would land after the delete's
         // announcement tombstone sweep).
@@ -4237,7 +4275,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // can be attributed to its owner later (delete-account cleanup).
         // The publish path is the only cloud writer, so every stamped doc
         // went through here; an edit keeps the original author.
-        val authoredItem = item.copy(authorEmail = item.authorEmail.ifBlank { auth.currentUser?.email.orEmpty() })
+        val authoredItem = item.copy(
+            authorEmail = item.authorEmail.ifBlank { auth.currentUser?.email.orEmpty() },
+            // Round 9 Area C (P2-3): stamp a provisional local
+            // version at birth. The form never stamped
+            // updatedAt, so every production pending copy
+            // carried version 0 and every version compare
+            // against a cloud pause/edit was meaningless (the
+            // pause always won and clobbered the pending
+            // unpause/edit). The stamp is local-only —
+            // toFirestoreMap stamps updatedAt from the server —
+            // and the next cloud fetch replaces it with the
+            // real server version.
+            updatedAtMillis = maxOf(item.updatedAtMillis, nowMillis)
+        )
         // Round 4 Area C (P1): snapshot of the stored copy before
         // the cloud write. An edit/pause/delete landing locally
         // while the write is in flight must survive the outcome
@@ -4245,7 +4296,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val storeBaseline = com.example.announcements.AnnouncementScheduleStore
             .getAnnouncementById(appContext, authoredItem.id)
         val isOnline = com.example.sync.NetworkMonitor.isCurrentlyOnline(appContext) || com.example.sync.NetworkMonitor.hasNetworkConnection(appContext)
-        val cloudWrite = if (isOnline) {
+        // Round 9 Area C (P2-4): no cloud write signed out or
+        // under a different account than the author. The item
+        // is still saved locally below as pending work stamped
+        // with its owner, and the call reports failure.
+        val authReadyForWrite = authStillCurrent(startUid)
+        val cloudWrite = if (isOnline && authReadyForWrite) {
             runCatching {
                 withTimeoutOrNull(4_000L) {
                     // Fix R2-A-P3-2: merge, not a full set — an edit of an
@@ -4268,7 +4324,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         } else {
             Result.success(null)
         }
-        val success = isOnline && cloudWrite.isSuccess && cloudWrite.getOrNull() != null
+        val success = isOnline && authReadyForWrite &&
+            cloudWrite.isSuccess && cloudWrite.getOrNull() != null
+        // Round 9 Area C (P2-4): account switch mid-flight —
+        // the write may have landed under the author, but no
+        // further network step, dispatch or success report
+        // happens under the new account.
+        val accountSwitched = !authStillCurrent(startUid)
         // Fix R4-A-P2-1 (Round 4): the re-push decision is made AFTER the
         // write, from a server-source read — never before it. The old
         // pre-read had three holes: it never ran offline (so an offline
@@ -4284,7 +4346,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         var resolvedNeedsRepush = authoredItem.needsRepush
         var editOfDeletedDoc = false
         if (success && authoredItem.needsRepush) {
-            when (clearPushMarkerIfPresent(authoredItem.id)) {
+            when (clearPushMarkerIfPresent(authoredItem.id, startUid)) {
                 PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> resolvedNeedsRepush = false
                 PushMarkerClearResult.FAILED -> resolvedNeedsRepush = true
                 // Fix R5-A-P3-6 (Round 5): the doc was deleted while the
@@ -4299,8 +4361,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             cloudPublished = success,
             needsRepush = resolvedNeedsRepush,
             pendingOwnerUserId = if (!success || resolvedNeedsRepush) {
-                auth.currentUser?.uid?.takeIf { it.isNotBlank() }
-                    ?: authoredItem.pendingOwnerUserId
+                // Round 9 Area C (P2-4): the AUTHOR captured at
+                // entry, never whoever is signed in at the end
+                // (a mid-flight switch stamped A's pending work
+                // with B's uid).
+                startUid ?: authoredItem.pendingOwnerUserId
             } else {
                 ""
             }
@@ -4342,6 +4407,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             com.example.announcements.AnnouncementScheduledDispatcher.cancelScheduledAnnouncement(
                 appContext, item.id
             )
+        } else if (accountSwitched) {
+            // Round 9 Area C (P2-4): never arm/dispatch under
+            // the new account; the author's return reschedules.
+            Log.i(
+                ANNOUNCEMENT_LOG_TAG,
+                "publish aborted after account switch: ${item.id}"
+            )
         } else {
             com.example.announcements.AnnouncementScheduledDispatcher.scheduleOrDispatchAnnouncement(
                 context = appContext,
@@ -4371,6 +4443,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (editOfDeletedDoc && !storeChangedConcurrently) {
             return Result.failure(IllegalStateException("This announcement was deleted"))
         }
+        // Round 9 Area C (P2-4): switched/signed-out mid-flight
+        // (or at entry) — the item is saved locally as the
+        // author's pending work above; report failure so no
+        // caller treats it as sent under the new account.
+        if (accountSwitched) {
+            return Result.failure(
+                IllegalStateException("Account changed during announcement publish")
+            )
+        }
         // Round 4 Area C (P1): report the preserved concurrent
         // copy, not the stale snapshot, when one won.
         return Result.success(preservedItem ?: finalItem)
@@ -4379,6 +4460,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     suspend fun retryPendingAnnouncementCloudWrites(
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
+    ): List<AnnouncementItem> = announcementWriteMutex.withLock {
+        retryPendingAnnouncementCloudWritesLocked(context, nowMillis)
+    }
+
+    private suspend fun retryPendingAnnouncementCloudWritesLocked(
+        context: Context,
+        nowMillis: Long
     ): List<AnnouncementItem> {
         val appContext = context.applicationContext
         if (com.example.widget.WidgetAndFloatingBridge
@@ -4473,6 +4561,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // read the marker while offline, and a failed clear leaves the
         // flag on the saved item).
         for (item in pending) {
+            // Round 9 Area C (P2-4): account switch mid-retry
+            // aborts the whole pass — the remaining queue is
+            // the previous account's work and waits for them.
+            if (!authStillCurrent(retryUid)) {
+                Log.i(ANNOUNCEMENT_LOG_TAG, "retry aborted after account switch")
+                break
+            }
             // Round 4 Area C (P1): the pending list is a snapshot —
             // an item edited/paused/deleted since it was taken must
             // not be written to the cloud from the stale copy. Its
@@ -4508,7 +4603,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // updatedAt the edited title/body land while the version
                 // never advances, so the poller's version compare never
                 // re-pushes and users keep seeing the old text.
-                val cloudWrite = runCatching {
+                // Round 9 Area C (P2-4): re-check after the
+                // exists-read, before the write itself.
+                val cloudWrite = if (!authStillCurrent(retryUid)) {
+                    Result.failure<Unit?>(
+                        IllegalStateException("Account changed during announcement retry")
+                    )
+                } else runCatching {
                     withTimeoutOrNull(4_000L) {
                         // Fix R3-A-P2-2 (Round 3): merge, not a plain set — the
                         // publish path (Fix 81) uses merge precisely so a write
@@ -4545,7 +4646,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             var stillNeedsRepush = item.needsRepush
             var editOfDeletedDoc = false
             if (published && stillNeedsRepush) {
-                when (clearPushMarkerIfPresent(item.id)) {
+                when (clearPushMarkerIfPresent(item.id, retryUid)) {
                     PushMarkerClearResult.CLEARED, PushMarkerClearResult.NO_MARKER -> {
                         stillNeedsRepush = false
                         Log.i(ANNOUNCEMENT_LOG_TAG, "pending edit re-push marker cleared on retry: ${item.id}")
@@ -4572,6 +4673,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 val updatedItem = item.copy(
                     cloudPublished = published,
                     needsRepush = stillNeedsRepush,
+                    // Round 9 Area C (P2-3): a landed edit gets a
+                    // provisional version if it somehow has none
+                    // (legacy pending copy) so version compares
+                    // work from here on. A plain first publish
+                    // keeps version 0 — stamping it could defeat
+                    // the bare dispatched guard and re-post.
+                    updatedAtMillis = if (published && item.needsRepush) {
+                        maxOf(item.updatedAtMillis, nowMillis)
+                    } else {
+                        item.updatedAtMillis
+                    },
                     // Round 8 Area C (P2): owner stamp lives only
                     // while work is still pending.
                     pendingOwnerUserId = if (!published || stillNeedsRepush) {
@@ -4648,6 +4760,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 Log.i(ANNOUNCEMENT_LOG_TAG, "pending delete dropped for concurrent edit: $deleteId")
                 continue
             }
+            // Round 9 Area C (P2-4): no tombstone write under a
+            // different account than the queue owner.
+            if (!authStillCurrent(retryUid)) return
             val deleted = writeAnnouncementTombstone(deleteId).isSuccess
             if (deleted) {
                 com.example.announcements.AnnouncementScheduleStore.removePendingDelete(appContext, deleteId)
@@ -4670,7 +4785,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     com.example.announcements.AnnouncementScheduledDispatcher
                         .purgeDeletedAnnouncementLocally(
                             appContext,
-                            auth.currentUser?.uid.orEmpty(),
+                            // Round 9 Area C (P2-4): the queue
+                            // owner's history, not whoever is
+                            // signed in after a mid-flight switch.
+                            retryUid,
                             deleteId
                         )
                 }
@@ -4702,11 +4820,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // pending work — another account's preserved queue is not
         // this user's Settings indicator.
         val appContext = context.applicationContext
-        val uid = runCatching { auth.currentUser?.uid }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        // Round 9 Area C (P3-7): signed out (uid null) counts
+        // NOTHING — the old code counted every account's
+        // preserved pending work in the Settings indicator.
+        val uid = currentAuthUid() ?: return 0
         val legacyPendingOwner = com.example.announcements.AnnouncementScheduleStore
             .pendingOwnerUserId(appContext)
-        val ownItems = if (uid == null) all else all.filter { item ->
+        val ownItems = all.filter { item ->
             !item.isPendingWork ||
                 com.example.announcements.AnnouncementScheduleStore
                     .pendingOwnerOf(item, legacyPendingOwner)
@@ -4717,9 +4837,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val ownDeletes = com.example.announcements.AnnouncementScheduleStore
             .getPendingDeletes(appContext)
             .filter { id ->
-                uid == null ||
-                    (deleteOwners[id] ?: legacyPendingOwner)
-                        .let { it == null || it == uid }
+                (deleteOwners[id] ?: legacyPendingOwner)
+                    .let { it == null || it == uid }
             }.toSet()
         return com.example.announcements.AnnouncementScheduleStore.pendingWorkCount(
             ownItems,
@@ -4727,17 +4846,35 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         )
     }
 
-    suspend fun deleteAnnouncement(announcementId: String): Result<Unit> {
+    suspend fun deleteAnnouncement(
+        announcementId: String
+    ): Result<Unit> = announcementWriteMutex.withLock {
         val cleanId = announcementId.trim()
         if (cleanId.isEmpty() || MilestoneAnnouncementManager.isMilestoneAnnouncementId(cleanId)) {
-            return Result.failure(IllegalArgumentException("Invalid announcement id for cloud delete"))
+            return@withLock Result.failure(IllegalArgumentException("Invalid announcement id for cloud delete"))
         }
+        // Round 9 Area C (P2-4): capture + re-check the uid
+        // around the tombstone write. Signed out, no write is
+        // attempted (the caller queues the pending delete
+        // stamped with its owner); a mid-flight switch reports
+        // failure so the caller queues the idempotent replay
+        // instead of purging local state under the new account.
+        val startUid = currentAuthUid()
+            ?: return@withLock Result.failure(
+                IllegalStateException("Not signed in")
+            )
         // Fix 71: do NOT hard-delete the doc. Write a tombstone in the same
         // doc instead — other devices need the explicit "deleted" marker to
         // purge their local copies (a missing doc is indistinguishable from
         // a failed fetch while offline). Owner update is allowed by the
         // deployed rules (no field restriction on announcements create/update).
-        return writeAnnouncementTombstone(cleanId)
+        val result = writeAnnouncementTombstone(cleanId)
+        if (result.isSuccess && !authStillCurrent(startUid)) {
+            return@withLock Result.failure(
+                IllegalStateException("Account changed during announcement delete")
+            )
+        }
+        result
     }
 
     // Fix R5-A-P3-2 (Round 5): the single tombstone write, shared by the
@@ -5053,6 +5190,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     companion object {
         private val syncMutex = Mutex()
         private val globalStatsMutex = Mutex()
+        // Round 9 Area C (P2-4): announcement publish / retry /
+        // delete serialize on ONE mutex. Repository instances
+        // are created per call site (VM, OneCroreApp, workers),
+        // so the mutex lives in the companion — an instance
+        // mutex serialized nothing. Without it a retry replay
+        // could tombstone an announcement a concurrent publish
+        // had just landed (or publish over a concurrent
+        // delete), each acting on the other's stale snapshot.
+        private val announcementWriteMutex = Mutex()
     
         const val ONE_CRORE = 10_000_000L
         // Round 2 Area A P3-9: hard cap for any single day/counter
