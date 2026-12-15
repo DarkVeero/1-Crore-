@@ -370,17 +370,40 @@ service cloud.firestore {
     // Writes are diff-checked: create is the full shape; update is one of
     // five narrow cases (own stats / self-join / self-leave / owner ops /
     // owner removes a member).
-    // Residual (rules cannot iterate a list): a member COULD replace
-    // another member's members[] entry in a stats write — it self-heals on
-    // that member's next sync, and memberIds (the authoritative membership)
-    // can never be touched by another member.
+    // Round 19 Area B P2-1 (DEPLOY PENDING): every update arm also
+    // carries groupMemberRowsGuard — the members[] rows that changed
+    // (removeAll diff in both directions, so group size does not
+    // matter) may only be the actor's own row, the one removed
+    // member's row on the owner-remove arm, or ghost/non-map rows
+    // being dropped. Another member's row can no longer be forged,
+    // deflated, renamed or deleted by a fellow member (the old
+    // residual). Honest residuals: adding/removing an IDENTICAL
+    // duplicate copy of a row and reordering members[] are invisible
+    // to a value diff (the client parse dedupes by uid and orders by
+    // memberIds, so neither moves a count); a write whose row diff
+    // exceeds 16 changed rows (mass ghost/duplicate corruption) is
+    // denied — owner delete/remove stays as the escape; and a
+    // corrupt OTHER row (padded name, future stamp) no longer heals
+    // through a fellow member's write, only through that member's
+    // own sync (or removal).
     function isValidGroup(data, groupId) {
       return data.id is string && data.id == groupId &&
+             // Round 19 Area B P3-2 (DEPLOY PENDING): name/zikr
+             // are stored TRIMMED (the client parse trims, so a
+             // padded stored value drifted on every full-set
+             // write and non-owner arms denied forever), and
+             // createdAt/updatedAt are never far-future (the
+             // parse clamps to now+5min; +10min here is slack
+             // for the clamp-then-write gap). Existing padded /
+             // future docs heal via groupNameZikrHealOnly /
+             // groupCreatedAtHealOnly below.
              data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.name == data.name.trim() &&
              data.inviteCode is string && data.inviteCode.size() == 6 &&
              data.inviteCode.matches('^[A-Z0-9]{6}$') &&
              data.type is string && data.type in ['main_durood', 'custom_zikr'] &&
              data.zikrName is string && data.zikrName.size() <= 80 &&
+             data.zikrName == data.zikrName.trim() &&
              data.targetCount is int && data.targetCount >= 1 && data.targetCount <= 100000000 &&
              // Fix 314 (6 Dec 2026): the weekly target (owner-set, repeats
              // every week). Optional so old clients keep working; 0 = no
@@ -433,7 +456,9 @@ service cloud.firestore {
              // never display or celebrate.
              data.serverTotalCount is int && data.serverTotalCount >= 0 &&
              data.createdAtMillis is int && data.createdAtMillis >= 0 &&
-             data.updatedAtMillis is int && data.updatedAtMillis >= 0;
+             data.createdAtMillis <= request.time.toMillis() + 600000 &&
+             data.updatedAtMillis is int && data.updatedAtMillis >= 0 &&
+             data.updatedAtMillis <= request.time.toMillis() + 600000;
     }
 
     // Round 3 Area B P1-1/P1-2 (DEPLOY PENDING): heal arms.
@@ -571,6 +596,214 @@ service cloud.firestore {
                existing().get('targetPeriodEndDateKey', '');
     }
 
+
+    // Round 19 Area B P3-2 (DEPLOY PENDING): name/zikr
+    // trim-heal on the non-owner arms. The incoming value
+    // may only be the stored value trimmed (a missing /
+    // non-string stored zikr reads as ''), so a padded
+    // legacy doc heals on any member's full-set write
+    // while a real rename stays owner-arm only.
+    function groupNameZikrHealOnly() {
+      return existing().get('name', '') is string &&
+             incoming().name == existing().get('name', '').trim() &&
+             incoming().zikrName ==
+               (existing().get('zikrName', '') is string
+                 ? existing().get('zikrName', '').trim() : '');
+    }
+
+    // Round 19 Area B P3-2 (DEPLOY PENDING): createdAt
+    // clamp-heal. Equality is the norm; the one exception
+    // is a stored FUTURE createdAt (clock-skew / tampered
+    // legacy doc — the client parse clamps it to now+5min,
+    // so equality denied every write forever, owner
+    // included). The heal value must sit in a tight
+    // near-now window, so this can never rewrite a normal
+    // past createdAt. Any member may land it: the owner's
+    // tap-sync rides the stats arm, and gating the heal to
+    // a rename would block the whole group until then.
+    function groupCreatedAtHealOnly() {
+      return incoming().createdAtMillis ==
+               existing().get('createdAtMillis', -1) ||
+             (existing().get('createdAtMillis', -1) is int &&
+              existing().get('createdAtMillis', -1) >
+                request.time.toMillis() &&
+              existing().get('createdAtMillis', -1) >
+                incoming().createdAtMillis &&
+              incoming().createdAtMillis >=
+                request.time.toMillis() - 600000 &&
+              incoming().createdAtMillis <=
+                request.time.toMillis() + 600000);
+    }
+
+    // Round 19 Area B P2-1 (DEPLOY PENDING): the actor's
+    // own row bounds — the exact shape toFirestoreMap
+    // writes (core keys always, joinedAt/stamps optional),
+    // counts capped like the client parse, name trimmed.
+    function isValidMemberRow(row, uid) {
+      return row is map &&
+             row.keys().hasAll(['userId', 'displayName',
+               'todayCount', 'todayDateKey',
+               'lifetimeTotalCount', 'weeklyCount',
+               'weeklyDateKey', 'updatedAtMillis']) &&
+             row.keys().hasOnly(['userId', 'displayName',
+               'todayCount', 'todayDateKey',
+               'lifetimeTotalCount', 'weeklyCount',
+               'weeklyDateKey', 'updatedAtMillis',
+               'joinedAtMillis', 'statsPushStamps']) &&
+             row.get('userId', '') == uid &&
+             row.get('displayName', '') is string &&
+             row.get('displayName', '').size() >= 1 &&
+             row.get('displayName', '').size() <= 80 &&
+             row.get('displayName', '') ==
+               row.get('displayName', '').trim() &&
+             row.get('todayCount', -1) is int &&
+             row.get('todayCount', -1) >= 0 &&
+             row.get('todayCount', -1) <= 100000000 &&
+             (row.get('todayDateKey', 'x') == '' ||
+              isValidDateKey(row.get('todayDateKey', 'x'))) &&
+             row.get('lifetimeTotalCount', -1) is int &&
+             row.get('lifetimeTotalCount', -1) >= 0 &&
+             row.get('lifetimeTotalCount', -1) <= 1000000000000 &&
+             row.get('weeklyCount', -1) is int &&
+             row.get('weeklyCount', -1) >= 0 &&
+             row.get('weeklyCount', -1) <= 100000000 &&
+             row.get('weeklyDateKey', 'x') is string &&
+             (row.get('weeklyDateKey', 'x') == '' ||
+              row.get('weeklyDateKey', 'x')
+                .matches('^[0-9]{4}-W[0-9]{2}$')) &&
+             row.get('updatedAtMillis', -1) is int &&
+             row.get('updatedAtMillis', -1) >= 0 &&
+             row.get('updatedAtMillis', -1) <=
+               request.time.toMillis() + 600000 &&
+             (!('joinedAtMillis' in row) ||
+              (row.get('joinedAtMillis', -1) is int &&
+               row.get('joinedAtMillis', -1) >= 0 &&
+               row.get('joinedAtMillis', -1) <=
+                 request.time.toMillis() + 600000)) &&
+             (!('statsPushStamps' in row) ||
+              (row.get('statsPushStamps', []) is list &&
+               row.get('statsPushStamps', []).size() <= 8));
+    }
+
+    // Round 19 Area B P2-1 (DEPLOY PENDING): changed-row
+    // guard. Rules cannot iterate, but the CHANGED rows
+    // are few even in a huge group: removeAll diffs in
+    // both directions isolate exactly the rows that were
+    // removed/altered (existing minus incoming) and
+    // added/altered (incoming minus existing), whatever
+    // the group size. Each changed row is then checked by
+    // index (unrolled to a 16-row diff cap). Removed rows
+    // may be the actor's, the owner-remove target's
+    // (extraRemovedUid, '' elsewhere), a ghost row (uid
+    // not in incoming memberIds — parse drops those), or
+    // non-map garbage being cleaned. Added rows may only
+    // be the actor's own bounded row (allowAddedActorRow
+    // false on self-leave, where no row may appear).
+    function groupRemovedMemberRows() {
+      return existing().members.removeAll(incoming().members);
+    }
+
+    function groupAddedMemberRows() {
+      return incoming().members.removeAll(existing().members);
+    }
+
+    function groupRemovedRowAllowed(row, extraRemovedUid) {
+      return !(row is map) ||
+             row.get('userId', '') == request.auth.uid ||
+             row.get('userId', '') == extraRemovedUid ||
+             !(row.get('userId', '') in incoming().memberIds);
+    }
+
+    function groupMemberRowsGuard(extraRemovedUid, allowAddedActorRow) {
+      return groupRemovedMemberRows().size() <= 16 &&
+             groupAddedMemberRows().size() <= 16 &&
+             (allowAddedActorRow ||
+              groupAddedMemberRows().size() == 0) &&
+             (groupRemovedMemberRows().size() <= 0 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[0], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 1 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[1], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 2 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[2], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 3 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[3], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 4 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[4], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 5 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[5], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 6 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[6], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 7 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[7], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 8 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[8], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 9 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[9], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 10 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[10], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 11 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[11], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 12 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[12], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 13 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[13], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 14 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[14], extraRemovedUid)) &&
+             (groupRemovedMemberRows().size() <= 15 ||
+              groupRemovedRowAllowed(groupRemovedMemberRows()[15], extraRemovedUid)) &&
+             (groupAddedMemberRows().size() <= 0 ||
+              isValidMemberRow(groupAddedMemberRows()[0], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 1 ||
+              isValidMemberRow(groupAddedMemberRows()[1], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 2 ||
+              isValidMemberRow(groupAddedMemberRows()[2], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 3 ||
+              isValidMemberRow(groupAddedMemberRows()[3], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 4 ||
+              isValidMemberRow(groupAddedMemberRows()[4], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 5 ||
+              isValidMemberRow(groupAddedMemberRows()[5], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 6 ||
+              isValidMemberRow(groupAddedMemberRows()[6], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 7 ||
+              isValidMemberRow(groupAddedMemberRows()[7], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 8 ||
+              isValidMemberRow(groupAddedMemberRows()[8], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 9 ||
+              isValidMemberRow(groupAddedMemberRows()[9], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 10 ||
+              isValidMemberRow(groupAddedMemberRows()[10], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 11 ||
+              isValidMemberRow(groupAddedMemberRows()[11], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 12 ||
+              isValidMemberRow(groupAddedMemberRows()[12], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 13 ||
+              isValidMemberRow(groupAddedMemberRows()[13], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 14 ||
+              isValidMemberRow(groupAddedMemberRows()[14], request.auth.uid)) &&
+             (groupAddedMemberRows().size() <= 15 ||
+              isValidMemberRow(groupAddedMemberRows()[15], request.auth.uid));
+    }
+
+    // Round 19 Area B P2-3 (DEPLOY PENDING): invite-code
+    // normalization heal. A stored lowercase / padded code
+    // (abc234) normalized in the client parse, so every
+    // full-set write carried ABC234, differed from the
+    // stored value, and non-owner arms denied forever
+    // while invite publish (exact equality in the invite
+    // rules) could never land. Incoming may be the stored
+    // code trimmed+uppercased — normalization only, never
+    // a different code (that stays owner-arm regeneration,
+    // which the client now also runs for codes whose
+    // normalized form is not the stored form, e.g.
+    // ABC-234).
+    function groupInviteCodeHealOnly() {
+      return incoming().inviteCode == existing().get('inviteCode', '') ||
+             (existing().get('inviteCode', '') is string &&
+              incoming().inviteCode ==
+                existing().get('inviteCode', '').trim().upper());
+    }
+
     function groupMemberStatsUpdate() {
       // A member refreshes their stats entry (the tap-sync path).
       // Round 7 Area B P1: the dedupe heal lands here too —
@@ -582,10 +815,12 @@ service cloud.firestore {
       return request.auth.uid in existing().memberIds &&
              (groupMemberIdsSameOrder() ||
               groupMemberIdsDedupeHeal(existing().memberIds)) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode']) &&
              groupTargetFieldsHealOnly() &&
+             groupNameZikrHealOnly() &&
              groupOwnersHealOnly() &&
-             groupCreatorHealOnly();
+             groupCreatorHealOnly() &&
+             groupMemberRowsGuard('', true);
     }
 
     function groupSelfJoin() {
@@ -594,12 +829,14 @@ service cloud.firestore {
       // make themself the "earliest member" for an
       // ownerless/creator heal, nor reorder anyone else).
       return !(request.auth.uid in existing().memberIds) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode']) &&
              groupTargetFieldsHealOnly() &&
+             groupNameZikrHealOnly() &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
              (incoming().memberIds == existing().memberIds + [request.auth.uid] ||
-              groupMemberIdsDedupeHeal(existing().memberIds + [request.auth.uid]));
+              groupMemberIdsDedupeHeal(existing().memberIds + [request.auth.uid])) &&
+             groupMemberRowsGuard('', true);
     }
 
     function groupSelfLeave() {
@@ -613,14 +850,16 @@ service cloud.firestore {
       // heal formulas exactly.
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds.size() >= 1 &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode']) &&
              groupTargetFieldsHealOnly() &&
              (incoming().memberIds ==
                existing().memberIds.removeAll([request.auth.uid]) ||
               groupMemberIdsDedupeHeal(
                 existing().memberIds.removeAll([request.auth.uid]))) &&
+             groupNameZikrHealOnly() &&
              groupOwnersHealOnly() &&
-             groupCreatorHealOnly();
+             groupCreatorHealOnly() &&
+             groupMemberRowsGuard('', false);
     }
 
     function groupOwnerRemoveMember() {
@@ -637,7 +876,7 @@ service cloud.firestore {
       // member can be reordered into the earliest slot).
       return isEffectiveGroupOwner() &&
              incoming().memberIds.size() >= 1 &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode']) &&
              groupTargetFieldsHealOnly() &&
              existing().memberIds.removeAll(incoming().memberIds).toSet().size() == 1 &&
              !(request.auth.uid in
@@ -648,8 +887,13 @@ service cloud.firestore {
               groupMemberIdsDedupeHeal(
                 existing().memberIds.removeAll(
                   existing().memberIds.removeAll(incoming().memberIds)))) &&
+             groupNameZikrHealOnly() &&
              groupOwnersHealOnly() &&
-             groupCreatorHealOnly();
+             groupCreatorHealOnly() &&
+             groupMemberRowsGuard(
+               existing().memberIds.removeAll(incoming().memberIds).size() == 1
+                 ? existing().memberIds.removeAll(incoming().memberIds)[0]
+                 : '', true);
     }
 
     function groupOwnerUpdate() {
@@ -668,10 +912,11 @@ service cloud.firestore {
       return isEffectiveGroupOwner() &&
              (groupMemberIdsSameOrder() ||
               groupMemberIdsDedupeHeal(existing().memberIds)) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds', 'createdAtMillis']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
              incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
-             groupCreatorHealOnly();
+             groupCreatorHealOnly() &&
+             groupMemberRowsGuard('', true);
     }
 
     match /groups/{groupId} {
@@ -695,6 +940,7 @@ service cloud.firestore {
                        // creator's one row (multi-member local
                        // copies upload creator-only, joins follow).
                        incoming().members.size() == 1 &&
+                       isValidMemberRow(incoming().members[0], request.auth.uid) &&
                        incoming().keys().hasOnly([
                          'id', 'name', 'inviteCode', 'type', 'zikrName', 'targetCount',
                          'weeklyTargetCount',
@@ -707,10 +953,11 @@ service cloud.firestore {
       allow update: if isSignedIn() && isValidId(groupId) &&
                        isValidGroup(incoming(), groupId) &&
                        incoming().id == existing().id &&
-                       incoming().createdAtMillis == existing().createdAtMillis &&
+                       groupCreatedAtHealOnly() &&
                        // inviteCode is immutable EXCEPT on the owner
-                       // arm (collision regeneration, P3-14).
-                       (incoming().inviteCode == existing().inviteCode || groupOwnerUpdate()) &&
+                       // arm (collision regeneration, P3-14) and
+                       // the trim/uppercase normalization heal.
+                       (groupInviteCodeHealOnly() || groupOwnerUpdate()) &&
                        (groupMemberStatsUpdate() || groupSelfJoin() || groupSelfLeave() || groupOwnerUpdate() || groupOwnerRemoveMember());
 
       // P1-2: delete requires MEMBERSHIP + ownership. The old arm

@@ -842,3 +842,281 @@ test("Member history delete: owner cleanup, own orphan cleanup, others denied", 
   );
   await assertSucceeds(bobHistory(bobDb).delete());
 });
+
+// ---------------------------------------------------------------------------
+// Round 19 Area B: members[] forge guard (P2-1), exact invite
+// code (P2-3), padded-name / future-createdAt heal (P3-2).
+// ---------------------------------------------------------------------------
+
+test("Groups R19 P2-1: a member cannot forge/deflate/delete another member's row", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const aliceRow = memberRow(ALICE_UID, 1000);
+  const seed = () =>
+    seedGroup(
+      twoMemberGroup({
+        members: [aliceRow, memberRow(BOB_UID, 500)],
+        serverTotalCount: 1500,
+      })
+    );
+
+  // Deflate / inflate / rename / redate Alice's row while
+  // pushing Bob's own stats: all denied.
+  await seed();
+  for (const forged of [
+    memberRow(ALICE_UID, 0),
+    memberRow(ALICE_UID, 999999),
+    { ...aliceRow, displayName: "Forged" },
+    { ...aliceRow, todayCount: 777 },
+    { ...aliceRow, joinedAtMillis: 999999 },
+    { ...aliceRow, updatedAtMillis: 999999 },
+  ]) {
+    await assertFails(
+      bobRef.update({
+        members: [forged, memberRow(BOB_UID, 600)],
+        serverTotalCount: 600,
+        updatedAtMillis: 2000,
+      })
+    );
+  }
+  // Delete Alice's row (memberIds untouched): denied.
+  await assertFails(
+    bobRef.update({
+      members: [memberRow(BOB_UID, 600)],
+      serverTotalCount: 600,
+      updatedAtMillis: 2000,
+    })
+  );
+  // Add a second, forged Alice row: denied.
+  await assertFails(
+    bobRef.update({
+      members: [aliceRow, memberRow(ALICE_UID, 5), memberRow(BOB_UID, 600)],
+      updatedAtMillis: 2000,
+    })
+  );
+  // Bob's own row alone lands; reordering members[] is the
+  // documented invisible-to-diff residual (parse orders by
+  // memberIds, counts unmoved).
+  await assertSucceeds(
+    bobRef.update({
+      members: [aliceRow, memberRow(BOB_UID, 600)],
+      serverTotalCount: 1600,
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      members: [memberRow(BOB_UID, 600), aliceRow],
+      updatedAtMillis: 3000,
+    })
+  );
+
+  // Joiner cannot forge an existing row while joining.
+  await seed();
+  await assertFails(
+    carolDb.collection("groups").doc(GROUP_ID).update({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID, 0), memberRow(BOB_UID, 500), memberRow(CAROL_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    carolDb.collection("groups").doc(GROUP_ID).update({
+      memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+      members: [aliceRow, memberRow(BOB_UID, 500), memberRow(CAROL_UID)],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Leaver cannot forge the remaining member's row.
+  await seed();
+  await assertFails(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(ALICE_UID, 0)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      memberIds: [ALICE_UID],
+      members: [aliceRow],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Owner cannot forge Bob's row on a rename, nor re-add a
+  // forged Bob row while removing him.
+  await seed();
+  const aliceRef = aliceDb.collection("groups").doc(GROUP_ID);
+  await assertFails(
+    aliceRef.update({
+      name: "Renamed",
+      members: [aliceRow, memberRow(BOB_UID, 0)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertFails(
+    aliceRef.update({
+      memberIds: [ALICE_UID],
+      members: [memberRow(BOB_UID, 0)],
+      updatedAtMillis: 2000,
+    })
+  );
+  await assertSucceeds(
+    aliceRef.update({
+      memberIds: [ALICE_UID],
+      members: [aliceRow],
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Ghost / non-map row cleanup still lands on a stats write.
+  await seedGroup(
+    twoMemberGroup({
+      members: [aliceRow, memberRow(BOB_UID, 500), memberRow("ghost_uid", 42), 123],
+      serverTotalCount: 1500,
+    })
+  );
+  await assertSucceeds(
+    bobRef.update({
+      members: [aliceRow, memberRow(BOB_UID, 600)],
+      serverTotalCount: 1600,
+      updatedAtMillis: 2000,
+    })
+  );
+});
+
+test("Groups R19 P2-1: actor's own row is shape/bounds checked", async () => {
+  await seedGroup(twoMemberGroup());
+  const bobRef = testEnv
+    .authenticatedContext(BOB_UID)
+    .firestore()
+    .collection("groups")
+    .doc(GROUP_ID);
+  const write = (row) =>
+    bobRef.update({
+      members: [memberRow(ALICE_UID), row],
+      updatedAtMillis: 2000,
+    });
+  await assertFails(write(memberRow(BOB_UID, 1000000000001)));
+  await assertFails(write({ ...memberRow(BOB_UID), todayCount: 100000001 }));
+  await assertFails(write({ ...memberRow(BOB_UID), displayName: " Bob " }));
+  await assertFails(write({ ...memberRow(BOB_UID), isAdmin: true }));
+  await assertFails(write({ ...memberRow(BOB_UID), todayDateKey: "15-12-2026" }));
+  const missing = memberRow(BOB_UID);
+  delete missing.weeklyCount;
+  await assertFails(write(missing));
+  await assertSucceeds(write(memberRow(BOB_UID, 500)));
+});
+
+test("Groups R19 P3-2: padded name/zikr and future createdAt heal; create rejects them", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+
+  // Create: padded name/zikr, far-future createdAt denied.
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_r19a").set(
+      validGroup({ id: "grp_r19a", name: " Halqa " })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_r19b").set(
+      validGroup({ id: "grp_r19b", type: "custom_zikr", zikrName: " Ya Allah " })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("groups").doc("grp_r19c").set(
+      validGroup({ id: "grp_r19c", createdAtMillis: Date.now() + 86400000 })
+    )
+  );
+
+  // Existing padded doc: Bob's full-set stats write trims
+  // and lands; a real rename by Bob still fails.
+  const padded = twoMemberGroup({
+    name: " Halqa ",
+    type: "custom_zikr",
+    zikrName: " Ya Allah ",
+  });
+  await seedGroup(padded);
+  await assertFails(bobRef.set({ ...padded, name: "Hijacked", zikrName: "Ya Allah", updatedAtMillis: 2000 }));
+  await assertSucceeds(
+    bobRef.set({
+      ...padded,
+      name: "Halqa",
+      zikrName: "Ya Allah",
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Existing future createdAt: the clamp heal (near-now)
+  // lands on a member stats write; rewriting it to the
+  // distant past does not.
+  const future = twoMemberGroup({
+    createdAtMillis: Date.now() + 86400000 * 365,
+  });
+  await seedGroup(future);
+  await assertFails(
+    bobRef.set({ ...future, createdAtMillis: 1000, updatedAtMillis: 2000 })
+  );
+  await assertSucceeds(
+    bobRef.set({
+      ...future,
+      createdAtMillis: Date.now(),
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+});
+
+test("Groups R19 P2-3: normalize-valid stored code cannot publish; owner regenerates", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // Stored abc234: publishing ABC234 denies on exact
+  // equality (the dead-code shape the client now routes
+  // to regeneration instead of adopting).
+  await seedGroup(twoMemberGroup({ inviteCode: "abc234" }));
+  await assertFails(
+    aliceDb.collection("group_invites").doc(INVITE_CODE).set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    })
+  );
+  // A non-owner cannot change the code; the owner
+  // regenerates and then publishes the fresh code.
+  await assertFails(
+    bobDb.collection("groups").doc(GROUP_ID)
+      .update({ inviteCode: "XYZ789", updatedAtMillis: 2000 })
+  );
+  await assertSucceeds(
+    aliceDb.collection("groups").doc(GROUP_ID)
+      .update({ inviteCode: "XYZ789", updatedAtMillis: 2000 })
+  );
+  await assertSucceeds(
+    aliceDb.collection("group_invites").doc("XYZ789").set({
+      groupId: GROUP_ID,
+      creatorUserId: ALICE_UID,
+    })
+  );
+
+  // Lowercase stored code heals to exact on a member
+  // full-set write (trim/uppercase normalization only).
+  const lower = twoMemberGroup({ inviteCode: "abc234" });
+  await seedGroup(lower);
+  await assertSucceeds(
+    bobDb.collection("groups").doc(GROUP_ID).set({
+      ...lower,
+      inviteCode: INVITE_CODE,
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+});

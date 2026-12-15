@@ -90,9 +90,12 @@ object GroupCelebrationStore {
         val updated = (prefs.getStringSet(seenKey(userId), emptySet()) ?: emptySet())
             .filterNot { seenIdOf(it) == celebrationId }.toMutableSet()
         updated.add("$celebrationId|${System.currentTimeMillis()}")
+        // Round 19 Area B P3-4: commit(), not apply() — a
+        // process death in the apply window re-fired the
+        // celebration the user had already seen.
         prefs.edit().putStringSet(
             seenKey(userId), pruneSeenIds(updated, celebrationId)
-        ).apply()
+        ).commit()
     }
 
     fun getNextUnseenCelebration(
@@ -202,7 +205,10 @@ object GroupCelebrationStore {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(weekSnapshotKey(userId, groupId), "$weekKey|${weekTotal.coerceAtLeast(0L)}|$nowMillis")
-            .apply()
+            // Round 19 Area B P3-4: commit(), not apply() —
+            // losing the snapshot advance re-judged (or lost)
+            // the closed week's notice after process death.
+            .commit()
     }
 
     // Fix 322 Step 9: a snapshot is fresh for a MISSED judgement only
@@ -2753,7 +2759,16 @@ object GroupRepository {
         merged.members.forEach { mergedMember ->
             val remoteMember = remote.members.firstOrNull { it.userId == mergedMember.userId } ?: return@forEach
             if (memberStatsEqual(mergedMember, remoteMember)) {
-                writeLastSyncedMemberIfNewer(context, groupId, remoteMember)
+                // Round 19 Area B P2-1: never advance the
+                // baseline onto a regressed (forged) row —
+                // that would erase the evidence the stats
+                // transaction's absolute restore keys on.
+                val baseline = readLastSyncedMember(
+                    context, groupId, mergedMember.userId
+                )
+                if (!cloudRowRegressedVsBaseline(remoteMember, baseline)) {
+                    writeLastSyncedMemberIfNewer(context, groupId, remoteMember)
+                }
             }
         }
     }
@@ -9403,9 +9418,18 @@ object GroupRepository {
                     ) {
                         return@runTransaction InvitePublishResult.NotMember
                     }
-                    if (GroupLogic.normalizeInviteCode(
-                            cloudGroup.inviteCode
-                        ) != code
+                    // Round 19 Area B P2-3: the RAW stored
+                    // code must be exactly this code. A
+                    // normalize-valid stored code (abc234 /
+                    // ABC-234) parses to ABC234 and passed
+                    // the old normalized comparison, then
+                    // invite create denied on the rules'
+                    // exact equality forever. Collision
+                    // routes an owner to regeneration and
+                    // blocks a non-owner's share — the dead
+                    // code is never shareable.
+                    if ((groupSnap.data?.get("inviteCode")
+                            as? String) != code
                     ) {
                         return@runTransaction InvitePublishResult.Collision
                     }
@@ -9744,6 +9768,21 @@ object GroupRepository {
      * rows — only the code changes), stamped so a stale
      * snapshot cannot revert it.
      */
+    /**
+     * Round 19 Area B P3-1: a mirrored code's stamp is
+     * bounded to now+5min like every parse stamp. The
+     * adopt path fed the raw cloud updatedAtMillis in
+     * unbounded — a future stamp poisoned the local
+     * group's version (merge "newer" forever, field
+     * stamps in the future) from one tampered doc.
+     */
+    internal fun boundedMirrorStampMillis(
+        localUpdatedAtMillis: Long,
+        stampAtLeastMillis: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Long = maxOf(localUpdatedAtMillis, stampAtLeastMillis)
+        .coerceIn(0L, nowMillis + 5 * 60_000L)
+
     private fun mirrorInviteCodeLocally(
         context: Context,
         groupId: String,
@@ -9754,7 +9793,9 @@ object GroupRepository {
             val all = readAllGroups(context)
             val local = all[groupId]
             if (local != null) {
-                val stamp = maxOf(local.updatedAtMillis, stampAtLeastMillis)
+                val stamp = boundedMirrorStampMillis(
+                    local.updatedAtMillis, stampAtLeastMillis
+                )
                 all[groupId] = local.copy(
                     inviteCode = inviteCode,
                     updatedAtMillis = stamp
@@ -9772,8 +9813,17 @@ object GroupRepository {
 
     /**
      * P3-7: what may heal a legacy (not exactly-6) local
-     * invite code. Adopting the cloud doc's valid code is
-     * plain sync truth (any local member); regenerating a
+     * invite code. Adopting the cloud doc's code is plain
+     * sync truth ONLY for a proven CLOUD member (Round 19
+     * P2-2: the old local-membership check let a removed
+     * member — stale local copy, code since regenerated —
+     * mirror the new code locally before the publish
+     * transaction proved NotMember) and only when the
+     * stored code is EXACTLY ^[A-Z0-9]{6}$ (Round 19
+     * P2-3: abc234/ABC-234 normalize valid but publish
+     * exact-equality denies forever, so the owner
+     * regenerates and a non-owner never adopts the dead
+     * code as shareable); regenerating a
      * legacy CLOUD code needs cloud ownership; minting a
      * local code for a group with no cloud doc needs local
      * ownership AND a create still owed (or the sole
@@ -9786,7 +9836,7 @@ object GroupRepository {
      */
     internal fun legacyInviteCodeHealDecision(
         localCodeValid: Boolean,
-        actorIsLocalMember: Boolean,
+        actorIsCloudMember: Boolean,
         actorIsLocalOwner: Boolean,
         cloudExists: Boolean,
         cloudCodeValid: Boolean,
@@ -9796,7 +9846,7 @@ object GroupRepository {
     ): LegacyInviteCodeHealDecision = when {
         localCodeValid -> LegacyInviteCodeHealDecision.NotNeeded
         cloudExists && cloudCodeValid ->
-            if (actorIsLocalMember) {
+            if (actorIsCloudMember) {
                 LegacyInviteCodeHealDecision.AdoptCloudCode
             } else {
                 LegacyInviteCodeHealDecision.BlockedNonOwner
@@ -9904,20 +9954,25 @@ object GroupRepository {
         }
         if (!actorStillSignedIn(actorUserId)) return blocked()
         val cloudData = if (snap.exists()) snap.data else null
-        val cloudCode = GroupLogic.normalizeInviteCode(
-            (cloudData?.get("inviteCode") as? String).orEmpty()
-        )
+        // Round 19 P2-3: EXACT stored shape decides — a
+        // normalize-valid stored code (abc234, ABC-234) is
+        // dead for publish, so it routes to owner
+        // regeneration / non-owner block, never adoption.
+        val rawCloudCode = cloudData?.get("inviteCode") as? String
+        val cloudCode = rawCloudCode.orEmpty()
         val cloudOwners = rawGroupEffectiveOwnerIds(cloudData)
         val soleCreatorMember =
             healedCreatorUserId(group) == actorUserId &&
                 group.members.size == 1
         val decision = legacyInviteCodeHealDecision(
             localCodeValid = false,
-            actorIsLocalMember =
-                group.members.any { it.userId == actorUserId },
+            // Round 19 P2-2: cloud membership from the
+            // server-read doc, never the stale local copy.
+            actorIsCloudMember =
+                actorUserId in rawGroupMemberIds(cloudData),
             actorIsLocalOwner = actorUserId in group.effectiveOwnerUserIds(),
             cloudExists = snap.exists(),
-            cloudCodeValid = InviteLink.isValidInviteCode(cloudCode),
+            cloudCodeValid = InviteLink.isExactInviteCode(rawCloudCode),
             actorIsCloudOwner = actorUserId in cloudOwners,
             hasPendingCreate = hasPendingForGroup(
                 readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS),
@@ -10035,31 +10090,55 @@ object GroupRepository {
                     val snap = tx.get(docRef)
                     if (!snap.exists()) return@runTransaction null
                     val data = snap.data ?: return@runTransaction null
-                    val existingCode = GroupLogic.normalizeInviteCode(
-                        (data["inviteCode"] as? String).orEmpty()
-                    )
-                    if (InviteLink.isValidInviteCode(existingCode)) {
+                    // Round 19 P2-2: cloud membership first —
+                    // a removed member must never learn a
+                    // code someone else's heal just landed.
+                    if (actorUserId !in rawGroupMemberIds(data)) {
+                        return@runTransaction null
+                    }
+                    // Round 19 P2-3: only an EXACT stored
+                    // code is adoptable; abc234/ABC-234 is
+                    // dead for publish and regenerates.
+                    val existingCode = data["inviteCode"] as? String
+                    if (InviteLink.isExactInviteCode(existingCode)) {
                         return@runTransaction existingCode
                     }
                     val owners = rawGroupEffectiveOwnerIds(data)
                     if (actorUserId !in owners) {
                         return@runTransaction null
                     }
+                    // Round 19 P3-1/P3-2: bounded stamp (a raw
+                    // future updatedAt poisoned the version
+                    // and now breaks the rules bound), and
+                    // carry the name/zikr/createdAt heals —
+                    // a partial update otherwise retains the
+                    // padded/future values the rules reject.
                     val updatedAt = maxOf(
-                        ((data["updatedAtMillis"] as? Number)
-                            ?.toLong() ?: 0L) + 1L,
+                        boundedTimestamp(
+                            (data["updatedAtMillis"] as? Number)
+                                ?.toLong() ?: 0L
+                        ) + 1L,
                         System.currentTimeMillis()
                     )
-                    tx.update(
-                        docRef,
-                        mapOf<String, Any?>(
-                            "inviteCode" to freshCode,
-                            "creatorUserId" to
-                                rawGroupHealedCreatorId(data),
-                            "ownerUserIds" to owners,
-                            "updatedAtMillis" to updatedAt
+                    val healFields = mutableMapOf<String, Any?>(
+                        "inviteCode" to freshCode,
+                        "creatorUserId" to
+                            rawGroupHealedCreatorId(data),
+                        "ownerUserIds" to owners,
+                        "updatedAtMillis" to updatedAt,
+                        "zikrName" to (data["zikrName"] as? String)
+                            ?.trim()?.truncateSurrogateSafe(80)
+                            .orEmpty(),
+                        "createdAtMillis" to boundedTimestamp(
+                            (data["createdAtMillis"] as? Number)
+                                ?.toLong() ?: 0L
                         )
                     )
+                    (data["name"] as? String)?.trim()
+                        ?.truncateSurrogateSafe(80)
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { healFields["name"] = it }
+                    tx.update(docRef, healFields)
                     freshCode
                 }.await()
             }
@@ -10105,9 +10184,16 @@ object GroupRepository {
                     if (actorUserId !in base.effectiveOwnerUserIds()) {
                         return@runTransaction null
                     }
-                    // Someone already regenerated: adopt theirs.
+                    // Someone already regenerated: adopt
+                    // theirs — only when the RAW stored code
+                    // is exact (Round 19 P2-3: a normalize-
+                    // valid dead code is overwritten with the
+                    // fresh one instead of adopted).
                     if (GroupLogic.normalizeInviteCode(base.inviteCode) !=
-                        GroupLogic.normalizeInviteCode(oldCode)
+                        GroupLogic.normalizeInviteCode(oldCode) &&
+                        InviteLink.isExactInviteCode(
+                            snap.data?.get("inviteCode") as? String
+                        )
                     ) {
                         return@runTransaction base
                     }
@@ -10194,12 +10280,20 @@ object GroupRepository {
                         // Concurrent heal already landed.
                         return@runTransaction true
                     }
+                    // Round 19 P3-2: carry the parsed
+                    // (trimmed/clamped) name/zikr/createdAt
+                    // heals — a partial update retaining a
+                    // padded name or future createdAt is
+                    // denied by the rules validation.
                     tx.update(
                         groupRef,
                         mapOf<String, Any?>(
                             "creatorUserId" to effectiveCreator,
                             "ownerUserIds" to
                                 base.effectiveOwnerUserIds(),
+                            "name" to base.name,
+                            "zikrName" to (base.zikrName ?: ""),
+                            "createdAtMillis" to base.createdAtMillis,
                             "updatedAtMillis" to maxOf(
                                 base.updatedAtMillis + 1L,
                                 System.currentTimeMillis()
@@ -11263,6 +11357,105 @@ object GroupRepository {
             .distinct()
             .takeLast(MAX_STATS_PUSH_STAMPS)
 
+    /**
+     * Round 19 Area B P2-1 (client self-heal): the cloud
+     * row REGRESSED below the last-synced baseline with
+     * no stamp advance. A legit push by this account
+     * (another device included) always stamps
+     * max(base, local)+1, so counted fields below the
+     * baseline at-or-below the baseline stamp cannot be
+     * this account's own write — it is a forged/deflated
+     * row (pre-rules-deploy) or a deleted row (the
+     * synthesized zero). The delta math would apply the
+     * victim's delta onto the forged base and persist
+     * the deflation forever; the stats transaction
+     * instead restores the row absolute (see
+     * forgeHealedMemberCounts). A forge that also bumps
+     * updatedAtMillis is indistinguishable from another
+     * device's manual reduction — the rules guard is the
+     * root fix there; this heal covers the rows already
+     * forged without a stamp bump.
+     */
+    internal fun cloudRowRegressedVsBaseline(
+        baseMember: GroupMemberProgress?,
+        baseline: GroupMemberProgress?
+    ): Boolean {
+        if (baseMember == null || baseline == null) return false
+        if (baseMember.updatedAtMillis > baseline.updatedAtMillis) {
+            return false
+        }
+        return baseMember.lifetimeTotalCount <
+                baseline.lifetimeTotalCount ||
+            (baseMember.todayDateKey == baseline.todayDateKey &&
+                baseMember.todayCount < baseline.todayCount) ||
+            (baseMember.weeklyDateKey == baseline.weeklyDateKey &&
+                baseMember.weeklyCount < baseline.weeklyCount)
+    }
+
+    /**
+     * Round 19 P2-1: the absolute counts a regressed row
+     * restores to. A local row NEWER than the baseline is
+     * this phone's live intent (taps or a manual
+     * reduction) and wins outright; otherwise the local
+     * row may itself have adopted the forged values, so
+     * each field restores to at least the baseline truth
+     * (today/weekly only within the same period key).
+     */
+    internal fun forgeHealedMemberCounts(
+        local: GroupMemberProgress,
+        baseline: GroupMemberProgress
+    ): Triple<Long, Long, Long> {
+        if (local.updatedAtMillis > baseline.updatedAtMillis) {
+            return Triple(
+                local.lifetimeTotalCount,
+                local.todayCount,
+                local.weeklyCount
+            )
+        }
+        return Triple(
+            maxOf(local.lifetimeTotalCount, baseline.lifetimeTotalCount),
+            if (local.todayDateKey == baseline.todayDateKey) {
+                maxOf(local.todayCount, baseline.todayCount)
+            } else {
+                local.todayCount
+            },
+            if (local.weeklyDateKey == baseline.weeklyDateKey) {
+                maxOf(local.weeklyCount, baseline.weeklyCount)
+            } else {
+                local.weeklyCount
+            }
+        )
+    }
+
+    /**
+     * Round 19 Area B P3-3: zero-delta verdict for the
+     * stats transaction. A SYNTHESIZED base row (uid in
+     * memberIds, no members[] row) is never no-delta:
+     * skipping the write left the row unmaterialized
+     * forever, and sanitizeGroupMemberDays leaves a
+     * synthesized row's history UNCAPPED (leaked personal
+     * days display in full). The member's own zero-delta
+     * sync materializes the capped row. A regressed
+     * (forged) base likewise always writes the restore.
+     */
+    internal fun statsPushNoDelta(
+        baseMember: GroupMemberProgress?,
+        member: GroupMemberProgress,
+        newLifetime: Long,
+        newToday: Long,
+        newWeekly: Long,
+        cloudRowRegressed: Boolean
+    ): Boolean =
+        baseMember != null &&
+            !baseMember.statsRowSynthesized &&
+            !cloudRowRegressed &&
+            member.displayName == baseMember.displayName &&
+            newLifetime == baseMember.lifetimeTotalCount &&
+            member.todayDateKey == baseMember.todayDateKey &&
+            newToday == baseMember.todayCount &&
+            member.weeklyDateKey == baseMember.weeklyDateKey &&
+            newWeekly == baseMember.weeklyCount
+
     internal fun statsPushCommittedOnServer(
         serverMember: GroupMemberProgress?,
         attempted: GroupMemberProgress?
@@ -11468,7 +11661,7 @@ object GroupRepository {
                     val dLifetime = delta(member.lifetimeTotalCount, seed?.lifetimeTotalCount ?: 0L)
                     // Round 12 Area B P3-5: lifetime invariant
                     // on the cloud row too.
-                    val newLifetime = ((baseMember?.lifetimeTotalCount ?: 0L) + dLifetime)
+                    var newLifetime = ((baseMember?.lifetimeTotalCount ?: 0L) + dLifetime)
                         .coerceIn(0L, MAX_GROUP_LIFETIME_COUNT)
                     val dToday = if (member.todayDateKey == (seed?.todayDateKey ?: "")) {
                         delta(member.todayCount, seed?.todayCount ?: 0L)
@@ -11480,7 +11673,7 @@ object GroupRepository {
                     // and every local path — a delta over a
                     // near-cap cloud base wrote >100M rows the
                     // parse/ledger bounds then dropped.
-                    val newToday = if (baseMember?.todayDateKey == member.todayDateKey) {
+                    var newToday = if (baseMember?.todayDateKey == member.todayDateKey) {
                         ((baseMember?.todayCount ?: 0L) + dToday)
                             .coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     } else {
@@ -11491,11 +11684,29 @@ object GroupRepository {
                     } else {
                         member.weeklyCount
                     }
-                    val newWeekly = if (baseMember?.weeklyDateKey == member.weeklyDateKey) {
+                    var newWeekly = if (baseMember?.weeklyDateKey == member.weeklyDateKey) {
                         ((baseMember?.weeklyCount ?: 0L) + dWeekly)
                             .coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     } else {
                         member.weeklyCount.coerceIn(0L, MAX_GROUP_DAY_COUNT)
+                    }
+                    // Round 19 Area B P2-1: forged/deflated
+                    // cloud row (regression vs baseline, no
+                    // stamp advance) — restore absolute
+                    // instead of applying the delta onto the
+                    // forged base, which persisted it.
+                    val cloudRowRegressed =
+                        cloudRowRegressedVsBaseline(baseMember, baseline)
+                    if (cloudRowRegressed && baseline != null) {
+                        val healed = forgeHealedMemberCounts(
+                            member, baseline
+                        )
+                        newLifetime = healed.first
+                            .coerceIn(0L, MAX_GROUP_LIFETIME_COUNT)
+                        newToday = healed.second
+                            .coerceIn(0L, MAX_GROUP_DAY_COUNT)
+                        newWeekly = healed.third
+                            .coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     }
                     val newMember = member.copy(
                         // Round 5 P1: this write lands a REAL row
@@ -11533,13 +11744,15 @@ object GroupRepository {
                     // already holds exactly what we would have pushed.
                     // (Display name is compared too: a rename IS data
                     // and must still land.)
-                    val noDelta = baseMember != null &&
-                        member.displayName == baseMember.displayName &&
-                        newLifetime == baseMember.lifetimeTotalCount &&
-                        member.todayDateKey == baseMember.todayDateKey &&
-                        newToday == baseMember.todayCount &&
-                        member.weeklyDateKey == baseMember.weeklyDateKey &&
-                        newWeekly == baseMember.weeklyCount
+                    // Round 19 P3-3/P2-1: a synthesized base
+                    // row materializes and a regressed row
+                    // restores even at zero delta (see
+                    // statsPushNoDelta).
+                    val noDelta = statsPushNoDelta(
+                        baseMember, member,
+                        newLifetime, newToday, newWeekly,
+                        cloudRowRegressed
+                    )
                     if (noDelta) {
                         attemptedMember.set(baseMember)
                         return@runTransaction base
@@ -12238,10 +12451,13 @@ object GroupRepository {
     private fun toFirestoreMap(group: GroupItem, includeTargetPeriodKind: Boolean? = null): Map<String, Any?> {
         val map = mutableMapOf<String, Any?>(
             "id" to group.id,
-            "name" to group.name,
+            // Round 19 P3-2: the writer never emits a padded
+            // name/zikr/displayName (rules store trimmed).
+            "name" to group.name.trim().truncateSurrogateSafe(80),
             "inviteCode" to GroupLogic.normalizeInviteCode(group.inviteCode),
             "type" to group.type.wireValue,
-            "zikrName" to (group.zikrName ?: ""),
+            "zikrName" to group.zikrName?.trim()
+                ?.truncateSurrogateSafe(80).orEmpty(),
             "targetCount" to group.targetCount,
             // Fix 314: 0 = no weekly target (rules validate int 0..100M).
             "weeklyTargetCount" to (group.weeklyTargetCount ?: 0L),
@@ -12274,7 +12490,9 @@ object GroupRepository {
                 // appearing on every member at once.
                 val memberMap = mutableMapOf<String, Any?>(
                     "userId" to member.userId,
-                    "displayName" to member.displayName,
+                    "displayName" to member.displayName.trim()
+                        .ifBlank { "Friend" }
+                        .truncateSurrogateSafe(80),
                     "todayCount" to member.todayCount,
                     "todayDateKey" to member.todayDateKey,
                     "lifetimeTotalCount" to member.lifetimeTotalCount,

@@ -255,7 +255,7 @@ class GroupRound18AreaBTest {
     fun legacyCodeHeal_decisionMatrix() {
         fun decide(
             localCodeValid: Boolean = false,
-            actorIsLocalMember: Boolean = true,
+            actorIsCloudMember: Boolean = true,
             actorIsLocalOwner: Boolean = false,
             cloudExists: Boolean = false,
             cloudCodeValid: Boolean = false,
@@ -263,7 +263,7 @@ class GroupRound18AreaBTest {
             hasPendingCreate: Boolean = false,
             soleCreatorMember: Boolean = false
         ) = GroupRepository.legacyInviteCodeHealDecision(
-            localCodeValid, actorIsLocalMember, actorIsLocalOwner,
+            localCodeValid, actorIsCloudMember, actorIsLocalOwner,
             cloudExists, cloudCodeValid, actorIsCloudOwner,
             hasPendingCreate, soleCreatorMember
         )
@@ -271,7 +271,8 @@ class GroupRound18AreaBTest {
             GroupRepository.LegacyInviteCodeHealDecision.NotNeeded,
             decide(localCodeValid = true)
         )
-        // Cloud code valid: member adopts, non-member blocked.
+        // Cloud code valid: CLOUD member adopts; a removed
+        // member (stale local copy only) is blocked (R19 P2-2).
         assertEquals(
             GroupRepository.LegacyInviteCodeHealDecision.AdoptCloudCode,
             decide(cloudExists = true, cloudCodeValid = true)
@@ -279,7 +280,7 @@ class GroupRound18AreaBTest {
         assertEquals(
             GroupRepository.LegacyInviteCodeHealDecision.BlockedNonOwner,
             decide(
-                actorIsLocalMember = false,
+                actorIsCloudMember = false,
                 cloudExists = true, cloudCodeValid = true
             )
         )

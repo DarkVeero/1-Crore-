@@ -43,6 +43,21 @@ object InviteLink {
     internal fun isValidInviteCode(raw: String?): Boolean = validCode(raw) != null
 
     /**
+     * Round 19 Area B P2-3: the EXACT stored shape the
+     * Firestore rules require (^[A-Z0-9]{6}$). A stored
+     * abc234 / ABC-234 normalizes to a valid-looking
+     * ABC234, but invite publish compares the stored
+     * group code to the invite doc id with exact
+     * equality, so the normalized code is dead until an
+     * owner regenerates (or a full-set write heals the
+     * stored value to the exact form). Adopt/share
+     * decisions must use this, never normalize-then-check.
+     */
+    internal fun isExactInviteCode(raw: String?): Boolean =
+        raw != null && raw.length == 6 &&
+            raw.all { it in 'A'..'Z' || it in '0'..'9' }
+
+    /**
      * Extracts the invite code from a deep-link URI string, or null.
      * Accepts only our https host /join/CODE, onecrore://join/CODE and
      * a ?code=CODE query on those. Anything else (verify-email links,
