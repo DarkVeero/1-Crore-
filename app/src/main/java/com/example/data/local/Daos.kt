@@ -161,13 +161,17 @@ interface DailyCountDao {
 
     // S-P3-2: audience resolution only needs three aggregates, not the whole
     // history — the old getAllDays() load grew with every counted day.
-    @Query("SELECT MAX(dateKey) FROM daily_counts WHERE userId = :userId AND count > 0")
-    suspend fun getLatestActiveDateKey(userId: String): String?
+    // Round 15 Area C (P3-6): past/today only — a future-dated
+    // count (clock moved back, restored backup) stamped
+    // lastActive in the future and the inactive-days audience
+    // could never match. Same rule in MainViewModel's resolver.
+    @Query("SELECT MAX(dateKey) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey <= :todayKey")
+    suspend fun getLatestActiveDateKey(userId: String, todayKey: String): String?
 
-    @Query("SELECT MAX(dateKey) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey != :todayKey")
+    @Query("SELECT MAX(dateKey) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey < :todayKey")
     suspend fun getLatestPastActiveDateKey(userId: String, todayKey: String): String?
 
-    @Query("SELECT MAX(updatedAtMillis) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey != :todayKey")
+    @Query("SELECT MAX(updatedAtMillis) FROM daily_counts WHERE userId = :userId AND count > 0 AND dateKey < :todayKey")
     suspend fun getMaxPastActiveUpdatedAtMillis(userId: String, todayKey: String): Long?
 
     @Query("SELECT * FROM daily_counts WHERE userId = :userId AND pendingSync = 1 ORDER BY dateKey ASC")

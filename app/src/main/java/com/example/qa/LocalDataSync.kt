@@ -1079,8 +1079,18 @@ object LocalDataSync {
             android.os.SystemClock.elapsedRealtime() + MANIFEST_TOTAL_DEADLINE_MILLIS
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 5_000
-            readTimeout = 8_000
+            // Round 15 Area C (P3-5): capped at the time LEFT
+            // to the 15s total deadline, re-armed before every
+            // blocking phase — a fresh 8s read window starting
+            // near the deadline overshot it by ~8s.
+            connectTimeout = remainingTimeoutMillis(
+                deadlineElapsedMillis,
+                android.os.SystemClock.elapsedRealtime(), 5_000
+            )
+            readTimeout = remainingTimeoutMillis(
+                deadlineElapsedMillis,
+                android.os.SystemClock.elapsedRealtime(), 8_000
+            )
             instanceFollowRedirects = true
         }
         try {
@@ -1098,11 +1108,18 @@ object LocalDataSync {
             val bytes = connection.inputStream.use { input ->
                 val out = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
-                var read: Int
-                while (input.read(buffer).also { read = it } != -1) {
+                while (true) {
+                    // Checked BEFORE the blocking read, which is
+                    // capped at the remaining time (P3-5 above).
                     if (android.os.SystemClock.elapsedRealtime() >=
                         deadlineElapsedMillis
                     ) return null
+                    connection.readTimeout = remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock.elapsedRealtime(), 8_000
+                    )
+                    val read = input.read(buffer)
+                    if (read == -1) break
                     if (out.size() + read > MAX_MANIFEST_BYTES) return null
                     out.write(buffer, 0, read)
                 }

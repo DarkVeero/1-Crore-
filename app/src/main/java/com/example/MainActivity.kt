@@ -43,6 +43,62 @@ internal fun widgetActionAcceptable(
     action: String?
 ): String? = action?.takeIf { isFreshCreate && isSignedIn }
 
+/**
+ * Round 15 Area C (P3-3): an announcement tap is honoured only
+ * on the fresh delivery that carried it (cold-start onCreate or
+ * onNewIntent), and its extras are consumed either way. Reading
+ * the launch intent on every onCreate replayed the tap after a
+ * recreation (rotation, theme switch, process restore) — the
+ * popup reopened after the user had already dismissed it, the
+ * same replay the widget action and invite link already guard
+ * against. Generic fallback keys are stripped only from an
+ * announcement intent, never from an unrelated launch.
+ */
+internal fun consumeAnnouncementLaunchRequest(
+    intent: Intent?,
+    isFreshCreate: Boolean
+): AnnouncementLaunchRequest? {
+    if (intent == null) return null
+    val extras = intent.extras ?: return null
+    val isAnnouncementIntent =
+        extras.getBoolean(
+            AnnouncementNotificationHelper.EXTRA_FROM_ANNOUNCEMENT_NOTIFICATION,
+            false
+        ) ||
+            extras.getString("type")?.trim()
+                .equals("announcement", ignoreCase = true) ||
+            extras.containsKey(
+                AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_ID
+            )
+    val request = if (isFreshCreate) {
+        AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)
+    } else {
+        null
+    }
+    if (isAnnouncementIntent || request != null) {
+        listOf(
+            AnnouncementNotificationHelper.EXTRA_FROM_ANNOUNCEMENT_NOTIFICATION,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_ID,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_TITLE,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_BODY,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_URL,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_URGENT,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_IMAGE_URL,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_SHOW_ONCE,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_START_AT,
+            AnnouncementNotificationHelper.EXTRA_ANNOUNCEMENT_UPDATED_AT,
+            // Raw FCM fallback keys extractLaunchRequestFromIntent
+            // also reads — leaving them would replay the tap.
+            "type", "announcementId", "announcement_id", "id",
+            "title", "body", "message", "gcm.notification.title",
+            "gcm.notification.body", "buttonUrl", "url", "link",
+            "isUrgent", "urgent", "imageUrl", "showOnce",
+            "startAtMillis", "updatedAtMillis"
+        ).forEach { intent.removeExtra(it) }
+    }
+    return request
+}
+
 class MainActivity : ComponentActivity() {
     private var pendingVerificationCode by mutableStateOf<String?>(null)
     private var pendingWidgetAction by mutableStateOf<String?>(null)
@@ -66,7 +122,9 @@ class MainActivity : ComponentActivity() {
         pendingWidgetAction = consumeWidgetAction(
             intent, isFreshCreate = savedInstanceState == null
         )
-        pendingAnnouncementRequest = AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)
+        pendingAnnouncementRequest = consumeAnnouncementLaunchRequest(
+            intent, isFreshCreate = savedInstanceState == null
+        )
         pendingOpenUpdateInstall = intent?.getBooleanExtra(
             UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
         ) == true
@@ -193,9 +251,10 @@ class MainActivity : ComponentActivity() {
         consumeWidgetAction(intent, isFreshCreate = true)?.let { action ->
             pendingWidgetAction = action
         }
-        AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)?.let { request ->
-            pendingAnnouncementRequest = request
-        }
+        consumeAnnouncementLaunchRequest(intent, isFreshCreate = true)
+            ?.let { request ->
+                pendingAnnouncementRequest = request
+            }
         if (intent.getBooleanExtra(
                 UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
             )

@@ -192,7 +192,10 @@ fun MessagesHistoryScreen(
             },
             text = {
                 Text(
-                    text = target.title.ifBlank { target.body.take(80) }.ifBlank { "This announcement" },
+                    // Round 15 Area C (P3-1): shared surrogate-safe
+                    // preview — body.take(80) split an emoji pair
+                    // at the boundary (broken glyph).
+                    text = scheduledAnnouncementPreview(target),
                     color = palette.onCardSubtext
                 )
             },

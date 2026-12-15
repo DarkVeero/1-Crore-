@@ -861,7 +861,7 @@ object AnnouncementScheduledDispatcher {
         // past dateKey. dateStart is monotonic in dateKey, so the max
         // dateStart is the latest key's start — maxOf over the set equals
         // max(max(updatedAt), dateStart(latest key)).
-        val latestActiveDateKey = runCatchingCancellable { db.dailyCountDao().getLatestActiveDateKey(userId) }.getOrNull()
+        val latestActiveDateKey = runCatchingCancellable { db.dailyCountDao().getLatestActiveDateKey(userId, todayKey) }.getOrNull()
         val latestPastDateKey = runCatchingCancellable { db.dailyCountDao().getLatestPastActiveDateKey(userId, todayKey) }.getOrNull()
         val maxPastUpdatedAtMillis = runCatchingCancellable { db.dailyCountDao().getMaxPastActiveUpdatedAtMillis(userId, todayKey) }.getOrNull() ?: 0L
         // Fix R2-S-P3-1 (Round 2): cap the updatedAt contribution at the
@@ -887,7 +887,12 @@ object AnnouncementScheduledDispatcher {
         val resolvedLastActiveMillis = when {
             todayCount > 0L -> nowMillis
             latestPastDayMillis > 0L -> latestPastDayMillis
-            cachedAudience != null && cachedAudience.lastActiveAtMillis > 0L -> cachedAudience.lastActiveAtMillis
+            // Round 15 Area C (P3-6): a cached stamp from the
+            // future is not evidence of activity (see the
+            // past-only DAO queries + MainViewModel resolver).
+            cachedAudience != null &&
+                cachedAudience.lastActiveAtMillis in 1L..nowMillis ->
+                cachedAudience.lastActiveAtMillis
             else -> 0L
         }
 
@@ -895,7 +900,9 @@ object AnnouncementScheduledDispatcher {
             todayCount = todayCount,
             dailyTarget = dailyTarget,
             lastActiveAtMillis = resolvedLastActiveMillis,
-            latestActiveDateKey = latestActiveDateKey ?: cachedAudience?.latestActiveDateKey
+            latestActiveDateKey = latestActiveDateKey
+                ?: cachedAudience?.latestActiveDateKey
+                    ?.takeIf { it <= todayKey }
         )
         AnnouncementFrequencyStore.cacheAudienceContext(appContext, userId, resolvedContext)
         return userId to resolvedContext

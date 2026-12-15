@@ -1337,8 +1337,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
         // and "jild 0" filtered to a volume that cannot exist.
-        val digits = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotEmpty() }
-            ?: match?.groupValues?.getOrNull(1)
+        // Round 15 Area C (P2-1): the reversed form ("2 jild")
+        // puts the digits in group 1 and the jild word in
+        // group 2 — picking group 2 first read "jild" as the
+        // number and returned null. Take the numeric group,
+        // whichever side of the volume word it sits on.
+        val digits = match?.groupValues?.drop(1)
+            ?.firstOrNull { it.isNotEmpty() && it.all { c -> c.isDigit() } }
         return digits?.toLongOrNull()
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }
@@ -1388,8 +1393,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 14 Area C (P3-5): bounded — "jild 9999999999"
         // overflowed toIntOrNull to null (read as "all volumes")
         // and "jild 0" filtered to a volume that cannot exist.
-        val digits = match?.groupValues?.getOrNull(2)?.takeIf { it.isNotEmpty() }
-            ?: match?.groupValues?.getOrNull(1)
+        // Round 15 Area C (P2-1): the reversed form ("2 jild")
+        // puts the digits in group 1 and the jild word in
+        // group 2 — picking group 2 first read "jild" as the
+        // number and returned null. Take the numeric group,
+        // whichever side of the volume word it sits on.
+        val digits = match?.groupValues?.drop(1)
+            ?.firstOrNull { it.isNotEmpty() && it.all { c -> c.isDigit() } }
         return digits?.toLongOrNull()
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
     }

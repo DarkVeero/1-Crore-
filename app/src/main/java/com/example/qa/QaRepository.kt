@@ -300,21 +300,14 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             //   80 baar). Only a tie-breaker after qHits, so a short
             //   question matching one word never beats the exact one
             //   matching two.
-            val qWords = (entry.question + " " + entry.questionUr + " " +
-                entry.questionEn + " " + entry.questionAr + " " +
-                entry.title + " " + entry.titleEn + " " + entry.titleAr)
-                .lowercase()
-                .split(Regex("[^\\p{L}\\p{N}]+"))
-                .filter { it.length >= 2 && it !in STOPWORDS }
-                .map { normalizeToken(it) }
-                .toSet()
+            val qWords = storedScorerWords(
+                entry.question + " " + entry.questionUr + " " +
+                    entry.questionEn + " " + entry.questionAr + " " +
+                    entry.title + " " + entry.titleEn + " " + entry.titleAr
+            )
             val qHits = tokens.count { it in qWords }
             val coverage = if (qWords.isEmpty()) 0.0 else qHits.toDouble() / qWords.size
-            val bWords = entry.bookName.lowercase()
-                .split(Regex("[^\\p{L}\\p{N}]+"))
-                .filter { it.length >= 2 && it !in STOPWORDS }
-                .map { normalizeToken(it) }
-                .toSet()
+            val bWords = storedScorerWords(entry.bookName)
             val bHits = tokens.count { it in bWords }
             Quad(entry, matched, qHits, bHits, coverage)
             // Fix 312 (owner 6 Dec 2026 — "wazu ka tareeqa" showed
@@ -625,16 +618,30 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // Fix 312: how many query tokens appear in a topic row's own
     // question/title words — the same normalized words the scorer
     // uses, minus the keyword list the light rows do not carry.
-    private fun topicRowHits(row: QaTopicRow, tokens: List<String>): Int {
-        val words = (row.question + " " + row.questionUr + " " +
-            row.title + " " + row.titleEn + " " + row.titleAr)
-            .lowercase()
-            .split(Regex("[^\\p{L}\\p{N}]+"))
-            .filter { it.length >= 2 && it !in STOPWORDS }
-            .map { normalizeToken(it) }
-            .toSet()
+    internal fun topicRowHits(row: QaTopicRow, tokens: List<String>): Int {
+        val words = storedScorerWords(
+            row.question + " " + row.questionUr + " " +
+                row.title + " " + row.titleEn + " " + row.titleAr
+        )
         return tokens.count { it in words }
     }
+
+    // Round 15 Area C (P3-2): stored-side words keep a single
+    // digit, like tokenize() does on the query side — the old
+    // length>=2 filter dropped a stored "5" (question, book
+    // name, topic row), so the query token "5" could never hit
+    // it and the entry lost its qHits/bHits/topic credit. A
+    // single LETTER still drops (stopword noise), as before.
+    internal fun storedScorerWords(text: String): Set<String> =
+        text.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter {
+                it.isNotEmpty() &&
+                    (it.length >= 2 || it.all { c -> c.isDigit() }) &&
+                    it !in STOPWORDS
+            }
+            .map { normalizeToken(it) }
+            .toSet()
 
     // Fix 293: one stored entry by id, for a topic-list tap. Unlike
     // getById() — which is Durood-gated (null without duroodTextAr) —

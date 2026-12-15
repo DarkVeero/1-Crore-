@@ -340,13 +340,17 @@ private fun stripBoldMarkers(text: String): String = text.replace("**", "")
 // "**" is closed, so parseBold keeps working on the preview.
 private const val ANSWER_PREVIEW_LIMIT = 350
 
-private fun previewText(answer: String): String {
+internal fun previewText(answer: String): String {
     if (stripBoldMarkers(answer).length <= ANSWER_PREVIEW_LIMIT) return answer
     var cut = ANSWER_PREVIEW_LIMIT.coerceAtMost(answer.length)
     val floor = (cut - 40).coerceAtLeast(0)
     while (cut > floor && !answer[cut - 1].isWhitespace()) cut--
     if (cut <= 0) cut = ANSWER_PREVIEW_LIMIT.coerceAtMost(answer.length)
-    var preview = answer.substring(0, cut).trimEnd()
+    // Round 15 Area C (P3-1): surrogate-safe cut — when no
+    // word boundary sits inside the search window the cut
+    // lands on the floor and could split an emoji pair,
+    // leaving a lone high surrogate in the preview.
+    var preview = answer.truncateSurrogateSafe(cut).trimEnd()
     // Odd count of "**" markers means a bold span was cut open — close it.
     if (preview.split("**").size % 2 == 0) preview += "**"
     return preview

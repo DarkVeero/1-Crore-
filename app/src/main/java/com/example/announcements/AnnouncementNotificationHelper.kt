@@ -15,6 +15,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.qa.remainingTimeoutMillis
 import com.example.qa.truncateSurrogateSafe
 import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
@@ -603,28 +604,49 @@ object AnnouncementNotificationHelper {
             // The connection was never disconnected, so each
             // banner fetch held its socket until GC/timeout.
             try {
-                connection.connectTimeout = 5000
-                connection.readTimeout = 8000
+                // Round 15 Area C (P3-5): each blocking phase is
+                // capped at the time LEFT to the total deadline,
+                // not a fresh 5s/8s window (see
+                // remainingTimeoutMillis).
+                connection.connectTimeout = remainingTimeoutMillis(
+                    deadlineElapsedMillis,
+                    android.os.SystemClock.elapsedRealtime(), 5_000
+                )
+                connection.readTimeout = remainingTimeoutMillis(
+                    deadlineElapsedMillis,
+                    android.os.SystemClock.elapsedRealtime(), 8_000
+                )
                 connection.doInput = true
                 connection.connect()
-                if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) {
-                    return@runCatching null
-                }
                 if (android.os.SystemClock.elapsedRealtime() >=
                     deadlineElapsedMillis
                 ) {
                     return@runCatching null
                 }
+                connection.readTimeout = remainingTimeoutMillis(
+                    deadlineElapsedMillis,
+                    android.os.SystemClock.elapsedRealtime(), 8_000
+                )
+                if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) {
+                    return@runCatching null
+                }
                 val bytes = connection.inputStream.use { stream ->
                     val buffer = ByteArray(8192)
                     val out = java.io.ByteArrayOutputStream()
-                    var read: Int
                     var total = 0
-                    while (stream.read(buffer).also { read = it } != -1) {
-                        // Trickle guard (see deadline above).
+                    while (true) {
+                        // Trickle guard (see deadline above):
+                        // check BEFORE the blocking read and cap
+                        // that read at the remaining time.
                         if (android.os.SystemClock.elapsedRealtime() >=
                             deadlineElapsedMillis
                         ) return@runCatching null
+                        connection.readTimeout = remainingTimeoutMillis(
+                            deadlineElapsedMillis,
+                            android.os.SystemClock.elapsedRealtime(), 8_000
+                        )
+                        val read = stream.read(buffer)
+                        if (read == -1) break
                         total += read
                         if (total > 4 * 1024 * 1024) return@runCatching null
                         out.write(buffer, 0, read)

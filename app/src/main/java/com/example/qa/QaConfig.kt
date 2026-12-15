@@ -178,6 +178,26 @@ internal fun String.truncateSurrogateSafe(maxLength: Int): String {
     return substring(0, end)
 }
 
+/**
+ * Round 15 Area C (P3-5): a blocking connect/read must never
+ * overshoot the caller's TOTAL deadline. The 15s-deadline
+ * callers set connect 5s + read 8s once, but each phase resets
+ * its own window — a read starting just before the deadline
+ * blocked a full 8s past it (~23s total). Every blocking phase
+ * now re-arms its timeout to min(cap, remaining). Never 0:
+ * HttpURLConnection reads 0 as INFINITE. Callers check the
+ * deadline before each phase and abort when it has passed, so
+ * the 1ms floor only covers the check-to-block race.
+ */
+internal fun remainingTimeoutMillis(
+    deadlineElapsedMillis: Long,
+    nowElapsedMillis: Long,
+    capMillis: Int
+): Int {
+    val remaining = deadlineElapsedMillis - nowElapsedMillis
+    return minOf(capMillis.toLong(), remaining).coerceAtLeast(1L).toInt()
+}
+
 internal fun boundedWebsiteButtonText(raw: String?): String =
     raw?.trim()?.truncateSurrogateSafe(MAX_WEBSITE_BUTTON_TEXT_LENGTH)
         ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_BUTTON_TEXT

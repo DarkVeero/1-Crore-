@@ -108,6 +108,25 @@ enum class PostLoginDestination {
     HOME
 }
 
+/**
+ * Round 15 Area C (P2-3): may the popup-render path record this
+ * show (history row + show-once stamp + milestone completion)?
+ * An optimistic direct popup — the local copy shown while the
+ * live fetch is still in flight — must NOT record, and must NOT
+ * consume the once-per-show guard either: the old code set the
+ * guard while skipping the history write, so when the fetch
+ * confirmed, recordDisplayedDirectAnnouncement saw the guard
+ * already set for the same id and returned — a confirmed direct
+ * show landed in neither Messages History nor the show-once
+ * stamp, and a second tray tap showed it again. Recording waits
+ * for confirmation; the confirm path records it then.
+ */
+internal fun shouldRecordAnnouncementShown(
+    isDirect: Boolean,
+    isLiveConfirmed: Boolean,
+    alreadyRecorded: Boolean
+): Boolean = !alreadyRecorded && (!isDirect || isLiveConfirmed)
+
 fun resolvePostLoginDestination(
     isLoading: Boolean,
     hasOfflineLoadError: Boolean,
@@ -3200,8 +3219,16 @@ class MainViewModel(
             ?: runCatching { repository.getDayCountOnce(currentUserId, todayKey) }.getOrDefault(0L)
         val dailyTarget = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
 
-        val activePastDays = allDays.filter { it.count > 0L && it.dateKey != todayKey }
-        val latestActiveDay = allDays.filter { it.count > 0L }.maxByOrNull { it.dateKey }
+        // Round 15 Area C (P3-6): PAST days only. A future-dated
+        // count (clock moved back, restored backup) is not
+        // activity yet — dateKey != todayKey let it stamp
+        // lastActive in the future, so the inactive-days
+        // audience could never match until that date passed.
+        // Same rule in the dispatcher resolver + its DAO queries.
+        val activePastDays = allDays.filter { it.count > 0L && it.dateKey < todayKey }
+        val latestActiveDay = allDays
+            .filter { it.count > 0L && it.dateKey <= todayKey }
+            .maxByOrNull { it.dateKey }
         val latestPastDayMillis = activePastDays.maxOfOrNull { day ->
             val dateStartMillis = runCatching {
                 LocalDate.parse(day.dateKey).atStartOfDay(zoneId).toInstant().toEpochMilli()
@@ -3225,7 +3252,12 @@ class MainViewModel(
         val resolvedLastActiveMillis = when {
             todayCount > 0L -> nowMillis
             latestPastDayMillis > 0L -> latestPastDayMillis
-            cachedAudience != null && cachedAudience.lastActiveAtMillis > 0L -> cachedAudience.lastActiveAtMillis
+            // A cached stamp from the future (written before the
+            // past-only rule, or the clock moved back) is not
+            // evidence of activity either.
+            cachedAudience != null &&
+                cachedAudience.lastActiveAtMillis in 1L..nowMillis ->
+                cachedAudience.lastActiveAtMillis
             else -> 0L
         }
 
@@ -3233,7 +3265,9 @@ class MainViewModel(
             todayCount = todayCount,
             dailyTarget = dailyTarget,
             lastActiveAtMillis = resolvedLastActiveMillis,
-            latestActiveDateKey = latestActiveDay?.dateKey ?: cachedAudience?.latestActiveDateKey
+            latestActiveDateKey = latestActiveDay?.dateKey
+                ?: cachedAudience?.latestActiveDateKey
+                    ?.takeIf { it <= todayKey }
         ).also {
             AnnouncementFrequencyStore.cacheAudienceContext(appContext, currentUserId, it)
         }
@@ -3500,11 +3534,20 @@ class MainViewModel(
                     cancelTrayNotification(cloudItem.id)
                 }
                 scheduleStoreChanged = true
-            } else if (stored.title != cloudItem.title || stored.body != cloudItem.body ||
-                stored.updatedAtMillis != cloudItem.updatedAtMillis || stored.endAtMillis != cloudItem.endAtMillis ||
-                stored.effectiveStartAtMillis != cloudItem.effectiveStartAtMillis ||
-                stored.active != cloudItem.active
+            } else if (!AnnouncementScheduleStore.sameAnnouncementContent(
+                    stored, cloudItem
+                ) || stored.updatedAtMillis != cloudItem.updatedAtMillis
             ) {
+                // Round 15 Area C (P3-4): compare EVERY cloud
+                // field, not the old subset (title/body/version/
+                // window/active) — an edit touching only the
+                // image, button, audience, caps, priority,
+                // urgent or show-once flag never reached the
+                // stored copy, so the alarm kept firing the stale
+                // form. sameAnnouncementContent is the all-fields
+                // compare (local-only pending flags/owner ignored,
+                // so a pending edit alone triggers no re-save);
+                // the version stamp is compared alongside it.
                 // Fix 126 (Round 8 A-P2-2): the stored copy is replaced by
                 // the versioned cloud copy — carry any recorded dispatch
                 // forward to the cloud version, or the alarm/FCM path posts
@@ -3583,6 +3626,53 @@ class MainViewModel(
                 milestoneCandidates.forEach {
                     if (seenIds.add(it.id)) add(it)
                 }
+            }
+            // Round 15 Area C (P2-2): a transient fetch failure is
+            // no evidence the OPEN popup died — it may be a
+            // cloud-only item with no local copy, so the fallback
+            // list is empty / ineligible and the old code cleared
+            // (or replaced) the popup the user was reading on a
+            // network blip. Protect it with the same
+            // stillActiveShownCandidate rule the success path
+            // uses: the shown copy itself is the candidate of
+            // last resort (a fresher local copy in the fallback
+            // still wins the match), and only a newer eligible
+            // URGENT fallback preempts. The once-per-show guard
+            // is left untouched while it stays up.
+            val shownOnTransient = activeAnnouncementFlow.value
+            val hasNewerUrgentFallback = fallbackCandidates.any { candidate ->
+                candidate.isUrgent &&
+                    shownOnTransient?.id != candidate.id &&
+                    AnnouncementFrequencyStore.isEligibleToShow(
+                        context = appContext,
+                        userId = currentUserId,
+                        announcement = candidate,
+                        nowMillis = nowMillis,
+                        audienceContext = resolvedAudience
+                    )
+            }
+            val stillActiveOnTransient =
+                AnnouncementFrequencyStore.stillActiveShownCandidate(
+                    shown = shownOnTransient,
+                    candidates = fallbackCandidates +
+                        listOfNotNull(shownOnTransient),
+                    nowMillis = nowMillis,
+                    audienceContext = resolvedAudience,
+                    hasNewerUrgentCandidate = hasNewerUrgentFallback,
+                    hasActedOnVersion = { candidate ->
+                        AnnouncementFrequencyStore.hasActedOnVersion(
+                            appContext, currentUserId, candidate
+                        )
+                    }
+                )
+            if (stillActiveOnTransient != null) {
+                activeAnnouncementFlow.value = stillActiveOnTransient
+                Log.w(
+                    DuroodRepository.ANNOUNCEMENT_LOG_TAG,
+                    "Home refresh Failed (hadTransientError=true); kept open announcement and scheduling retry"
+                )
+                startAnnouncementBootstrapRetry(refreshToken)
+                return
             }
             if (fallbackCandidates.isEmpty()) {
                 isCurrentAnnouncementShownRecorded = false
@@ -3768,7 +3858,39 @@ class MainViewModel(
                     val localActive = AnnouncementScheduleStore
                         .getActiveAnnouncementsAtForUser(appContext, now, currentUserId)
                     if (localActive.isEmpty() && milestoneCandidates.isEmpty()) {
-                        activeAnnouncementFlow.value = null
+                        // Round 15 Area C (P2-2): same protection
+                        // as the Home refresh — a transient retry
+                        // failure with no local fallback must not
+                        // clear a still-active open popup.
+                        val shownOnRetry = activeAnnouncementFlow.value
+                        val retryAudience = if (shownOnRetry == null) {
+                            null
+                        } else try {
+                            resolveCurrentAudienceContext(now)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        val stillActiveOnRetry =
+                            AnnouncementFrequencyStore.stillActiveShownCandidate(
+                                shown = shownOnRetry,
+                                candidates = listOfNotNull(shownOnRetry),
+                                nowMillis = now,
+                                audienceContext = retryAudience,
+                                hasNewerUrgentCandidate = false,
+                                hasActedOnVersion = { candidate ->
+                                    AnnouncementFrequencyStore.hasActedOnVersion(
+                                        appContext, currentUserId, candidate
+                                    )
+                                }
+                            )
+                        if (stillActiveOnRetry == null) {
+                            isCurrentAnnouncementShownRecorded = false
+                            activeAnnouncementFlow.value = null
+                        } else {
+                            activeAnnouncementFlow.value = stillActiveOnRetry
+                        }
                     }
                     Log.w(
                         DuroodRepository.ANNOUNCEMENT_LOG_TAG,
@@ -4326,9 +4448,6 @@ class MainViewModel(
             return
         }
         val nowMillis = System.currentTimeMillis()
-        if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(announcement.id)) {
-            MilestoneAnnouncementManager.markMilestoneCompletedForUser(appContext, currentUserId, announcement.id)
-        }
         // Popup-rendering diagnosis: the HomeScreen LaunchedEffect re-fires
         // whenever the popup branch re-enters composition with the same
         // announcement (e.g. an update dialog briefly takes priority), which
@@ -4336,28 +4455,36 @@ class MainViewModel(
         // every re-show. Record the show once per announcement, like the
         // frequency-cap record below. (Direct announcements opened from
         // history use recordDisplayedDirectAnnouncement instead — untouched.)
-        if (isCurrentAnnouncementShownRecorded) {
-            return
-        }
-        isCurrentAnnouncementShownRecorded = true
         // Fix 135 (Round 9 A2): a direct (tray-tap) show is recorded SHOWN
         // only once the live fetch confirmed the doc — the popup still
         // displays an offline tap's optimistic copy, but the history row
         // waits for confirmation, so a deleted/paused/expired
         // announcement never lands in Messages History as shown.
-        // (Non-direct popup shows are unaffected: isDirectAnnouncementFlow
-        // is false for them, and the direct path's record call above has
-        // already set the once-per-show guard when confirmed.)
-        if (!isDirectAnnouncementFlow.value || isDirectAnnouncementLiveConfirmed) {
-            AnnouncementHistoryStore.recordAnnouncement(
-                context = appContext,
-                userId = currentUserId,
-                announcement = announcement,
-                status = AnnouncementHistoryStore.STATUS_SHOWN,
-                recordedAtMillis = nowMillis
+        // Round 15 Area C (P2-3): the unconfirmed optimistic show
+        // must not consume the guard (or complete a milestone)
+        // either — see shouldRecordAnnouncementShown. The confirm
+        // path (recordDisplayedDirectAnnouncement) records the
+        // history row + show-once stamp when the fetch lands.
+        if (!shouldRecordAnnouncementShown(
+                isDirect = isDirectAnnouncementFlow.value,
+                isLiveConfirmed = isDirectAnnouncementLiveConfirmed,
+                alreadyRecorded = isCurrentAnnouncementShownRecorded
             )
-            refreshAnnouncementHistory()
+        ) {
+            return
         }
+        isCurrentAnnouncementShownRecorded = true
+        if (MilestoneAnnouncementManager.isMilestoneAnnouncementId(announcement.id)) {
+            MilestoneAnnouncementManager.markMilestoneCompletedForUser(appContext, currentUserId, announcement.id)
+        }
+        AnnouncementHistoryStore.recordAnnouncement(
+            context = appContext,
+            userId = currentUserId,
+            announcement = announcement,
+            status = AnnouncementHistoryStore.STATUS_SHOWN,
+            recordedAtMillis = nowMillis
+        )
+        refreshAnnouncementHistory()
         if (isDirectAnnouncementFlow.value) {
             return
         }

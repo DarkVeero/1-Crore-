@@ -296,29 +296,50 @@ object GeminiBookSuggest {
             // block every search for up to 25s (10s connect + 15s read);
             // it now runs in the background, but a slow call still wastes
             // quota and the user's wait on a miss. 5s connect + 8s read.
-            connectTimeout = 5_000
-            readTimeout = 8_000
+            // Round 15 Area C (P3-5): capped at the time LEFT
+            // to the 15s total deadline, re-armed before every
+            // blocking phase below — a fresh 8s read window
+            // starting near the deadline overshot it by ~8s.
+            connectTimeout = remainingTimeoutMillis(
+                deadlineElapsedMillis,
+                android.os.SystemClock.elapsedRealtime(), 5_000
+            )
+            readTimeout = remainingTimeoutMillis(
+                deadlineElapsedMillis,
+                android.os.SystemClock.elapsedRealtime(), 8_000
+            )
             doOutput = true
         }
         try {
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) return ""
-            // Round 3 Area C: bounded body read (readText was
-            // unbounded).
             if (android.os.SystemClock.elapsedRealtime() >= deadlineElapsedMillis) {
                 return ""
             }
+            connection.readTimeout = remainingTimeoutMillis(
+                deadlineElapsedMillis,
+                android.os.SystemClock.elapsedRealtime(), 8_000
+            )
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return ""
+            // Round 3 Area C: bounded body read (readText was
+            // unbounded).
             val bytes = connection.inputStream.use { input ->
                 val out = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
-                var read: Int
-                while (input.read(buffer).also { read = it } != -1) {
+                while (true) {
                     // Trickle guard: past the total deadline the
                     // call aborts (finally disconnects) and the
-                    // caller keeps its keyword results.
+                    // caller keeps its keyword results. Checked
+                    // BEFORE the blocking read, which is capped
+                    // at the remaining time.
                     if (android.os.SystemClock.elapsedRealtime() >=
                         deadlineElapsedMillis
                     ) return ""
+                    connection.readTimeout = remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock.elapsedRealtime(), 8_000
+                    )
+                    val read = input.read(buffer)
+                    if (read == -1) break
                     if (out.size() + read > MAX_RESPONSE_BYTES) return ""
                     out.write(buffer, 0, read)
                 }
