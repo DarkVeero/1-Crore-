@@ -258,6 +258,27 @@ internal fun hubJoinEnabled(
  */
 internal fun hubCreateEnabled(slotCount: Int): Boolean = true
 
+/**
+ * Round 30 Area B F2: the clear-removed-members result
+ * toast, or null when it must not show. The repository
+ * call is actor-fenced, but the result toast posted
+ * unconditionally after the await — a sign-out/switch
+ * during it posted the old account's result over the
+ * next session. The caller captures the actor at tap
+ * and rechecks after the await (the adjust-status
+ * pattern); only the same still-signed-in actor sees
+ * the result.
+ */
+internal fun clearRemovedToastMessage(
+    cleared: Boolean,
+    actorStillCurrent: Boolean
+): String? = when {
+    !actorStillCurrent -> null
+    cleared ->
+        "Removed members can join again with the invite link or code."
+    else -> "Could not update — check internet and try again."
+}
+
 /** True when [joinCodeInput] resolves to a group already joined. */
 internal fun hubJoinCodeAlreadyMember(
     joinCodeInput: String,
@@ -1640,20 +1661,31 @@ fun GroupDetailScreen(
                 WhiteBorderPillButton(
                     text = "Allow removed members to rejoin",
                     onClick = {
+                        // Round 30 Area B F2: bind the actor
+                        // at tap and recheck after the await
+                        // before the toast — a sign-out/switch
+                        // during it must not post this
+                        // account's result over the next
+                        // session (adjust-status pattern).
+                        val actorUserId = currentUserId
+                        val groupId = group.id
                         shareScope.launch {
                             val cleared = GroupRepository
                                 .clearRemovedMembers(
-                                    context, currentUserId, group.id
+                                    context, actorUserId, groupId
                                 )
-                            Toast.makeText(
-                                context,
-                                if (cleared) {
-                                    "Removed members can join again with the invite link or code."
-                                } else {
-                                    "Could not update — check internet and try again."
-                                },
-                                Toast.LENGTH_LONG
-                            ).show()
+                            val message = clearRemovedToastMessage(
+                                cleared = cleared,
+                                actorStillCurrent = GroupRepository
+                                    .actorStillSignedIn(actorUserId)
+                            )
+                            if (message != null) {
+                                Toast.makeText(
+                                    context,
+                                    message,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         }
                     },
                     modifier = Modifier

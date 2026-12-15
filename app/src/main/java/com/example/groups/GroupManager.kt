@@ -1678,9 +1678,14 @@ object GroupRepository {
         // P3-13: with [userId], ONLY that user's entries count —
         // SyncWorker runs as the signed-in user and must not wake
         // (and full-refresh) for another account's pending ops on
-        // the same phone. Legacy bare entries (owner unknown) still
-        // count: the refresh retry owns them under its guards.
-        if (getDirtyGroupSyncIds(context, userId).isNotEmpty()) return true
+        // the same phone. Legacy bare entries (owner unknown)
+        // count only for an account that could plausibly own
+        // them (pendingEntryBelongsToUser — Round 17 join,
+        // Round 29 owner-write/mirror, Round 30 create/delete/
+        // owner-remove/dirty): refresh rightly leaves another
+        // account's bare entry untouched, so counting it for
+        // everyone woke the 15-minute worker into a full
+        // cloud-read refresh forever under the wrong account.
         val keys = listOf(
             KEY_PENDING_CREATE_SYNC_IDS, KEY_PENDING_JOIN_SYNC_IDS,
             KEY_PENDING_LEAVE_SYNC_IDS, KEY_PENDING_OWNER_REMOVE_SYNC_IDS,
@@ -1699,15 +1704,41 @@ object GroupRepository {
             !(key == KEY_PENDING_MIRROR_SYNC_IDS &&
                 isFutureOnlyMirrorOwed(context, entry))
         if (userId.isNullOrBlank()) {
+            // No account to judge plausibility against: any
+            // pending work counts (the old gate).
+            if (getDirtyGroupSyncIds(context, userId).isNotEmpty()) {
+                return true
+            }
             return keys.any { key ->
                 readStringSet(context, key).any { entry ->
                     entryCounts(key, entry)
                 }
             }
         }
-        // Read once: the invite-publish ownership check below
-        // may consult the local registry (superseded creator).
+        // Read once: the plausibility checks below may
+        // consult the local registry (creator/owner/member).
         val registry by lazy { readAllGroups(context) }
+        // Round 30 Area B F1: dirty stats go through the
+        // same wake gate as every other pending set. The
+        // old getDirtyGroupSyncIds(userId) shortcut counted
+        // a legacy BARE dirty entry for every account, and
+        // a non-member's flush clears only their keyed
+        // entry — the bare entry stayed and woke every
+        // account forever (pruneLegacyBareDirty only drops
+        // dead groups). A bare dirty entry now wakes only
+        // a local member (its plausible tapper; a member's
+        // flush can land/clear it), a keyed entry only its
+        // owner. getDirtyGroupSyncIds itself is unchanged
+        // for the flush/Top-3 callers.
+        if (readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
+                .any { entry ->
+                    pendingEntryBelongsToUser(
+                        KEY_DIRTY_GROUP_SYNC_IDS, entry, userId
+                    ) { groupId -> registry[groupId] }
+                }
+        ) {
+            return true
+        }
         return keys.any { key ->
             readStringSet(context, key).any { entry ->
                 entryCounts(key, entry) &&
@@ -1718,8 +1749,22 @@ object GroupRepository {
         }
     }
 
-    /** Entry ownership per set shape (see the mark* functions). */
-    private fun pendingEntryBelongsToUser(
+    /**
+     * Entry ownership per set shape (see the mark*
+     * functions) — the SyncWorker/reconnect wake gate.
+     * Keyed entries wake only their owner (even demoted:
+     * refresh classifies and clears them). Legacy bare /
+     * actor-less entries wake only an account that could
+     * plausibly own them, mirroring the refresh retry
+     * gates; under anyone else refresh leaves the entry
+     * untouched, so counting it there woke every account
+     * forever. Nothing here clears another account's
+     * entry — it stays owed for its owner's return (and
+     * the unconditional app-start/hub refresh still
+     * retries the cloud-gated forms when no local copy
+     * remains to judge plausibility from).
+     */
+    internal fun pendingEntryBelongsToUser(
         key: String,
         entry: String,
         userId: String,
@@ -1727,10 +1772,71 @@ object GroupRepository {
     ): Boolean {
         val parts = entry.split("|")
         return when (key) {
-            // "groupId|targetUid|actorUid" (legacy: no actor — the
-            // refresh retry gates it on local ownership).
-            KEY_PENDING_OWNER_REMOVE_SYNC_IDS ->
-                parts.size < 3 || parts[2] == userId
+            // "groupId|targetUid|actorUid". Round 30 Area B
+            // F1: the legacy actor-less forms ("groupId|
+            // targetUid", or a bare "groupId" with no
+            // target) counted for every account while
+            // refresh skips a non-local-owner without
+            // clearing — forever wake under the wrong
+            // account. They now wake only a local owner,
+            // the refresh gate; an actor-keyed entry wakes
+            // only its actor.
+            KEY_PENDING_OWNER_REMOVE_SYNC_IDS -> {
+                val actorUid = parts.getOrNull(2)
+                    ?.takeIf { it.isNotBlank() }
+                if (actorUid != null) {
+                    actorUid == userId
+                } else {
+                    localGroup(parts[0])?.isOwner(userId) == true
+                }
+            }
+            // Round 30 Area B F1: a legacy BARE pending
+            // create fell into the else-branch and counted
+            // for everyone, while refresh skips a
+            // non-creator without clearing. It wakes only
+            // the local creator (the refresh gate); no
+            // local copy proves no creator, so it wakes
+            // nobody in the background and stays owed.
+            KEY_PENDING_CREATE_SYNC_IDS -> {
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    parts[1] == userId
+                } else {
+                    userId.isNotBlank() &&
+                        localGroup(parts[0])?.creatorUserId == userId
+                }
+            }
+            // Round 30 Area B F1: a legacy BARE pending
+            // delete likewise counted for everyone, while
+            // refresh skips a non-owner/non-sole-member
+            // (cloud gate) without clearing. It wakes only
+            // a local owner or sole member — the local
+            // mirror of that gate.
+            KEY_PENDING_DELETE_SYNC_IDS -> {
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    parts[1] == userId
+                } else {
+                    val group = localGroup(parts[0])
+                    group != null && (
+                        group.isOwner(userId) ||
+                            (group.members.size == 1 &&
+                                group.members.first().userId == userId)
+                        )
+                }
+            }
+            // Round 30 Area B F1: dirty stats — a legacy
+            // BARE entry wakes only a local member (the
+            // mirror gate); a non-member's flush clears
+            // only their keyed entry, so counting the bare
+            // entry for them woke them forever.
+            KEY_DIRTY_GROUP_SYNC_IDS -> {
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    parts[1] == userId
+                } else {
+                    pendingMirrorMayReplay(
+                        null, localGroup(parts[0]), userId
+                    )
+                }
+            }
             // "code|groupId|userId".
             KEY_PENDING_INVITE_DELETE_IDS ->
                 parts.size < 3 || parts[2] == userId || parts[2].isBlank()
@@ -1812,9 +1918,12 @@ object GroupRepository {
                     )
                 }
             }
-            // "groupId|userId"; bare legacy counts for whoever is
-            // signed in (refresh guards it), another user's keyed
-            // entry never does.
+            // Pending leave "groupId|userId": another
+            // user's keyed entry never counts. A bare
+            // legacy leave carries no owner and refresh
+            // drops it outright whoever is signed in, so
+            // counting it terminates instead of waking
+            // forever.
             else -> parts.size < 2 || parts[1] == userId
         }
     }
