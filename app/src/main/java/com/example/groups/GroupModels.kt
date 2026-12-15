@@ -1,5 +1,7 @@
 package com.example.groups
 
+import com.example.boundedNameForDisplay
+import com.example.capErrorDetailText
 import com.example.data.DuroodRepository
 import java.text.NumberFormat
 import java.time.LocalDate
@@ -259,8 +261,15 @@ data class GroupItem(
         userId.isNotBlank() && effectiveOwnerUserIds().contains(userId)
 
     val effectiveZikrName: String
-        get() = if (type == GroupType.CUSTOM_ZIKR && !zikrName.isNullOrBlank()) {
-            zikrName.trim()
+        get() = if (type == GroupType.CUSTOM_ZIKR) {
+            // Round 41 Area B F1 (audit): bound
+            // BEFORE trim — the old isNullOrBlank +
+            // trim scanned / copied a corrupt mega
+            // zikr name whole before the render
+            // sites bounded it. Padded legit names
+            // trim to the same label; blank mega
+            // reads Durood.
+            boundedNameForDisplay(zikrName, "Durood").trim()
         } else {
             "Durood"
         }
@@ -315,7 +324,11 @@ data class GroupItem(
         return members.sortedWith(
             compareByDescending<GroupMemberProgress> { it.lifetimeTotalCount.coerceAtLeast(0L) }
                 .thenByDescending { it.effectiveTodayCount(currentDateKey) }
-                .thenBy { it.displayName.lowercase(Locale.US) }
+                // Round 41 Area B F1 (audit): bounded
+                // sort key — lowercasing a corrupt
+                // mega name whole per comparison;
+                // legit <=80 key byte-identical.
+                .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
                 .thenBy { it.userId }
         )
     }
@@ -326,7 +339,9 @@ data class GroupItem(
             .sortedWith(
                 compareByDescending<GroupMemberProgress> { it.effectiveWeeklyCount() }
                     .thenByDescending { it.lifetimeTotalCount }
-                    .thenBy { it.displayName.lowercase(Locale.US) }
+                    // Round 41 Area B F1 (audit): bounded
+                    // sort key (see rankedMembers).
+                    .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
                     .thenBy { it.userId }
             )
             .take(3)
@@ -436,6 +451,28 @@ object GroupLogic {
             .replace(NON_ASCII_CODE_CHARS, "")
             .uppercase(Locale.US)
     }
+
+    /**
+     * Round 41 Area B F1: exact-or-bounded invite
+     * code for DISPLAY / TalkBack only. An exact
+     * stored code (^[A-Z0-9]{6}$) and a short legacy
+     * form (lowercase / padded, at most the old
+     * 4..10 local shape) render verbatim — never
+     * normalized, since a normalized code can be a
+     * different, dead code (Round 19 P2-3). A corrupt
+     * mega code caps at 10 chars with an ellipsis
+     * instead of rendering / speaking whole. The raw
+     * code stays the identity for copy / share /
+     * join actions, untouched. Pure for tests.
+     */
+    fun boundedInviteCodeForDisplay(raw: String): String =
+        if (InviteLink.isExactInviteCode(raw)) {
+            raw
+        } else {
+            capErrorDetailText(raw, MAX_DISPLAY_INVITE_CODE_CHARS)
+        }
+
+    internal const val MAX_DISPLAY_INVITE_CODE_CHARS = 10
 
     /**
      * Round 17 Area B P3-9: Arabic-Indic (٠١٢٣), Extended
@@ -611,7 +648,52 @@ object GroupLogic {
      * could inject fake ranked lines ("2. Evil (9999)")
      * or reorder the message; collapse to one line.
      */
-    fun sanitizeNameForMessage(name: String, fallback: String): String =
+    /**
+     * Round 41 Area B F2: bounded message-name
+     * sanitize. Writers cap names at 80 trimmed
+     * chars, but this mapped / joined / regexed a
+     * corrupt mega name WHOLE — on every share
+     * subject + message build, every celebration
+     * compute, and Top 3 for EVERY member at rank,
+     * format and final re-rank, plus the
+     * notification title — and the mega result rode
+     * the share intent / notification / card whole.
+     * The RAW length is judged first: at or under
+     * the 80 writer cap the old collapse runs
+     * verbatim (legit names byte-identical). Past
+     * it only a bounded prefix (2x the cap, so a
+     * double-spaced / padded legit 80-char name
+     * still survives whole) is sanitized, the
+     * result caps at 80 with an ellipsis, and a
+     * prefix with no real text (blank mega) reads
+     * as the fallback — text past the prefix is
+     * never scanned for. Pure for tests.
+     */
+    fun sanitizeNameForMessage(name: String, fallback: String): String {
+        if (name.length <= MAX_MESSAGE_NAME_CHARS) {
+            return collapseNameForMessage(name)
+                .ifBlank { fallback }
+        }
+        var prefix = name.take(MAX_MESSAGE_NAME_PREFIX_CHARS)
+        // Never split a surrogate pair at the prefix
+        // cut — a lone high surrogate could survive
+        // the collapse when whitespace shrinks the
+        // result under the cap.
+        if (prefix.isNotEmpty() &&
+            prefix.last().isHighSurrogate()
+        ) {
+            prefix = prefix.dropLast(1)
+        }
+        val clean = collapseNameForMessage(prefix)
+        if (clean.isEmpty()) return fallback
+        return capErrorDetailText(clean, MAX_MESSAGE_NAME_CHARS)
+    }
+
+    internal const val MAX_MESSAGE_NAME_CHARS = 80
+    internal const val MAX_MESSAGE_NAME_PREFIX_CHARS = 160
+
+    /** The Round 16/17 one-line collapse, verbatim. */
+    private fun collapseNameForMessage(name: String): String =
         name.map { ch ->
             when {
                 ch.isWhitespace() -> ' '
@@ -630,7 +712,6 @@ object GroupLogic {
         }.joinToString("")
             .replace(Regex(" +"), " ")
             .trim()
-            .ifBlank { fallback }
 
     /**
      * Builds the WhatsApp group invite (owner order 15 Dec 2026):
@@ -661,19 +742,25 @@ object GroupLogic {
         nowMillis: Long = System.currentTimeMillis()
     ): List<GroupCelebrationNotice> {
         val notices = mutableListOf<GroupCelebrationNotice>()
-        val metricLabel = if (group.type == GroupType.CUSTOM_ZIKR && !group.zikrName.isNullOrBlank()) {
-            group.zikrName
-        } else {
-            "Durood Pak"
-        }
         val groupTotal = group.effectiveGroupTotal
         // Round 18 Area B P3-3: group name and zikr name are
         // owner-controlled message text — sanitize both to
         // one line, like share/Top 3.
+        // Round 41 Area B F2: no isNullOrBlank pre-scan
+        // of a corrupt mega zikr name — the bounded
+        // sanitize itself falls back to Durood Pak on
+        // blank / blank-mega, byte-identical for legit
+        // labels.
         val cleanGroupName =
             sanitizeNameForMessage(group.name, "1 Crore Group")
         val cleanMetricLabel =
-            sanitizeNameForMessage(metricLabel, "Durood Pak")
+            if (group.type == GroupType.CUSTOM_ZIKR) {
+                sanitizeNameForMessage(
+                    group.zikrName.orEmpty(), "Durood Pak"
+                )
+            } else {
+                "Durood Pak"
+            }
 
         if (groupTotal >= TARGET_ONE_CRORE) {
             notices.add(

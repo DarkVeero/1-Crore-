@@ -208,7 +208,14 @@ fun HomeMyGroupsCard(
                 Text(
                     text = if (leadGroup != null) {
                         val rest = if (distinctGroups.size > 1) " (+${distinctGroups.size - 1} more)" else ""
-                        "${leadGroup.name}$rest · ${formatNumber(leadGroup.effectiveGroupTotal)} total"
+                        // Round 41 Area B F1: bounded
+                        // display/semantics name — the
+                        // raw mega name rode this Text
+                        // whole (maxLines ellipsized
+                        // the pixels, TalkBack spoke
+                        // all of it). Raw identity
+                        // untouched.
+                        "${boundedNameForDisplay(leadGroup.name, "Group")}$rest · ${formatNumber(leadGroup.effectiveGroupTotal)} total"
                     } else {
                         "Create a group or join with an invite code"
                     },
@@ -660,6 +667,12 @@ private fun GroupSummaryCard(
     // rides a semantics tag whole. Raw group
     // name/id (identity, actions) untouched.
     val displayGroupName = boundedNameForDisplay(group.name, "Group")
+    // Round 41 Area B F1: exact-or-bounded code
+    // display — a corrupt mega inviteCode rendered
+    // / spoke whole here and on the detail chip.
+    // Raw code (copy/share/join identity) untouched.
+    val displayInviteCode =
+        GroupLogic.boundedInviteCodeForDisplay(group.inviteCode)
     Surface(
         color = palette.cardSurface,
         shape = RoundedCornerShape(16.dp),
@@ -749,7 +762,7 @@ private fun GroupSummaryCard(
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "${formatGroupMemberCount(group.memberCount)} · Code ${group.inviteCode}",
+                    text = "${formatGroupMemberCount(group.memberCount)} · Code $displayInviteCode",
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.onCardSubtext
                 )
@@ -965,6 +978,12 @@ fun GroupDetailScreen(
         // is bounded separately so saving heals it.
         val displayGroupName =
             boundedNameForDisplay(group.name, "Group")
+        // Round 41 Area B F1: exact-or-bounded code
+        // for the chip text + TalkBack below; the
+        // copy action still prepares / rechecks the
+        // raw exact code (full-link contract).
+        val displayInviteCode =
+            GroupLogic.boundedInviteCodeForDisplay(group.inviteCode)
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
         // Round 38 Area B F5: capped compose — the
         // detail column eagerly composed every ranked
@@ -1387,7 +1406,7 @@ fun GroupDetailScreen(
                                     }
                                 }
                                 .semantics {
-                                    contentDescription = "Invite code ${group.inviteCode}, tap to copy invite link"
+                                    contentDescription = "Invite code $displayInviteCode, tap to copy invite link"
                                 }
                                 .testTag("group_invite_code_label")
                         ) {
@@ -1397,7 +1416,7 @@ fun GroupDetailScreen(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    text = "Code: ${group.inviteCode}",
+                                    text = "Code: $displayInviteCode",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.onCard,
                                     fontWeight = FontWeight.SemiBold
@@ -1741,7 +1760,14 @@ fun GroupDetailScreen(
                                                         isRemove = memberIsOwner
                                                     )
                                                 }
-                                                .testTag(if (memberIsOwner) "group_remove_owner_${member.userId}" else "group_make_owner_${member.userId}")
+                                                // Round 41 Area B F1
+                                                // (audit): bounded id
+                                                // tag, like the
+                                                // remove-member tag
+                                                // above — a corrupt
+                                                // mega uid rode this
+                                                // semantics tag whole.
+                                                .testTag(if (memberIsOwner) "group_remove_owner_${boundedIdForTag(member.userId)}" else "group_make_owner_${boundedIdForTag(member.userId)}")
                                         )
                                     }
                                 }

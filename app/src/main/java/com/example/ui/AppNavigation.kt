@@ -1761,10 +1761,17 @@ internal fun MainTabScaffold(
                                     }
                                 )
                             }
+                            // Round 41 Area B F1: pass the
+                            // RAW fresh-roster name — the
+                            // old trim()/isNotBlank()
+                            // scanned a corrupt mega name
+                            // whole on every recomposition;
+                            // MemberHistoryScreen bounds
+                            // it for display (blank mega
+                            // reads Friend there).
                             val memberName = selectedGroup?.members
                                 ?.firstOrNull { it.userId == memberId }
-                                ?.displayName?.trim()
-                                ?.takeIf { it.isNotBlank() }
+                                ?.displayName
                                 ?: "Friend"
                             MemberHistoryScreen(
                                 memberDisplayName = memberName,

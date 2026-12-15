@@ -20,6 +20,7 @@ import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.example.R
 import com.example.CORRUPT_RAW_SUFFIX
+import com.example.boundedNameForDisplay
 import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
 import com.example.safeGetBooleanPreserving
@@ -284,8 +285,12 @@ fun top3FetchOrder(
                 it.userId == currentUserId
             }.thenByDescending {
                 top3MemberWeekUpperBound(it, latestWeekEnd)
-            }.thenBy { it.displayName.lowercase(Locale.US) }
-                .thenBy { it.userId }
+            }
+            // Round 41 Area B F2 (audit): bounded fetch-order
+            // sort key — lowercasing every member's corrupt
+            // mega name whole; legit <=80 key identical.
+            .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
+            .thenBy { it.userId }
         )
 
 /**

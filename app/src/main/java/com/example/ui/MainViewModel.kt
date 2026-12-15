@@ -8020,7 +8020,10 @@ class MainViewModel(
             result.fold(
                 onSuccess = { created ->
                     reloadUserGroupsAndCelebrations()
-                    statusMessageFlow.value = "Group created · Code: ${created.inviteCode}"
+                    // Round 41 Area B F1 (audit):
+                    // exact-or-bounded code in the
+                    // status banner / TalkBack.
+                    statusMessageFlow.value = "Group created · Code: ${GroupLogic.boundedInviteCodeForDisplay(created.inviteCode)}"
                     // Fix 313: seed this member's history doc in the new
                     // group so the other members can open it.
                     if (created.type == GroupType.MAIN_DUROOD) {
@@ -8266,7 +8269,12 @@ class MainViewModel(
                                     appContext, request.code, request.userId
                                 )
                                 reloadUserGroupsAndCelebrations()
-                                statusMessageFlow.value = "Joined ${joined.name}"
+                                // Round 41 Area B F1
+                                // (audit): bounded group
+                                // name — a corrupt mega
+                                // name composed whole
+                                // into the status banner.
+                                statusMessageFlow.value = "Joined ${boundedNameForDisplay(joined.name, "Group")}"
                                 // Fix 313: seed this member's history doc in the
                                 // joined group so the other members can open it.
                                 if (joined.type == GroupType.MAIN_DUROOD) {
@@ -8506,7 +8514,11 @@ class MainViewModel(
                 result.fold(
                     onSuccess = {
                         reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                        // Round 41 Area B F1 (audit):
+                        // bounded member name (blank
+                        // mega = Member, no whole-mega
+                        // isNotBlank scan).
+                        val name = boundedNameForDisplay(memberDisplayName, "Member")
                         statusMessageFlow.value = "$name is now a group owner"
                     },
                     onFailure = { err ->
@@ -8533,7 +8545,11 @@ class MainViewModel(
                 result.fold(
                     onSuccess = {
                         reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                        // Round 41 Area B F1 (audit):
+                        // bounded member name (blank
+                        // mega = Member, no whole-mega
+                        // isNotBlank scan).
+                        val name = boundedNameForDisplay(memberDisplayName, "Member")
                         statusMessageFlow.value = "$name is no longer a group owner"
                     },
                     onFailure = { err ->
@@ -8563,7 +8579,11 @@ class MainViewModel(
                 result.fold(
                     onSuccess = {
                         reloadUserGroupsAndCelebrations()
-                        val name = memberDisplayName.takeIf { it.isNotBlank() } ?: "Member"
+                        // Round 41 Area B F1 (audit):
+                        // bounded member name (blank
+                        // mega = Member, no whole-mega
+                        // isNotBlank scan).
+                        val name = boundedNameForDisplay(memberDisplayName, "Member")
                         statusMessageFlow.value = "$name removed from the group"
                     },
                     onFailure = { err ->

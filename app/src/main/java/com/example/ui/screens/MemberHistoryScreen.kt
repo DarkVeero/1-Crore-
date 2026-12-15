@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.boundedNameForDisplay
 import com.example.data.local.DailyCountEntity
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
@@ -124,7 +125,15 @@ fun MemberHistoryScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "$memberDisplayName's History",
+                        // Round 41 Area B F1: bounded
+                        // display/semantics member name
+                        // (80 + ellipsis, blank mega =
+                        // Friend) — the raw mega title
+                        // rendered / spoke whole. Trim
+                        // AFTER the bound (bounded text
+                        // only) keeps a padded legit
+                        // name's old title shape.
+                        text = "${boundedNameForDisplay(memberDisplayName, "Friend").trim()}'s History",
                         style = MaterialTheme.typography.headlineLarge,
                         color = palette.onCanvas
                     )

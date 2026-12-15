@@ -1,5 +1,6 @@
 package com.example.groups
 
+import com.example.boundedNameForDisplay
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -780,8 +781,11 @@ fun periodHistoryFetchPlan(
         .sortedWith(
             compareByDescending<GroupMemberProgress> {
                 it.lifetimeTotalCount.coerceAtLeast(0L)
-            }.thenBy { it.displayName.lowercase(Locale.US) }
-                .thenBy { it.userId }
+            }
+            // Round 41 Area B F1 (audit): bounded sort key
+            // (see GroupItem.rankedMembers).
+            .thenBy { boundedNameForDisplay(it.displayName, "").lowercase(Locale.US) }
+            .thenBy { it.userId }
         )
     // Proven zero = lifetime zero only. A member who
     // joined after a past CUSTOM period end also has
