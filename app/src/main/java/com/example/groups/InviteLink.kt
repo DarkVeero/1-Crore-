@@ -239,12 +239,50 @@ fun shouldClearPendingInvite(error: Throwable?): Boolean =
  */
 internal const val MAX_DISMISSAL_EXAMINED = 262_144
 
-internal fun boundedPendingBoundUid(raw: String): String =
-    boundedTrimmedOrNull(raw, MAX_PADDED_ID_CHARS)
-        ?: " corrupt-bound"
+/**
+ * Round 46 Area B F1: corrupt-binding / corrupt-owner
+ * sentinels are NUL-prefixed. The old " corrupt-bound"
+ * / " corrupt-owner" forms were TRIMMED by every uid
+ * judge, so an actor whose uid literally is
+ * "corrupt-bound" matched the sentinel bound (peek /
+ * claim / clear another account's pending invite) and
+ * actor "corrupt-owner" consumed the sentinel-hidden
+ * kept notice. A NUL can never ride a real uid through
+ * the judges: actor/stored judges REJECT a NUL span,
+ * bound/owner judges PRESERVE it as the sentinel, and
+ * the old padded sentinel shapes migrate to it (a
+ * stored exact "corrupt-bound" / "corrupt-owner" is a
+ * real uid and stays one — the writers always stored
+ * the trimmed form, so only the padded shape was ever
+ * the sentinel).
+ */
+internal const val CORRUPT_BOUND_SENTINEL =
+    "\u0000corrupt-bound"
+internal const val CORRUPT_OWNER_SENTINEL =
+    "\u0000corrupt-owner"
 
-internal fun boundedPendingActorUid(raw: String): String =
-    boundedTrimmedOrNull(raw, MAX_PADDED_ID_CHARS).orEmpty()
+internal fun boundedPendingBoundUid(raw: String): String {
+    val trimmed = boundedTrimmedOrNull(
+        raw, MAX_PADDED_ID_CHARS
+    ) ?: return CORRUPT_BOUND_SENTINEL
+    return if ('\u0000' in trimmed ||
+        (trimmed == "corrupt-bound" && raw != trimmed)
+    ) {
+        CORRUPT_BOUND_SENTINEL
+    } else {
+        trimmed
+    }
+}
+
+internal fun boundedPendingActorUid(raw: String): String {
+    val trimmed = boundedTrimmedOrNull(
+        raw, MAX_PADDED_ID_CHARS
+    ).orEmpty()
+    // Round 46 Area B F1: a NUL-carrying actor is no
+    // account — it reads blank and can never equal a
+    // sentinel bound/owner.
+    return if ('\u0000' in trimmed) "" else trimmed
+}
 
 /**
  * Round 5 Area B P3: pending-invite decisions, pure for tests.
@@ -342,7 +380,13 @@ internal fun boundedStoredUidOrNull(raw: String): String? {
     if (end - start > 128) return null
     for (i in start until end) {
         val c = raw[i]
-        if (c == '|' || c == '\n' || c == '\r') return null
+        // Round 46 Area B F1: a NUL in the span is the
+        // sentinel shape, never a stored real uid.
+        if (c == '|' || c == '\n' || c == '\r' ||
+            c == '\u0000'
+        ) {
+            return null
+        }
     }
     return raw.substring(start, end)
 }
@@ -639,8 +683,22 @@ object PendingInviteStore {
             // toast. Owner span-judged the same way.
             val canonicalCode =
                 boundedPendingCodeKey(parts[0]) ?: continue
-            val owner =
-                boundedStoredUidOrNull(parts[1]) ?: continue
+            // Round 46 Area B F1: a sentinel owner part
+            // (new NUL form, or the old padded
+            // " corrupt-owner" encode) is PRESERVED as
+            // the sentinel — hidden until expiry, never
+            // trimmed into an actor-matchable uid and
+            // never dropped as corrupt. An exact
+            // "corrupt-owner" part is a real owner.
+            val ownerPart = parts[1]
+            val owner = if ('\u0000' in ownerPart ||
+                (ownerPart.trim() == "corrupt-owner" &&
+                    ownerPart != ownerPart.trim())
+            ) {
+                CORRUPT_OWNER_SENTINEL
+            } else {
+                boundedStoredUidOrNull(ownerPart) ?: continue
+            }
             val parsedAt = parts[2].toLongOrNull()
             val at = if (parsedAt == null ||
                 parsedAt <= 0L || parsedAt > nowMillis
@@ -710,10 +768,16 @@ object PendingInviteStore {
                 recoveredOwnerRaw.length > MAX_PADDED_ID_CHARS ||
                 recoveredOwner.length > 128 ||
                 recoveredOwner.any {
-                    it == '|' || it == '\n' || it == '\r'
-                }
+                    it == '|' || it == '\n' || it == '\r' ||
+                        it == '\u0000'
+                } ||
+                // Round 46 Area B F1: the old padded
+                // sentinel shape migrates; an exact
+                // "corrupt-owner" legacy owner is real.
+                (recoveredOwner == "corrupt-owner" &&
+                    recoveredOwnerRaw != recoveredOwner)
             ) {
-                " corrupt-owner"
+                CORRUPT_OWNER_SENTINEL
             } else {
                 recoveredOwner
             }
@@ -914,9 +978,17 @@ object PendingInviteStore {
             // encoded entry splits in 4 and the
             // notice is lost on the next read, so
             // store nothing for it.
+            // Round 46 Area B F1: a non-blank actor the
+            // judge reads blank (mega / NUL-carrying)
+            // is NOT signed out — storing its notice
+            // unbound handed it to the next account.
+            // Store nothing for it, like the separator
+            // actor above.
             if (actorUid.length <= 128 &&
+                (actorUid.isNotEmpty() || userId.isBlank()) &&
                 actorUid.none {
-                    it == '|' || it == '\n' || it == '\r'
+                    it == '|' || it == '\n' || it == '\r' ||
+                        it == '\u0000'
                 }
             ) {
                 notices += KeptNotice(normalized, actorUid, nowMillis)
@@ -956,6 +1028,15 @@ object PendingInviteStore {
         userId: String = "",
         nowMillis: Long = System.currentTimeMillis()
     ): String? {
+        // Round 46 Area B F1: a non-blank actor the
+        // judge reads blank (mega / NUL-carrying) is
+        // not the signed-out claimer — it must not
+        // consume an unbound (or sentinel) notice.
+        if (userId.isNotBlank() &&
+            boundedPendingActorUid(userId).isEmpty()
+        ) {
+            return null
+        }
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val notices = readKeptNotices(prefs, nowMillis)
@@ -998,6 +1079,10 @@ object PendingInviteStore {
             code, InviteLink.MAX_PADDED_CODE_CHARS
         ).orEmpty().uppercase(java.util.Locale.US)
         val actorUid = boundedPendingActorUid(userId)
+        // Round 46 Area B F1: as consume — an invalid
+        // non-blank actor clears nothing, not even an
+        // unbound notice.
+        if (userId.isNotBlank() && actorUid.isEmpty()) return
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val notices = readKeptNotices(prefs)
@@ -1106,7 +1191,7 @@ object PendingInviteStore {
         val boundForDecision = if (rawBound != null &&
             rawBound !is String && boundedIsBlank(boundUserId)
         ) {
-            " corrupt-bound"
+            CORRUPT_BOUND_SENTINEL
         } else {
             boundUserId
         }
@@ -1160,7 +1245,7 @@ object PendingInviteStore {
         val boundForDecision = if (rawBound != null &&
             rawBound !is String && boundedIsBlank(boundUserId)
         ) {
-            " corrupt-bound"
+            CORRUPT_BOUND_SENTINEL
         } else {
             boundUserId
         }
@@ -1305,7 +1390,10 @@ object PendingInviteStore {
         // active, and the prune drops it. Store
         // nothing, touch nothing.
         if (uid.length > 128 ||
-            uid.any { it == '|' || it == '\n' || it == '\r' }
+            uid.any {
+                it == '|' || it == '\n' || it == '\r' ||
+                    it == '\u0000'
+            }
         ) {
             return
         }

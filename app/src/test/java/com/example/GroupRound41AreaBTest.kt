@@ -225,7 +225,9 @@ class GroupRound41AreaBTest {
         val clean = GroupLogic.sanitizeShareGroupName(evil)
         assertFalse(clean.contains("\n"))
         assertTrue(clean.length <= 80)
-        assertTrue(clean.startsWith("Evil Join:"))
+        // Round 46 Area B F4: the fake invite URL
+        // (and its Join label) is stripped whole.
+        assertEquals("Evil", clean)
     }
 
     // F2) The prefix cut never leaves a lone high

@@ -297,7 +297,7 @@ class GroupRound45AreaBTest {
             assertFalse(prefs().contains("kept_notice_code"))
             assertEquals(
                 setOf(
-                    "ABC234| corrupt-owner|${now - 1_000}"
+                    "ABC234|\u0000corrupt-owner|${now - 1_000}"
                 ),
                 storedKeptEntries()
             )
@@ -308,7 +308,7 @@ class GroupRound45AreaBTest {
             )
             assertEquals(
                 setOf(
-                    "ABC234| corrupt-owner|${now - 1_000}"
+                    "ABC234|\u0000corrupt-owner|${now - 1_000}"
                 ),
                 storedKeptEntries()
             )

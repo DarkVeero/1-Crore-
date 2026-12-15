@@ -297,6 +297,14 @@ object FloatingCounterManager {
     }
 
     private fun setPendingGroupStartAfterPermission(context: Context, groupId: String) {
+        // Round 46 Area B F3: arm judge — a blank /
+        // mega group id persisted unbounded, then the
+        // permission return read it absent and started
+        // nothing (or the mega rode prefs whole).
+        // Refuse the arm; store nothing.
+        if (boundedFloatingGroupIdOrNull(groupId) == null) {
+            return
+        }
         if (!canEnableFloatingButton(context)) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -359,6 +367,11 @@ object FloatingCounterManager {
         openSettingsIfNeeded: Boolean = true
     ): Boolean {
         val appContext = context.applicationContext
+        // Round 46 Area B F3: refuse a blank/mega
+        // group id before arming or opening settings.
+        if (boundedFloatingGroupIdOrNull(group.id) == null) {
+            return false
+        }
         if (!canEnableFloatingButton(appContext)) return false
         if (canDrawOverlays(appContext)) {
             setPendingStartAfterPermission(appContext, false)
@@ -579,10 +592,12 @@ object FloatingCounterManager {
         if (!priorState.isRunning) return
         runCatching {
             if (priorState.mode == FloatingTargetMode.GROUP &&
-                !priorState.activeGroupId.isNullOrBlank()
+                boundedFloatingGroupIdOrNull(
+                    priorState.activeGroupId
+                ) != null
             ) {
                 val group = GroupRepository.getGroupById(
-                    appContext, priorState.activeGroupId
+                    appContext, priorState.activeGroupId!!
                 )
                 if (group != null) {
                     startGroupFloatingButton(
@@ -603,6 +618,15 @@ object FloatingCounterManager {
         group: GroupItem,
         restorePriorOnFailure: Boolean
     ): Boolean = WidgetAndFloatingBridge.withDeletionGuardLock {
+        // Round 46 Area B F3: start judge, in the one
+        // funnel every caller passes. A blank id
+        // persisted a GROUP pill whose tap fell
+        // through to the MAIN ledger; a mega id
+        // persisted unbounded and restore read it
+        // absent, stopping the pill it had started.
+        if (boundedFloatingGroupIdOrNull(group.id) == null) {
+            return@withDeletionGuardLock false
+        }
         if (!canEnableFloatingButton(context)) {
             return@withDeletionGuardLock false
         }
@@ -1021,6 +1045,22 @@ object FloatingCounterManager {
                 // Round 41 Area A F3: mega override
                 // reads as absent, never trim-copied
                 // into the snapshot identity.
+                userId = WidgetAndFloatingBridge
+                    .boundedUidOrNull(userIdOverride)
+                    .orEmpty(),
+                todayCount = 0L, totalCount = 0L, accepted = false
+            )
+        }
+        // Round 46 Area B F3: a GROUP pill with a
+        // blank/mega id (legacy state) refuses the
+        // tap — it used to fall through to the MAIN
+        // path and count into the wrong ledger.
+        if (current.mode == FloatingTargetMode.GROUP &&
+            boundedFloatingGroupIdOrNull(
+                current.activeGroupId
+            ) == null
+        ) {
+            return current.sessionCount to WidgetCountsSnapshot(
                 userId = WidgetAndFloatingBridge
                     .boundedUidOrNull(userIdOverride)
                     .orEmpty(),

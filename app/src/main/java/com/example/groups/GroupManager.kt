@@ -939,6 +939,30 @@ object GroupRepository {
     internal fun pendingEntry(groupId: String, userId: String): String =
         if (userId.isBlank()) groupId else "$groupId|$userId"
 
+    /**
+     * Round 46 Area B F2: write judge for every
+     * separator-joined pending encoding
+     * ("groupId|userId", "code|groupId|userId",
+     * "groupId|target|actor", value keys
+     * "prefix+groupId|userId", backoff op keys).
+     * The mark* writers judged blank only, so a
+     * segment carrying '|' (or any non-id shape)
+     * stored an extra-segment entry the malformed
+     * prune then DELETED — the owed op vanished —
+     * and value keys collided ("a|b"+"c" ==
+     * "a"+"b|c"), one account's value overwriting
+     * another's. A segment that is not a possible
+     * Firestore id stores NOTHING (prior owed
+     * entries untouched); a blank userId stays the
+     * legacy bare form. Pure for tests.
+     */
+    internal fun pendingSegmentsValid(
+        groupId: String,
+        userId: String
+    ): Boolean =
+        isValidFirestoreId(groupId) &&
+            (userId.isBlank() || isValidFirestoreId(userId))
+
     /** (groupId, ownerUserId-or-null-for-legacy-bare) for one entry. */
     internal fun parsePendingEntry(entry: String): Pair<String, String?> {
         val parts = entry.split("|", limit = 2)
@@ -1199,7 +1223,10 @@ object GroupRepository {
 
     /** True when [set] holds any entry (any user, or legacy) for [groupId]. */
     private fun hasPendingForGroup(set: Set<String>, groupId: String): Boolean =
-        set.any { it == groupId || it.startsWith("$groupId|") }
+        // Round 46 Area B F2: a separator group id
+        // prefix-matched another group's entries.
+        isValidFirestoreId(groupId) &&
+            set.any { it == groupId || it.startsWith("$groupId|") }
 
     /** Group ids in [set] owned by [userId] or legacy-bare. */
     private fun pendingGroupIdsForUser(set: Set<String>, userId: String): Set<String> =
@@ -1856,7 +1883,12 @@ object GroupRepository {
         dateKey: String,
         target: Long
     ) {
-        if (groupId.isBlank() || userId.isBlank() ||
+        // Round 46 Area B F2: both segments must be
+        // possible ids — a '|' segment stored a
+        // 5-part marker the prune deleted as
+        // malformed, losing the owed reduction.
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(userId) ||
             !isValidGroupDateKey(dateKey)
         ) {
             return
@@ -1981,7 +2013,13 @@ object GroupRepository {
         pending: Boolean
     ) {
         val code = GroupLogic.normalizeInviteCode(inviteCode)
-        if (code.length != 6 || groupId.isBlank()) return
+        // Round 46 Area B F2: segment judge (see
+        // pendingSegmentsValid) — store nothing.
+        if (code.length != 6 ||
+            !pendingSegmentsValid(groupId, userId)
+        ) {
+            return
+        }
         val entry = "$code|$groupId|$userId"
         updateStringSet(context, KEY_PENDING_INVITE_DELETE_IDS) { set ->
             if (pending) {
@@ -2019,7 +2057,10 @@ object GroupRepository {
         userId: String,
         pending: Boolean
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: segment judge (see
+        // pendingSegmentsValid) — store nothing,
+        // delete nothing, for a non-id segment.
+        if (!pendingSegmentsValid(groupId, userId)) return
         updateStringSet(context, key) { set ->
             if (pending) {
                 set.add(pendingEntry(groupId, userId))
@@ -2056,8 +2097,27 @@ object GroupRepository {
             nextAttemptMillis - nowMillis >
             PENDING_OP_DENIED_BACKOFF_MILLIS
 
+    /**
+     * Round 46 Area B F2 audit: backoff op keys are
+     * the same joined encoding ("op|groupId|userId")
+     * — a separator segment collided two ops' stamps
+     * and the actor parse read the wrong tail. Only
+     * an exact 3-segment key with id segments is
+     * ever stamped, cleared, or honoured. Pure.
+     */
+    internal fun pendingOpKeySegmentsValid(
+        opKey: String
+    ): Boolean {
+        val parts = opKey.split("|")
+        return parts.size == 3 && parts[0].isNotBlank() &&
+            pendingSegmentsValid(parts[1], parts[2])
+    }
+
     // Internal for the Round 32 Area B F4 due-gate test.
     internal fun isPendingOpDue(context: Context, opKey: String): Boolean {
+        // Round 46 Area B F2: a colliding key's stamp
+        // is another op's — never honoured as backoff.
+        if (!pendingOpKeySegmentsValid(opKey)) return true
         val nextAttempt = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .safeGetLongPreserving(KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX + opKey, 0L)
@@ -2073,6 +2133,7 @@ object GroupRepository {
         // session lacks the old actor's rights) must not
         // back off the old actor's pending op. opKey shape:
         // "op|groupId|userId".
+        if (!pendingOpKeySegmentsValid(opKey)) return
         val actorUserId = opKey.substringAfterLast('|')
         if (actorUserId.isNotBlank() && '|' in opKey &&
             !actorStillSignedIn(actorUserId)
@@ -2090,6 +2151,7 @@ object GroupRepository {
         opKey: String,
         delayMillis: Long
     ) {
+        if (!pendingOpKeySegmentsValid(opKey)) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -2101,6 +2163,7 @@ object GroupRepository {
     }
 
     private fun clearPendingOpBackoff(context: Context, opKey: String) {
+        if (!pendingOpKeySegmentsValid(opKey)) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -2409,6 +2472,10 @@ object GroupRepository {
         groupId: String,
         keepPendingDelete: Boolean = false
     ) {
+        // Round 46 Area B F2: every sweep below is a
+        // "$groupId|" prefix — a separator id wiped
+        // another group's owed ops and values.
+        if (!isValidFirestoreId(groupId)) return
         val keys = mutableListOf(
             KEY_PENDING_CREATE_SYNC_IDS, KEY_PENDING_JOIN_SYNC_IDS,
             KEY_PENDING_LEAVE_SYNC_IDS, KEY_PENDING_OWNER_REMOVE_SYNC_IDS,
@@ -2506,6 +2573,13 @@ object GroupRepository {
         keepPendingDelete: Boolean = false,
         keepPendingLeave: Boolean = false
     ) {
+        // Round 46 Area B F2: segment judge — the
+        // value-key removes below collide otherwise.
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(userId)
+        ) {
+            return
+        }
         val keys = listOf(
             KEY_PENDING_CREATE_SYNC_IDS, KEY_PENDING_JOIN_SYNC_IDS,
             KEY_PENDING_DELETE_SYNC_IDS, KEY_PENDING_RENAME_SYNC_IDS,
@@ -2598,7 +2672,12 @@ object GroupRepository {
         groupId: String,
         userId: String = ""
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2 audit: same joined
+        // encoding — a separator segment hid the
+        // wrong group / never matched its clear.
+        if (!pendingSegmentsValid(groupId, userId.trim())) {
+            return
+        }
         updateStringSet(context, KEY_DELETED_GROUP_IDS) {
             it.add(pendingEntry(groupId, userId.trim()))
         }
@@ -2609,7 +2688,9 @@ object GroupRepository {
         groupId: String,
         userId: String = ""
     ) {
-        if (groupId.isBlank()) return
+        if (!pendingSegmentsValid(groupId, userId.trim())) {
+            return
+        }
         updateStringSet(context, KEY_DELETED_GROUP_IDS) { set ->
             if (userId.isBlank()) {
                 set.removeAll { it == groupId || it.startsWith("$groupId|") }
@@ -2661,12 +2742,19 @@ object GroupRepository {
     internal fun remainingPendingInvitePublishEntries(
         entries: Set<String>,
         groupId: String
-    ): Set<String> = entries.filterNot { entry ->
-        entry == groupId || entry.startsWith("$groupId|")
-    }.toSet()
+    ): Set<String> =
+        // Round 46 Area B F2: as hasPendingForGroup.
+        if (!isValidFirestoreId(groupId)) {
+            entries
+        } else {
+            entries.filterNot { entry ->
+                entry == groupId || entry.startsWith("$groupId|")
+            }.toSet()
+        }
 
     private fun clearAllPendingInvitePublish(context: Context, groupId: String) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: prefix sweep judge.
+        if (!isValidFirestoreId(groupId)) return
         updateStringSet(context, KEY_PENDING_INVITE_PUBLISH_IDS) { set ->
             val remaining = remainingPendingInvitePublishEntries(set, groupId)
             if (remaining.size == set.size) {
@@ -2716,7 +2804,14 @@ object GroupRepository {
         groupId: String,
         keepUserId: String
     ) {
-        if (groupId.isBlank() || keepUserId.isBlank()) return
+        // Round 46 Area B F2: segment judge — the
+        // backoff prefix sweep below must never run
+        // on a separator-carrying group id.
+        if (keepUserId.isBlank() ||
+            !pendingSegmentsValid(groupId, keepUserId)
+        ) {
+            return
+        }
         updateStringSet(context, KEY_PENDING_INVITE_PUBLISH_IDS) { set ->
             val superseded = supersededPendingInvitePublishEntries(
                 set, groupId, keepUserId
@@ -2772,20 +2867,54 @@ object GroupRepository {
         intentProposed: List<String>? = null,
         clearLegacy: Boolean = false
     ) {
+        // Round 46 Area B F2: an intent uid carrying
+        // ',' or '>' (any non-id shape) encoded into
+        // a value the parse read back as DIFFERENT
+        // owners ("a,b" one uid became two) or as
+        // corrupt (intent lost, cleared no-op).
+        // Refuse the whole mark — store nothing, a
+        // prior owed intent stays untouched.
+        val intentValue = if (pending &&
+            intentBase != null && intentProposed != null
+        ) {
+            encodePendingOwnerIntentOrNull(
+                intentBase, intentProposed
+            ) ?: return
+        } else {
+            null
+        }
         // Round 14 P2-7: entry + value in ONE editor batch.
         markPendingEntryAndValue(
             context, KEY_PENDING_OWNER_SYNC_IDS,
             KEY_PENDING_OWNER_VALUE_PREFIX, groupId, userId, pending,
-            value = if (pending && intentBase != null &&
-                intentProposed != null
-            ) {
-                intentBase.joinToString(",") + ">" +
-                    intentProposed.joinToString(",")
-            } else {
-                null
-            },
+            value = intentValue,
             clearLegacy = clearLegacy
         )
+    }
+
+    /**
+     * Round 46 Area B F2: owner-intent encode judge
+     * — the exact inverse of [parsePendingOwnerIntent]:
+     * every uid a possible id, each list inside the
+     * parse caps, or no encoding at all. A valid
+     * intent encodes byte-identically to before.
+     * Pure for tests.
+     */
+    internal fun encodePendingOwnerIntentOrNull(
+        intentBase: List<String>,
+        intentProposed: List<String>
+    ): String? {
+        fun encodable(ids: List<String>): Boolean =
+            ids.size <= MAX_GROUP_OWNERS * 4 &&
+                ids.all { isValidFirestoreId(it) } &&
+                ids.distinct().size <= MAX_GROUP_OWNERS * 2
+        if (!encodable(intentBase) ||
+            !encodable(intentProposed)
+        ) {
+            return null
+        }
+        return intentBase.joinToString(",") + ">" +
+            intentProposed.joinToString(",")
     }
 
     /**
@@ -2862,6 +2991,12 @@ object GroupRepository {
         userId: String,
         allowLegacy: Boolean = false
     ): PendingOwnerIntentState {
+        // Round 46 Area B F2: a non-id segment's
+        // value key can alias another account's
+        // intent — read as absent, never theirs.
+        if (!pendingSegmentsValid(groupId, userId)) {
+            return PendingOwnerIntentState.Absent
+        }
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val keyedKey = pendingValueKey(
@@ -2986,7 +3121,8 @@ object GroupRepository {
         if (userId.isBlank()) groupId else "$groupId|$userId"
 
     private fun markPendingLeaveSync(context: Context, groupId: String, userId: String, pending: Boolean) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) return
         val entry = pendingLeaveEntry(groupId, userId)
         updateStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS) { set ->
             if (pending) {
@@ -3024,7 +3160,15 @@ object GroupRepository {
         pending: Boolean,
         actorUserId: String = ""
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: every segment judged —
+        // a '|' target/actor stored a 4-part entry
+        // the prune deleted, losing the removal.
+        if (!pendingSegmentsValid(groupId, targetUserId) ||
+            !(actorUserId.isBlank() ||
+                isValidFirestoreId(actorUserId))
+        ) {
+            return
+        }
         updateStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS) { set ->
             if (pending) {
                 set.add(pendingOwnerRemoveEntry(groupId, targetUserId, actorUserId))
@@ -3105,7 +3249,8 @@ object GroupRepository {
         context: Context, groupId: String, inviteCode: String,
         userId: String = "", clearLegacy: Boolean = false
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: value-key segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
         if (inviteCode.isBlank()) {
@@ -3121,6 +3266,8 @@ object GroupRepository {
         context: Context, groupId: String,
         userId: String = "", allowLegacy: Boolean = false
     ): String {
+        // Round 46 Area B F2: value-key segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) return ""
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 34 Area B F1: corrupt-typed aux reads as
         // absent for THIS key only (raw preserved aside);
@@ -3168,7 +3315,8 @@ object GroupRepository {
         context: Context, groupId: String, memberUserIds: List<String>,
         userId: String = "", clearLegacy: Boolean = false
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: value-key segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
         val bounded = boundedPendingDeleteMembers(memberUserIds)
@@ -3185,7 +3333,10 @@ object GroupRepository {
         context: Context, groupId: String,
         userId: String = "", allowLegacy: Boolean = false
     ): List<String> {
-        if (groupId.isBlank()) return emptyList()
+        // Round 46 Area B F2: value-key segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) {
+            return emptyList()
+        }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 34 Area B F1: as readPendingDeleteInvite —
         // a present-but-corrupt keyed set (raw preserved
@@ -3212,7 +3363,8 @@ object GroupRepository {
         context: Context, groupId: String, kind: String,
         userId: String = "", clearLegacy: Boolean = false
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: value-key segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
         if (kind.isBlank()) {
@@ -3234,6 +3386,8 @@ object GroupRepository {
         context: Context, groupId: String,
         userId: String = "", allowLegacy: Boolean = false
     ): String {
+        // Round 46 Area B F2: value-key segment judge.
+        if (!pendingSegmentsValid(groupId, userId)) return ""
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 34 Area B F1: as readPendingDeleteInvite —
         // present-but-corrupt keyed kind never falls back
@@ -3295,6 +3449,11 @@ object GroupRepository {
         userId: String,
         allowLegacy: Boolean = false
     ): String? {
+        // Round 46 Area B F2: value-key segment judge
+        // — a colliding key reads another's value.
+        if (!pendingSegmentsValid(groupId, userId)) {
+            return null
+        }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 34 Area B F1: as the pending-delete aux
         // readers — a present-but-corrupt keyed value
@@ -3333,7 +3492,12 @@ object GroupRepository {
         value: String?,
         clearLegacy: Boolean = false
     ) {
-        if (groupId.isBlank()) return
+        // Round 46 Area B F2: segment judge — the
+        // entry AND its value key ("prefix+group|user")
+        // are separator-joined; a non-id segment
+        // stored a prune-doomed entry and a colliding
+        // value key.
+        if (!pendingSegmentsValid(groupId, userId)) return
         synchronized(registryLock) {
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -3617,6 +3781,18 @@ object GroupRepository {
         userId: String = "",
         clearLegacy: Boolean = false
     ) {
+        // Round 46 Area B F2 audit: the period value
+        // is joined "kind|start|end" — a separator
+        // date key encoded a value its reader judges
+        // corrupt. Refuse a shape the reader would
+        // reject; store nothing.
+        if (pending && kind != null &&
+            pendingTargetPeriodIntent(
+                "${kind.wireValue}|$startDateKey|$endDateKey"
+            ) == null
+        ) {
+            return
+        }
         markPendingEntryAndValue(
             context, KEY_PENDING_TARGET_PERIOD_SYNC_IDS,
             KEY_PENDING_TARGET_PERIOD_VALUE_PREFIX, groupId, userId,
@@ -3777,7 +3953,14 @@ object GroupRepository {
     // may itself contain '|'). Legacy 6-part rows still read
     // (joinedAt 0, no stamps, blank name).
     private fun readLastSyncedMember(context: Context, groupId: String, userId: String): GroupMemberProgress? {
-        if (groupId.isBlank() || userId.isBlank()) return null
+        // Round 46 Area B F2 audit: the baseline key
+        // is "prefix+groupId|userId" — a separator
+        // segment read another member's baseline.
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(userId)
+        ) {
+            return null
+        }
         val raw = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .safeGetStringPreserving(lastSyncedMemberKey(groupId, userId), null) ?: return null
@@ -3896,7 +4079,11 @@ object GroupRepository {
     // double-count. Callers that advance the baseline from a merge use
     // this same guard.
     private fun writeLastSyncedMemberIfNewer(context: Context, groupId: String, member: GroupMemberProgress) {
-        if (groupId.isBlank() || member.userId.isBlank()) return
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(member.userId)
+        ) {
+            return
+        }
         // Round 21 F5: a synthesized zero row is absence
         // of data, never a baseline (counts/stamps wipe).
         if (member.statsRowSynthesized) return
@@ -3932,7 +4119,11 @@ object GroupRepository {
         groupId: String,
         member: GroupMemberProgress
     ) {
-        if (groupId.isBlank() || member.userId.isBlank()) return
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(member.userId)
+        ) {
+            return
+        }
         if (member.statsRowSynthesized) return
         val existing = readLastSyncedMember(context, groupId, member.userId)
         val stamp = maxOf(
@@ -3948,7 +4139,11 @@ object GroupRepository {
     }
 
     private fun clearLastSyncedMember(context: Context, groupId: String, userId: String) {
-        if (groupId.isBlank() || userId.isBlank()) return
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(userId)
+        ) {
+            return
+        }
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -3957,7 +4152,7 @@ object GroupRepository {
     }
 
     private fun clearLastSyncedMembersForGroup(context: Context, groupId: String) {
-        if (groupId.isBlank()) return
+        if (!isValidFirestoreId(groupId)) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val prefix = KEY_LAST_SYNCED_MEMBER_PREFIX + groupId + "|"
         val editor = prefs.edit()
@@ -4039,6 +4234,9 @@ object GroupRepository {
     }
 
     fun clearGroupDirtyForSync(context: Context, groupId: String, userId: String = "") {
+        // Round 46 Area B F2: the clear-all prefix
+        // sweep must never run on a separator id.
+        if (!isValidFirestoreId(groupId)) return
         if (userId.isBlank()) {
             // No actor known (group deleted for everyone): clear all.
             updateStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS) { set ->

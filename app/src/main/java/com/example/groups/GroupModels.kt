@@ -699,8 +699,69 @@ object GroupLogic {
      * whitespace to single spaces, so the name can only ever
      * occupy its own single line.
      */
-    fun sanitizeShareGroupName(name: String): String =
-        sanitizeNameForMessage(name, "1 Crore Group")
+    fun sanitizeShareGroupName(name: String): String {
+        // Round 46 Area B F4: one line was not enough
+        // — a name like "Join https://…/join/FAKE12"
+        // or "Invite Code: FAKE12" rode the share
+        // message's name line and WhatsApp linkified
+        // the fake invite above the real Join line.
+        // Strip invite-URL and Invite Code label
+        // patterns from the SHARE name only (member /
+        // celebration names keep sanitizeNameForMessage
+        // verbatim). Runs on the already-bounded
+        // sanitized form, so no mega scan; a name
+        // that was only the fake pattern falls back.
+        val clean = sanitizeNameForMessage(
+            name, "1 Crore Group"
+        )
+        // No fake pattern: the legit name is
+        // byte-identical to before.
+        if (!INVITE_URL_IN_NAME.containsMatchIn(clean) &&
+            !INVITE_CODE_LABEL_IN_NAME.containsMatchIn(clean)
+        ) {
+            return clean
+        }
+        val stripped = clean
+            .replace(INVITE_URL_IN_NAME, " ")
+            .replace(INVITE_CODE_LABEL_IN_NAME, " ")
+            .replace(Regex(" +"), " ")
+            .trim()
+            .trim(':', '-', '·', '|')
+            .trim()
+        return stripped.ifBlank { "1 Crore Group" }
+    }
+
+    // Round 46 Area B F4: an invite URL in a name —
+    // our host (any path/query shape, scheme or
+    // bare), the custom scheme, or any host's
+    // /join/CODE (path or ?code= form), with an
+    // optional "Join:" label glued in front. The
+    // whole token goes: WhatsApp linkifies it whole.
+    private val INVITE_URL_IN_NAME = Regex(
+        """(?i)(?:\bjoin\s*:?\s*)?(?:https?://|onecrore://)?""" +
+            """(?:[a-z0-9-]+\.)*""" +
+            """gen-lang-client-0318050933\.firebaseapp\.com""" +
+            """(?:/\S*)?""" +
+            """|(?:\bjoin\s*:?\s*)?""" +
+            """(?:https?://|onecrore://)\S*?""" +
+            """(?:/join/[a-z0-9]{6}(?:\S*)?""" +
+            """|/join\?code=[a-z0-9]{6}(?:\S*)?""" +
+            """|(?<=onecrore://)join/[a-z0-9]{6}(?:\S*)?)""" +
+            """|(?:\bjoin\s*:?\s*)?\S+\.[a-z]{2,}""" +
+            """/join/[a-z0-9]{6}(?:\S*)?"""
+    )
+
+    // Round 46 Area B F4: an "Invite Code" label
+    // carrying a code-shaped token (colon optional,
+    // fullwidth colon too), or a bare "Code:" label
+    // with one. A label with no code-shaped token
+    // ("Invite Code Study Circle") is a legit name
+    // and stays.
+    private val INVITE_CODE_LABEL_IN_NAME = Regex(
+        """(?i)\b(?:invite|join)[\s\-_]*code\s*[:：]?\s*""" +
+            """[a-z0-9]{6}\b""" +
+            """|\bcode\s*[:：]\s*[a-z0-9]{6}\b"""
+    )
 
     /**
      * Round 17 Area B P3-5: the share-name sanitizer,
