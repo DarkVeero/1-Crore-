@@ -11,8 +11,12 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="one_crore_widget_identity_prefs.xml"/>
+        <!-- Round 17 Area A P1: delta-push stamp identity
+             (see backup_rules.xml). -->
+        <exclude domain="sharedpref" path="one_crore_pending_delta_pushes.xml"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="one_crore_widget_identity_prefs.xml"/>
+        <exclude domain="sharedpref" path="one_crore_pending_delta_pushes.xml"/>
     </device-transfer>
 </data-extraction-rules>

@@ -83,7 +83,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -601,10 +600,19 @@ class BackupTransferState {
     /** Claim the restore-read slot, superseding any older
      *  read still in flight. Returns the claim token, or -1
      *  when a delete-confirm is in flight (P3-4: a pick
-     *  landing mid-delete must not stash a restore). */
+     *  landing mid-delete must not stash a restore).
+     *  Round 17 Area A P3-4: also -1 while an export runs —
+     *  export and restore are mutually fenced at the
+     *  transfer layer too (the VM account-operation claim
+     *  releases after export GENERATION, so a restore
+     *  could land during the export picker/write and the
+     *  file silently held pre-restore bytes; the reverse
+     *  exported a half-restored snapshot). */
     fun claimRestoreRead(): Long = synchronized(transferGateLock) {
         synchronized(restoreClaimLock) {
-            if (deleteConfirmInFlight.value) {
+            if (deleteConfirmInFlight.value ||
+                exportInFlight.value
+            ) {
                 return@synchronized -1L
             }
             val token = ++restoreClaimGeneration
@@ -656,11 +664,14 @@ class BackupTransferState {
     private var activeExportClaim: Long? = null
 
     /** Claim the export slot; null = an export already
-     *  runs, or a delete-confirm is in flight (P3-4). */
+     *  runs, a delete-confirm is in flight (P3-4), or a
+     *  restore read is in flight (Round 17 Area A P3-4
+     *  mutual fence — see claimRestoreRead). */
     fun claimExport(): Long? = synchronized(transferGateLock) {
         synchronized(exportClaimLock) {
             if (exportInFlight.value ||
-                deleteConfirmInFlight.value
+                deleteConfirmInFlight.value ||
+                restoreReadInFlight.value
             ) {
                 return@synchronized null
             }
@@ -1444,10 +1455,18 @@ class MainViewModel(
         // storage — the old comment said it was recorded "persistently"
         // but the flow died with the process, so Settings showed no error
         // after a restart. Cleared on the next successful sync.
+        // Round 17 Area A P3-3: the persisted error is keyed
+        // by account — the unkeyed value showed account A's
+        // error to account B, and B's success cleared A's.
+        // A legacy unkeyed value has no known owner: drop it
+        // instead of attributing it to whoever signs in.
+        appContext
+            .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().remove(KEY_LAST_SYNC_ERROR).apply()
         lastSyncErrorFlow.value = repository.peekSyncWarning(currentUserId)
             ?: appContext
                 .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_LAST_SYNC_ERROR, null)
+                .getString(lastSyncErrorKey(currentUserId), null)
         loadInitialStores()
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
@@ -2520,18 +2539,18 @@ class MainViewModel(
                 if (result.isSuccess && syncWarning != null) {
                     lastSyncErrorFlow.value = syncWarning
                     appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit().putString(KEY_LAST_SYNC_ERROR, syncWarning).apply()
+                        .edit().putString(lastSyncErrorKey(currentUserId), syncWarning).apply()
                 } else if (result.isSuccess) {
                     lastSyncErrorFlow.value = null
                     appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit().remove(KEY_LAST_SYNC_ERROR).apply()
+                        .edit().remove(lastSyncErrorKey(currentUserId)).apply()
                 } else {
                     val errMsg = result.exceptionOrNull()?.message.orEmpty()
                     if (!errMsg.contains("already in progress", ignoreCase = true)) {
                         mappedError = mapSyncErrorMessage(result.exceptionOrNull())
                         lastSyncErrorFlow.value = mappedError
                         appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-                            .edit().putString(KEY_LAST_SYNC_ERROR, mappedError).apply()
+                            .edit().putString(lastSyncErrorKey(currentUserId), mappedError).apply()
                     }
                 }
                 if (!silent) {
@@ -7976,7 +7995,13 @@ class MainViewModel(
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"
+        // Legacy unkeyed key (pre-Round 17): removed on init,
+        // never read — see P3-3 at the init read.
         private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
+
+        /** Round 17 Area A P3-3: per-account sync-error key. */
+        internal fun lastSyncErrorKey(userId: String): String =
+            "last_sync_error|" + userId.trim()
         // Fix 163 (Round 10 L3-P3-3) + Round 13 Area A P3-2:
         // app taps and widget/floating taps share one
         // persisted 100-tap countdown, owned by

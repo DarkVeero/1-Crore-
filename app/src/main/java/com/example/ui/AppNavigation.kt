@@ -277,6 +277,9 @@ fun AppNavigation(
     pendingVerificationCode: String? = null,
     onConsumeVerificationCode: () -> Unit = {},
     pendingWidgetAction: String? = null,
+    // Round 17 Area A P3-5: uid the pending widget action
+    // was delivered under; honoured only for that account.
+    pendingWidgetActionUserId: String? = null,
     onConsumeWidgetAction: () -> Unit = {},
     pendingAnnouncementRequest: AnnouncementLaunchRequest? = null,
     onConsumeAnnouncementRequest: () -> Unit = {},
@@ -494,6 +497,7 @@ fun AppNavigation(
                     skippedLinkPromptForUid = skippedLinkPromptForUid,
                     canPresentPopups = !showSplash,
                     pendingWidgetAction = pendingWidgetAction,
+                    pendingWidgetActionUserId = pendingWidgetActionUserId,
                     onConsumeWidgetAction = onConsumeWidgetAction,
                     pendingAnnouncementRequest = pendingAnnouncementRequest,
                     onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,
@@ -553,6 +557,7 @@ private fun AuthenticatedAppRoot(
     skippedLinkPromptForUid: String?,
     canPresentPopups: Boolean,
     pendingWidgetAction: String?,
+    pendingWidgetActionUserId: String? = null,
     onConsumeWidgetAction: () -> Unit,
     pendingAnnouncementRequest: AnnouncementLaunchRequest?,
     onConsumeAnnouncementRequest: () -> Unit,
@@ -567,6 +572,19 @@ private fun AuthenticatedAppRoot(
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
+    // Round 17 Area A P3-5: drop a pending widget action
+    // bound to another account instead of executing it
+    // under this one (see widgetActionForUser).
+    val boundPendingWidgetAction = com.example.widgetActionForUser(
+        pendingWidgetAction, pendingWidgetActionUserId, currentUserId
+    )
+    LaunchedEffect(pendingWidgetAction, pendingWidgetActionUserId, currentUserId) {
+        if (pendingWidgetAction != null &&
+            boundPendingWidgetAction == null
+        ) {
+            onConsumeWidgetAction()
+        }
+    }
     // Round 11 Area A P2-2: clear the signed-out marker and
     // refresh the widget on every login, even if a VM somehow
     // survived — reminders/widget must never keep refusing
@@ -705,7 +723,7 @@ private fun AuthenticatedAppRoot(
                             uiState = uiState,
                             userEmail = userEmail,
                             canPresentPopups = canPresentPopups && !holdForPostSignupIntro,
-                            pendingWidgetAction = pendingWidgetAction,
+                            pendingWidgetAction = boundPendingWidgetAction,
                             onConsumeWidgetAction = onConsumeWidgetAction,
                             pendingAnnouncementRequest = pendingAnnouncementRequest,
                             onConsumeAnnouncementRequest = onConsumeAnnouncementRequest,

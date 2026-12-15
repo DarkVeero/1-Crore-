@@ -117,11 +117,44 @@ class SyncWorker(
             pendingWorkResult.getOrDefault(false) || hasPendingGroupOps
         if (!hasPendingWork) return Result.success()
 
+        // Round 17 Area A P3-1: re-check identity right
+        // before the personal half, like the group half
+        // below — the pending/deletion checks above were
+        // for currentUser, and a sign-out/switch/deletion
+        // landing during them must not sync whoever is
+        // signed in now. The repository call is uid-bound
+        // too, closing the window after this check.
+        if (!shouldRunGroupFlushAfterSync(
+                currentUid = runCatching {
+                    Firebase.auth.currentUser?.uid
+                }.getOrNull(),
+                expectedUid = currentUser.uid,
+                signedOut = com.example.widget.WidgetAndFloatingBridge
+                    .isSignedOut(applicationContext),
+                deletionInProgress =
+                    com.example.widget.WidgetAndFloatingBridge
+                        .isDeletionInProgress(
+                            applicationContext, currentUser.uid
+                        )
+            )
+        ) {
+            return if (com.example.widget.WidgetAndFloatingBridge
+                    .isDeletionInProgress(
+                        applicationContext, currentUser.uid
+                    )
+            ) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        }
         val syncResult: kotlin.Result<Unit> = runCatchingCancellable {
             // Fix 115 (Round 6 S6-P3-3): no outer timeout here — syncWithCloud
             // already bounds itself with the same 10s timeout, and the outer
             // wrapper always fired first, so the inner timeout path never ran.
-            repository.syncWithCloud().getOrThrow()
+            repository.syncWithCloud(
+                expectedUserId = currentUser.uid
+            ).getOrThrow()
         }
 
         // P3-8: re-check sign-out between the halves — the
@@ -335,6 +368,13 @@ class SyncWorker(
                 isAuthException ||
                 message?.contains(
                     DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                ) == true ||
+                // Round 17 Area A P3-1: bound sync refused a
+                // switched account — retrying this run would
+                // re-refuse; the next periodic run evaluates
+                // whoever is signed in then.
+                message?.contains(
+                    DuroodRepository.SYNC_ACCOUNT_CHANGED_MESSAGE
                 ) == true
 
         private const val UNIQUE_SYNC_WORK = "one_crore_background_sync"

@@ -599,6 +599,57 @@ object WidgetAndFloatingBridge {
             reached
         }
 
+    /**
+     * Round 17 Area A P3-2: record a tap only for the
+     * account/epoch it was written under. The post-write
+     * record in incrementCountAndSync was unbound: an
+     * account switch (or sign-out) landing between the
+     * Room write and the record incremented the NEW
+     * account's counter — its batch threshold then fired
+     * early / a threshold reset cleared taps that were
+     * never its own — and triggered a sync for the wrong
+     * uid. The epoch captured inside the write mutex plus
+     * the uid/signed-out/deletion re-check under the
+     * guard lock (the same lock setActiveUserId takes)
+     * make the record atomic against a switch. False =
+     * not recorded (the tap itself already landed in Room
+     * under its own uid; only the batch counter skips it,
+     * and the unconditional SyncWorker enqueue still
+     * carries it).
+     */
+    internal fun recordUnsyncedTapForUser(
+        context: Context,
+        userId: String,
+        expectedEpoch: Long
+    ): Boolean = synchronized(deletionGuardLock) {
+        if (userId.isBlank() || userId == FALLBACK_USER_ID) {
+            return@synchronized false
+        }
+        if (isSignedOut(context) ||
+            isDeletionInProgress(context, userId) ||
+            getStoredActiveUserId(context) != userId
+        ) {
+            return@synchronized false
+        }
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+            .coerceAtLeast(0L)
+        if (epoch != expectedEpoch) return@synchronized false
+        // Same atomic RMW as recordUnsyncedTap, inlined so
+        // the checks and the write share one lock section.
+        val (next, reached) = nextUnsyncedTapState(
+            prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+        )
+        val editor = prefs.edit()
+            .putLong(KEY_UNSYNCED_TAP_COUNT, next)
+        if (reached) {
+            editor.putLong(KEY_UNSYNCED_TAP_EPOCH, epoch + 1L)
+        }
+        editor.apply()
+        reached
+    }
+
     fun cacheLatestCounts(
         context: Context,
         todayCount: Long,
@@ -790,6 +841,9 @@ object WidgetAndFloatingBridge {
             // check and the Room write (the tap then either
             // lands before the guard and is wiped with the
             // account, or sees the guard and refuses).
+            // Round 17 Area A P3-2: epoch captured inside the
+            // write mutex, bound to the post-write record.
+            var tapEpoch = -1L
             val accepted = deletionWriteMutex.withLock {
                 // Round 16 Area A P2-2: re-verify identity
                 // INSIDE the mutex (see
@@ -822,6 +876,7 @@ object WidgetAndFloatingBridge {
                         nowMillis = nowMillis,
                         target = target
                     )
+                    tapEpoch = unsyncedTapSnapshot(appContext).epoch
                     true
                 }
             }
@@ -841,12 +896,24 @@ object WidgetAndFloatingBridge {
         SyncWorker.enqueueWhenOnline(appContext)
 
         // P3-9: atomic RMW (see recordUnsyncedTap).
-        if (recordUnsyncedTap(appContext)) {
+        // Round 17 Area A P3-2: bound to this tap's
+        // uid+epoch (see recordUnsyncedTapForUser); the
+        // threshold sync it may trigger re-checks the uid
+        // before syncing, so a switch in between never
+        // syncs the new account on the old tap's behalf.
+        if (delta > 0L && recordUnsyncedTapForUser(
+                appContext, userId, tapEpoch
+            )
+        ) {
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 bridgeScope.launch {
                     try {
-                        if (!isDeletionInProgress(appContext)) {
-                            com.example.data.DuroodRepository(appContext).syncWithCloud()
+                        if (!isDeletionInProgress(appContext, userId) &&
+                            !isSignedOut(appContext) &&
+                            getStoredActiveUserId(appContext) == userId
+                        ) {
+                            com.example.data.DuroodRepository(appContext)
+                                .syncWithCloud(expectedUserId = userId)
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e

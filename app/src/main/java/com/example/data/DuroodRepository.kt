@@ -185,6 +185,148 @@ class DuroodRepository(
         editor.apply()
     }
 
+
+    /**
+     * Round 17 Area A P1: idempotent delta pushes.
+     *
+     * A delta write that timed out landing-unknown
+     * (awaitSyncWrite) registered on the landing barrier,
+     * but nothing reconciled it if it DID land: the local
+     * baseline never moved, the next sync's merge kept the
+     * row pending (count > baseline), and the same delta
+     * was incremented into the cloud a second time —
+     * taps double-counted, for days and custom counters.
+     *
+     * Fix: every non-manual delta push carries a stamp.
+     * Before the transaction, a pending-push record
+     * (pushId + the snapshot count/updatedAt/baseline it
+     * was claimed for) is COMMITTED to prefs; the
+     * transaction writes the pushId into the cloud doc's
+     * deltaPushIds map (keyed by this device, so another
+     * phone's push never overwrites our stamp) in the
+     * SAME update as the increment. A retry reuses the
+     * recorded pushId: if the doc already carries it, the
+     * delta landed — the retry writes no increment,
+     * reconciles the baseline from the ORIGINAL snapshot
+     * (taps since then stay pending as the remainder),
+     * and clears the record. If the stamp is absent, the
+     * delta provably never landed and the full current
+     * delta applies under the same pushId. Process death
+     * anywhere in the window is covered the same way.
+     * Manual (absolute) pushes clear the record on
+     * success; the stale stamp left in the doc is never
+     * reused (pushIds are random per claim).
+     */
+    internal data class PendingDeltaPush(
+        val pushId: String,
+        val snapshotCount: Long,
+        val snapshotUpdatedAtMillis: Long,
+        val baseline: Long
+    )
+
+    private fun pendingDeltaPrefs() = appContext?.getSharedPreferences(
+        PENDING_DELTA_PREFS_NAME, Context.MODE_PRIVATE
+    )
+
+    /** Stable per-install key for the deltaPushIds map. */
+    private fun deltaDeviceKey(): String {
+        val prefs = pendingDeltaPrefs()
+            ?: return "device"
+        prefs.getString(KEY_DELTA_DEVICE, null)
+            ?.takeIf { it.isNotBlank() }?.let { return it }
+        val generated = UUID.randomUUID().toString()
+            .replace("-", "").take(16)
+        // Commit: a regenerated key after process death
+        // would orphan the stamp this device already wrote.
+        prefs.edit().putString(KEY_DELTA_DEVICE, generated)
+            .commit()
+        return prefs.getString(KEY_DELTA_DEVICE, null)
+            ?.takeIf { it.isNotBlank() } ?: generated
+    }
+
+    private fun pendingDeltaKey(
+        userId: String, kind: String, id: String
+    ): String = "$userId|$kind|$id"
+
+    private fun loadPendingDeltaPush(
+        userId: String, kind: String, id: String
+    ): PendingDeltaPush? = decodePendingDeltaPush(
+        pendingDeltaPrefs()?.getString(
+            pendingDeltaKey(userId, kind, id), null
+        )
+    )
+
+    /**
+     * The pending record for this row, claiming (and
+     * committing) a fresh one when none stands. An
+     * existing record is returned UNCHANGED — its
+     * snapshot is the one the possibly-landed delta was
+     * computed from, which reconciliation needs.
+     */
+    private fun claimPendingDeltaPush(
+        userId: String,
+        kind: String,
+        id: String,
+        snapshotCount: Long,
+        snapshotUpdatedAtMillis: Long,
+        baseline: Long
+    ): PendingDeltaPush {
+        loadPendingDeltaPush(userId, kind, id)?.let { existing ->
+            // A record whose snapshot the baseline has
+            // already reached is spent (its delta was
+            // reconciled by a path that did not clear it,
+            // e.g. a landed create adopted by the merge):
+            // reusing its pushId would make the NEXT delta
+            // look already-landed and skip it. Claim fresh.
+            if (baseline < existing.snapshotCount) {
+                return existing
+            }
+        }
+        val claimed = PendingDeltaPush(
+            pushId = UUID.randomUUID().toString()
+                .replace("-", "").take(24),
+            snapshotCount = snapshotCount.coerceIn(0L, MAX_COUNT),
+            snapshotUpdatedAtMillis = snapshotUpdatedAtMillis,
+            baseline = baseline
+        )
+        val prefs = pendingDeltaPrefs()
+        if (prefs != null) {
+            val committed = prefs.edit().putString(
+                pendingDeltaKey(userId, kind, id),
+                encodePendingDeltaPush(claimed)
+            ).commit()
+            if (!committed) {
+                // Without the durable record a landing-
+                // unknown write could not be recognised on
+                // retry — refuse the push instead of
+                // risking a double-count.
+                throw IllegalStateException(
+                    "Could not record the sync push — please try again."
+                )
+            }
+        }
+        return claimed
+    }
+
+    private fun clearPendingDeltaPush(
+        userId: String, kind: String, id: String
+    ) {
+        pendingDeltaPrefs()?.edit()
+            ?.remove(pendingDeltaKey(userId, kind, id))
+            ?.apply()
+    }
+
+    /** Restore/delete: no stamp from before may skip a
+     *  delta the restored/recreated rows still owe. */
+    internal fun clearPendingDeltaPushesForUser(userId: String) {
+        val prefs = pendingDeltaPrefs() ?: return
+        val editor = prefs.edit()
+        for (key in prefs.all.keys) {
+            if (key.startsWith("$userId|")) editor.remove(key)
+        }
+        editor.apply()
+    }
+
     // Round 11 Area A P3-2/P3-3: a sync that succeeds overall
     // but skips work (malformed cloud doc that cannot be safely
     // healed, cloud counters past the cap) must say so instead
@@ -794,7 +936,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
         }
         return try {
-            restoreBackupJsonLocked(userId, jsonText)
+            val outcome = restoreBackupJsonLocked(userId, jsonText)
+            // Round 17 Area A P1: restored counts/baselines
+            // supersede any pending delta-push record — a
+            // pre-restore stamp must not skip a delta the
+            // restored rows still owe.
+            if (outcome.isSuccess) {
+                clearPendingDeltaPushesForUser(userId)
+            }
+            outcome
         } finally {
             syncMutex.unlock()
         }
@@ -1443,12 +1593,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 ?: return@runTransaction null
             val createdAt = runCatching { snap.getTimestamp("createdAt") }
                 .getOrNull()
+            // Round 17 Area A P1: preserve delta stamps
+            // across the heal rewrite — dropping them would
+            // make a landed delta look unlanded on retry.
+            val stamps = parseDeltaStamps(snap.get("deltaPushIds"))
             tx.set(
                 docRef,
                 healedDayFields(uid, fresh) + mapOf<String, Any>(
                     "createdAt" to (createdAt ?: FieldValue.serverTimestamp()),
                     "updatedAt" to FieldValue.serverTimestamp()
-                )
+                ) + (if (stamps.isEmpty()) {
+                    emptyMap()
+                } else {
+                    mapOf<String, Any>("deltaPushIds" to stamps)
+                })
             )
             healedModel = healedDayModel(uid, fresh)
             null
@@ -1483,6 +1641,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 ?: return@runTransaction null
             val createdAt = runCatching { snap.getTimestamp("createdAt") }
                 .getOrNull()
+            // Round 17 Area A P1: preserve delta stamps
+            // (see the day heal).
+            val stamps = parseDeltaStamps(snap.get("deltaPushIds"))
             tx.set(
                 docRef,
                 healedCounterFields(
@@ -1493,7 +1654,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 ) + mapOf<String, Any>(
                     "createdAt" to (createdAt ?: FieldValue.serverTimestamp()),
                     "updatedAt" to FieldValue.serverTimestamp()
-                )
+                ) + (if (stamps.isEmpty()) {
+                    emptyMap()
+                } else {
+                    mapOf<String, Any>("deltaPushIds" to stamps)
+                })
             )
             // P3-1: fresh model for the merge snapshot.
             healedModel = healedCounterModel(
@@ -1514,7 +1679,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * - Pushes pending local counts, custom counters, & manual edits up to Firestore.
      * - Pulls larger cloud counts down to Room.
      */
-    suspend fun syncWithCloud(timeoutMs: Long = CLOUD_SYNC_TIMEOUT_MS): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun syncWithCloud(
+        timeoutMs: Long = CLOUD_SYNC_TIMEOUT_MS,
+        // Round 17 Area A P3-1: uid-bound sync. Background
+        // callers (SyncWorker, widget threshold) capture the
+        // account they checked pending work / deletion for;
+        // without the binding an account switch landing
+        // before performSyncWithCloud read requireUserId()
+        // synced the NEW account on the old account's
+        // checks (and its deletion guard). Null = legacy
+        // foreground callers sync whoever is signed in.
+        expectedUserId: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         // S-P2-2 (SM-A2): the mutex used to be held for the whole network sync,
         // so a second caller queued behind it for up to 10s and then timed out
         // — a manual Sync Now looked dead, and the timeout could cancel a
@@ -1552,7 +1728,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val syncScope = kotlinx.coroutines.CoroutineScope(
             kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
         )
-        val syncJob = syncScope.async { performSyncWithCloud() }
+        val syncJob = syncScope.async {
+            performSyncWithCloud(expectedUserId)
+        }
         var unlockHandedOff = false
         fun handOffUnlock() {
             if (unlockHandedOff) return
@@ -1606,7 +1784,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
     }
 
-    private suspend fun performSyncWithCloud(): Result<Unit> {
+    private suspend fun performSyncWithCloud(
+        expectedUserId: String? = null
+    ): Result<Unit> {
         // Round 2 Area A P1-2: anything created at/after this instant
         // was not in the cloud snapshots this sync fetches, so its
         // absence from them proves nothing — the deleted-elsewhere
@@ -1616,6 +1796,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             requireUserId()
         } catch (e: Exception) {
             return Result.failure(e)
+        }
+        // Round 17 Area A P3-1: bound sync refuses a
+        // different signed-in account (see syncWithCloud).
+        if (!expectedUserId.isNullOrBlank() &&
+            uid != expectedUserId.trim()
+        ) {
+            return Result.failure(
+                IllegalStateException(
+                    SYNC_ACCOUNT_CHANGED_MESSAGE
+                )
+            )
         }
         // Round 6 Area A P1: no sync during account deletion,
         // whichever entry point started it.
@@ -2566,7 +2757,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         customDao.hardDeleteCounter(local.id)
                         clearManualEditConflict(uid, counterConflictKey(local.id))
                     } else {
-                        val finalCount = pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
+                        val pushOutcome = pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
+                        val finalCount = pushOutcome.finalCount
                         // Fix 186 (Lane B audit, 1 Dec): three-way
                         // reconciliation — a reduction landing during the
                         // await stays pending (never cleared unpushed).
@@ -2580,7 +2772,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // counts as handled so the merge loop below
                         // cannot revert the blocked edit via maxOf.
                         if (finalCount != null) {
-                            reconcilePushedCounter(local, finalCount)
+                            reconcilePushedCounter(
+                                local, finalCount,
+                                pushOutcome.landedAlready,
+                                pushOutcome.deltaClaimed
+                            )
                             clearRecreatedCounter(uid, local.id)
                         }
                         pushedManualCustomIds.add(local.id)
@@ -2797,13 +2993,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // WITH the flag, or the other phone's merge reverts the
                 // reduction via maxOf. (The manual loop above already passes
                 // isManualEdit = true; this loop used to drop it.)
-                val finalCount = pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
+                val pushOutcome = pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
+                val finalCount = pushOutcome.finalCount
                 // Fix 186 (Lane B audit, 1 Dec): three-way
                 // reconciliation — an edit landing during the await stays
                 // pending; a row the cloud overtook adopts the cloud
                 // count instead of being marked synced below it.
                 if (finalCount != null) {
-                    reconcilePushedCounter(pending, finalCount)
+                    reconcilePushedCounter(
+                        pending, finalCount,
+                        pushOutcome.landedAlready,
+                        pushOutcome.deltaClaimed
+                    )
                     clearRecreatedCounter(uid, pending.id)
                 }
                 // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
@@ -3428,6 +3629,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             recordManualEditConflicts(txConflicts)
             txStaleClears.forEach { clearManualEditConflict(uid, it) }
             conflicted.addAll(txConflicts.map { it.dateKey })
+            // Round 17 Area A P1: a landed manual absolute
+            // set supersedes any pending delta record for
+            // the day; conflicted days keep theirs.
+            val conflictedKeys = txConflicts.map { it.dateKey }.toSet()
+            for (day in chunk) {
+                if (day.dateKey !in conflictedKeys) {
+                    clearPendingDeltaPush(
+                        uid, DELTA_KIND_DAY, day.dateKey
+                    )
+                }
+            }
         }
         return conflicted
     }
@@ -3479,11 +3691,31 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // messages for a sync that never landed.
             val txConflicts = mutableListOf<ManualEditConflict>()
             val txStaleClears = mutableListOf<String>()
+            // Round 17 Area A P1: pending delta-push records
+            // claimed (committed) BEFORE the transaction, and
+            // the days whose stamp the transaction found
+            // already landed (retry of a landing-unknown
+            // write — no second increment).
+            val deviceKey = deltaDeviceKey()
+            val pendingPushByKey = days.filter { day ->
+                !day.isManualEdit &&
+                    (day.lastSyncedCount < 0L ||
+                        day.count > day.lastSyncedCount)
+            }.associate { day ->
+                day.dateKey to claimPendingDeltaPush(
+                    uid, DELTA_KIND_DAY, day.dateKey,
+                    snapshotCount = day.count,
+                    snapshotUpdatedAtMillis = day.updatedAtMillis,
+                    baseline = day.lastSyncedCount
+                )
+            }
+            val landedAlreadyKeys = mutableSetOf<String>()
             var tombstoned = false
             val finalCounts = try {
                 firestore.runTransaction { tx ->
                     txConflicts.clear()
                     txStaleClears.clear()
+                    landedAlreadyKeys.clear()
                     // Round 9 Area A P1: tombstone read inside
                     // the tx (see pushManualDaysToCloudBatch).
                     tombstoned = isTombstoneSnap(
@@ -3542,6 +3774,38 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 }
                                 tx.update(docRef, updatePayload)
                                 results[day.dateKey] = targetCount
+                            } else if (pendingPushByKey[day.dateKey]?.let { pending ->
+                                    deltaStampAlreadyLanded(
+                                        parseDeltaStamps(
+                                            snap.get("deltaPushIds")
+                                        ),
+                                        deviceKey, pending.pushId
+                                    )
+                                } == true
+                            ) {
+                                // Round 17 Area A P1: this delta
+                                // already landed (an earlier
+                                // write timed out landing-
+                                // unknown). No second increment;
+                                // metadata still rides if pending,
+                                // and reconciliation rebases from
+                                // the record's original snapshot.
+                                landedAlreadyKeys.add(day.dateKey)
+                                if (day.dailyTarget > 0 &&
+                                    day.metadataPendingSync &&
+                                    day.dailyTarget.toLong() !=
+                                        (snap.getLong("dailyTarget") ?: 0L)
+                                ) {
+                                    tx.update(
+                                        docRef,
+                                        mapOf<String, Any>(
+                                            "dailyTarget" to day.dailyTarget,
+                                            "clientUpdatedAt" to day.updatedAtMillis,
+                                            "updatedAt" to FieldValue.serverTimestamp()
+                                        )
+                                    )
+                                }
+                                results[day.dateKey] = cloudCount
                             } else {
                                 // Fix 144 (Round 9 L3-P1-1): delta sync.
                                 // The baseline is lastSyncedCount, or the
@@ -3574,6 +3838,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                         "clientUpdatedAt" to day.updatedAtMillis,
                                         "updatedAt" to FieldValue.serverTimestamp()
                                     )
+                                    // Round 17 Area A P1: stamp
+                                    // rides in the same update as
+                                    // the increment (atomic).
+                                    pendingPushByKey[day.dateKey]?.let { pending ->
+                                        updatePayload["deltaPushIds"] =
+                                            mergedDeltaStamps(
+                                                parseDeltaStamps(
+                                                    snap.get("deltaPushIds")
+                                                ),
+                                                deviceKey, pending.pushId
+                                            )
+                                    }
                                     // Round 6 Area A P2: metadata
                                     // rides only when pending.
                                     if (day.dailyTarget > 0 && day.metadataPendingSync) {
@@ -3621,6 +3897,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             )
                             // Fix 120 (Round 7 S-P2-1): same flag as above.
                             if (day.isManualEdit) createPayload["manualEditAtMillis"] = day.updatedAtMillis
+                            // Round 17 Area A P1: stamp the
+                            // create too — a landing-unknown
+                            // create retry then recognises the
+                            // doc as its own instead of
+                            // delta-pushing the full count
+                            // into it.
+                            pendingPushByKey[day.dateKey]?.let { pending ->
+                                createPayload["deltaPushIds"] = mapOf(
+                                    deviceKey to pending.pushId
+                                )
+                            }
                             // R4-C9: a new cloud day carries the target recorded on the device.
                             if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
                             tx.set(docRef, createPayload)
@@ -3652,10 +3939,57 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // same window (milliseconds per day) still leaves the
             // baseline stale — that residual is unavoidable without a
             // two-system journal, and is bounded to one delta re-send.
+            // Round 17 Area A P1: a day whose delta was
+            // found already landed reconciles from the
+            // pending record's ORIGINAL snapshot — taps
+            // since that snapshot are the still-pending
+            // remainder (rebase keeps them), not part of
+            // the landed delta. The current snapshot would
+            // rebase them away.
+            val reconcileSnapshotByKey = snapshotByKey.mapValues {
+                (dateKey, snap) ->
+                val pending = pendingPushByKey[dateKey]
+                if (dateKey in landedAlreadyKeys && pending != null) {
+                    DayPushSnapshot(
+                        pending.snapshotCount,
+                        pending.snapshotUpdatedAtMillis,
+                        pending.baseline,
+                        snap.fourth
+                    )
+                } else {
+                    snap
+                }
+            }
             val finalCountsSnapshot = finalCounts
             withContext(NonCancellable) {
             for ((dateKey, finalCount) in finalCountsSnapshot) {
                 val localAfter = dailyDao.getDay(uid, dateKey) ?: continue
+                // Round 17 Area A P1: a claimed delta day
+                // (applied now, or found already landed)
+                // always rebases: count = final + taps since
+                // the snapshot, baseline = final. The branch
+                // guards below skipped reconciliation when
+                // the cloud overtook the local row mid-push
+                // (another phone pushed past it) while taps
+                // had also landed locally — baseline stayed
+                // stale, the record cleared, and the next
+                // sync re-sent the landed delta. Rebase is
+                // exact in every ordering; manual rows keep
+                // their own path.
+                val claimedPush = pendingPushByKey[dateKey]
+                if (claimedPush != null && !localAfter.isManualEdit) {
+                    val snap = reconcileSnapshotByKey[dateKey]
+                    dailyDao.rebaseDayAfterPush(
+                        uid, dateKey,
+                        snapshotCount = snap?.first
+                            ?: claimedPush.snapshotCount,
+                        finalCount = finalCount.coerceIn(0L, MAX_COUNT),
+                        snapshotUpdatedAtMillis = snap?.second
+                            ?: claimedPush.snapshotUpdatedAtMillis,
+                        snapshotDailyTarget = snap?.fourth ?: -1
+                    )
+                    continue
+                }
                 if (localAfter.count > finalCount && !localAfter.isManualEdit) {
                     // Fix 144 (Round 9 L3-P1-1): still pending, but the
                     // push landed — record the cloud count as the new
@@ -3672,7 +4006,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // the correction. Rebase the count itself to the
                     // pushed cloud value plus only the taps that landed
                     // after the pre-push snapshot.
-                    val snap = snapshotByKey[dateKey]
+                    val snap = reconcileSnapshotByKey[dateKey]
                     val snapCount = snap?.first
                     // Round 3 Area A P1-1/P1-2: no delta was pushed
                     // (snapshot at/below its baseline) and the cloud
@@ -3704,7 +4038,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // with the stale finalCount. A changed row stays pending
                     // for its own manual push (taps are subsumed by maxOf,
                     // but a changed row is still safe to leave pending).
-                    val snap = snapshotByKey[dateKey]
+                    val snap = reconcileSnapshotByKey[dateKey]
                     if (snap != null && localAfter.count == snap.first && localAfter.updatedAtMillis == snap.second) {
                         // Round 2 Area A P3-10: atomic compare-and-adopt.
                         dailyDao.adoptCloudDayCountIfUnchanged(
@@ -3718,7 +4052,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // unchanged since the pre-transaction snapshot — a
                     // manual reduction landing mid-push falls into this
                     // branch and must stay pending for its own push.
-                    val snap = snapshotByKey[dateKey]
+                    val snap = reconcileSnapshotByKey[dateKey]
                     if (snap != null && localAfter.count == snap.first && localAfter.updatedAtMillis == snap.second) {
                         // Fix 144 (Round 9 L3-P1-1): a manual row's cloud
                         // value is the absolute pushed count; a normal
@@ -3733,9 +4067,29 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
             }
+            // Round 17 Area A P1: every day in finalCounts
+            // was acked by the transaction (delta applied,
+            // already landed, manual absolute, or metadata)
+            // — its pending record is spent. Conflicted
+            // manual days are absent from finalCounts and
+            // keep theirs until the edit lands.
+            for (dateKey in finalCountsSnapshot.keys) {
+                clearPendingDeltaPush(uid, DELTA_KIND_DAY, dateKey)
+            }
             } // Fix 185: end NonCancellable reconciliation
         }
     }
+
+    /** Round 17 Area A P1: counter push result (see
+     *  pushCustomCounterToCloud). */
+    private data class CounterPushOutcome(
+        val finalCount: Long?,
+        val landedAlready: PendingDeltaPush? = null,
+        // A delta record was claimed for this push (applied
+        // or already landed): reconciliation must rebase,
+        // never skip on a changed row (see day twin).
+        val deltaClaimed: Boolean = false
+    )
 
     /**
      * Fix 186 (Lane B audit, 1 Dec): custom counters push DELTAS, not
@@ -3761,12 +4115,35 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Normal pushes leave the flag untouched — it is the last manual
         // correction's time, not this push's time.
         isManualEdit: Boolean = false
-        // Round 4 Area A P2: null = manual edit rejected as
-        // conflicted (cloud moved since baseline) — nothing was
-        // written; the row stays pending+manual until re-edit.
-    ): Long? {
+        // Round 4 Area A P2: null finalCount = manual edit
+        // rejected as conflicted (cloud moved since
+        // baseline) — nothing was written; the row stays
+        // pending+manual until re-edit. Round 17 Area A
+        // P1: landedAlready carries the pending record
+        // when the delta stamp was already in the cloud
+        // (no second increment; reconcile from its
+        // original snapshot).
+    ): CounterPushOutcome {
         val docRef = firestore.collection("users").document(uid)
             .collection("custom_counters").document(counter.id)
+
+        // Round 17 Area A P1: claim the pending record
+        // (committed) before the transaction.
+        val deviceKey = deltaDeviceKey()
+        val pendingPush = if (!isManualEdit &&
+            (counter.lastSyncedCount < 0L ||
+                counter.currentCount > counter.lastSyncedCount)
+        ) {
+            claimPendingDeltaPush(
+                uid, DELTA_KIND_COUNTER, counter.id,
+                snapshotCount = counter.currentCount,
+                snapshotUpdatedAtMillis = counter.updatedAtMillis,
+                baseline = counter.lastSyncedCount
+            )
+        } else {
+            null
+        }
+        var landedAlready: PendingDeltaPush? = null
 
         // Conflicts found inside the tx are recorded only after it
         // commits (tx lambda may retry/abort) — same as days.
@@ -3777,6 +4154,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             firestore.runTransaction { tx ->
                 txConflicts.clear()
                 txStaleClears.clear()
+                landedAlready = null
                 // Round 9 Area A P1: tombstone read inside the
                 // tx (see pushManualDaysToCloudBatch) — reads
                 // before writes, so it precedes the counter get.
@@ -3796,6 +4174,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                     if (isManualEdit) createPayload["manualEditAtMillis"] = counter.updatedAtMillis
+                    // Round 17 Area A P1: stamp the create
+                    // (see the day twin).
+                    pendingPush?.let { pending ->
+                        createPayload["deltaPushIds"] = mapOf(
+                            deviceKey to pending.pushId
+                        )
+                    }
                     tx.set(docRef, createPayload)
                     counter.currentCount
                 } else {
@@ -3835,6 +4220,30 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         }
                         tx.update(docRef, updatePayload)
                         counter.currentCount
+                    } else if (pendingPush != null &&
+                        deltaStampAlreadyLanded(
+                            parseDeltaStamps(
+                                snap.get("deltaPushIds")
+                            ),
+                            deviceKey, pendingPush.pushId
+                        )
+                    ) {
+                        // Round 17 Area A P1: delta already
+                        // landed — no second increment;
+                        // metadata still rides if pending.
+                        landedAlready = pendingPush
+                        if (counter.metadataPendingSync) {
+                            tx.update(
+                                docRef,
+                                mapOf<String, Any>(
+                                    "name" to counter.name,
+                                    "targetCount" to counter.targetCount,
+                                    "clientUpdatedAt" to counter.updatedAtMillis,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                        }
+                        cloudCount
                     } else {
                         // Fix 186: delta sync. The baseline is
                         // lastSyncedCount, or the current cloud count on
@@ -3859,6 +4268,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 "clientUpdatedAt" to counter.updatedAtMillis,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
+                            // Round 17 Area A P1: stamp in the
+                            // same update as the increment.
+                            pendingPush?.let { pending ->
+                                updatePayload["deltaPushIds"] =
+                                    mergedDeltaStamps(
+                                        parseDeltaStamps(
+                                            snap.get("deltaPushIds")
+                                        ),
+                                        deviceKey, pending.pushId
+                                    )
+                            }
                             if (counter.metadataPendingSync) {
                                 updatePayload["name"] = counter.name
                                 updatePayload["targetCount"] = counter.targetCount
@@ -3900,7 +4320,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         if (tombstoned) throw deletedAccountException()
         recordManualEditConflicts(txConflicts)
         txStaleClears.forEach { clearManualEditConflict(uid, it) }
-        return result
+        // Round 17 Area A P1: a landed manual absolute set
+        // supersedes any pending delta record (a conflicted
+        // manual push, result null, keeps it).
+        if (isManualEdit && result != null) {
+            clearPendingDeltaPush(uid, DELTA_KIND_COUNTER, counter.id)
+        }
+        return CounterPushOutcome(
+            result, landedAlready,
+            deltaClaimed = pendingPush != null && result != null
+        )
     }
 
     /**
@@ -3919,10 +4348,63 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     // the delta already landed in the cloud but the baseline never
     // moved, so the next sync re-sent the same delta and
     // double-counted those taps.
-    private suspend fun reconcilePushedCounter(snapshot: CustomCounterEntity, rawFinalCount: Long) =
-        withContext(NonCancellable) {
+    private suspend fun reconcilePushedCounter(
+        rawSnapshot: CustomCounterEntity,
+        rawFinalCount: Long,
+        // Round 17 Area A P1: set when the delta stamp was
+        // already landed — reconcile from the record's
+        // ORIGINAL snapshot so taps since then stay pending
+        // as the remainder instead of being rebased away.
+        landedAlready: PendingDeltaPush? = null,
+        deltaClaimed: Boolean = false
+    ) = withContext(NonCancellable) {
+        try {
+            reconcilePushedCounterLocked(
+                rawSnapshot, rawFinalCount, landedAlready,
+                deltaClaimed
+            )
+        } finally {
+            // The push was acked (applied or already
+            // landed): the pending record is spent.
+            clearPendingDeltaPush(
+                rawSnapshot.userId, DELTA_KIND_COUNTER,
+                rawSnapshot.id
+            )
+        }
+    }
+
+    private suspend fun reconcilePushedCounterLocked(
+        rawSnapshot: CustomCounterEntity,
+        rawFinalCount: Long,
+        landedAlready: PendingDeltaPush?,
+        deltaClaimed: Boolean = false
+    ) {
+        val snapshot = if (landedAlready != null) {
+            rawSnapshot.copy(
+                currentCount = landedAlready.snapshotCount,
+                updatedAtMillis =
+                    landedAlready.snapshotUpdatedAtMillis,
+                lastSyncedCount = landedAlready.baseline
+            )
+        } else {
+            rawSnapshot
+        }
         val finalCount = rawFinalCount.coerceIn(0L, MAX_COUNT)
-        val localAfter = customDao.getCounter(snapshot.id) ?: return@withContext
+        val localAfter = customDao.getCounter(snapshot.id) ?: return
+        // Round 17 Area A P1: claimed delta (applied or
+        // already landed) always rebases — see the day
+        // twin in pushPendingDaysRaceSafeBatch.
+        if ((deltaClaimed || landedAlready != null) &&
+            !localAfter.isManualEdit
+        ) {
+            customDao.rebaseCounterAfterPush(
+                snapshot.id, snapshot.currentCount, finalCount,
+                snapshotUpdatedAtMillis = snapshot.updatedAtMillis,
+                snapshotName = snapshot.name,
+                snapshotTargetCount = snapshot.targetCount
+            )
+            return
+        }
         if (localAfter.currentCount > finalCount && !localAfter.isManualEdit) {
             // Round 3 Area A P1-1/P1-2: no delta was pushed (snapshot
             // at/below baseline) and the cloud is below the local
@@ -3935,7 +4417,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 finalCount < snapshot.currentCount
             ) {
                 customDao.updateCounterLastSyncedCount(snapshot.id, finalCount)
-                return@withContext
+                return
             }
             // Round 1 Area A (manual-correction resurrection), mirroring
             // the daily reconciliation: rebase to the pushed cloud value
@@ -3947,7 +4429,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 snapshotName = snapshot.name,
                 snapshotTargetCount = snapshot.targetCount
             )
-            return@withContext
+            return
         }
         if (finalCount > localAfter.currentCount && !localAfter.isManualEdit) {
             // Round 2 Area A P3-10: atomic compare-and-adopt — an edit
@@ -3960,7 +4442,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     name = snapshot.name, targetCount = snapshot.targetCount
                 )
             }
-            return@withContext
+            return
         }
         if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
             customDao.markCounterSyncedIfUnchangedAnyManual(
@@ -3968,7 +4450,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 name = snapshot.name, targetCount = snapshot.targetCount
             )
         }
-        }
+    }
 
     /**
      * Await a Task with a timeout that respects landing: on
@@ -4033,7 +4515,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
         }
         return try {
-            deleteAllUserDataLocked(userId, deadlineMillis)
+            val outcome =
+                deleteAllUserDataLocked(userId, deadlineMillis)
+            // Round 17 Area A P1: a deleted account leaves
+            // no pending delta records behind (a same-uid
+            // re-signup must not inherit a stamp skip).
+            if (outcome.isSuccess) {
+                clearPendingDeltaPushesForUser(userId)
+            }
+            outcome
         } finally {
             syncMutex.unlock()
         }
@@ -6346,6 +6836,86 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             "one_crore_recreated_counters"
         private const val SYNC_WARNING_PREFS_NAME =
             "one_crore_sync_warnings"
+        // Round 17 Area A P1: pending delta-push records +
+        // this device's stamp key (see PendingDeltaPush).
+        private const val PENDING_DELTA_PREFS_NAME =
+            "one_crore_pending_delta_pushes"
+        private const val KEY_DELTA_DEVICE = "_device"
+        internal const val DELTA_KIND_DAY = "day"
+        internal const val DELTA_KIND_COUNTER = "counter"
+        /** deltaPushIds map cap (rules enforce the same). */
+        internal const val MAX_DELTA_STAMPS = 16
+
+        internal fun encodePendingDeltaPush(
+            push: PendingDeltaPush
+        ): String = listOf(
+            push.pushId,
+            push.snapshotCount.toString(),
+            push.snapshotUpdatedAtMillis.toString(),
+            push.baseline.toString()
+        ).joinToString("|")
+
+        internal fun decodePendingDeltaPush(
+            raw: String?
+        ): PendingDeltaPush? {
+            val parts = raw?.split("|") ?: return null
+            if (parts.size != 4) return null
+            val pushId = parts[0].takeIf {
+                it.isNotBlank() && it.length <= 64
+            } ?: return null
+            val snapshotCount = parts[1].toLongOrNull()
+                ?.takeIf { it in 0L..MAX_COUNT } ?: return null
+            val updatedAt = parts[2].toLongOrNull()
+                ?.takeIf { it >= 0L } ?: return null
+            val baseline = parts[3].toLongOrNull()
+                ?.takeIf { it == -1L || it in 0L..MAX_COUNT }
+                ?: return null
+            return PendingDeltaPush(
+                pushId, snapshotCount, updatedAt, baseline
+            )
+        }
+
+        /** Bounded parse of a cloud doc's deltaPushIds. */
+        internal fun parseDeltaStamps(
+            raw: Any?
+        ): Map<String, String> {
+            val map = raw as? Map<*, *> ?: return emptyMap()
+            return map.entries.mapNotNull { (k, v) ->
+                val key = (k as? String)?.takeIf {
+                    it.isNotBlank() && it.length <= 64
+                } ?: return@mapNotNull null
+                val value = (v as? String)?.takeIf {
+                    it.isNotBlank() && it.length <= 64
+                } ?: return@mapNotNull null
+                key to value
+            }.toMap()
+        }
+
+        /** True when this device's stamp already landed. */
+        internal fun deltaStampAlreadyLanded(
+            stamps: Map<String, String>,
+            deviceKey: String,
+            pushId: String
+        ): Boolean = stamps[deviceKey] == pushId
+
+        /**
+         * Stamps with this device's pushId recorded, capped
+         * at [MAX_DELTA_STAMPS] entries (ours always kept;
+         * other devices' stamps survive a normal
+         * multi-phone account, so their retries stay
+         * idempotent too).
+         */
+        internal fun mergedDeltaStamps(
+            stamps: Map<String, String>,
+            deviceKey: String,
+            pushId: String
+        ): Map<String, String> {
+            val others = stamps.filterKeys { it != deviceKey }
+                .entries.sortedBy { it.key }
+                .take(MAX_DELTA_STAMPS - 1)
+                .associate { it.key to it.value }
+            return others + (deviceKey to pushId)
+        }
         const val CLOUD_SYNC_TIMEOUT_MS = 10_000L
         // Round 6 Area A P2: per-phase delete bounds.
         const val DELETE_PHASE_TIMEOUT_MS = 20_000L
@@ -6388,6 +6958,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // MainViewModel.mapSyncErrorMessage shows it whole.
         const val ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE =
             "Account deleted on another device. Please sign out and sign in again."
+        // Round 17 Area A P3-1: uid-bound sync account switch.
+        const val SYNC_ACCOUNT_CHANGED_MESSAGE =
+            "Sync account changed — will retry for the current account."
         const val GLOBAL_STATS_FETCH_TIMEOUT_MS = 9_000L
         const val ANNOUNCEMENT_FETCH_TIMEOUT_MS = GLOBAL_STATS_FETCH_TIMEOUT_MS
         const val GLOBAL_STATS_LOG_TAG = "GlobalStats"

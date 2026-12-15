@@ -15,4 +15,10 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="one_crore_widget_identity_prefs.xml"/>
+    <!-- Round 17 Area A P1: pending delta-push records +
+         this device's stamp key. Restoring them would make
+         two phones share one device stamp key (each
+         overwriting the other's idempotency stamp) and
+         could skip a delta the new phone still owes. -->
+    <exclude domain="sharedpref" path="one_crore_pending_delta_pushes.xml"/>
 </full-backup-content>

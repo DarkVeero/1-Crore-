@@ -44,6 +44,24 @@ internal fun widgetActionAcceptable(
 ): String? = action?.takeIf { isFreshCreate && isSignedIn }
 
 /**
+ * Round 17 Area A P3-5: a pending widget action is bound
+ * to the account signed in when it was delivered. The
+ * action can sit pending through splash/setup while the
+ * account signs out and another signs in — it then
+ * executed under the new account (e.g. enabling the
+ * floating pill for someone who never tapped the
+ * widget). It is honoured only for its bound uid;
+ * anything else is dropped, never replayed later.
+ */
+internal fun widgetActionForUser(
+    action: String?,
+    boundUserId: String?,
+    currentUserId: String?
+): String? = action?.takeIf {
+    !boundUserId.isNullOrBlank() && boundUserId == currentUserId
+}
+
+/**
  * Round 15 Area C (P3-3): an announcement tap is honoured only
  * on the fresh delivery that carried it (cold-start onCreate or
  * onNewIntent), and its extras are consumed either way. Reading
@@ -102,6 +120,8 @@ internal fun consumeAnnouncementLaunchRequest(
 class MainActivity : ComponentActivity() {
     private var pendingVerificationCode by mutableStateOf<String?>(null)
     private var pendingWidgetAction by mutableStateOf<String?>(null)
+    // Round 17 Area A P3-5: uid the pending action belongs to.
+    private var pendingWidgetActionUserId by mutableStateOf<String?>(null)
     private var pendingAnnouncementRequest by mutableStateOf<AnnouncementLaunchRequest?>(null)
     private var pendingOpenUpdateInstall by mutableStateOf(false)
     private var pendingInviteCode by mutableStateOf<String?>(null)
@@ -119,9 +139,12 @@ class MainActivity : ComponentActivity() {
         // Round 9 Area A P3: fresh create + signed in only (see
         // widgetActionAcceptable), and the extra is consumed
         // from the intent so a recreation cannot replay it.
-        pendingWidgetAction = consumeWidgetAction(
+        consumeWidgetAction(
             intent, isFreshCreate = savedInstanceState == null
-        )
+        ).let { (action, actionUserId) ->
+            pendingWidgetAction = action
+            pendingWidgetActionUserId = actionUserId
+        }
         pendingAnnouncementRequest = consumeAnnouncementLaunchRequest(
             intent, isFreshCreate = savedInstanceState == null
         )
@@ -185,7 +208,11 @@ class MainActivity : ComponentActivity() {
                     pendingVerificationCode = pendingVerificationCode,
                     onConsumeVerificationCode = { pendingVerificationCode = null },
                     pendingWidgetAction = pendingWidgetAction,
-                    onConsumeWidgetAction = { pendingWidgetAction = null },
+                    pendingWidgetActionUserId = pendingWidgetActionUserId,
+                    onConsumeWidgetAction = {
+                        pendingWidgetAction = null
+                        pendingWidgetActionUserId = null
+                    },
                     pendingAnnouncementRequest = pendingAnnouncementRequest,
                     onConsumeAnnouncementRequest = { pendingAnnouncementRequest = null },
                     pendingOpenUpdateInstall = pendingOpenUpdateInstall,
@@ -230,27 +257,36 @@ class MainActivity : ComponentActivity() {
         ).show()
     }
 
+    /** Returns the accepted action + the uid it is bound
+     *  to (P3-5), or null to null. */
     private fun consumeWidgetAction(
         intent: Intent?,
         isFreshCreate: Boolean
-    ): String? {
+    ): Pair<String?, String?> {
         val action = OneCroreWidgetProvider.verifiedWidgetAction(this, intent)
         // Consume either way: the launch intent must never carry
         // a widget action into a later recreation.
         intent?.removeExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
-        val isSignedIn = runCatching {
+        val signedInUid = runCatching {
             Firebase.auth.currentUser?.uid
-        }.getOrNull()?.isNotBlank() == true
-        return widgetActionAcceptable(isFreshCreate, isSignedIn, action)
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        val accepted = widgetActionAcceptable(
+            isFreshCreate, signedInUid != null, action
+        )
+        return accepted to signedInUid.takeIf { accepted != null }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingVerificationCode = extractVerificationOobCode(intent.data)
-        consumeWidgetAction(intent, isFreshCreate = true)?.let { action ->
-            pendingWidgetAction = action
-        }
+        consumeWidgetAction(intent, isFreshCreate = true)
+            .let { (action, actionUserId) ->
+                if (action != null) {
+                    pendingWidgetAction = action
+                    pendingWidgetActionUserId = actionUserId
+                }
+            }
         consumeAnnouncementLaunchRequest(intent, isFreshCreate = true)
             ?.let { request ->
                 pendingAnnouncementRequest = request

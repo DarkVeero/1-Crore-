@@ -252,7 +252,20 @@ object GlobalStatsCache {
         return true
     }
 
-    fun getCached(context: Context): GlobalCounterStats? {
+    // Round 17 Area A P3-7: serialize cache access. The
+    // listener and a fetch save concurrently: saveCached's
+    // shouldAccept check-then-write was not atomic, so an
+    // older copy that passed the check against the old
+    // cache could write AFTER a newer listener copy and
+    // regress the total; getCached could also read a torn
+    // mix of two writes. One lock for get/save/clear
+    // (reentrant: saveCached reads via getCached).
+    private val cacheLock = Any()
+
+    fun getCached(context: Context): GlobalCounterStats? =
+        synchronized(cacheLock) { getCachedLocked(context) }
+
+    private fun getCachedLocked(context: Context): GlobalCounterStats? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_HAS_VALUE, false)) return null
         val total = prefs.getLong(KEY_TOTAL_COUNT, 0L)
@@ -289,7 +302,10 @@ object GlobalStatsCache {
         )
     }
 
-    fun saveCached(context: Context, stats: GlobalCounterStats) {
+    fun saveCached(context: Context, stats: GlobalCounterStats) =
+        synchronized(cacheLock) { saveCachedLocked(context, stats) }
+
+    private fun saveCachedLocked(context: Context, stats: GlobalCounterStats) {
         if (stats.totalCount !in 0L..MAX_GLOBAL_TOTAL_COUNT ||
             stats.userCount !in 0L..MAX_GLOBAL_USER_COUNT ||
             // P3-6: never persist an implausible fetch time.
@@ -322,7 +338,7 @@ object GlobalStatsCache {
             .apply()
     }
 
-    fun clearCache(context: Context) {
+    fun clearCache(context: Context) = synchronized(cacheLock) {
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()

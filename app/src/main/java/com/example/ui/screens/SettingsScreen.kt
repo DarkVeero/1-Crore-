@@ -118,6 +118,17 @@ import kotlin.math.ceil
 private val settingsAppScope =
     CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+/**
+ * Round 17 Area A P3-8: user-facing error detail with a
+ * fallback — localizedMessage is null for many IO /
+ * provider exceptions, and the notices read
+ * "Backup export failed: null".
+ */
+internal fun settingsErrorDetail(error: Throwable?): String =
+    error?.localizedMessage?.takeIf { it.isNotBlank() }
+        ?: error?.message?.takeIf { it.isNotBlank() }
+        ?: "unknown error"
+
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
@@ -253,7 +264,7 @@ fun SettingsScreen(
         } catch (e: Exception) {
             setLocalNotice(
                 "Could not open the notification permission " +
-                    "request: ${e.localizedMessage}"
+                    "request: ${settingsErrorDetail(e)}"
             )
         }
     }
@@ -312,13 +323,13 @@ fun SettingsScreen(
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousRestored ->
                                 "Backup export failed: " +
-                                    "${outcome.cause.localizedMessage} " +
+                                    "${settingsErrorDetail(outcome.cause)} " +
                                     "Your previous backup in " +
                                     "that file was kept."
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousLost ->
                                 "Backup export failed: " +
-                                    "${outcome.cause.localizedMessage} " +
+                                    "${settingsErrorDetail(outcome.cause)} " +
                                     "The file you chose may " +
                                     "be damaged — please " +
                                     "export again to a new file."
@@ -330,7 +341,7 @@ fun SettingsScreen(
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousUnknown ->
                                 "Backup export failed: " +
-                                    "${outcome.cause.localizedMessage} " +
+                                    "${settingsErrorDetail(outcome.cause)} " +
                                     "Your previous backup in " +
                                     "that file could not be " +
                                     "checked and may not have " +
@@ -341,7 +352,7 @@ fun SettingsScreen(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    setLocalNotice("Backup export failed: ${e.localizedMessage}")
+                    setLocalNotice("Backup export failed: ${settingsErrorDetail(e)}")
                 } finally {
                     transfer.finishExport()
                 }
@@ -394,11 +405,12 @@ fun SettingsScreen(
             val restoreClaim = transfer.claimRestoreRead()
             // Round 13 Area A P3-4: -1 = a delete-confirm is
             // in flight; the pick must not stash a restore
-            // mid-delete.
+            // mid-delete. Round 17 Area A P3-4: -1 also while
+            // an export runs (mutual fence).
             if (restoreClaim < 0L) {
                 setLocalNotice(
-                    "Account deletion is starting - restore " +
-                        "was not read. Please try again."
+                    "Another account operation is in progress - " +
+                        "restore was not read. Please try again."
                 )
                 return@rememberLauncherForActivityResult
             }
@@ -426,7 +438,7 @@ fun SettingsScreen(
                 } catch (e: Exception) {
                     if (transfer.isRestoreClaimCurrent(restoreClaim)) {
                         setLocalNotice(
-                            "Could not read file: ${e.localizedMessage}"
+                            "Could not read file: ${settingsErrorDetail(e)}"
                         )
                     }
                 } finally {
@@ -741,6 +753,19 @@ fun SettingsScreen(
                                     deleteConfirmInFlight ||
                                     uiState.isDeletingAccount
                                 ) return@WhiteBorderPillButton
+                                // Round 17 Area A P3-4: export /
+                                // restore mutual fence — say so
+                                // instead of silently refusing.
+                                if (restoreReadInFlight ||
+                                    uiState.isRestoringBackup
+                                ) {
+                                    setLocalNotice(
+                                        "Backup restore is in " +
+                                            "progress — please wait " +
+                                            "before exporting."
+                                    )
+                                    return@WhiteBorderPillButton
+                                }
                                 // Round 11 Area A P3-1: claim
                                 // synchronously — a double-tap
                                 // before recomposition launched a
@@ -772,7 +797,7 @@ fun SettingsScreen(
                                     } catch (e: Exception) {
                                         transfer.clearExport(exportClaim)
                                         setLocalNotice(
-                                            "Backup export failed: ${e.localizedMessage}"
+                                            "Backup export failed: ${settingsErrorDetail(e)}"
                                         )
                                     }
                                 }
@@ -788,6 +813,19 @@ fun SettingsScreen(
                                     deleteConfirmInFlight ||
                                     uiState.isDeletingAccount
                                 ) {
+                                    return@WhiteBorderPillButton
+                                }
+                                // Round 17 Area A P3-4: export /
+                                // restore mutual fence (the
+                                // claim re-checks on pick).
+                                if (exportInFlightLocal ||
+                                    uiState.isExportingBackup
+                                ) {
+                                    setLocalNotice(
+                                        "Backup export is in " +
+                                            "progress — please wait " +
+                                            "before restoring."
+                                    )
                                     return@WhiteBorderPillButton
                                 }
                                 try {

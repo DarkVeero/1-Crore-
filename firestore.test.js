@@ -149,6 +149,13 @@ test("Authenticated owner can create, update, list, and delete valid daily count
   await assertSucceeds(docRef.update({ count: 2600, clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
   // Round 1 P1-1: day updates carry dailyTarget (R4-C9).
   await assertSucceeds(docRef.update({ dailyTarget: 3000, clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
+  // Round 17 Area A P1: delta-push stamps ride the increment update.
+  await assertSucceeds(docRef.update({ count: 2700, deltaPushIds: { deviceA: "push1" }, clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
+  // An oversized / non-map stamp field is rejected.
+  const manyStamps = {};
+  for (let i = 0; i < 17; i++) manyStamps["device" + i] = "push" + i;
+  await assertFails(docRef.update({ deltaPushIds: manyStamps, clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
+  await assertFails(docRef.update({ deltaPushIds: "push1", clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
   await assertSucceeds(docRef.delete());
 });
 
@@ -160,6 +167,9 @@ test("Authenticated owner can create, update, list, and delete valid custom coun
   await assertSucceeds(docRef.set(validCustomCounter(ALICE_UID, "Istighfar", 3300, 120)));
   await assertSucceeds(col.get());
   await assertSucceeds(docRef.update({ currentCount: 500, clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
+  // Round 17 Area A P1: delta-push stamps (counter twin).
+  await assertSucceeds(docRef.update({ currentCount: 550, deltaPushIds: { deviceA: "push1" }, clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
+  await assertFails(docRef.update({ deltaPushIds: "push1", clientUpdatedAt: Date.now(), updatedAt: pastTimestamp() }));
   await assertSucceeds(docRef.delete());
 });
 

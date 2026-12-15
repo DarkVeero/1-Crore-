@@ -69,6 +69,11 @@ service cloud.firestore {
              // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
              // Optional so days written by older clients keep working.
              (!('manualEditAtMillis' in data) || (data.manualEditAtMillis is int && data.manualEditAtMillis >= 0)) &&
+             // Round 17 Area A P1: idempotent delta-push stamps
+             // (device key -> pushId), written in the same update
+             // as the increment so a landing-unknown retry can
+             // recognise its own delta instead of re-applying it.
+             (!('deltaPushIds' in data) || (data.deltaPushIds is map && data.deltaPushIds.size() <= 16)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -82,6 +87,9 @@ service cloud.firestore {
              // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
              // Optional so counters written by older clients keep working.
              (!('manualEditAtMillis' in data) || (data.manualEditAtMillis is int && data.manualEditAtMillis >= 0)) &&
+             // Round 17 Area A P1: delta-push stamps (see
+             // isValidDailyCount).
+             (!('deltaPushIds' in data) || (data.deltaPushIds is map && data.deltaPushIds.size() <= 16)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -284,7 +292,9 @@ service cloud.firestore {
                          incoming().keys().hasOnly([
                            'userId', 'dateKey', 'count', 'clientUpdatedAt', 'dailyTarget', 'createdAt', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
-                           'manualEditAtMillis'
+                           'manualEditAtMillis',
+                           // Round 17 Area A P1: delta-push stamps.
+                           'deltaPushIds'
                          ]) &&
                          isValidDailyCount(incoming(), userId, dateKey);
 
@@ -299,7 +309,9 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'count', 'clientUpdatedAt', 'dailyTarget', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
-                           'manualEditAtMillis'
+                           'manualEditAtMillis',
+                           // Round 17 Area A P1: delta-push stamps.
+                           'deltaPushIds'
                          ]);
 
         allow delete: if isSignedIn() && isValidId(userId) && isValidDateKey(dateKey) && request.auth.uid == userId;
@@ -319,7 +331,9 @@ service cloud.firestore {
                          incoming().keys().hasOnly([
                            'userId', 'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'createdAt', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
-                           'manualEditAtMillis'
+                           'manualEditAtMillis',
+                           // Round 17 Area A P1: delta-push stamps.
+                           'deltaPushIds'
                          ]) &&
                          isValidCustomCounter(incoming(), userId);
 
@@ -333,7 +347,9 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
-                           'manualEditAtMillis'
+                           'manualEditAtMillis',
+                           // Round 17 Area A P1: delta-push stamps.
+                           'deltaPushIds'
                          ]);
 
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(counterId) && request.auth.uid == userId;

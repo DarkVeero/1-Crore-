@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 
 enum class FloatingTargetMode {
@@ -613,7 +614,22 @@ object FloatingCounterManager {
         return startFloatingButton(appContext)
     }
 
-    fun stopFloatingButton(context: Context) {
+    // Round 17 Area A P3-6: stop runs under the same
+    // deletion-guard lock as start. Start held the lock
+    // for its whole check+attach, but stop took no lock:
+    // a stop landing mid-start cleared prefs/state and
+    // removed the overlay, then the start finished and
+    // resurrected the pill (running prefs + service) the
+    // user had just stopped — and the reverse order left
+    // a foreground service with no bubble. The lock is
+    // reentrant, so restorePriorPill / toggles nesting
+    // start/stop inside it stay safe.
+    fun stopFloatingButton(context: Context) =
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            stopFloatingButtonLocked(context)
+        }
+
+    private fun stopFloatingButtonLocked(context: Context) {
         bumpGeneration()
         val appContext = context.applicationContext
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -701,23 +717,29 @@ object FloatingCounterManager {
     // toggle started MAIN, silently retargeting later taps from the group
     // to Main Durood. Mirror the widget ("any pill running"): if anything
     // runs, a tap stops it; Main starts only when nothing runs.
-    fun toggleFloatingButton(context: Context): Boolean {
-        return if (isRunning(context)) {
-            stopFloatingButton(context)
-            false
-        } else {
-            requestEnableFloatingButton(context)
+    // Round 17 Area A P3-6: toggle check+act is one locked
+    // section — two rapid toggles (Home + widget) both saw
+    // "not running" and both started, or a toggle's stop
+    // raced another toggle's start.
+    fun toggleFloatingButton(context: Context): Boolean =
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (isRunning(context)) {
+                stopFloatingButton(context)
+                false
+            } else {
+                requestEnableFloatingButton(context)
+            }
         }
-    }
 
-    fun toggleGroupFloatingButton(context: Context, group: GroupItem): Boolean {
-        return if (isGroupRunning(group.id)) {
-            stopFloatingButton(context)
-            false
-        } else {
-            requestEnableGroupFloatingButton(context, group)
+    fun toggleGroupFloatingButton(context: Context, group: GroupItem): Boolean =
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (isGroupRunning(group.id)) {
+                stopFloatingButton(context)
+                false
+            } else {
+                requestEnableGroupFloatingButton(context, group)
+            }
         }
-    }
 
     /**
      * Records a tap on the active floating button:
@@ -778,31 +800,90 @@ object FloatingCounterManager {
                 ?: memberName?.takeIf { it.isNotBlank() }
                 ?: "Friend"
 
-            // R3-P2-28: dispatch the tap by group type. Custom-zikr groups
-            // have their own adjust path (incrementCustomZikrGroup) with its
-            // own timestamp handling; routing them through the Main-Durood
-            // adjust bypassed it.
-            val adjustResult = if (existingGroup.type == GroupType.CUSTOM_ZIKR) {
-                GroupRepository.incrementCustomZikrGroup(
-                    context = appContext,
-                    userId = userId,
-                    displayName = displayName,
-                    groupId = groupId,
-                    delta = 1L,
-                    todayDateKey = todayKey,
-                    pushToCloud = false
-                )
-            } else {
-                GroupRepository.adjustMainGroupCount(
-                    context = appContext,
-                    userId = userId,
-                    displayName = displayName,
-                    groupId = groupId,
-                    delta = 1L,
-                    todayDateKey = todayKey,
-                    pushToCloud = false
-                )
-            }
+            // Round 17 Area A P2: the group tap's check+write
+            // runs under deletionWriteMutex, like the MAIN
+            // widget tap. The deletion check above and the
+            // adjust's own deletionBlocked re-check were both
+            // check-then-write with nothing beginAccountDeletion
+            // waits for: the guard could commit between the
+            // re-check and the registry/ledger write, and the
+            // tap wrote into the account being wiped (dirty
+            // flag + batch counter included). Holding the
+            // mutex across re-check + adjust + dirty/batch
+            // marks means the tap either lands wholly before
+            // the guard (and is wiped with the account) or
+            // sees it and refuses. Identity is re-verified
+            // inside too — a sign-out/switch while queued
+            // must not write under the old uid.
+            var batchThresholdReached = false
+            val adjustResult =
+                WidgetAndFloatingBridge.deletionWriteMutex.withLock {
+                    if (WidgetAndFloatingBridge.isDeletionInProgress(
+                            appContext, userId
+                        ) ||
+                        !WidgetAndFloatingBridge
+                            .widgetTapIdentityStillValid(
+                                userId = userId,
+                                identity = WidgetAndFloatingBridge
+                                    .firebaseIdentity(),
+                                signedOut = WidgetAndFloatingBridge
+                                    .isSignedOut(appContext),
+                                storedActiveUserId =
+                                    WidgetAndFloatingBridge
+                                        .getStoredActiveUserId(appContext)
+                            )
+                    ) {
+                        Result.failure(
+                            IllegalStateException(
+                                "Account deletion in progress — please wait."
+                            )
+                        )
+                    } else {
+                        // R3-P2-28: dispatch the tap by group
+                        // type. Custom-zikr groups have their
+                        // own adjust path
+                        // (incrementCustomZikrGroup) with its
+                        // own timestamp handling; routing them
+                        // through the Main-Durood adjust
+                        // bypassed it.
+                        val result =
+                            if (existingGroup.type ==
+                                GroupType.CUSTOM_ZIKR
+                            ) {
+                                GroupRepository
+                                    .incrementCustomZikrGroup(
+                                        context = appContext,
+                                        userId = userId,
+                                        displayName = displayName,
+                                        groupId = groupId,
+                                        delta = 1L,
+                                        todayDateKey = todayKey,
+                                        pushToCloud = false
+                                    )
+                            } else {
+                                GroupRepository.adjustMainGroupCount(
+                                    context = appContext,
+                                    userId = userId,
+                                    displayName = displayName,
+                                    groupId = groupId,
+                                    delta = 1L,
+                                    todayDateKey = todayKey,
+                                    pushToCloud = false
+                                )
+                            }
+                        if (result.isSuccess) {
+                            GroupRepository.markGroupDirtyForSync(
+                                appContext, groupId, userId
+                            )
+                            batchThresholdReached =
+                                GroupRepository
+                                    .recordFloatingTapForGroupBatchSync(
+                                        appContext
+                                    )
+                        }
+                        result
+                    }
+                }
 
             // R3-P2-17(b): a failed adjust must not bump the session count or
             // pulse as if the tap counted — return the last good total with
@@ -819,9 +900,10 @@ object FloatingCounterManager {
 
             val updatedGroup = adjustResult.getOrNull() ?: existingGroup
             if (adjustResult.isSuccess) {
-                GroupRepository.markGroupDirtyForSync(appContext, groupId, userId)
+                // Dirty/batch marks already landed inside the
+                // deletion mutex above (P2).
                 SyncWorker.enqueueWhenOnline(appContext)
-                if (GroupRepository.recordFloatingTapForGroupBatchSync(appContext) &&
+                if (batchThresholdReached &&
                     NetworkMonitor.isCurrentlyOnline(appContext)
                 ) {
                     groupSyncScope.launch {
