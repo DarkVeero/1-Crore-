@@ -92,36 +92,27 @@ class SyncWorker(
         val syncError = syncResult.exceptionOrNull()
         val groupError = groupFlushResult.exceptionOrNull()
 
-        if (isNonRetryableFailure(syncError) ||
-            isNonRetryableFailure(groupError)
+        // Round 10 Area A P3-1: Result.failure() killed the
+        // periodic series, so non-retryable errors end the run
+        // as success (the 15-min cadence is the retry).
+        // Round 11 Area A P3-4: that only holds when EVERY
+        // failure is non-retryable (or the benign
+        // already-in-progress sync). A mixed run — e.g.
+        // personal sync PERMISSION_DENIED while the group
+        // flush hit a transient UNAVAILABLE — used to end as
+        // success and lose the group retry entirely. Any
+        // transient part retries; Result.retry() keeps the
+        // periodic series alive.
+        return if (shouldRetrySyncWork(
+                syncError = syncError,
+                groupError = groupError,
+                isNonRetryable = { isNonRetryableFailure(it) },
+                isAlreadyInProgress = { isAlreadyInProgressSync(it) }
+            )
         ) {
-            // Round 10 Area A P3-1: Result.failure() here killed
-            // the periodic series (re-enqueue happens only in
-            // onCreate with KEEP, which no-ops while the dead
-            // series is still registered) — a transient
-            // PERMISSION_DENIED / UNAUTHENTICATED (token refresh,
-            // rules deploy, account switch) permanently stopped
-            // background sync. These errors will not heal on a
-            // backoff retry either, so end this run as success:
-            // the periodic cadence (15 min) is the retry, with no
-            // hot loop, and a one-time run simply ends until the
-            // next trigger enqueues it again.
-            return Result.success()
-        }
-
-        // A-NEW-4 (Round 11): "Sync already in progress" is not a
-        // failure — the in-flight sync covers the same data, so a
-        // WorkManager retry would just re-run the whole sync for
-        // nothing. Succeed when that is the ONLY failure (a genuine
-        // 10 s sync timeout is a different message and still retries).
-        if (syncError != null && groupError == null && isAlreadyInProgressSync(syncError)) {
-            return Result.success()
-        }
-
-        return if (syncResult.isSuccess && groupFlushResult.isSuccess) {
-            Result.success()
-        } else {
             Result.retry()
+        } else {
+            Result.success()
         }
     }
 
@@ -160,6 +151,21 @@ class SyncWorker(
     }
 
     companion object {
+        /**
+         * Round 11 Area A P3-4: retry iff at least one part
+         * failed transiently. Non-retryable failures and the
+         * benign "sync already in progress" never retry on
+         * their own, and never mask a transient sibling.
+         */
+        internal fun shouldRetrySyncWork(
+            syncError: Throwable?,
+            groupError: Throwable?,
+            isNonRetryable: (Throwable) -> Boolean,
+            isAlreadyInProgress: (Throwable) -> Boolean
+        ): Boolean = listOfNotNull(syncError, groupError).any { error ->
+            !isNonRetryable(error) && !isAlreadyInProgress(error)
+        }
+
         /**
          * Round 10 Area A P3-1: failures a backoff retry cannot
          * heal — permission/auth denials and the deleted-account

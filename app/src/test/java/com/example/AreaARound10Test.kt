@@ -137,9 +137,10 @@ class AreaARound10Test {
         Unit
     }
 
-    // P2-2: an explicitly restored counter is a re-creation —
-    // fresh createdAt and baseline -1, so the deleted-elsewhere
-    // purge (absent + old + baseline >= 0) can never match it.
+    // P2-2 + Round 11 P2-1: an explicitly restored counter is
+    // a re-creation — fresh createdAt plus the recreated
+    // marker block the deleted-elsewhere purge, while the
+    // baseline is restoreBaseline (delta-preserving), not -1.
     @Test
     fun restoredCounterSurvivesDeletedElsewherePurge() = runBlocking {
         val userId = "r10a_restore_user"
@@ -178,8 +179,12 @@ class AreaARound10Test {
         assertEquals(90L, counter.currentCount)
         assertTrue(counter.pendingSync)
         assertEquals(
-            "baseline -1 = never pushed from here",
-            -1L, counter.lastSyncedCount
+            "baseline = restoreBaseline (backup 90/90 over local 80/80)",
+            90L, counter.lastSyncedCount
+        )
+        assertTrue(
+            "recreated marker blocks the purge",
+            repo().isRecreatedCounter(userId, "r10a_counter")
         )
         assertTrue(
             "createdAt must be fresh, not the backup's old stamp",

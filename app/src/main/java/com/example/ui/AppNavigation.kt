@@ -72,6 +72,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -119,6 +120,7 @@ import com.example.ui.screens.SplashSessionGuard
 import com.example.ui.screens.StatsScreen
 import com.example.ui.theme.AppThemeColors
 import com.example.widget.OneCroreWidgetProvider
+import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.Firebase
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
@@ -249,6 +251,25 @@ private fun TabIcon(tab: AppTab, selected: Boolean) {
     )
 }
 
+/**
+ * Round 11 Area A P2-2: the MainViewModel is keyed by uid AND
+ * auth-session generation. Keying by uid alone retained the
+ * same VM across a same-session sign-out -> re-login (the
+ * activity ViewModelStore outlives the composition), so
+ * setActiveUserId/init never re-ran: reminders kept refusing
+ * under the signed-out marker, the widget stayed stale, and
+ * account A's collectors kept syncing under account B.
+ */
+internal fun mainViewModelSessionKey(userId: String, generation: Int): String =
+    "$userId#$generation"
+
+/** True when the signed-in identity actually changed away
+ *  from a previous account (sign-out or account switch) —
+ *  the retained VM must be cleared and the generation bumped.
+ *  A first login (previous == null) has no VM to clear. */
+internal fun isAuthSessionChange(previousUid: String?, newUid: String?): Boolean =
+    previousUid != null && previousUid != newUid
+
 @Composable
 fun AppNavigation(
     auth: FirebaseAuth = Firebase.auth,
@@ -275,10 +296,23 @@ fun AppNavigation(
     var skippedLinkPromptForUid by remember { mutableStateOf<String?>(null) }
     var verificationErrorMessage by remember { mutableStateOf<String?>(null) }
     val reduceMotion = rememberReduceMotion()
+    // Round 11 Area A P2-2: auth-session generation + retained
+    // VM clearing (see mainViewModelSessionKey). The activity
+    // store holds only MainViewModel, so clearing it on
+    // sign-out / account switch stops the old account's
+    // collectors (sync/theme/groups/conflicts) for good.
+    var authSessionGeneration by remember { mutableIntStateOf(0) }
+    var lastAuthUid by remember { mutableStateOf(auth.currentUser?.uid) }
+    val viewModelStoreOwner = LocalViewModelStoreOwner.current
 
-    DisposableEffect(auth) {
+    DisposableEffect(auth, viewModelStoreOwner) {
         val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
             val updated = firebaseAuth.currentUser
+            if (isAuthSessionChange(lastAuthUid, updated?.uid)) {
+                authSessionGeneration++
+                runCatching { viewModelStoreOwner?.viewModelStore?.clear() }
+            }
+            lastAuthUid = updated?.uid
             if (updated == null) {
                 skippedLinkPromptForUid = null
             }
@@ -414,9 +448,10 @@ fun AppNavigation(
                 ?: user.email?.substringBefore("@")
                 ?: "Friend"
             val accountCreatedAtMillis = user.metadata?.creationTimestamp ?: 0L
-            key(uid) {
+            key(uid, authSessionGeneration) {
                 AuthenticatedAppRoot(
                     currentUserId = uid,
+                    authSessionGeneration = authSessionGeneration,
                     userEmail = user.email.orEmpty(),
                     fallbackDisplayName = fallbackName,
                     accountCreatedAtMillis = accountCreatedAtMillis,
@@ -475,6 +510,7 @@ fun AppNavigation(
 @Composable
 private fun AuthenticatedAppRoot(
     currentUserId: String,
+    authSessionGeneration: Int = 0,
     userEmail: String,
     fallbackDisplayName: String,
     accountCreatedAtMillis: Long,
@@ -497,8 +533,19 @@ private fun AuthenticatedAppRoot(
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
+    // Round 11 Area A P2-2: clear the signed-out marker and
+    // refresh the widget on every login, even if a VM somehow
+    // survived — reminders/widget must never keep refusing
+    // under the previous session's marker. (Sign-in code
+    // itself is untouched; this is navigation lifecycle.)
+    LaunchedEffect(currentUserId, authSessionGeneration) {
+        WidgetAndFloatingBridge.setActiveUserId(context, currentUserId)
+        runCatching {
+            WidgetAndFloatingBridge.refreshWidgetsFromDatabaseAsync(context)
+        }
+    }
     val viewModel: MainViewModel = viewModel(
-        key = currentUserId,
+        key = mainViewModelSessionKey(currentUserId, authSessionGeneration),
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) as Application

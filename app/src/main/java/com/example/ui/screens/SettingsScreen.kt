@@ -165,7 +165,6 @@ fun SettingsScreen(
     // while offline" notice for this Settings visit; the ids themselves
     // are cleared from prefs, so it stays gone.
     var missedWindowNoticeDismissed by remember { mutableStateOf(false) }
-    var localNotice by remember { mutableStateOf<String?>(null) }
     // Round 9 Area A P2/P3 + Round 10 Area A P3-2/P3-3: export
     // generation/write and the restore read run on the app scope
     // above, and their in-flight state + payloads live in the
@@ -178,14 +177,23 @@ fun SettingsScreen(
     val exportInFlightLocal by transfer.exportInFlight.collectAsState()
     val restoreReadInFlight by transfer.restoreReadInFlight.collectAsState()
     val exportPickerPending by transfer.exportPickerPending.collectAsState()
+    // Round 11 Area A P3-1: notice is VM-held (transfer), so
+    // app-scope results landing after navigation away are
+    // still shown on return instead of dying with remember.
+    val localNotice by transfer.notice.collectAsState()
+    val deleteConfirmInFlight by transfer.deleteConfirmInFlight.collectAsState()
+    fun setLocalNotice(message: String?) = transfer.setNotice(message)
+    // Round 11 Area A P2-3: deleteConfirmInFlight covers the
+    // credential-clear window before the VM delete fence.
     val logoutBlocked = uiState.isDeletingAccount ||
+        deleteConfirmInFlight ||
         uiState.isRestoringBackup || uiState.isExportingBackup ||
         uiState.isSigningOut ||
         exportInFlightLocal || restoreReadInFlight
     val logoutBlockedSubtitle = when {
         uiState.isSigningOut ->
             "Signing out — please wait"
-        uiState.isDeletingAccount ->
+        uiState.isDeletingAccount || deleteConfirmInFlight ->
             "Account deletion in progress — please wait"
         uiState.isRestoringBackup || restoreReadInFlight ->
             "Backup restore in progress — please wait"
@@ -226,7 +234,7 @@ fun SettingsScreen(
             // reminders setting itself off — the warning row below
             // already explains notifications are blocked, and granting
             // later should find the setting as the user left it.
-            localNotice = "Notification permission denied — enable it in Android settings for reminders."
+            setLocalNotice("Notification permission denied — enable it in Android settings for reminders.")
         }
     }
 
@@ -241,15 +249,16 @@ fun SettingsScreen(
         val bytes = transfer.takeExportBytes()
         if (uri == null) {
             // User cancelled the picker — no file was chosen.
-            transfer.exportInFlight.value = false
+            transfer.finishExport()
         } else if (bytes == null) {
             // Round 10 Area A P3-2: a file WAS chosen (and
             // truncated by the picker) but the bytes are gone
             // (process death while the picker was open). Say so —
             // this used to leave an empty file with no error.
-            transfer.exportInFlight.value = false
-            localNotice =
+            transfer.finishExport()
+            setLocalNotice(
                 "Backup export failed: the backup data was lost. Please export again."
+            )
         } else {
             settingsAppScope.launch {
                 try {
@@ -263,13 +272,13 @@ fun SettingsScreen(
                             stream.flush()
                         }
                     }
-                    localNotice = "Backup saved successfully."
+                    setLocalNotice("Backup saved successfully.")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    localNotice = "Backup export failed: ${e.localizedMessage}"
+                    setLocalNotice("Backup export failed: ${e.localizedMessage}")
                 } finally {
-                    transfer.exportInFlight.value = false
+                    transfer.finishExport()
                 }
             }
         }
@@ -306,12 +315,12 @@ fun SettingsScreen(
                     if (content.isNotBlank()) {
                         transfer.pendingRestoreJson.value = content
                     } else {
-                        localNotice = "Selected file is empty."
+                        setLocalNotice("Selected file is empty.")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    localNotice = "Could not read file: ${e.localizedMessage}"
+                    setLocalNotice("Could not read file: ${e.localizedMessage}")
                 } finally {
                     transfer.restoreReadInFlight.value = false
                 }
@@ -351,7 +360,7 @@ fun SettingsScreen(
                     val wasLocalNotice = localNotice != null
                     delay(4000L)
                     if (wasLocalNotice) {
-                        if (localNotice == bannerText) localNotice = null
+                        transfer.clearNoticeIfCurrent(bannerText)
                     } else {
                         onClearStatusMessage()
                     }
@@ -379,7 +388,7 @@ fun SettingsScreen(
                         )
                         IconButton(
                             onClick = {
-                                localNotice = null
+                                setLocalNotice(null)
                                 onClearStatusMessage()
                             },
                             modifier = Modifier
@@ -606,10 +615,17 @@ fun SettingsScreen(
                         WhiteBorderPillButton(
                             text = "Export Backup",
                             onClick = {
-                                if (exportInFlightLocal ||
-                                    uiState.isSigningOut
+                                if (uiState.isSigningOut ||
+                                    deleteConfirmInFlight ||
+                                    uiState.isDeletingAccount
                                 ) return@WhiteBorderPillButton
-                                transfer.exportInFlight.value = true
+                                // Round 11 Area A P3-1: claim
+                                // synchronously — a double-tap
+                                // before recomposition launched a
+                                // second generation whose clear
+                                // wiped the first export.
+                                val exportClaim = transfer.claimExport()
+                                    ?: return@WhiteBorderPillButton
                                 // P3-3: app scope — leaving Settings
                                 // must not cancel generation; the
                                 // picker launches via the
@@ -627,14 +643,15 @@ fun SettingsScreen(
                                         require(bytes.isNotEmpty()) {
                                             "Backup was empty."
                                         }
-                                        transfer.stashExportBytes(bytes)
+                                        transfer.stashExportBytes(bytes, exportClaim)
                                     } catch (e: CancellationException) {
-                                        transfer.clearExport()
+                                        transfer.clearExport(exportClaim)
                                         throw e
                                     } catch (e: Exception) {
-                                        transfer.clearExport()
-                                        localNotice =
+                                        transfer.clearExport(exportClaim)
+                                        setLocalNotice(
                                             "Backup export failed: ${e.localizedMessage}"
+                                        )
                                     }
                                 }
                             },
@@ -645,7 +662,10 @@ fun SettingsScreen(
                         WhiteBorderPillButton(
                             text = "Restore File",
                             onClick = {
-                                if (uiState.isSigningOut) {
+                                if (uiState.isSigningOut ||
+                                    deleteConfirmInFlight ||
+                                    uiState.isDeletingAccount
+                                ) {
                                     return@WhiteBorderPillButton
                                 }
                                 restoreLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
@@ -694,13 +714,19 @@ fun SettingsScreen(
                 HorizontalDivider(color = palette.hairline)
                 SettingsActionRow(
                     title = "Delete Account",
-                    subtitle = if (uiState.isSigningOut) {
-                        "Signing out — please wait"
-                    } else {
-                        "Permanently remove all cloud & phone data"
+                    subtitle = when {
+                        uiState.isSigningOut ->
+                            "Signing out — please wait"
+                        deleteConfirmInFlight || uiState.isDeletingAccount ->
+                            "Account deletion in progress — please wait"
+                        else ->
+                            "Permanently remove all cloud & phone data"
                     },
                     onClick = {
-                        if (!uiState.isSigningOut) showDeleteDialog = true
+                        if (!uiState.isSigningOut &&
+                            !deleteConfirmInFlight &&
+                            !uiState.isDeletingAccount
+                        ) showDeleteDialog = true
                     },
                     testTag = "settings_delete_account_row"
                 )
@@ -739,7 +765,7 @@ fun SettingsScreen(
                                 }
                                 context.startActivity(intent)
                             } catch (_: Exception) {
-                                localNotice = "No email app found on this device."
+                                setLocalNotice("No email app found on this device.")
                             }
                         },
                         testTag = "settings_email_support_row",
@@ -764,7 +790,7 @@ fun SettingsScreen(
                                 )
                                 context.startActivity(intent)
                             } catch (_: Exception) {
-                                localNotice = "Could not open the WhatsApp channel."
+                                setLocalNotice("Could not open the WhatsApp channel.")
                             }
                         },
                         testTag = "settings_whatsapp_channel_row",
@@ -964,7 +990,7 @@ fun SettingsScreen(
             onPasswordChanged = {
                 hasPasswordLinked = true
                 showChangePasswordDialog = false
-                localNotice = "Password updated successfully."
+                setLocalNotice("Password updated successfully.")
             }
         )
     }
@@ -1006,6 +1032,12 @@ fun SettingsScreen(
                     BlackPillButton(
                         text = "Restore",
                         onClick = {
+                            // Round 11 Area A P2-3: no restore
+                            // in the delete-confirm window; keep
+                            // the picked file for after.
+                            if (deleteConfirmInFlight ||
+                                uiState.isDeletingAccount
+                            ) return@BlackPillButton
                             val json = pendingRestoreJson
                             transfer.pendingRestoreJson.value = null
                             if (json != null) onRestoreBackupJson(json)
@@ -1090,10 +1122,20 @@ fun SettingsScreen(
             },
             onConfirmDelete = {
                 showDeleteDialog = false
+                // Round 11 Area A P2-3: claim the delete-confirm
+                // fence synchronously, BEFORE the credential
+                // clear — logout/export/restore block on it
+                // until the VM delete starts or is dropped
+                // (with a clear message). A second confirm is
+                // ignored.
+                if (!transfer.claimDeleteConfirm()) {
+                    return@DeleteAccountConfirmDialog
+                }
                 // P3-3: app scope — leaving Settings during the
                 // credential clear used to cancel the confirmed
                 // delete silently before it ever reached the VM.
                 settingsAppScope.launch {
+                  try {
                     // Round 9 Area A P2: bounded — an unbounded
                     // clearCredentialState in the composition
                     // scope could hang the delete tap forever,
@@ -1113,8 +1155,9 @@ fun SettingsScreen(
                         false
                     }
                     if (!cleared) {
-                        localNotice =
+                        setLocalNotice(
                             "Could not clear saved sign-in state — continuing with account deletion."
+                        )
                     }
                     onDeleteAccount { onSignOutLanded ->
                         // P2-1: the VM holds the delete guard
@@ -1124,6 +1167,13 @@ fun SettingsScreen(
                             onSignOutComplete = onSignOutLanded
                         )
                     }
+                  } catch (e: CancellationException) {
+                    transfer.clearDeleteConfirm()
+                    setLocalNotice(
+                        "Account deletion did not start. Nothing was deleted."
+                    )
+                    throw e
+                  }
                 }
             }
         )

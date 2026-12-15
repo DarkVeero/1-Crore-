@@ -446,12 +446,13 @@ object WidgetAndFloatingBridge {
         val appContext = context.applicationContext
         // Round 6 Area A P1: no pill start during deletion.
         if (isDeletionInProgress(appContext)) return false
+        // Round 11 Area A P2-4: the explicit signed-out marker
+        // wins even while Firebase still reports the uid (the
+        // sign-out credential-clear window) — the pill could
+        // restart under the account being signed out.
+        if (isSignedOut(appContext)) return false
         val identity = firebaseIdentity()
         if (identity.authAvailable) return identity.uid != null
-        val signedOut = appContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SIGNED_OUT, false)
-        if (signedOut) return false
         return !getStoredActiveUserId(appContext).isNullOrBlank()
     }
 

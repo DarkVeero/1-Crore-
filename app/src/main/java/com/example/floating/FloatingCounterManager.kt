@@ -12,6 +12,7 @@ import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.sync.NetworkMonitor
 import com.example.sync.SyncWorker
+import com.example.ui.auth.isSignOutInFlight
 import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
 import com.example.widget.WidgetCountsSnapshot
@@ -134,7 +135,23 @@ object FloatingCounterManager {
             .getBoolean(KEY_PENDING_PERMISSION, false)
     }
 
+    /**
+     * Round 11 Area A P2-4: the pill may only (re)start for a
+     * signed-in user while no sign-out is in flight. Sign-out
+     * stops the pill first, then spends up to 5s clearing
+     * credentials — a Home/widget/group toggle in that window
+     * restarted it under the signing-out account. The
+     * in-flight flag is claimed synchronously at sign-out
+     * entry, and hasRealUserId also honours the signed-out
+     * marker + deletion guard.
+     */
+    fun canEnableFloatingButton(context: Context): Boolean =
+        !isSignOutInFlight() &&
+            WidgetAndFloatingBridge.hasRealUserId(context.applicationContext)
+
     fun setPendingStartAfterPermission(context: Context, pending: Boolean) {
+        // Arming a pending start is enabling too (widget path).
+        if (pending && !canEnableFloatingButton(context)) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -152,6 +169,7 @@ object FloatingCounterManager {
     }
 
     private fun setPendingGroupStartAfterPermission(context: Context, groupId: String) {
+        if (!canEnableFloatingButton(context)) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -190,7 +208,7 @@ object FloatingCounterManager {
         // guarded, but the direct start paths were not, so a
         // widget/group toggle mid-delete resurrected the pill
         // the delete had just stopped.
-        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext)) return false
+        if (!canEnableFloatingButton(appContext)) return false
         if (canDrawOverlays(appContext)) {
             setPendingStartAfterPermission(appContext, false)
             return startFloatingButton(appContext)
@@ -213,7 +231,7 @@ object FloatingCounterManager {
         openSettingsIfNeeded: Boolean = true
     ): Boolean {
         val appContext = context.applicationContext
-        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext)) return false
+        if (!canEnableFloatingButton(appContext)) return false
         if (canDrawOverlays(appContext)) {
             setPendingStartAfterPermission(appContext, false)
             return startGroupFloatingButton(appContext, group)
@@ -312,7 +330,7 @@ object FloatingCounterManager {
         context: Context,
         restorePriorOnFailure: Boolean
     ): Boolean = WidgetAndFloatingBridge.withDeletionGuardLock {
-        if (WidgetAndFloatingBridge.isDeletionInProgress(context.applicationContext)) {
+        if (!canEnableFloatingButton(context)) {
             return@withDeletionGuardLock false
         }
         startFloatingButtonLocked(context, restorePriorOnFailure)
@@ -410,7 +428,7 @@ object FloatingCounterManager {
         group: GroupItem,
         restorePriorOnFailure: Boolean
     ): Boolean = WidgetAndFloatingBridge.withDeletionGuardLock {
-        if (WidgetAndFloatingBridge.isDeletionInProgress(context.applicationContext)) {
+        if (!canEnableFloatingButton(context)) {
             return@withDeletionGuardLock false
         }
         startGroupFloatingButtonLocked(context, group, restorePriorOnFailure)

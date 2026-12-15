@@ -3407,6 +3407,8 @@ class ExampleRobolectricTest {
             0f
         )
         FloatingCounterManager.resetForTest(context)
+        // Round 11 Area A P2-4: pill enable requires signed-in.
+        WidgetAndFloatingBridge.setActiveUserId(context, "u_run4_drag")
         FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
         assertTrue(FloatingCounterManager.requestEnableFloatingButton(context))
 
@@ -5851,6 +5853,7 @@ class ExampleRobolectricTest {
 
             // 4. Floating button renders static v11 logo & retains tap count-flash -> back to logo
             FloatingCounterManager.resetForTest(context)
+            WidgetAndFloatingBridge.setActiveUserId(context, "v11_test_user")
             FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
             assertTrue(FloatingCounterManager.requestEnableFloatingButton(context))
             showMode = 3

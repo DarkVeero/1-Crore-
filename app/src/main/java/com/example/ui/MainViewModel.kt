@@ -390,26 +390,91 @@ class BackupTransferState {
     // picker launch waits here until Settings returns.
     val exportPickerPending = MutableStateFlow(false)
 
+    // Round 11 Area A P3-1: Settings notices from app-scope
+    // work (export write, restore read, credential clear)
+    // live here, VM-held — a plain remember notice was lost
+    // when the user navigated away before the result landed.
+    val notice = MutableStateFlow<String?>(null)
+
+    fun setNotice(message: String?) {
+        notice.value = message
+    }
+
+    /** Claim-safe clear: only the notice that was shown is
+     *  cleared, never a newer one that replaced it. */
+    fun clearNoticeIfCurrent(shown: String?) {
+        if (notice.value == shown) notice.value = null
+    }
+
+    // Round 11 Area A P2-3: claimed synchronously the instant
+    // the user confirms delete, covering the credential-clear
+    // window before the VM delete fence starts. Logout /
+    // export / restore block on it; the VM clears it when the
+    // delete starts or is dropped (with a clear message).
+    val deleteConfirmInFlight = MutableStateFlow(false)
+
+    fun claimDeleteConfirm(): Boolean =
+        deleteConfirmInFlight.compareAndSet(false, true)
+
+    fun clearDeleteConfirm() {
+        deleteConfirmInFlight.value = false
+    }
+
     @Volatile
     var pendingExportBytes: ByteArray? = null
         private set
 
-    fun stashExportBytes(bytes: ByteArray) {
-        pendingExportBytes = bytes
-        exportPickerPending.value = true
+    // Round 11 Area A P3-1: export claim token. A double-tap
+    // used to launch two generations (the in-flight flow had
+    // not recomposed yet) and the second one's clearExport()
+    // wiped the first one's bytes/in-flight state. Only the
+    // claim holder may stash/clear.
+    private val exportClaimLock = Any()
+    private var exportClaimGeneration = 0L
+    private var activeExportClaim: Long? = null
+
+    /** Claim the export slot; null = an export already runs. */
+    fun claimExport(): Long? = synchronized(exportClaimLock) {
+        if (exportInFlight.value) return@synchronized null
+        exportInFlight.value = true
+        val token = ++exportClaimGeneration
+        activeExportClaim = token
+        token
     }
 
-    fun takeExportBytes(): ByteArray? {
+    fun stashExportBytes(bytes: ByteArray, claim: Long? = null): Boolean =
+        synchronized(exportClaimLock) {
+            if (claim != null && claim != activeExportClaim) {
+                return@synchronized false
+            }
+            pendingExportBytes = bytes
+            exportPickerPending.value = true
+            true
+        }
+
+    fun takeExportBytes(): ByteArray? = synchronized(exportClaimLock) {
         val bytes = pendingExportBytes
         pendingExportBytes = null
         exportPickerPending.value = false
-        return bytes
+        bytes
     }
 
-    fun clearExport() {
-        pendingExportBytes = null
-        exportPickerPending.value = false
-        exportInFlight.value = false
+    /** Claim-safe clear: a stale claim clears nothing. */
+    fun clearExport(claim: Long? = null): Boolean =
+        synchronized(exportClaimLock) {
+            if (claim != null && claim != activeExportClaim) {
+                return@synchronized false
+            }
+            pendingExportBytes = null
+            exportPickerPending.value = false
+            exportInFlight.value = false
+            activeExportClaim = null
+            true
+        }
+
+    /** Finish the picker write for the current claim. */
+    fun finishExport() {
+        clearExport()
     }
 }
 
@@ -1001,9 +1066,10 @@ class MainViewModel(
         // storage — the old comment said it was recorded "persistently"
         // but the flow died with the process, so Settings showed no error
         // after a restart. Cleared on the next successful sync.
-        lastSyncErrorFlow.value = appContext
-            .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_LAST_SYNC_ERROR, null)
+        lastSyncErrorFlow.value = repository.peekSyncWarning(currentUserId)
+            ?: appContext
+                .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_SYNC_ERROR, null)
         loadInitialStores()
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
@@ -1984,7 +2050,20 @@ class MainViewModel(
                 // an error — the in-flight sync covers the same data and its
                 // own result sets/clears this line.
                 var mappedError: String? = null
-                if (result.isSuccess) {
+                // Round 11 Area A P3-2/P3-3: a successful sync
+                // that skipped damaged/over-cap records carries
+                // a warning — surface it in Settings (persisted
+                // like a sync error) instead of plain success.
+                val syncWarning = if (result.isSuccess) {
+                    repository.peekSyncWarning(currentUserId)
+                } else {
+                    null
+                }
+                if (result.isSuccess && syncWarning != null) {
+                    lastSyncErrorFlow.value = syncWarning
+                    appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putString(KEY_LAST_SYNC_ERROR, syncWarning).apply()
+                } else if (result.isSuccess) {
                     lastSyncErrorFlow.value = null
                     appContext.getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
                         .edit().remove(KEY_LAST_SYNC_ERROR).apply()
@@ -2005,6 +2084,8 @@ class MainViewModel(
                     statusMessageFlow.value = if (!groupPushOk) {
                         GroupRepository.lastMemberStatsError
                             ?: "Group sync failed — will retry"
+                    } else if (result.isSuccess && syncWarning != null) {
+                        syncWarning
                     } else if (result.isSuccess) {
                         "Synced with cloud"
                     } else if (mappedError?.contains(DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) == true) {
@@ -2063,6 +2144,13 @@ class MainViewModel(
         if (isSignOutInFlight()) {
             throw IllegalStateException(
                 "Signing out — please wait and retry export."
+            )
+        }
+        // Round 11 Area A P2-3: no export in the delete-confirm
+        // credential-clear window either.
+        if (backupTransferState.deleteConfirmInFlight.value) {
+            throw IllegalStateException(
+                "Account deletion is starting — please wait."
             )
         }
         // Round 4 Area A P1/P2: export vs delete/restore — see
@@ -2134,6 +2222,12 @@ class MainViewModel(
         // Round 10 Area A P2-1: no restore during sign-out.
         if (isSignOutInFlight()) {
             statusMessageFlow.value = "Signing out — please wait."
+            return
+        }
+        // Round 11 Area A P2-3: nor in the delete-confirm window.
+        if (backupTransferState.deleteConfirmInFlight.value) {
+            statusMessageFlow.value =
+                "Account deletion is starting — please wait."
             return
         }
         // Round 4 Area A P1: restore vs delete/export — claimed
@@ -6010,9 +6104,22 @@ class MainViewModel(
      * deleted uid during the credential clear.
      */
     fun deleteAccount(onSuccess: (() -> Unit) -> Unit) {
+        // Round 11 Area A P2-3: a dropped delete (sign-out or
+        // another account operation won the window) clears the
+        // confirm flag and says plainly that nothing was
+        // deleted — the confirmed delete used to vanish
+        // silently behind a logout.
+        fun dropDelete(message: String) {
+            backupTransferState.clearDeleteConfirm()
+            backupTransferState.setNotice(message)
+            statusMessageFlow.value = message
+        }
         // Round 10 Area A P2-1: no delete during sign-out.
         if (isSignOutInFlight()) {
-            statusMessageFlow.value = "Signing out — please wait."
+            dropDelete(
+                "Account deletion did not start — signing out. " +
+                    "Nothing was deleted."
+            )
             return
         }
         // Round 4 Area A P2: double-tap guard, claimed synchronously
@@ -6020,11 +6127,17 @@ class MainViewModel(
         // delete (double group-leave / tombstone / wipe). Also
         // blocks delete during a restore/export (P1 race).
         if (!accountOperationInFlight.compareAndSet(false, true)) {
-            statusMessageFlow.value =
-                "Another account operation is in progress — please wait."
+            dropDelete(
+                "Account deletion did not start — another account " +
+                    "operation is in progress. Nothing was deleted; " +
+                    "please try again."
+            )
             return
         }
         deleteInFlightFlow.value = true
+        // Delete has started: isDeletingAccount fences from
+        // here, the confirm-window flag can clear.
+        backupTransferState.clearDeleteConfirm()
         // Round 6 Area A P1: persisted closed-system guard,
         // committed BEFORE anything else so widget/floating taps,
         // reminders, background sync and repository mutations all
@@ -6046,6 +6159,10 @@ class MainViewModel(
             }
             deleteInFlightFlow.value = false
             accountOperationInFlight.set(false)
+            backupTransferState.clearDeleteConfirm()
+            backupTransferState.setNotice(
+                "Account deletion could not start — please try again."
+            )
             statusMessageFlow.value =
                 "Account deletion could not start — please try again."
             return

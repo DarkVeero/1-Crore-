@@ -85,6 +85,62 @@ class DuroodRepository(
         }
     }
 
+    // Round 11 Area A P2-1: a restored counter is a re-creation,
+    // but that fact must NOT be encoded as baseline -1 (the
+    // resolver then treated the cloud count as the baseline and
+    // ate this device's unsynced taps). The baseline now comes
+    // from restoreBaseline() like days, and re-creation is a
+    // separate persisted marker that blocks every
+    // deleted-elsewhere purge until the counter is seen in (or
+    // pushed to) the cloud. Fresh createdAtMillis is kept too.
+    private fun recreatedCounterPrefs() = appContext?.getSharedPreferences(
+        RECREATED_COUNTER_PREFS_NAME, Context.MODE_PRIVATE
+    )
+
+    private fun markRecreatedCounters(userId: String, counterIds: Collection<String>) {
+        if (counterIds.isEmpty()) return
+        val editor = recreatedCounterPrefs()?.edit() ?: return
+        for (id in counterIds) editor.putBoolean("$userId|$id", true)
+        editor.apply()
+    }
+
+    internal fun isRecreatedCounter(userId: String, counterId: String): Boolean =
+        recreatedCounterPrefs()?.getBoolean("$userId|$counterId", false) == true
+
+    private fun clearRecreatedCounter(userId: String, counterId: String) {
+        recreatedCounterPrefs()?.edit()?.remove("$userId|$counterId")?.apply()
+    }
+
+    private fun clearAllRecreatedCounters(userId: String) {
+        val prefs = recreatedCounterPrefs() ?: return
+        val editor = prefs.edit()
+        for (key in prefs.all.keys) {
+            if (key.startsWith("$userId|")) editor.remove(key)
+        }
+        editor.apply()
+    }
+
+    // Round 11 Area A P3-2/P3-3: a sync that succeeds overall
+    // but skips work (malformed cloud doc that cannot be safely
+    // healed, cloud counters past the cap) must say so instead
+    // of reporting plain success while rows stay pending
+    // forever. Persisted per user so a background SyncWorker's
+    // warning surfaces in Settings; cleared by a clean sync.
+    private fun setSyncWarning(userId: String, warning: String?) {
+        val prefs = appContext?.getSharedPreferences(
+            SYNC_WARNING_PREFS_NAME, Context.MODE_PRIVATE
+        ) ?: return
+        if (warning.isNullOrBlank()) {
+            prefs.edit().remove(userId).apply()
+        } else {
+            prefs.edit().putString(userId, warning).apply()
+        }
+    }
+
+    fun peekSyncWarning(userId: String): String? = appContext
+        ?.getSharedPreferences(SYNC_WARNING_PREFS_NAME, Context.MODE_PRIVATE)
+        ?.getString(userId, null)?.takeIf { it.isNotBlank() }
+
     private fun requireUserId(): String {
         return auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
@@ -509,6 +565,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // message surfaced for a counter that no longer exists,
         // and the persisted block leaked forever.
         clearManualEditConflict(userId, counterConflictKey(counterId))
+        // Round 11 Area A P2-1: deleting a restored counter
+        // ends its re-creation protection.
+        clearRecreatedCounter(userId, counterId)
     }
 
     suspend fun exportBackupJson(
@@ -607,6 +666,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // (locally deleted / owned by another user) count as
             // skipped in the outcome, like codec-dropped entries.
             var restoreSkippedCounters = 0
+            // Round 11 Area A P3-2: counters skipped only
+            // because restoring them would pass the cap.
+            var capSkippedCounters = 0
+            var activeCounterCountAfterRestore = 0
+            val restoredCounterIds = mutableSetOf<String>()
             var staleReductionsKept = 0
             val expectedDayCounts = mutableMapOf<String, Long>()
             val expectedCounters = mutableMapOf<String, Triple<String, Long, Long>>()
@@ -929,6 +993,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
                 restoredItems++
             }
+            // Round 11 Area A P3-2: restore must respect the
+            // same cap as creation — 600 local + 600 new backup
+            // counters used to land at 1,200 active and backup
+            // export then hard-failed. New ids past the cap are
+            // skipped and reported; updates to existing rows
+            // never increase the count and always apply.
+            var activeCounterCount = customDao.getActiveCounters(userId).size
             for (counter in payload.customCounters) {
                 val localExisting = customDao.getCounter(counter.id)
                 if (localExisting?.isDeleted == true) {
@@ -939,6 +1010,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // counter row by restoring a backup carrying its id —
                 // the upsert re-owned it to the restoring user.
                 if (localExisting != null && localExisting.userId != userId) {
+                    restoreSkippedCounters++
+                    continue
+                }
+                val isNewActiveCounter = localExisting == null &&
+                    counter.id !in restoredCounterIds
+                if (isNewActiveCounter &&
+                    activeCounterCount >= MAX_CUSTOM_COUNTERS
+                ) {
+                    capSkippedCounters++
                     restoreSkippedCounters++
                     continue
                 }
@@ -1000,21 +1080,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // as restored days above.
                         isManualEdit = localExisting?.isManualEdit ?: false,
                         isDeleted = false,
-                        // Round 10 Area A P2-2: an explicitly
-                        // restored counter is a re-creation. It used
-                        // to keep the backup's old createdAtMillis
-                        // and a non-negative restoreBaseline, so if
-                        // the counter had been deleted on another
-                        // device after the backup, the first sync's
-                        // deleted-elsewhere purge (absent from cloud
-                        // + created before last sync + baseline >= 0)
-                        // silently hard-deleted the counter the user
-                        // had just restored. Fresh createdAt +
-                        // baseline -1 (never pushed from here) make
-                        // every purge path treat it as new: absent
-                        // from cloud it pushes whole, present in
-                        // cloud the delta falls back to the cloud
-                        // count, so nothing double-counts.
+                        // Round 10 Area A P2-2 + Round 11 Area A
+                        // P2-1: an explicitly restored counter is
+                        // a re-creation — fresh createdAt plus the
+                        // separate recreated marker (written after
+                        // the transaction) block every
+                        // deleted-elsewhere purge. The baseline is
+                        // NOT -1 any more: -1 made the resolver
+                        // treat the cloud count as the baseline,
+                        // so this device's unsynced taps (merged
+                        // count past the restore baseline) were
+                        // eaten whenever another device had pushed
+                        // the cloud total past the local count.
+                        // restoreBaseline preserves exactly the
+                        // unsynced delta, so the sync total is
+                        // cloud + local delta + other-device delta.
                         createdAtMillis = now,
                         // Round 4 Area A P2: backup/local row time,
                         // not restore-time now (see profile stamp).
@@ -1023,7 +1103,22 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             localExisting?.updatedAtMillis?.takeIf { it > 0L },
                             payload.exportedAtMillis.takeIf { it > 0L }
                         ).maxOrNull() ?: now,
-                        lastSyncedCount = -1L,
+                        // A kept manual reduction keeps its own
+                        // baseline too — the backup's baseline
+                        // can sit above the reduced count.
+                        lastSyncedCount = if (keepCounterReduction &&
+                            localExisting != null
+                        ) {
+                            localExisting.lastSyncedCount
+                        } else restoreBaseline(
+                            localCount = localExisting?.currentCount ?: 0L,
+                            localBaseline = localExisting?.lastSyncedCount ?: -1L,
+                            localIsManualEdit = localExisting?.isManualEdit ?: false,
+                            backupCount = counter.currentCount,
+                            backupBaseline = counter.lastSyncedCount,
+                            backupUpdatedAtMillis = counter.updatedAtMillis,
+                            exportedAtMillis = payload.exportedAtMillis
+                        ),
                         // Round 7 Area A P2 (fresh counter
                         // metadata): a counter with no local row
                         // is metadata-pending — its name/target
@@ -1041,8 +1136,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 expectedCounters[counter.id] = Triple(
                     resolvedCounterName, resolvedCounterTarget, mergedCount
                 )
+                if (isNewActiveCounter) activeCounterCount++
+                restoredCounterIds.add(counter.id)
                 restoredItems++
             }
+            activeCounterCountAfterRestore = activeCounterCount
             // Round 7 Area A P2 (profile compare): verify
             // INSIDE the transaction, comparing the whole
             // merged profile and every restored counter — the
@@ -1081,21 +1179,41 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
             } // withTransaction
 
+            // Round 11 Area A P2-1: mark re-created counters
+            // only after the restore committed.
+            markRecreatedCounters(userId, restoredCounterIds)
+            val restoreWarnings = buildList {
+                if (capSkippedCounters > 0) {
+                    add(
+                        "$capSkippedCounters counter(s) were not restored — " +
+                            "the limit is $MAX_CUSTOM_COUNTERS custom counters. " +
+                            "Delete a counter and restore again to bring them back."
+                    )
+                } else if (activeCounterCountAfterRestore > MAX_CUSTOM_COUNTERS) {
+                    add(
+                        "You have $activeCounterCountAfterRestore custom counters, " +
+                            "over the $MAX_CUSTOM_COUNTERS limit — delete " +
+                            "${activeCounterCountAfterRestore - MAX_CUSTOM_COUNTERS} " +
+                            "so backup export works."
+                    )
+                }
+                when {
+                    staleBackupKeptLocal && staleReductionsKept > 0 ->
+                        add("This backup was older than your current data — newer name/plan/reminders and $staleReductionsKept corrected count(s) were kept.")
+                    staleBackupKeptLocal ->
+                        add("This backup was older than your current profile — your newer name/plan/reminders were kept.")
+                    staleReductionsKept > 0 ->
+                        add("This backup was older than $staleReductionsKept corrected count(s) — your corrections were kept.")
+                }
+            }
             Result.success(
                 RestoreOutcome(
                     restoredItems = restoredItems,
                     skippedEntries = payload.droppedDays + payload.droppedCounters + payload.droppedGroups + payload.droppedLedgerDays + restoreSkippedCounters,
                     groupsJson = payload.groups,
                     groupDailyLedger = payload.groupDailyLedger,
-                    warning = when {
-                        staleBackupKeptLocal && staleReductionsKept > 0 ->
-                            "This backup was older than your current data — newer name/plan/reminders and $staleReductionsKept corrected count(s) were kept."
-                        staleBackupKeptLocal ->
-                            "This backup was older than your current profile — your newer name/plan/reminders were kept."
-                        staleReductionsKept > 0 ->
-                            "This backup was older than $staleReductionsKept corrected count(s) — your corrections were kept."
-                        else -> null
-                    }
+                    warning = restoreWarnings.joinToString(" ")
+                        .takeIf { it.isNotBlank() }
                 )
             )
         } catch (e: CancellationException) {
@@ -1103,6 +1221,95 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Round 11 Area A P3-3: rewrite a salvaged malformed doc
+     * with canonical field types, preserving the count read
+     * inside the transaction (never the stale fetch-time
+     * value, so another device's increment cannot be lost).
+     * Returns false when the doc vanished or its count can no
+     * longer be read exactly — then nothing is overwritten.
+     */
+    private suspend fun healMalformedCloudDay(
+        uid: String,
+        salvaged: FirestoreDailyCount
+    ): Boolean {
+        val docRef = firestore.collection("users").document(uid)
+            .collection("daily_counts").document(salvaged.dateKey)
+        var healed = false
+        firestore.runTransaction { tx ->
+            val snap = tx.get(docRef)
+            if (!snap.exists()) return@runTransaction null
+            val count = salvageCloudLong(snap.data?.get("count"))
+                ?: return@runTransaction null
+            val createdAt = runCatching { snap.getTimestamp("createdAt") }
+                .getOrNull()
+            tx.set(
+                docRef,
+                mapOf<String, Any>(
+                    "userId" to uid,
+                    "dateKey" to salvaged.dateKey,
+                    "count" to count.coerceIn(0L, MAX_COUNT),
+                    "clientUpdatedAt" to salvaged.clientUpdatedAt,
+                    "manualEditAtMillis" to salvaged.manualEditAtMillis,
+                    "dailyTarget" to salvaged.dailyTarget,
+                    "createdAt" to (createdAt ?: FieldValue.serverTimestamp()),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            healed = true
+            null
+        }.await()
+        return healed
+    }
+
+    private suspend fun healMalformedCloudCounter(
+        uid: String,
+        salvaged: FirestoreCustomCounter
+    ): Boolean {
+        // A locally deleted counter must stay deleted — its
+        // cloud doc is being removed, never healed back.
+        val localCounter = customDao.getCounter(salvaged.id)
+        if (localCounter?.isDeleted == true) return false
+        val docRef = firestore.collection("users").document(uid)
+            .collection("custom_counters").document(salvaged.id)
+        var healed = false
+        firestore.runTransaction { tx ->
+            val snap = tx.get(docRef)
+            if (!snap.exists()) return@runTransaction null
+            val count = salvageCloudLong(snap.data?.get("currentCount"))
+                ?: return@runTransaction null
+            val createdAt = runCatching { snap.getTimestamp("createdAt") }
+                .getOrNull()
+            tx.set(
+                docRef,
+                mapOf<String, Any>(
+                    "userId" to uid,
+                    // Cloud metadata wins when it salvaged
+                    // cleanly; local fills only the defaults a
+                    // malformed name/target fell back to.
+                    "name" to sanitizeCloudName(
+                        salvaged.name.takeIf { it != "Counter" }
+                            ?: localCounter?.name ?: salvaged.name,
+                        "Counter"
+                    ),
+                    "targetCount" to sanitizeCloudTarget(
+                        salvaged.targetCount.takeIf { it != 1L }
+                            ?: localCounter?.targetCount
+                            ?: salvaged.targetCount
+                    ),
+                    "currentCount" to count.coerceIn(0L, MAX_COUNT),
+                    "clientUpdatedAt" to salvaged.clientUpdatedAt,
+                    "manualEditAtMillis" to salvaged.manualEditAtMillis,
+                    "createdAt" to (createdAt ?: FieldValue.serverTimestamp()),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            healed = true
+            null
+        }.await()
+        return healed
     }
 
     /**
@@ -1162,6 +1369,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val profileRef = firestore.collection("users").document(uid)
         val countsCollection = profileRef.collection("daily_counts")
         val customCollection = profileRef.collection("custom_counters")
+        // Round 11 Area A P3-2/P3-3: partial-sync warnings (malformed /
+        // over-cap records skipped, surfaced at the end).
+        val syncWarnings = mutableListOf<String>()
 
         return try {
             // 1. Sync user profile
@@ -1645,10 +1855,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // the same malformed doc inside a transaction and
             // throw there instead.
             val malformedDayKeys = mutableSetOf<String>()
+            val salvagedDayModels =
+                mutableMapOf<String, FirestoreDailyCount>()
             val cloudByDate = cloudCountsSnap.documents.mapNotNull { doc ->
                 if (!isValidCloudDateKey(doc.id)) return@mapNotNull null
+                // Round 11 Area A P3-3: a malformed doc whose
+                // count reads exactly from the raw map is
+                // salvaged and healed below; only a count that
+                // cannot be read exactly stays malformed (its
+                // local row stays pending, and the warning at
+                // the end of sync says why instead of plain
+                // success forever).
                 val model = parseCloudDocOrNull(doc.id) {
                     doc.toObject(FirestoreDailyCount::class.java)
+                } ?: salvageCloudDay(doc.id, doc.data)?.also {
+                    salvagedDayModels[doc.id] = it
                 }
                 if (model == null) {
                     malformedDayKeys.add(doc.id)
@@ -1661,12 +1882,34 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     manualEditAtMillis = boundedCloudMillis(model.manualEditAtMillis),
                     dailyTarget = sanitizeCloudDailyTarget(model.dailyTarget)
                 )
-            }.toMap()
+            }.toMap().toMutableMap()
+            // Heal BEFORE the push phases: their transactions
+            // read count with getLong, which throws on the
+            // malformed type that made toObject fail.
+            for ((dateKey, salvaged) in salvagedDayModels) {
+                val healed = try {
+                    healMalformedCloudDay(uid, salvaged)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (!healed) {
+                    cloudByDate.remove(dateKey)
+                    malformedDayKeys.add(dateKey)
+                }
+            }
             if (malformedDayKeys.isNotEmpty()) {
                 Log.w(
                     "DuroodRepository",
                     "sync skipped ${malformedDayKeys.size} malformed " +
                         "daily_counts doc(s): ${malformedDayKeys.take(5)}"
+                )
+                syncWarnings.add(
+                    "${malformedDayKeys.size} day record(s) in the cloud " +
+                        "are damaged (${malformedDayKeys.take(3).joinToString(", ")}) " +
+                        "and could not be repaired safely — those days stay " +
+                        "pending on this phone. Please contact support."
                 )
             }
 
@@ -1852,10 +2095,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // push loops leave it pending instead of reading the
             // malformed doc inside a transaction.
             val malformedCounterIds = mutableSetOf<String>()
+            val salvagedCounterModels =
+                mutableMapOf<String, FirestoreCustomCounter>()
             val cloudCustomById = cloudCustomSnap.documents.mapNotNull { doc ->
                 if (!isValidCloudCounterId(doc.id)) return@mapNotNull null
+                // Round 11 Area A P3-3: same salvage as days.
                 val model = parseCloudDocOrNull(doc.id) {
                     doc.toObject(FirestoreCustomCounter::class.java)
+                } ?: salvageCloudCounter(doc.id, doc.data)?.also {
+                    salvagedCounterModels[doc.id] = it
                 }
                 if (model == null) {
                     malformedCounterIds.add(doc.id)
@@ -1869,13 +2117,47 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     clientUpdatedAt = boundedCloudMillis(model.clientUpdatedAt),
                     manualEditAtMillis = boundedCloudMillis(model.manualEditAtMillis)
                 )
-            }.toMap()
+            }.toMap().toMutableMap()
+            for ((counterId, salvaged) in salvagedCounterModels) {
+                // Locally deleted: keep the id in the cloud map
+                // so the deletion loop below removes the doc —
+                // healing it would resurrect the counter, and
+                // marking it malformed would strand the doc.
+                if (customDao.getCounter(counterId)?.isDeleted == true) {
+                    continue
+                }
+                val healed = try {
+                    healMalformedCloudCounter(uid, salvaged)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (!healed) {
+                    cloudCustomById.remove(counterId)
+                    malformedCounterIds.add(counterId)
+                }
+            }
             if (malformedCounterIds.isNotEmpty()) {
                 Log.w(
                     "DuroodRepository",
                     "sync skipped ${malformedCounterIds.size} malformed " +
                         "custom_counters doc(s): ${malformedCounterIds.take(5)}"
                 )
+                syncWarnings.add(
+                    "${malformedCounterIds.size} counter record(s) in the cloud " +
+                        "are damaged and could not be repaired safely — " +
+                        "those counters stay pending on this phone. " +
+                        "Please contact support."
+                )
+            }
+
+            // Round 11 Area A P2-1: a re-created counter that
+            // is present in the cloud has landed — the marker
+            // has done its job (a later absence is a genuine
+            // delete elsewhere again).
+            for (counterId in cloudCustomById.keys) {
+                clearRecreatedCounter(uid, counterId)
             }
 
             // Process deletions & manual edits first
@@ -1913,7 +2195,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // same guard the pending loop got in Round 2. A
                     // manual edit on a never-synced counter was being
                     // hard-deleted by its first sync.
-                    if (!cloudCustomById.containsKey(local.id) && lastSyncedAtMillis > 0L && local.createdAtMillis < lastSyncedAtMillis && local.lastSyncedCount >= 0L) {
+                    if (!cloudCustomById.containsKey(local.id) && lastSyncedAtMillis > 0L && local.createdAtMillis < lastSyncedAtMillis && local.lastSyncedCount >= 0L && !isRecreatedCounter(uid, local.id)) {
                         // Fix R5-S-P2-2 (Round 5): deleted on another device.
                         // Recreating the doc via set() would resurrect the
                         // counter, and the merge loop would then bring it
@@ -1935,7 +2217,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // never reconcile/mark synced; the id still
                         // counts as handled so the merge loop below
                         // cannot revert the blocked edit via maxOf.
-                        if (finalCount != null) reconcilePushedCounter(local, finalCount)
+                        if (finalCount != null) {
+                            reconcilePushedCounter(local, finalCount)
+                            clearRecreatedCounter(uid, local.id)
+                        }
                         pushedManualCustomIds.add(local.id)
                     }
                 }
@@ -1943,6 +2228,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             // Merge cloud custom counters (name, targetCount, and currentCount) without overwriting local counts with smaller cloud numbers
             val localCustomMap = customDao.getActiveCounters(uid).associateBy { it.id }.toMutableMap()
+            // Round 11 Area A P3-2: cloud pull respects the
+            // cap too — distinct local + cloud sets used to
+            // merge past 1,000 active and break backup export.
+            var pullActiveCounterCount = localCustomMap.size
+            var capSkippedCloudCounters = 0
             for ((counterId, cloudCounter) in cloudCustomById) {
                 if (counterId in pushedManualCustomIds) continue
                 val snapshotLocal = localCustomMap[counterId]
@@ -1976,6 +2266,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     )
                 )
                 if (local == null) {
+                    if (cloudCounterInsertAllowance(pullActiveCounterCount) <= 0) {
+                        capSkippedCloudCounters++
+                        continue
+                    }
                     val inserted = CustomCounterEntity(
                         id = counterId,
                         userId = uid,
@@ -1995,6 +2289,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // absent (and never over another user's row).
                     if (customDao.upsertCounterIfUnchanged(expected = null, entity = inserted)) {
                         localCustomMap[counterId] = inserted
+                        pullActiveCounterCount++
                     }
                 } else {
                     val cloudName = cloudCounter.name.ifBlank { local.name }
@@ -2084,6 +2379,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
 
+            if (capSkippedCloudCounters > 0) {
+                syncWarnings.add(
+                    "$capSkippedCloudCounters counter(s) from the cloud were " +
+                        "not downloaded — the limit is $MAX_CUSTOM_COUNTERS " +
+                        "custom counters. Delete a counter on this phone " +
+                        "and sync again to bring them down."
+                )
+            }
+
             val pendingCustom = customDao.getPendingCounters(uid)
                 .filter { !it.isDeleted && it.id !in malformedCounterIds }
             for (pending in pendingCustom) {
@@ -2091,7 +2395,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // cloud absence cannot mean deleted-elsewhere (e.g. it
                 // was created during the previous sync, after that
                 // sync's cloud fetch but before its stamp).
-                if (!cloudCustomById.containsKey(pending.id) && lastSyncedAtMillis > 0L && pending.createdAtMillis < lastSyncedAtMillis && pending.lastSyncedCount >= 0L) {
+                if (!cloudCustomById.containsKey(pending.id) && lastSyncedAtMillis > 0L && pending.createdAtMillis < lastSyncedAtMillis && pending.lastSyncedCount >= 0L && !isRecreatedCounter(uid, pending.id)) {
                     // Fix R5-S-P2-2 (Round 5): same resurrection guard as the
                     // manual-edit loop above — a pending row created before
                     // the last completed sync was in the cloud then, so its
@@ -2112,7 +2416,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // reconciliation — an edit landing during the await stays
                 // pending; a row the cloud overtook adopts the cloud
                 // count instead of being marked synced below it.
-                if (finalCount != null) reconcilePushedCounter(pending, finalCount)
+                if (finalCount != null) {
+                    reconcilePushedCounter(pending, finalCount)
+                    clearRecreatedCounter(uid, pending.id)
+                }
                 // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
                 // The Fix-79 purge below runs against the pre-push snapshot
                 // (cloudCustomById) and checks pendingSync AFTER this loop
@@ -2168,6 +2475,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 for (local in customDao.getActiveCounters(uid)) {
                     if (!local.pendingSync && local.id !in cloudIds && local.id !in pushedManualCustomIds &&
                         local.id !in malformedCounterIds &&
+                        // Round 11 Area A P2-1: a restored
+                        // (re-created) counter is never purged
+                        // for cloud absence.
+                        !isRecreatedCounter(uid, local.id) &&
                         local.createdAtMillis < syncStartedAtMillis
                     ) {
                         customDao.hardDeleteCounter(local.id)
@@ -2294,6 +2605,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 }
             }
 
+            // Round 11 Area A P3-2/P3-3: publish (or clear)
+            // the partial-sync warning with the result.
+            setSyncWarning(
+                uid,
+                syncWarnings.joinToString(" ").takeIf { it.isNotBlank() }
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -3512,6 +3829,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     customDao.deleteAllForUser(uid)
                     profileDao.deleteProfile(uid)
                     clearAllManualEditConflicts(uid)
+                    clearAllRecreatedCounters(uid)
+                    setSyncWarning(uid, null)
                     return Result.success(Unit)
                 }
                 return Result.failure(e)
@@ -3580,6 +3899,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             customDao.deleteAllForUser(uid)
             profileDao.deleteProfile(uid)
             clearAllManualEditConflicts(uid)
+            clearAllRecreatedCounters(uid)
+            setSyncWarning(uid, null)
 
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -5304,6 +5625,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Round 10 Area A P3-5: one cap for creation and backup.
         const val MAX_CUSTOM_COUNTERS = BackupCodec.MAX_BACKUP_COUNTERS
         const val DEFAULT_DAILY_TARGET = 2600
+        private const val RECREATED_COUNTER_PREFS_NAME =
+            "one_crore_recreated_counters"
+        private const val SYNC_WARNING_PREFS_NAME =
+            "one_crore_sync_warnings"
         const val CLOUD_SYNC_TIMEOUT_MS = 10_000L
         // Round 6 Area A P2: per-phase delete bounds.
         const val DELETE_PHASE_TIMEOUT_MS = 20_000L
@@ -5403,6 +5728,77 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )
             null
         }
+
+        /**
+         * Round 11 Area A P3-3: salvage a numeric field from a
+         * malformed cloud doc's raw map. Integral numbers and
+         * numeric strings are exact; fractional / non-numeric /
+         * missing values are NOT guessed (null), so a doc whose
+         * count cannot be read exactly is never overwritten.
+         */
+        internal fun salvageCloudLong(raw: Any?): Long? = when (raw) {
+            is Long -> raw
+            is Int -> raw.toLong()
+            is Short -> raw.toLong()
+            is Byte -> raw.toLong()
+            is Double -> raw.takeIf {
+                it.isFinite() && it == Math.floor(it) &&
+                    it >= Long.MIN_VALUE.toDouble() &&
+                    it <= Long.MAX_VALUE.toDouble()
+            }?.toLong()
+            is Float -> salvageCloudLong(raw.toDouble())
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+
+        /** Salvaged day model, or null when the count itself
+         *  cannot be read exactly (unsafe to heal/overwrite). */
+        internal fun salvageCloudDay(
+            docId: String,
+            data: Map<String, Any?>?
+        ): FirestoreDailyCount? {
+            if (data == null) return null
+            val count = salvageCloudLong(data["count"]) ?: return null
+            return FirestoreDailyCount(
+                id = docId,
+                userId = data["userId"] as? String ?: "",
+                dateKey = docId,
+                count = count,
+                clientUpdatedAt = salvageCloudLong(data["clientUpdatedAt"]) ?: 0L,
+                manualEditAtMillis =
+                    salvageCloudLong(data["manualEditAtMillis"]) ?: 0L,
+                dailyTarget = (salvageCloudLong(data["dailyTarget"]) ?: 0L)
+                    .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            )
+        }
+
+        /** Salvaged counter model, or null when the count
+         *  cannot be read exactly. */
+        internal fun salvageCloudCounter(
+            docId: String,
+            data: Map<String, Any?>?
+        ): FirestoreCustomCounter? {
+            if (data == null) return null
+            val count = salvageCloudLong(data["currentCount"]) ?: return null
+            return FirestoreCustomCounter(
+                id = docId,
+                userId = data["userId"] as? String ?: "",
+                name = data["name"] as? String ?: "Counter",
+                targetCount = salvageCloudLong(data["targetCount"]) ?: 1L,
+                currentCount = count,
+                clientUpdatedAt = salvageCloudLong(data["clientUpdatedAt"]) ?: 0L,
+                manualEditAtMillis =
+                    salvageCloudLong(data["manualEditAtMillis"]) ?: 0L
+            )
+        }
+
+        /**
+         * Round 11 Area A P3-2: how many NEW cloud counters may
+         * be inserted without passing the cap (never negative;
+         * a legacy over-cap local set inserts none).
+         */
+        internal fun cloudCounterInsertAllowance(activeLocalCount: Int): Int =
+            (MAX_CUSTOM_COUNTERS - activeLocalCount).coerceAtLeast(0)
 
         /**
          * Round 3 Area A P1-2: the delta-sync baseline for a restored
