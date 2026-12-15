@@ -243,6 +243,16 @@
   // can resume the same phase on return instead of
   // killing the whole auto-flow.
   var autoPhase = "";
+  // Round 18 Area B P3-2: generation of the current auto
+  // flow. cancelAuto() only cleared TIMERS — an autoDownload
+  // clipboard promise already in flight still resolved
+  // afterwards, checked only appOpened/hidden, and pushed
+  // a fresh download timer. A manual Download tap during
+  // that window (copy failed, acknowledgement armed) was
+  // bypassed: the stale auto promise navigated anyway.
+  // Every cancel bumps the generation, logically cancelling
+  // the in-flight promise; its .then and timer re-check it.
+  var autoGeneration = 0;
   // Round 11 P3-5: manual download after a copy failure
   // needs one acknowledging tap (the failure + code are
   // shown first); the next tap downloads anyway.
@@ -291,6 +301,9 @@
   function cancelAuto() {
     autoTimers.forEach(function (t) { clearTimeout(t); });
     autoTimers = [];
+    // P3-2: also logically cancel an in-flight autoDownload
+    // clipboard promise (see autoGeneration above).
+    autoGeneration++;
   }
   function persistOpened() {
     // Round 10 P2-2: persist ONLY on real app-open
@@ -439,9 +452,17 @@
   // hides and the download never starts.
   function autoDownload() {
     if (!code || appOpened || document.hidden) return;
+    // P3-2: capture this flow's generation. A manual tap /
+    // app-open / reschedule during the copy bumps it via
+    // cancelAuto, and this stale promise must then do
+    // nothing — in particular it must not bypass the manual
+    // copy-failure acknowledgement (copyFailureAcknowledged)
+    // or a manual download already in flight.
+    var generation = autoGeneration;
     statusEl.textContent = "App not found — download starting…";
     copyText(inviteLink).then(function (copied) {
       // The app may have opened while the copy was in flight.
+      if (generation !== autoGeneration) return;
       if (appOpened || document.hidden) return;
       // Round 11 P3-5: surface a failed copy (with the
       // code to paste manually) and give it time to be
@@ -449,7 +470,8 @@
       // proceeding silently.
       if (!copied) statusEl.textContent = copyFailureMessage();
       autoTimers.push(setTimeout(function () {
-        if (!appOpened && !document.hidden) {
+        if (generation === autoGeneration &&
+            !appOpened && !document.hidden) {
           autoPhase = "";
           location.href = DOWNLOAD_URL;
         }

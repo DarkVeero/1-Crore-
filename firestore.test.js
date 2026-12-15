@@ -437,6 +437,103 @@ test("Groups: member stats update; owner rename/add-owner; non-owner cannot; cre
   await assertFails(aliceRef.update({ creatorUserId: BOB_UID, updatedAtMillis: 6000 }));
 });
 
+// Round 18 Area B P2-1: the client's full-set write always
+// carries weeklyTargetCount (0 = none) and omits the period
+// keys for WEEK. Over a legacy doc (no weeklyTargetCount) or
+// an explicit-WEEK doc (period keys stored) a non-owner's
+// stats/join write used to be denied forever. The canonical
+// heal lands; a real target/period change by a non-owner
+// is still denied. Full set() mirrors toFirestoreMap.
+test("Groups: legacy/explicit-WEEK target-field heal for non-owner; target change denied", async () => {
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const bobRef = bobDb.collection("groups").doc(GROUP_ID);
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+
+  // Legacy doc: no weeklyTargetCount, no period keys.
+  const legacy = twoMemberGroup();
+  delete legacy.weeklyTargetCount;
+  delete legacy.targetPeriodKind;
+  delete legacy.targetPeriodStartDateKey;
+  delete legacy.targetPeriodEndDateKey;
+  await seedGroup(legacy);
+  // Bob's tap-sync full-set adds weeklyTargetCount: 0.
+  await assertSucceeds(
+    bobRef.set({
+      ...legacy,
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 500)],
+      weeklyTargetCount: 0,
+      serverTotalCount: 500,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Legacy doc, self-join arm: Carol joins, same heal.
+  const legacySolo = validGroup();
+  delete legacySolo.weeklyTargetCount;
+  delete legacySolo.targetPeriodKind;
+  delete legacySolo.targetPeriodStartDateKey;
+  delete legacySolo.targetPeriodEndDateKey;
+  await seedGroup(legacySolo);
+  await assertSucceeds(
+    carolDb.collection("groups").doc(GROUP_ID).set({
+      ...legacySolo,
+      memberIds: [ALICE_UID, CAROL_UID],
+      members: [memberRow(ALICE_UID), memberRow(CAROL_UID)],
+      weeklyTargetCount: 0,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Explicit-WEEK doc (monthly -> weekly owner change stored
+  // 'weekly' + blank range): Bob's full-set omits the period
+  // keys and keeps the target — lands.
+  await seedGroup(twoMemberGroup());
+  const explicitWeek = twoMemberGroup();
+  delete explicitWeek.targetPeriodKind;
+  delete explicitWeek.targetPeriodStartDateKey;
+  delete explicitWeek.targetPeriodEndDateKey;
+  await assertSucceeds(
+    bobRef.set({
+      ...explicitWeek,
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 700)],
+      serverTotalCount: 700,
+      updatedAtMillis: 3000,
+    })
+  );
+
+  // Non-owner trying to CHANGE the target is denied:
+  // raising it on a legacy doc, clearing a set target, and
+  // dropping a monthly period (reads as weekly) all fail.
+  await seedGroup(legacy);
+  await assertFails(
+    bobRef.set({ ...legacy, weeklyTargetCount: 5000, updatedAtMillis: 4000 })
+  );
+  await seedGroup(twoMemberGroup());
+  await assertFails(
+    bobRef.set({
+      ...twoMemberGroup(),
+      weeklyTargetCount: 0,
+      updatedAtMillis: 4000,
+    })
+  );
+  const monthly = twoMemberGroup({ targetPeriodKind: "monthly" });
+  await seedGroup(monthly);
+  const monthlyDropped = { ...monthly, updatedAtMillis: 4000 };
+  delete monthlyDropped.targetPeriodKind;
+  delete monthlyDropped.targetPeriodStartDateKey;
+  delete monthlyDropped.targetPeriodEndDateKey;
+  await assertFails(bobRef.set(monthlyDropped));
+  // ...while keeping the monthly period untouched lands.
+  await assertSucceeds(
+    bobRef.set({
+      ...monthly,
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 900)],
+      serverTotalCount: 900,
+      updatedAtMillis: 5000,
+    })
+  );
+});
+
 test("Groups: self-leave removes only self; owner-remove removes one other; non-owner remove denied", async () => {
   await seedGroup(twoMemberGroup());
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();

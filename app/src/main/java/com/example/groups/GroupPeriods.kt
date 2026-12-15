@@ -265,7 +265,17 @@ fun sanitizeGroupMemberDays(
         date != null && !date.isBefore(weekStart) && !date.isAfter(weekEnd)
     }
     val weekSum = weekKeys.sumOf { result[it] ?: 0L }
-    val weekCap = member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today))
+    // Round 18 Area B P3-5: today is inside the current
+    // week, so the week cap can never be below today's
+    // own cap. A stale weeklyDateKey read effectiveWeekly
+    // as 0 while today's row was fresh, and the week trim
+    // erased today itself. Excess above the raised cap
+    // still trims oldest-first, so leaked earlier days go
+    // before today.
+    val weekCap = maxOf(
+        member.effectiveWeeklyCount(GroupLogic.currentIsoWeekKey(today)),
+        todayCap
+    )
     if (weekSum > weekCap) trimOldestFirst(weekSum - weekCap, weekKeys)
     val totalSum = result.values.sum()
     val lifetimeCap = member.lifetimeTotalCount.coerceAtLeast(0L)

@@ -543,6 +543,34 @@ service cloud.firestore {
              incoming().memberIds[0] == sourceIds[0];
     }
 
+    // Round 18 Area B P2-1 (DEPLOY PENDING): target-field
+    // canonical heal on the non-owner arms. toFirestoreMap
+    // always writes weeklyTargetCount (0 = none) and omits
+    // the period keys for a WEEK group, so a full-set
+    // stats/join/leave/remove write over a legacy doc
+    // (weeklyTargetCount absent) or an explicit-WEEK doc
+    // (period keys present, e.g. after monthly -> weekly)
+    // carried those keys in affectedKeys and was denied
+    // forever until an owner write happened to land. The
+    // keys may now ride along ONLY unchanged-or-canonical:
+    // a missing key reads as its canonical default (0 /
+    // 'weekly' / '') on BOTH sides, so adding 0/'weekly'/''
+    // to a legacy doc and dropping explicit 'weekly'/''
+    // keys heal, while any real target/period/range change
+    // (including removing a non-zero target or a monthly/
+    // custom period) still differs and is denied — target
+    // changes stay owner-arm only.
+    function groupTargetFieldsHealOnly() {
+      return incoming().get('weeklyTargetCount', 0) ==
+               existing().get('weeklyTargetCount', 0) &&
+             incoming().get('targetPeriodKind', 'weekly') ==
+               existing().get('targetPeriodKind', 'weekly') &&
+             incoming().get('targetPeriodStartDateKey', '') ==
+               existing().get('targetPeriodStartDateKey', '') &&
+             incoming().get('targetPeriodEndDateKey', '') ==
+               existing().get('targetPeriodEndDateKey', '');
+    }
+
     function groupMemberStatsUpdate() {
       // A member refreshes their stats entry (the tap-sync path).
       // Round 7 Area B P1: the dedupe heal lands here too —
@@ -554,7 +582,8 @@ service cloud.firestore {
       return request.auth.uid in existing().memberIds &&
              (groupMemberIdsSameOrder() ||
               groupMemberIdsDedupeHeal(existing().memberIds)) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             groupTargetFieldsHealOnly() &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly();
     }
@@ -565,7 +594,8 @@ service cloud.firestore {
       // make themself the "earliest member" for an
       // ownerless/creator heal, nor reorder anyone else).
       return !(request.auth.uid in existing().memberIds) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             groupTargetFieldsHealOnly() &&
              groupOwnersHealOnly() &&
              groupCreatorHealOnly() &&
              (incoming().memberIds == existing().memberIds + [request.auth.uid] ||
@@ -583,7 +613,8 @@ service cloud.firestore {
       // heal formulas exactly.
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds.size() >= 1 &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             groupTargetFieldsHealOnly() &&
              (incoming().memberIds ==
                existing().memberIds.removeAll([request.auth.uid]) ||
               groupMemberIdsDedupeHeal(
@@ -606,7 +637,8 @@ service cloud.firestore {
       // member can be reordered into the earliest slot).
       return isEffectiveGroupOwner() &&
              incoming().memberIds.size() >= 1 &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey']) &&
+             groupTargetFieldsHealOnly() &&
              existing().memberIds.removeAll(incoming().memberIds).toSet().size() == 1 &&
              !(request.auth.uid in
                  existing().memberIds.removeAll(incoming().memberIds)) &&

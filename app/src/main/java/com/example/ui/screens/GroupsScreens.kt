@@ -1130,7 +1130,14 @@ fun GroupDetailScreen(
                     // 0.01%). The old line used the current-period
                     // total, so the card showed 0.03% next to
                     // "114,950 to go" — two bases in one card.
-                    if (weeklyTarget != null && weeklyTarget > 0L) {
+                    // Round 18 Area B P3-6: MAIN_DUROOD only, like
+                    // the target line above and effectiveTargetCount
+                    // — a custom-zikr group carrying a stale weekly
+                    // target showed the lifetime "Target:" line and
+                    // a contradictory weekly "to go" line together.
+                    if (group.type == GroupType.MAIN_DUROOD &&
+                        weeklyTarget != null && weeklyTarget > 0L
+                    ) {
                         Text(
                             text = if (group.effectiveGroupTotal >= weeklyTarget) {
                                 "Target complete"

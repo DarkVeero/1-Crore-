@@ -539,13 +539,17 @@ object GroupLogic {
                 "${group.targetPeriodStartDateKey}_${group.targetPeriodEndDateKey}" to "custom"
             GroupPeriodKind.WEEK -> return null
         }
+        // Round 18 Area B P3-3: owner-controlled name in a
+        // message — one line only, like share/Top 3.
+        val cleanGroupName =
+            sanitizeNameForMessage(group.name, "1 Crore Group")
         return GroupCelebrationNotice(
             id = "${group.id}_period_target_${group.targetPeriodKind.wireValue}_${periodKey}_complete",
             groupId = group.id,
-            groupName = group.name,
+            groupName = cleanGroupName,
             type = GroupCelebrationType.WEEKLY_TARGET_COMPLETE,
             title = "مَاشَاءَ اللّٰهُ",
-            message = "Congratulations! Your group ${group.name} completed its $periodLabel target of ${formatCount(target)} Durood Shareef!",
+            message = "Congratulations! Your group $cleanGroupName completed its $periodLabel target of ${formatCount(target)} Durood Shareef!",
             createdAtMillis = nowMillis
         )
     }
@@ -635,16 +639,23 @@ object GroupLogic {
             "Durood Pak"
         }
         val groupTotal = group.effectiveGroupTotal
+        // Round 18 Area B P3-3: group name and zikr name are
+        // owner-controlled message text — sanitize both to
+        // one line, like share/Top 3.
+        val cleanGroupName =
+            sanitizeNameForMessage(group.name, "1 Crore Group")
+        val cleanMetricLabel =
+            sanitizeNameForMessage(metricLabel, "Durood Pak")
 
         if (groupTotal >= TARGET_ONE_CRORE) {
             notices.add(
                 GroupCelebrationNotice(
                     id = "${group.id}_target_$TARGET_ONE_CRORE",
                     groupId = group.id,
-                    groupName = group.name,
+                    groupName = cleanGroupName,
                     type = GroupCelebrationType.TARGET_1_CRORE,
                     title = "1 Crore Group Milestone!",
-                    message = "مَا شَاءَ اللَّهُ! ${group.name} has crossed 1,00,00,000 (1 Crore) $metricLabel together!",
+                    message = "مَاشَاءَ اللّٰهُ! $cleanGroupName has crossed 1,00,00,000 (1 Crore) $cleanMetricLabel together!",
                     createdAtMillis = nowMillis
                 )
             )
@@ -654,10 +665,10 @@ object GroupLogic {
                 GroupCelebrationNotice(
                     id = "${group.id}_target_$TARGET_ONE_LAKH",
                     groupId = group.id,
-                    groupName = group.name,
+                    groupName = cleanGroupName,
                     type = GroupCelebrationType.TARGET_1_LAKH,
                     title = "1 Lakh Group Milestone!",
-                    message = "الْحَمْدُ لِلَّهِ! ${group.name} has crossed 1,00,000 (1 Lakh) $metricLabel together!",
+                    message = "الْحَمْدُ لِلَّهِ! $cleanGroupName has crossed 1,00,000 (1 Lakh) $cleanMetricLabel together!",
                     createdAtMillis = nowMillis
                 )
             )
@@ -689,10 +700,10 @@ object GroupLogic {
                     GroupCelebrationNotice(
                         id = "${group.id}_weekly_target_${weekKey}_complete",
                         groupId = group.id,
-                        groupName = group.name,
+                        groupName = cleanGroupName,
                         type = GroupCelebrationType.WEEKLY_TARGET_COMPLETE,
-                        title = "مَاشَاءَ اللّٰہ",
-                        message = "Congratulations! Your group ${group.name} completed its weekly target of ${formatCount(weeklyTarget)} Durood Shareef!",
+                        title = "مَاشَاءَ اللّٰهُ",
+                        message = "Congratulations! Your group $cleanGroupName completed its weekly target of ${formatCount(weeklyTarget)} Durood Shareef!",
                         createdAtMillis = nowMillis
                     )
                 )
@@ -730,24 +741,27 @@ object GroupLogic {
         // P2-11: a closed WEEK only judges a WEEK target (see above).
         if (group.targetPeriodKind != GroupPeriodKind.WEEK) return null
         val safeTotal = closedWeekTotal.coerceAtLeast(0L)
+        // Round 18 Area B P3-3: see computeCelebrations.
+        val cleanGroupName =
+            sanitizeNameForMessage(group.name, "1 Crore Group")
         return if (safeTotal >= target) {
             GroupCelebrationNotice(
                 id = "${group.id}_weekly_target_${closedWeekKey}_complete",
                 groupId = group.id,
-                groupName = group.name,
+                groupName = cleanGroupName,
                 type = GroupCelebrationType.WEEKLY_TARGET_COMPLETE,
-                title = "مَاشَاءَ اللّٰہ",
-                message = "Congratulations! Your group ${group.name} completed its weekly target of ${formatCount(target)} Durood Shareef!",
+                title = "مَاشَاءَ اللّٰهُ",
+                message = "Congratulations! Your group $cleanGroupName completed its weekly target of ${formatCount(target)} Durood Shareef!",
                 createdAtMillis = nowMillis
             )
         } else {
             GroupCelebrationNotice(
                 id = "${group.id}_weekly_target_${closedWeekKey}_missed",
                 groupId = group.id,
-                groupName = group.name,
+                groupName = cleanGroupName,
                 type = GroupCelebrationType.WEEKLY_TARGET_MISSED,
                 title = "Target Not Completed",
-                message = "This week's target was not completed. Your group ${group.name} read ${formatCount(safeTotal)} of ${formatCount(target)} Durood. Don't lose heart — try again next week, اِنْ شَاءَ اللّٰہ!",
+                message = "This week's target was not completed. Your group $cleanGroupName read ${formatCount(safeTotal)} of ${formatCount(target)} Durood. Don't lose heart — try again next week, اِنْ شَاءَ اللّٰهُ!",
                 createdAtMillis = nowMillis
             )
         }

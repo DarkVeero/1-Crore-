@@ -2647,11 +2647,16 @@ object GroupRepository {
             member.weeklyDateKey,
             member.updatedAtMillis.toString()
         ).joinToString("|")
+        // Round 18 Area B P3-8: commit(), not apply() — a
+        // process death in the apply window lost the
+        // baseline advance and the next push re-sent the
+        // delta (double-count). Same for Verified/clear
+        // below and the daily ledger write.
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(lastSyncedMemberKey(groupId, member.userId), raw)
-            .apply()
+            .commit()
     }
 
     /**
@@ -2687,7 +2692,7 @@ object GroupRepository {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(lastSyncedMemberKey(groupId, member.userId), raw)
-            .apply()
+            .commit()
     }
 
     private fun clearLastSyncedMember(context: Context, groupId: String, userId: String) {
@@ -2696,7 +2701,7 @@ object GroupRepository {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(lastSyncedMemberKey(groupId, userId))
-            .apply()
+            .commit()
     }
 
     private fun clearLastSyncedMembersForGroup(context: Context, groupId: String) {
@@ -2714,7 +2719,7 @@ object GroupRepository {
                 changed = true
             }
         }
-        if (changed) editor.apply()
+        if (changed) editor.commit()
     }
 
     // Fix 188: when a merge adopts the remote member for a user, the
@@ -3377,7 +3382,9 @@ object GroupRepository {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_GROUP_DAILY_LEDGER_JSON, root.toString())
-            .apply()
+            // P3-8: commit — death in the apply window lost
+            // the day's ledger entry (history loss).
+            .commit()
     }
 
     /**
@@ -7713,7 +7720,14 @@ object GroupRepository {
                     cloudGroupIdsForLimit?.add(pendingId)
                     markPendingCreateSync(context, pendingId, pending = false, userId = userId)
                     clearPendingOpBackoff(context, "create|$pendingId|$userId")
-                    writeGroupInviteBestEffort(context, pendingGroup)
+                    // P3-7: re-read — a legacy-code heal inside
+                    // the push minted the valid code into the
+                    // registry; pendingGroup still carries the
+                    // legacy one.
+                    writeGroupInviteBestEffort(
+                        context,
+                        getGroupById(context, pendingId) ?: pendingGroup
+                    )
                 }
                 is PushGroupOutcome.AlreadyInCloud -> {
                     // P3-21: the doc already exists (first push
@@ -8848,12 +8862,13 @@ object GroupRepository {
             try {
                 // Round 13 Area B P3: legacy invite codes
                 // (local decode allows 4..10 chars) that are
-                // not exactly 6 valid chars can never resolve
-                // — block the share instead of sending a dead
-                // link. Checked again after publish below.
-                if (!InviteLink.isValidInviteCode(group.inviteCode)) {
-                    return@async ShareInviteOutcome.BlockedInvalidCode
-                }
+                // not exactly 6 valid chars can never resolve.
+                // Round 18 Area B P3-7: no early block here —
+                // membership is verified below, then the
+                // publish path heals the code (owner
+                // regenerate / adopt the cloud code); the
+                // post-publish check still blocks the share
+                // if the code is invalid after all that.
                 // Round 14 Area B P3-3: membership verify. The
                 // snapshot may be stale — the sharer left, was
                 // removed, deleted the group locally, has a
@@ -9277,15 +9292,28 @@ object GroupRepository {
             return ShareInviteOutcome.Unpublished
         }
         val code = GroupLogic.normalizeInviteCode(group.inviteCode)
-        if (!InviteLink.isValidInviteCode(code) ||
-            !isValidFirestoreId(group.id)
-        ) {
+        if (!isValidFirestoreId(group.id)) {
             markPendingInvitePublishSync(
                 context, group.id, pending = true,
                 userId = healedCreatorUserId(group)
             )
-            // Round 13 P3: exactly-6 valid chars or no share.
             return ShareInviteOutcome.BlockedInvalidCode
+        }
+        if (!InviteLink.isValidInviteCode(code)) {
+            // Round 18 Area B P3-7: a legacy 4..10-char code
+            // (local decode / backup restore) used to sit in
+            // BlockedInvalidCode pending forever — cloud and
+            // rules require exactly 6. Heal it instead:
+            // adopt the cloud code, owner-regenerate a
+            // legacy cloud code, or owner-mint locally for a
+            // not-yet-created group. A non-owner never mints
+            // (no squatting); their publish stays pending
+            // for an owner. Exactly-6 or no share still
+            // holds — the heal only returns shareable
+            // outcomes with a valid code in the registry.
+            return healLegacyInviteCode(
+                context, group, authUser.uid, collisionAttempts
+            )
         }
         // Round 13 Area B P2/P3: publish is ONE transaction.
         // The old get()-then-set() raced another group's
@@ -9660,28 +9688,7 @@ object GroupRepository {
         // rules deny their create).
         creatorUserId: String = group.creatorUserId
     ): ShareInviteOutcome {
-        val existingCodes = readAllGroups(context).values
-            .map { GroupLogic.normalizeInviteCode(it.inviteCode) }.toSet()
-        var freshCode = GroupLogic.generateInviteCode()
-        var checked = false
-        var attempts = 0
-        while (!checked && attempts < 10) {
-            attempts++
-            while (freshCode in existingCodes) {
-                freshCode = GroupLogic.generateInviteCode()
-            }
-            when (fetchGroupByCodeFromFirestore(context, freshCode)) {
-                InviteLookupOutcome.NotFound -> checked = true
-                is InviteLookupOutcome.Found -> freshCode = GroupLogic.generateInviteCode()
-                is InviteLookupOutcome.Error -> {
-                    markPendingInvitePublishForCreator(
-                        context, group.id, creatorUserId
-                    )
-                    return ShareInviteOutcome.BlockedCollision
-                }
-            }
-        }
-        if (!checked) {
+        val freshCode = freshCheckedInviteCode(context) ?: run {
             markPendingInvitePublishForCreator(
                 context, group.id, creatorUserId
             )
@@ -9695,24 +9702,373 @@ object GroupRepository {
             )
             return ShareInviteOutcome.BlockedCollision
         }
-        // Mirror into the local registry when present (preserve the
-        // local member rows — only the code changes).
+        mirrorInviteCodeLocally(
+            context, group.id, updated.inviteCode, updated.updatedAtMillis
+        )
+        val localNow = getGroupById(context, group.id) ?: updated
+        return writeGroupInviteOutcome(context, localNow, collisionAttempts + 1)
+    }
+
+    /**
+     * A fresh invite code checked against the local
+     * registry AND the cloud lookup (NotFound only — an
+     * Error is never a free code, P2-8). Null when no
+     * checked code could be minted; the caller marks the
+     * publish pending and blocks. Shared by the collision
+     * regeneration and the Round 18 legacy-code heal, so
+     * a healed code can never squat another group's code.
+     */
+    private suspend fun freshCheckedInviteCode(context: Context): String? {
+        val existingCodes = readAllGroups(context).values
+            .map { GroupLogic.normalizeInviteCode(it.inviteCode) }.toSet()
+        var freshCode = GroupLogic.generateInviteCode()
+        var attempts = 0
+        while (attempts < 10) {
+            attempts++
+            while (freshCode in existingCodes) {
+                freshCode = GroupLogic.generateInviteCode()
+            }
+            when (fetchGroupByCodeFromFirestore(context, freshCode)) {
+                InviteLookupOutcome.NotFound -> return freshCode
+                is InviteLookupOutcome.Found ->
+                    freshCode = GroupLogic.generateInviteCode()
+                is InviteLookupOutcome.Error -> return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Mirror an adopted/minted invite code into the local
+     * registry when present (preserve the local member
+     * rows — only the code changes), stamped so a stale
+     * snapshot cannot revert it.
+     */
+    private fun mirrorInviteCodeLocally(
+        context: Context,
+        groupId: String,
+        inviteCode: String,
+        stampAtLeastMillis: Long
+    ) {
         synchronized(registryLock) {
             val all = readAllGroups(context)
-            val local = all[group.id]
+            val local = all[groupId]
             if (local != null) {
-                all[group.id] = local.copy(
-                    inviteCode = updated.inviteCode,
-                    updatedAtMillis = maxOf(local.updatedAtMillis, updated.updatedAtMillis)
-                ).withFieldStamps(
-                    maxOf(local.updatedAtMillis, updated.updatedAtMillis),
-                    GroupFieldStamps.INVITE_CODE
-                )
+                val stamp = maxOf(local.updatedAtMillis, stampAtLeastMillis)
+                all[groupId] = local.copy(
+                    inviteCode = inviteCode,
+                    updatedAtMillis = stamp
+                ).withFieldStamps(stamp, GroupFieldStamps.INVITE_CODE)
                 writeAllGroups(context, all)
             }
         }
-        val localNow = getGroupById(context, group.id) ?: updated
-        return writeGroupInviteOutcome(context, localNow, collisionAttempts + 1)
+    }
+
+    /** Round 18 Area B P3-7: legacy-code heal verdict (pure). */
+    internal enum class LegacyInviteCodeHealDecision {
+        NotNeeded, AdoptCloudCode, RegenerateCloudCode,
+        MintLocalCode, BlockedNonOwner, BlockedCloudMissing
+    }
+
+    /**
+     * P3-7: what may heal a legacy (not exactly-6) local
+     * invite code. Adopting the cloud doc's valid code is
+     * plain sync truth (any local member); regenerating a
+     * legacy CLOUD code needs cloud ownership; minting a
+     * local code for a group with no cloud doc needs local
+     * ownership AND a create still owed (or the sole
+     * creator/member, who owes one — the restore rule).
+     * A multi-member group proven missing from the cloud
+     * with no create owed is never minted for: that is the
+     * deleted-elsewhere shape, and minting + recreating
+     * would resurrect it. A non-owner never mints or
+     * regenerates — no squatting on a code.
+     */
+    internal fun legacyInviteCodeHealDecision(
+        localCodeValid: Boolean,
+        actorIsLocalMember: Boolean,
+        actorIsLocalOwner: Boolean,
+        cloudExists: Boolean,
+        cloudCodeValid: Boolean,
+        actorIsCloudOwner: Boolean,
+        hasPendingCreate: Boolean,
+        soleCreatorMember: Boolean
+    ): LegacyInviteCodeHealDecision = when {
+        localCodeValid -> LegacyInviteCodeHealDecision.NotNeeded
+        cloudExists && cloudCodeValid ->
+            if (actorIsLocalMember) {
+                LegacyInviteCodeHealDecision.AdoptCloudCode
+            } else {
+                LegacyInviteCodeHealDecision.BlockedNonOwner
+            }
+        cloudExists ->
+            if (actorIsCloudOwner) {
+                LegacyInviteCodeHealDecision.RegenerateCloudCode
+            } else {
+                LegacyInviteCodeHealDecision.BlockedNonOwner
+            }
+        actorIsLocalOwner && (hasPendingCreate || soleCreatorMember) ->
+            LegacyInviteCodeHealDecision.MintLocalCode
+        actorIsLocalOwner ->
+            LegacyInviteCodeHealDecision.BlockedCloudMissing
+        else -> LegacyInviteCodeHealDecision.BlockedNonOwner
+    }
+
+    /** memberIds from a raw cloud doc (legacy code = unparseable). */
+    internal fun rawGroupMemberIds(data: Map<String, Any?>?): List<String> =
+        (data?.get("memberIds") as? List<*>)
+            ?.mapNotNull { raw ->
+                (raw as? String)?.trim()
+                    ?.takeIf { isValidFirestoreId(it) }
+            }
+            ?.distinct()
+            .orEmpty()
+
+    /**
+     * Effective owners from a raw cloud doc — the rules'
+     * isEffectiveGroupOwner formula: stored owners who are
+     * still members, else the earliest member alone.
+     */
+    internal fun rawGroupEffectiveOwnerIds(
+        data: Map<String, Any?>?
+    ): List<String> {
+        val memberIds = rawGroupMemberIds(data)
+        val memberIdSet = memberIds.toSet()
+        val stored = (data?.get("ownerUserIds") as? List<*>)
+            ?.mapNotNull { raw ->
+                (raw as? String)?.trim()
+                    ?.takeIf { isValidFirestoreId(it) && it in memberIdSet }
+            }
+            ?.distinct()
+            .orEmpty()
+        return stored.take(MAX_GROUP_OWNERS)
+            .ifEmpty { listOfNotNull(memberIds.firstOrNull()) }
+    }
+
+    /** Healed creator from a raw cloud doc (rules formula). */
+    internal fun rawGroupHealedCreatorId(
+        data: Map<String, Any?>?
+    ): String {
+        val memberIds = rawGroupMemberIds(data)
+        val stored = (data?.get("creatorUserId") as? String)?.trim()
+            ?.takeIf { isValidFirestoreId(it) }.orEmpty()
+        return stored.takeIf { it in memberIds }
+            ?: memberIds.firstOrNull()
+            ?: stored
+    }
+
+    /**
+     * Round 18 Area B P3-7: heal a legacy invite code on
+     * the publish path (see legacyInviteCodeHealDecision).
+     * The cloud state is server-read first — minting over
+     * an existing cloud code, or for a deleted group,
+     * would squat/resurrect. Blocked outcomes keep the
+     * publish pending keyed to an owner who can heal it;
+     * shareable outcomes carry a valid code in the local
+     * registry (the share post-check verifies).
+     */
+    private suspend fun healLegacyInviteCode(
+        context: Context,
+        group: GroupItem,
+        actorUserId: String,
+        collisionAttempts: Int
+    ): ShareInviteOutcome {
+        fun blocked(
+            pendingKey: String = healedCreatorUserId(group)
+        ): ShareInviteOutcome {
+            markPendingInvitePublishForCreator(
+                context, group.id, pendingKey
+            )
+            return ShareInviteOutcome.BlockedInvalidCode
+        }
+        if (collisionAttempts >= 3 ||
+            deletionBlocked(context, actorUserId) ||
+            !actorStillSignedIn(actorUserId)
+        ) {
+            return blocked()
+        }
+        val db = firestoreOrNull(context) ?: return blocked()
+        val snap = runCatchingCancellable {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.collection("groups").document(group.id)
+                    .get(Source.SERVER).await()
+            }
+        }.getOrNull() ?: run {
+            // Cloud state unknown (offline / timeout): keep
+            // the publish owed and retry — never mint blind.
+            markPendingInvitePublishSync(
+                context, group.id, pending = true,
+                userId = healedCreatorUserId(group)
+            )
+            return ShareInviteOutcome.Unpublished
+        }
+        if (!actorStillSignedIn(actorUserId)) return blocked()
+        val cloudData = if (snap.exists()) snap.data else null
+        val cloudCode = GroupLogic.normalizeInviteCode(
+            (cloudData?.get("inviteCode") as? String).orEmpty()
+        )
+        val cloudOwners = rawGroupEffectiveOwnerIds(cloudData)
+        val soleCreatorMember =
+            healedCreatorUserId(group) == actorUserId &&
+                group.members.size == 1
+        val decision = legacyInviteCodeHealDecision(
+            localCodeValid = false,
+            actorIsLocalMember =
+                group.members.any { it.userId == actorUserId },
+            actorIsLocalOwner = actorUserId in group.effectiveOwnerUserIds(),
+            cloudExists = snap.exists(),
+            cloudCodeValid = InviteLink.isValidInviteCode(cloudCode),
+            actorIsCloudOwner = actorUserId in cloudOwners,
+            hasPendingCreate = hasPendingForGroup(
+                readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS),
+                group.id
+            ),
+            soleCreatorMember = soleCreatorMember
+        )
+        var republishCode: String? = null
+        when (decision) {
+            LegacyInviteCodeHealDecision.NotNeeded ->
+                return writeGroupInviteOutcome(
+                    context, group, collisionAttempts + 1
+                )
+            LegacyInviteCodeHealDecision.BlockedNonOwner ->
+                return blocked(
+                    cloudOwners.firstOrNull()
+                        ?: healedCreatorUserId(group)
+                )
+            LegacyInviteCodeHealDecision.BlockedCloudMissing ->
+                return blocked()
+            LegacyInviteCodeHealDecision.AdoptCloudCode -> {
+                mirrorInviteCodeLocally(
+                    context, group.id, cloudCode,
+                    (cloudData?.get("updatedAtMillis") as? Number)
+                        ?.toLong() ?: 0L
+                )
+                republishCode = cloudCode
+            }
+            LegacyInviteCodeHealDecision.MintLocalCode -> {
+                val freshCode = freshCheckedInviteCode(context)
+                    ?: return blocked()
+                mirrorInviteCodeLocally(
+                    context, group.id, freshCode,
+                    System.currentTimeMillis()
+                )
+                // The create now carries a valid code: owe it
+                // (sole creator) and clear any denial backoff
+                // the legacy code earned, so the next refresh
+                // lands create + publish instead of waiting
+                // out the backoff. The code is this group's
+                // own, so a share may proceed with the usual
+                // unpublished warning.
+                if (soleCreatorMember) {
+                    markPendingCreateSync(
+                        context, group.id, pending = true,
+                        userId = actorUserId
+                    )
+                }
+                clearPendingOpBackoff(
+                    context,
+                    "create|${group.id}|${healedCreatorUserId(group)}"
+                )
+                markPendingInvitePublishSync(
+                    context, group.id, pending = true,
+                    userId = healedCreatorUserId(group)
+                )
+                return ShareInviteOutcome.Unpublished
+            }
+            LegacyInviteCodeHealDecision.RegenerateCloudCode -> {
+                val freshCode = freshCheckedInviteCode(context)
+                    ?: return blocked(
+                        cloudOwners.firstOrNull()
+                            ?: healedCreatorUserId(group)
+                    )
+                val landedCode = regenerateLegacyCloudInviteCode(
+                    context, group.id, actorUserId, freshCode
+                ) ?: return blocked(
+                    cloudOwners.firstOrNull()
+                        ?: healedCreatorUserId(group)
+                )
+                mirrorInviteCodeLocally(
+                    context, group.id, landedCode,
+                    System.currentTimeMillis()
+                )
+                republishCode = landedCode
+            }
+        }
+        val codeNow = republishCode ?: return blocked()
+        val localNow = getGroupById(context, group.id)
+            ?: group.copy(inviteCode = codeNow)
+        if (!InviteLink.isValidInviteCode(localNow.inviteCode)) {
+            return blocked()
+        }
+        return writeGroupInviteOutcome(
+            context, localNow, collisionAttempts + 1
+        )
+    }
+
+    /**
+     * P3-7: owner-arm code change on a cloud doc whose
+     * stored code is legacy-invalid (the doc does not
+     * parse, so updateGroupInviteCodeInFirestore cannot
+     * carry it). One transaction re-reads the raw doc,
+     * re-verifies cloud ownership, and partial-updates
+     * only inviteCode + healed creator/owners + stamp —
+     * the owner arm's affected keys. Someone else's heal
+     * landing first is adopted, never overwritten.
+     * Returns the code now stored, or null.
+     */
+    private suspend fun regenerateLegacyCloudInviteCode(
+        context: Context,
+        groupId: String,
+        actorUserId: String,
+        freshCode: String
+    ): String? {
+        val db = firestoreOrNull(context) ?: return null
+        cloudGroupWritesForTest.incrementAndGet()
+        val docRef = db.collection("groups").document(groupId)
+        return runCatchingCancellable {
+            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    if (!actorStillSignedIn(actorUserId)) {
+                        return@runTransaction null
+                    }
+                    val snap = tx.get(docRef)
+                    if (!snap.exists()) return@runTransaction null
+                    val data = snap.data ?: return@runTransaction null
+                    val existingCode = GroupLogic.normalizeInviteCode(
+                        (data["inviteCode"] as? String).orEmpty()
+                    )
+                    if (InviteLink.isValidInviteCode(existingCode)) {
+                        return@runTransaction existingCode
+                    }
+                    val owners = rawGroupEffectiveOwnerIds(data)
+                    if (actorUserId !in owners) {
+                        return@runTransaction null
+                    }
+                    val updatedAt = maxOf(
+                        ((data["updatedAtMillis"] as? Number)
+                            ?.toLong() ?: 0L) + 1L,
+                        System.currentTimeMillis()
+                    )
+                    tx.update(
+                        docRef,
+                        mapOf<String, Any?>(
+                            "inviteCode" to freshCode,
+                            "creatorUserId" to
+                                rawGroupHealedCreatorId(data),
+                            "ownerUserIds" to owners,
+                            "updatedAtMillis" to updatedAt
+                        )
+                    )
+                    freshCode
+                }.await()
+            }
+        }.onFailure { err ->
+            Log.i(
+                LOG_TAG,
+                "Group $groupId legacy invite-code heal deferred (${err.message})"
+            )
+        }.getOrNull()
     }
 
     /** Owner-arm inviteCode change; null when it did not land. */
@@ -10092,14 +10448,41 @@ object GroupRepository {
         if (authUser.uid.isBlank()) return PushGroupOutcome.Failed
         val actorUserId = authUser.uid
 
+        // Round 18 Area B P3-7: a legacy-code group can
+        // never create (rules require exactly 6) and the
+        // invite-publish retry skips groups with a create
+        // owed, so refresh alone never reached the publish
+        // heal. Heal here first, then create with the
+        // registry copy carrying the valid code. Blocked
+        // (non-owner / deleted-elsewhere) backs off like a
+        // denial; transient unknown retries next refresh.
+        val effectiveGroup =
+            if (InviteLink.isValidInviteCode(group.inviteCode)) {
+                group
+            } else {
+                val healOutcome = healLegacyInviteCode(
+                    context, group, actorUserId, collisionAttempts = 0
+                )
+                getGroupById(context, group.id)
+                    ?.takeIf { InviteLink.isValidInviteCode(it.inviteCode) }
+                    ?: return if (
+                        healOutcome ==
+                        ShareInviteOutcome.BlockedInvalidCode
+                    ) {
+                        PushGroupOutcome.Denied
+                    } else {
+                        PushGroupOutcome.Failed
+                    }
+            }
+
         // Round 6 P1: only the creator can create the doc
         // (rules). Another account's upload attempt is not a
         // denial to back off on — it simply is not theirs to
         // land; the creator's pending create stays owed. (An
         // already-existing doc is still reported below so the
         // caller merges it, whoever created it.)
-        val isCreator = authUser.uid == healedCreatorUserId(group)
-        val uploadGroup = createUploadGroup(group)
+        val isCreator = authUser.uid == healedCreatorUserId(effectiveGroup)
+        val uploadGroup = createUploadGroup(effectiveGroup)
         cloudGroupWritesForTest.incrementAndGet()
         // Round 14 Area B P2-1: CREATE-ONLY transaction. The
         // old get()-then-set() raced a concurrent create+join
@@ -10175,7 +10558,7 @@ object GroupRepository {
         }
         val first = attempt(null)
         if (first == PushGroupOutcome.Pushed) {
-            markOwedJoinsAndOwnersAfterCreate(context, group)
+            markOwedJoinsAndOwnersAfterCreate(context, effectiveGroup)
             return first
         }
         if (first != PushGroupOutcome.Denied) return first
@@ -10183,12 +10566,12 @@ object GroupRepository {
         // a create carrying period keys is denied outright — retry
         // once without them so the group itself still syncs (the
         // pending-period flag carries the period after deploy).
-        val hasPeriod = group.targetPeriodKind != GroupPeriodKind.WEEK ||
-            group.targetPeriodStartDateKey.isNotBlank() ||
-            group.targetPeriodEndDateKey.isNotBlank()
+        val hasPeriod = effectiveGroup.targetPeriodKind != GroupPeriodKind.WEEK ||
+            effectiveGroup.targetPeriodStartDateKey.isNotBlank() ||
+            effectiveGroup.targetPeriodEndDateKey.isNotBlank()
         val fallback = if (hasPeriod) attempt(false) else first
         if (fallback == PushGroupOutcome.Pushed) {
-            markOwedJoinsAndOwnersAfterCreate(context, group)
+            markOwedJoinsAndOwnersAfterCreate(context, effectiveGroup)
         }
         return fallback
     }
@@ -11092,10 +11475,16 @@ object GroupRepository {
                     } else {
                         member.todayCount
                     }
+                    // Round 18 Area B P3-4: cap today/weekly at
+                    // MAX_GROUP_DAY_COUNT like lifetime above
+                    // and every local path — a delta over a
+                    // near-cap cloud base wrote >100M rows the
+                    // parse/ledger bounds then dropped.
                     val newToday = if (baseMember?.todayDateKey == member.todayDateKey) {
-                        ((baseMember?.todayCount ?: 0L) + dToday).coerceAtLeast(0L)
+                        ((baseMember?.todayCount ?: 0L) + dToday)
+                            .coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     } else {
-                        member.todayCount
+                        member.todayCount.coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     }
                     val dWeekly = if (member.weeklyDateKey == (seed?.weeklyDateKey ?: "")) {
                         delta(member.weeklyCount, seed?.weeklyCount ?: 0L)
@@ -11103,9 +11492,10 @@ object GroupRepository {
                         member.weeklyCount
                     }
                     val newWeekly = if (baseMember?.weeklyDateKey == member.weeklyDateKey) {
-                        ((baseMember?.weeklyCount ?: 0L) + dWeekly).coerceAtLeast(0L)
+                        ((baseMember?.weeklyCount ?: 0L) + dWeekly)
+                            .coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     } else {
-                        member.weeklyCount
+                        member.weeklyCount.coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     }
                     val newMember = member.copy(
                         // Round 5 P1: this write lands a REAL row

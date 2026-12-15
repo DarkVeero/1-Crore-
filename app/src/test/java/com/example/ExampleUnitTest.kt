@@ -1668,7 +1668,7 @@ class ExampleUnitTest {
             creatorUserId = "u_a",
             members = listOf(member)
         )
-        val map = com.example.groups.GroupManager.groupFirestoreMapForTest(mainGroup)
+        val map = com.example.groups.GroupRepository.groupFirestoreMapForTest(mainGroup)
         assertEquals("", map["zikrName"])
         assertFalse(map.values.any { it == null })
         val memberMaps = map["members"] as List<*>
@@ -1680,7 +1680,7 @@ class ExampleUnitTest {
             type = com.example.groups.GroupType.CUSTOM_ZIKR,
             zikrName = "Ya Allah"
         )
-        assertEquals("Ya Allah", com.example.groups.GroupManager.groupFirestoreMapForTest(zikrGroup)["zikrName"])
+        assertEquals("Ya Allah", com.example.groups.GroupRepository.groupFirestoreMapForTest(zikrGroup)["zikrName"])
     }
 
     @Test
@@ -1729,9 +1729,9 @@ class ExampleUnitTest {
             createdAtMillis = 1_794_790_000_000L,
             updatedAtMillis = 1_794_800_000_000L
         )
-        val parsed = com.example.groups.GroupManager.parseFirestoreGroupDocForTest(
+        val parsed = com.example.groups.GroupRepository.parseFirestoreGroupDocForTest(
             group.id,
-            com.example.groups.GroupManager.groupFirestoreMapForTest(group)
+            com.example.groups.GroupRepository.groupFirestoreMapForTest(group)
         )
         assertNotNull(parsed)
         // Identity: the parsed group is the group that was written.
@@ -1747,8 +1747,8 @@ class ExampleUnitTest {
         assertEquals(group.serverTotalCount, parsed?.serverTotalCount)
         // And the second serialisation is stable — no drift on re-write.
         assertEquals(
-            com.example.groups.GroupManager.groupFirestoreMapForTest(group),
-            com.example.groups.GroupManager.groupFirestoreMapForTest(parsed!!)
+            com.example.groups.GroupRepository.groupFirestoreMapForTest(group),
+            com.example.groups.GroupRepository.groupFirestoreMapForTest(parsed!!)
         )
     }
 
@@ -2195,7 +2195,7 @@ class ExampleUnitTest {
         )
 
         val oneCroreNotice = notices.first { it.type == com.example.groups.GroupCelebrationType.TARGET_1_CRORE }
-        assertTrue(oneCroreNotice.message.startsWith("مَا شَاءَ اللَّهُ!"))
+        assertTrue(oneCroreNotice.message.startsWith("مَاشَاءَ اللّٰهُ!"))
         assertFalse(oneCroreNotice.message.contains("MashaAllah", ignoreCase = true))
 
         val oneLakhNotice = notices.first { it.type == com.example.groups.GroupCelebrationType.TARGET_1_LAKH }
