@@ -1026,7 +1026,9 @@ private fun GroupHistoryDayRow(
             fontWeight = FontWeight.Medium
         )
         Text(
-            text = formatNumber(day.count),
+            // Round 41 Area A F4: combined group
+            // day never renders negative.
+            text = formatNumber(day.count.coerceAtLeast(0L)),
             style = MaterialTheme.typography.titleLarge,
             color = palette.onCard,
             fontWeight = FontWeight.Bold

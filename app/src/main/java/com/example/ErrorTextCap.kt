@@ -176,3 +176,37 @@ internal const val MAX_ID_TAG_CHARS = 40
 
 internal fun boundedIdForTag(raw: String): String =
     capErrorDetailText(raw, MAX_ID_TAG_CHARS)
+
+/**
+ * Round 41 Area A F4: display clamps for corrupt
+ * stored counts/targets. Writers cap a day/custom
+ * count at MAX_COUNT (100M), a daily target at
+ * ONE_CRORE (10M) and a custom target at MAX_COUNT,
+ * but a corrupt Room row rendered raw — negative
+ * today/total/pending, an Int.MAX/day target, a
+ * Long.MAX custom count — on Home/Counter/Stats/
+ * History and in the reminder tray. Display reads
+ * clamp through here; the raw row is untouched
+ * (no DB rewrite, sync logic still sees raw).
+ * Constants mirror DuroodRepository.MAX_COUNT /
+ * ONE_CRORE (kept local so this file stays
+ * dependency-free). Pure for tests.
+ */
+internal const val MAX_DISPLAY_COUNT = 100_000_000L
+internal const val MAX_DISPLAY_DAILY_TARGET = 10_000_000
+
+/** Today / one day / custom current: 0..MAX_COUNT. */
+internal fun boundedDisplayCount(raw: Long): Long =
+    raw.coerceIn(0L, MAX_DISPLAY_COUNT)
+
+/** All-time / pending total: never negative. */
+internal fun boundedDisplayTotal(raw: Long): Long =
+    raw.coerceAtLeast(0L)
+
+/** Daily target: 1..ONE_CRORE. */
+internal fun boundedDisplayDailyTarget(raw: Int): Int =
+    raw.coerceIn(1, MAX_DISPLAY_DAILY_TARGET)
+
+/** Custom-counter target: 1..MAX_COUNT. */
+internal fun boundedDisplayCustomTarget(raw: Long): Long =
+    raw.coerceIn(1L, MAX_DISPLAY_COUNT)

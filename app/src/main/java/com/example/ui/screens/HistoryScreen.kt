@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.capErrorDetailText
+import com.example.boundedDisplayCount
 import com.example.data.local.DailyCountEntity
 import com.example.groups.GroupLogic
 import com.example.ui.MainUiState
@@ -313,7 +314,12 @@ fun HistoryScreen(
                                     dailyTarget = uiState.dailyTarget,
                                     onEdit = {
                                         editingDateKey = item.day.dateKey
-                                        editingInitialCount = item.day.count
+                                        // Round 41 Area A F4: edit seed
+                                        // clamped, never raw corrupt.
+                                        editingInitialCount =
+                                            boundedDisplayCount(
+                                                item.day.count
+                                            )
                                     }
                                 )
                             }
@@ -740,7 +746,15 @@ private fun AddPastDateDialog(
                     },
                     label = {
                         val existing = existingByDate[dateInput.trim()]
-                        Text(if (existing != null) "Count (current: ${formatNumber(existing)})" else "Count")
+                        Text(
+                            if (existing != null) {
+                                "Count (current: ${formatNumber(
+                                    boundedDisplayCount(existing)
+                                )})"
+                            } else {
+                                "Count"
+                            }
+                        )
                     },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),

@@ -607,8 +607,11 @@ object FloatingCounterManager {
     internal fun isKnownNonMemberForGroupPill(
         userId: String?,
         group: GroupItem
-    ): Boolean = !userId.isNullOrBlank() &&
-        group.members.none { it.userId == userId }
+    ): Boolean =
+        WidgetAndFloatingBridge.boundedUidOrNull(userId)
+            ?.let { clean ->
+                group.members.none { it.userId == clean }
+            } ?: false
 
     private fun startGroupFloatingButtonLocked(
         context: Context,
@@ -978,7 +981,12 @@ object FloatingCounterManager {
         // MAIN path incremented with no pill running.
         if (!current.isRunning) {
             return current.sessionCount to WidgetCountsSnapshot(
-                userId = userIdOverride?.trim().orEmpty(),
+                // Round 41 Area A F3: mega override
+                // reads as absent, never trim-copied
+                // into the snapshot identity.
+                userId = WidgetAndFloatingBridge
+                    .boundedUidOrNull(userIdOverride)
+                    .orEmpty(),
                 todayCount = 0L, totalCount = 0L, accepted = false
             )
         }

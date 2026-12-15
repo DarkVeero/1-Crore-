@@ -313,7 +313,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             val appContext = context.applicationContext
             val views = RemoteViews(appContext.packageName, R.layout.widget_one_crore)
 
-            views.setTextViewText(R.id.widget_today_count, formatNumber(todayCount.coerceAtLeast(0L)))
+            views.setTextViewText(R.id.widget_today_count, formatNumber(com.example.boundedDisplayCount(todayCount)))
             views.setTextViewText(R.id.widget_total_count, formatNumber(totalCount.coerceAtLeast(0L)))
 
             // Round 29 Area A F4: spoken names for the

@@ -64,6 +64,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayCustomTarget
 import com.example.boundedIdForTag
 import com.example.boundedNameForDisplay
 import com.example.data.local.CustomCounterEntity
@@ -285,7 +287,9 @@ fun CustomCountersScreen(
                         modifier = Modifier.testTag("delete_custom_counter_name")
                     )
                     Text(
-                        text = "Total count: ${formatNumber(toDelete.currentCount)}",
+                        text = "Total count: ${formatNumber(
+                            boundedDisplayCount(toDelete.currentCount)
+                        )}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.onCard,
                         fontWeight = FontWeight.Medium,
@@ -347,13 +351,18 @@ private fun CustomCounterListItem(
     onDelete: () -> Unit
 ) {
     val palette = AppThemeColors.palette
-    val fraction = (counter.currentCount.toDouble() / counter.targetCount.coerceAtLeast(1L).toDouble())
+    // Round 41 Area A F4: corrupt current/target
+    // clamped for every render/judgement here;
+    // raw row untouched.
+    val displayCurrent = boundedDisplayCount(counter.currentCount)
+    val displayTarget = boundedDisplayCustomTarget(counter.targetCount)
+    val fraction = (displayCurrent.toDouble() / displayTarget.toDouble())
         .toFloat()
         .coerceIn(0f, 1f)
     // Round 1 Area A: never show 100.0% before the counter completes.
     val percentLabel = String.format(
         Locale.US, "%.1f%%",
-        if (counter.currentCount < counter.targetCount) minOf(fraction * 100f, 99.9f) else fraction * 100f
+        if (displayCurrent < displayTarget) minOf(fraction * 100f, 99.9f) else fraction * 100f
     )
 
     Surface(
@@ -398,7 +407,7 @@ private fun CustomCounterListItem(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${formatNumber(counter.currentCount)} / ${formatNumber(counter.targetCount)} · $percentLabel",
+                        text = "${formatNumber(displayCurrent)} / ${formatNumber(displayTarget)} · $percentLabel",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.onCardSubtext
                     )
@@ -455,7 +464,7 @@ private fun CustomCounterListItem(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(fraction.coerceAtLeast(if (counter.currentCount > 0L) 0.01f else 0f))
+                        .fillMaxWidth(fraction.coerceAtLeast(if (displayCurrent > 0L) 0.01f else 0f))
                         .fillMaxHeight()
                         .background(palette.accent, RoundedCornerShape(999.dp))
                 )
@@ -513,15 +522,18 @@ fun CustomCounterDetailScreen(
         label = "custom_tap_scale"
     )
 
-    val progressFraction = (counter.currentCount.toDouble() / counter.targetCount.coerceAtLeast(1L).toDouble())
+    // Round 41 Area A F4: clamped display pair.
+    val displayCurrent = boundedDisplayCount(counter.currentCount)
+    val displayTarget = boundedDisplayCustomTarget(counter.targetCount)
+    val progressFraction = (displayCurrent.toDouble() / displayTarget.toDouble())
         .toFloat()
         .coerceIn(0f, 1f)
     // Round 1 Area A: never show 100.0% before the counter completes.
     val percentLabel = String.format(
         Locale.US, "%.1f%%",
-        if (counter.currentCount < counter.targetCount) minOf(progressFraction * 100f, 99.9f) else progressFraction * 100f
+        if (displayCurrent < displayTarget) minOf(progressFraction * 100f, 99.9f) else progressFraction * 100f
     )
-    val remaining = (counter.targetCount - counter.currentCount).coerceAtLeast(0L)
+    val remaining = (displayTarget - displayCurrent).coerceAtLeast(0L)
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground(reduceMotion = reduceMotion)
@@ -589,7 +601,7 @@ fun CustomCounterDetailScreen(
                 )
 
                 RollingNumberText(
-                    value = counter.currentCount,
+                    value = displayCurrent,
                     style = MaterialTheme.typography.displayMedium,
                     reduceMotion = reduceMotion,
                     color = palette.onCanvas
@@ -597,9 +609,9 @@ fun CustomCounterDetailScreen(
 
                 Text(
                     text = if (remaining == 0L) {
-                        "Target: ${formatNumber(counter.targetCount)} · Complete"
+                        "Target: ${formatNumber(displayTarget)} · Complete"
                     } else {
-                        "Target: ${formatNumber(counter.targetCount)} · $percentLabel (${formatNumber(remaining)} left)"
+                        "Target: ${formatNumber(displayTarget)} · $percentLabel (${formatNumber(remaining)} left)"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (remaining == 0L) palette.onCanvas else palette.onCanvasSubtext,
@@ -608,8 +620,8 @@ fun CustomCounterDetailScreen(
             }
 
             DailyProgressRing(
-                todayCount = counter.currentCount,
-                dailyTarget = counter.targetCount,
+                todayCount = displayCurrent,
+                dailyTarget = displayTarget,
                 reduceMotion = reduceMotion,
                 modifier = Modifier.size(264.dp)
             ) {
@@ -637,7 +649,7 @@ fun CustomCounterDetailScreen(
                             // a refused tap buzzed like a
                             // counted one. One custom
                             // vibration, on acceptance only.
-                            val willComplete = (counter.currentCount + 1L) == counter.targetCount
+                            val willComplete = (displayCurrent + 1L) == displayTarget
                             onTapPlusOne {
                                 triggerCustomTapVibration(context, strong = willComplete)
                             }

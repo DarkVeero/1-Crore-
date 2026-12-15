@@ -1,6 +1,9 @@
 package com.example.ui
 
 import com.example.safeGetString
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayDailyTarget
+import com.example.boundedDisplayTotal
 import com.example.boundedNameForDisplay
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
@@ -480,8 +483,12 @@ private fun computeCurrentStreak(
     profile: UserProfileEntity?,
     currentDate: LocalDate
 ): Int {
-    val profileTarget = (profile?.dailyTarget?.coerceAtLeast(1)
-        ?: DuroodRepository.DEFAULT_DAILY_TARGET).toLong()
+    // Round 41 Area A F4: corrupt Int.MAX target
+    // judged at ONE_CRORE, like every display.
+    val profileTarget = boundedDisplayDailyTarget(
+        profile?.dailyTarget
+            ?: DuroodRepository.DEFAULT_DAILY_TARGET
+    ).toLong()
     val byDate = days.associateBy { it.dateKey }
     // Round 2 Area A P3-11: judge each day by the target recorded
     // FOR THAT DAY (R4-C9), like History — raising today's target
@@ -489,7 +496,9 @@ private fun computeCurrentStreak(
     // target, and lowering it invented one. Days with no recorded
     // target fall back to the profile target.
     fun targetFor(entry: DailyCountEntity?): Long =
-        entry?.dailyTarget?.takeIf { it > 0 }?.toLong() ?: profileTarget
+        entry?.dailyTarget?.takeIf { it > 0 }
+            ?.let { boundedDisplayDailyTarget(it).toLong() }
+            ?: profileTarget
     var cursor = currentDate
     val todayEntry = byDate[cursor.toString()]
     val todayDone = (todayEntry?.count ?: 0L) >= targetFor(todayEntry)
@@ -656,8 +665,14 @@ data class MainUiState(
     // Fix 322 Step 12: round instead of truncating — 101 over 3 days is
     // 34 a day, not 33. (Exact averages are unchanged.)
     val averagePerActiveDay: Long by lazy {
+        // Round 41 Area A F4: each day clamped
+        // before summing — a corrupt negative /
+        // Long.MAX day poisoned the average raw.
         if (activeDaysCount == 0) 0L
-        else (allDays.sumOf { it.count } + activeDaysCount / 2) / activeDaysCount
+        else boundedDisplayCount(
+            (allDays.sumOf { boundedDisplayCount(it.count) } +
+                activeDaysCount / 2) / activeDaysCount
+        )
     }
     val currentStreak: Int by lazy { computeCurrentStreak(allDays, profile, currentDate) }
     val startDateFormatted: String? by lazy {
@@ -682,7 +697,13 @@ data class MainUiState(
         )
 
     val dailyTarget: Int
-        get() = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
+        // Round 41 Area A F4: 1..ONE_CRORE — a
+        // corrupt Int.MAX/day rendered raw on
+        // Home/Counter/Stats/Settings.
+        get() = boundedDisplayDailyTarget(
+            profile?.dailyTarget
+                ?: DuroodRepository.DEFAULT_DAILY_TARGET
+        )
 
     val setupCompleted: Boolean
         get() = profile?.setupCompleted ?: false
@@ -1614,30 +1635,44 @@ class MainViewModel(
         latestPersistedTodayDate = todayPair.first
         // C-P3-1: never add the delta on top of a persisted value that
         // already contains the tap (see the base flows above).
-        val shownTotal = if (optimisticDelta > 0 && optimisticBaseTotal != null) {
-            maxOf(total, optimisticBaseTotal + optimisticDelta)
-        } else {
-            total
-        }
-        val shownToday = if (optimisticDelta > 0 && optimisticBaseToday != null) {
+        // Round 41 Area A F4: display clamp at the
+        // metrics choke — DAO total/today can be
+        // corrupt-negative (or today over the 100M
+        // writer cap) and rendered raw on Home/
+        // Counter/Stats. Raw rows / latestPersisted
+        // above stay untouched for sync logic.
+        val shownTotal = boundedDisplayTotal(
+            if (optimisticDelta > 0 && optimisticBaseTotal != null) {
+                maxOf(total, optimisticBaseTotal + optimisticDelta)
+            } else {
+                total
+            }
+        )
+        val shownToday = boundedDisplayCount(
+            if (optimisticDelta > 0 && optimisticBaseToday != null) {
             // Round 28 Area A F10: the optimistic flash
             // must not show past the 100M cap (a tap at
             // 99,999,999 + a queued second tap showed
             // 100,000,001 for a frame). Total is not
             // clamped — it sums many days.
-            maxOf(todayPair.second, optimisticBaseToday + optimisticDelta)
-                .coerceAtMost(DuroodRepository.MAX_COUNT)
-        } else {
-            todayPair.second
-        }
+                maxOf(todayPair.second, optimisticBaseToday + optimisticDelta)
+                    .coerceAtMost(DuroodRepository.MAX_COUNT)
+            } else {
+                todayPair.second
+            }
+        )
         CountMetrics(
             profile = profile,
             days = days,
             total = shownTotal,
             today = shownToday,
             pending = pendingTriple.first,
-            pendingDaysCount = pendingTriple.second,
-            pendingDuroodTotal = pendingTriple.third,
+            // F4: pending badge/summary never negative.
+            pendingDaysCount = pendingTriple.second
+                .coerceAtLeast(0),
+            pendingDuroodTotal = boundedDisplayTotal(
+                pendingTriple.third
+            ),
             currentDate = todayPair.first
         )
     }
@@ -4155,7 +4190,10 @@ class MainViewModel(
             else runCatching { repository.observeAllDays(currentUserId).first() }.getOrDefault(emptyList())
         val todayCount = allDays.firstOrNull { it.dateKey == todayKey }?.count
             ?: runCatching { repository.getDayCountOnce(currentUserId, todayKey) }.getOrDefault(0L)
-        val dailyTarget = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
+        val dailyTarget = boundedDisplayDailyTarget(
+            profile?.dailyTarget
+                ?: DuroodRepository.DEFAULT_DAILY_TARGET
+        )
 
         // Round 15 Area C (P3-6): PAST days only. A future-dated
         // count (clock moved back, restored backup) is not

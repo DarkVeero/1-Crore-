@@ -70,6 +70,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayCustomTarget
+import com.example.boundedDisplayTotal
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.CharcoalDivider
 import java.text.NumberFormat
@@ -411,14 +414,20 @@ fun formatPendingSyncSummary(
     pendingDuroodCount: Long,
     pendingDaysCount: Int
 ): String {
-    return if (pendingDuroodCount > 0L && pendingDaysCount > 0) {
-        val dayWord = if (pendingDaysCount == 1) "day" else "days"
-        "${formatNumber(pendingDuroodCount)} Durood ($pendingDaysCount $dayWord) pending"
-    } else if (pendingDuroodCount > 0L) {
-        "${formatNumber(pendingDuroodCount)} Durood pending"
-    } else if (pendingDaysCount > 0) {
-        val dayWord = if (pendingDaysCount == 1) "day" else "days"
-        "$pendingDaysCount $dayWord pending"
+    // Round 41 Area A F4: corrupt negative pending
+    // never renders (badge/summary choke).
+    val cleanPendingCount = boundedDisplayTotal(
+        pendingDuroodCount
+    )
+    val cleanPendingDays = pendingDaysCount.coerceAtLeast(0)
+    return if (cleanPendingCount > 0L && cleanPendingDays > 0) {
+        val dayWord = if (cleanPendingDays == 1) "day" else "days"
+        "${formatNumber(cleanPendingCount)} Durood ($cleanPendingDays $dayWord) pending"
+    } else if (cleanPendingCount > 0L) {
+        "${formatNumber(cleanPendingCount)} Durood pending"
+    } else if (cleanPendingDays > 0) {
+        val dayWord = if (cleanPendingDays == 1) "day" else "days"
+        "$cleanPendingDays $dayWord pending"
     } else {
         "Pending upload"
     }
@@ -669,19 +678,23 @@ fun DailyProgressRing(
     reduceMotion: Boolean = rememberReduceMotion(),
     content: @Composable () -> Unit
 ) {
-    val targetLong = dailyTarget.coerceAtLeast(1L)
-    val rawProgress = (todayCount.toDouble() / targetLong.toDouble()).toFloat().coerceIn(0f, 1f)
+    // Round 41 Area A F4: ring judged on clamped
+    // count/target (custom target cap; daily
+    // targets arrive already <= ONE_CRORE).
+    val targetLong = boundedDisplayCustomTarget(dailyTarget)
+    val displayToday = boundedDisplayCount(todayCount)
+    val rawProgress = (displayToday.toDouble() / targetLong.toDouble()).toFloat().coerceIn(0f, 1f)
     val animatedProgress by animateFloatAsState(
         targetValue = rawProgress,
         animationSpec = tween(durationMillis = if (reduceMotion) 0 else 250, easing = FastOutSlowInEasing),
         label = "ring_progress"
     )
 
-    var prevCompleted by remember { mutableStateOf(todayCount >= targetLong) }
+    var prevCompleted by remember { mutableStateOf(displayToday >= targetLong) }
     var pulseTrigger by remember { mutableStateOf(false) }
 
-    LaunchedEffect(todayCount, targetLong) {
-        val nowCompleted = todayCount >= targetLong
+    LaunchedEffect(displayToday, targetLong) {
+        val nowCompleted = displayToday >= targetLong
         if (!prevCompleted && nowCompleted && !reduceMotion) {
             pulseTrigger = true
             kotlinx.coroutines.delay(240L)

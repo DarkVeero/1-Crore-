@@ -901,7 +901,12 @@ object AnnouncementScheduledDispatcher {
         // resolving (and caching) an audience in a dead scope.
         val profile = runCatchingCancellable { db.userProfileDao().getProfile(userId) }.getOrNull()
         val todayCount = runCatchingCancellable { db.dailyCountDao().getDay(userId, todayKey)?.count ?: 0L }.getOrDefault(0L)
-        val dailyTarget = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
+        // Round 41 Area A F4: audience target
+        // clamped like every display/judgement.
+        val dailyTarget = com.example.boundedDisplayDailyTarget(
+            profile?.dailyTarget
+                ?: DuroodRepository.DEFAULT_DAILY_TARGET
+        )
 
         // S-P3-2: the old code loaded EVERY daily row (getAllDays) just to
         // find today + the latest active day. Three aggregates give the exact

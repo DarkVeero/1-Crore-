@@ -102,6 +102,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayCustomTarget
 import com.example.boundedIdForTag
 import com.example.boundedNameForDisplay
 import com.example.announcements.AnnouncementItem
@@ -1504,13 +1506,16 @@ private fun HomeCustomCounterRow(
     onClick: () -> Unit
 ) {
     val palette = AppThemeColors.palette
-    val ratio = (counter.currentCount.toDouble() / counter.targetCount.coerceAtLeast(1L).toDouble())
+    // Round 41 Area A F4: Home row clamped pair.
+    val displayCurrent = boundedDisplayCount(counter.currentCount)
+    val displayTarget = boundedDisplayCustomTarget(counter.targetCount)
+    val ratio = (displayCurrent.toDouble() / displayTarget.toDouble())
         .toFloat()
         .coerceIn(0f, 1f)
     // Round 1 Area A: never show 100.0% before the counter completes.
     val pct = String.format(
         Locale.US, "%.1f%%",
-        if (counter.currentCount < counter.targetCount) minOf(ratio * 100f, 99.9f) else ratio * 100f
+        if (displayCurrent < displayTarget) minOf(ratio * 100f, 99.9f) else ratio * 100f
     )
 
     Column(
@@ -1550,7 +1555,7 @@ private fun HomeCustomCounterRow(
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = "${formatNumber(counter.currentCount)} / ${formatNumber(counter.targetCount)} · $pct",
+                text = "${formatNumber(displayCurrent)} / ${formatNumber(displayTarget)} · $pct",
                 style = MaterialTheme.typography.labelMedium,
                 color = palette.onCardSubtext
             )
@@ -1564,7 +1569,7 @@ private fun HomeCustomCounterRow(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(ratio.coerceAtLeast(if (counter.currentCount > 0L) 0.01f else 0f))
+                    .fillMaxWidth(ratio.coerceAtLeast(if (displayCurrent > 0L) 0.01f else 0f))
                     .fillMaxHeight()
                     .background(palette.accent, RoundedCornerShape(999.dp))
             )

@@ -22,6 +22,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayDailyTarget
+import com.example.boundedDisplayTotal
 import com.example.data.local.DailyCountEntity
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
@@ -105,7 +108,13 @@ fun buildHistoryListItems(
                     addMonth(yearMonth, monthsMap.getValue(yearMonth), expandedMonths, expandedWeeks)
                 }
             } else {
-                val yearTotal = monthsInYear.sumOf { yearMonth -> monthsMap.getValue(yearMonth).sumOf { it.count } }
+                // Round 41 Area A F4: header sums use
+                // clamped days (corrupt negative /
+                // Long.MAX day poisoned totals raw).
+                val yearTotal = monthsInYear.sumOf { yearMonth ->
+                    monthsMap.getValue(yearMonth)
+                        .sumOf { boundedDisplayCount(it.count) }
+                }
                 val expanded = year in expandedYears
                 add(HistoryListItem.YearHeader(year, yearTotal, monthsInYear.size, expanded))
                 if (expanded) {
@@ -126,7 +135,13 @@ private fun MutableList<HistoryListItem>.addMonth(
     expandedWeeks: Set<HistoryWeekKey>
 ) {
     val expanded = yearMonth in expandedMonths
-    add(HistoryListItem.MonthHeader(yearMonth, days.sumOf { it.count }, days.size, expanded))
+    add(
+        HistoryListItem.MonthHeader(
+            yearMonth,
+            days.sumOf { boundedDisplayCount(it.count) },
+            days.size, expanded
+        )
+    )
     if (!expanded) return
     // Weeks newest-first, like months and days: week 5 (29–31) on top.
     val weeksDesc = days.groupBy { day ->
@@ -147,7 +162,9 @@ private fun MutableList<HistoryListItem>.addMonth(
             HistoryListItem.WeekHeader(
                 yearMonth = yearMonth,
                 week = week,
-                total = weekDays.sumOf { it.count },
+                total = weekDays.sumOf {
+                    boundedDisplayCount(it.count)
+                },
                 dayCount = weekDays.size,
                 expanded = weekExpanded
             )
@@ -201,7 +218,7 @@ fun HistoryGroupHeader(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = formatNumber(total),
+                text = formatNumber(boundedDisplayTotal(total)),
                 style = MaterialTheme.typography.titleLarge,
                 color = palette.onCard,
                 fontWeight = FontWeight.Bold
@@ -233,8 +250,13 @@ fun HistoryDayRow(
     val dateLabel = formatDateLabel(day.dateKey, today)
     // R4-C9: judge this day by the target in force on THAT day; only fall back
     // to today's target for old rows that never recorded one.
-    val dayTarget = day.dailyTarget.takeIf { it > 0 } ?: dailyTarget
-    val targetMet = day.count >= dayTarget.toLong()
+    // Round 41 Area A F4: row count/target clamped
+    // for display + judgement; raw row untouched.
+    val dayTarget = boundedDisplayDailyTarget(
+        day.dailyTarget.takeIf { it > 0 } ?: dailyTarget
+    )
+    val displayCount = boundedDisplayCount(day.count)
+    val targetMet = displayCount >= dayTarget.toLong()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -270,7 +292,7 @@ fun HistoryDayRow(
             )
             Text(
                 text = buildString {
-                    append(if (targetMet) "Target complete" else "${formatNumber((dayTarget - day.count).coerceAtLeast(0L))} short of target")
+                    append(if (targetMet) "Target complete" else "${formatNumber((dayTarget - displayCount).coerceAtLeast(0L))} short of target")
                     if (day.pendingSync) append(" · Pending sync")
                 },
                 style = MaterialTheme.typography.labelMedium,
@@ -279,7 +301,7 @@ fun HistoryDayRow(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = formatNumber(day.count),
+                text = formatNumber(displayCount),
                 style = MaterialTheme.typography.titleLarge,
                 color = palette.onCard,
                 fontWeight = FontWeight.Bold

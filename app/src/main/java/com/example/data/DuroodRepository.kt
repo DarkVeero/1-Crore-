@@ -903,18 +903,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
     }
 
-    private suspend fun getEarliestLocalDayMillis(userId: String): Long? {
-        return dailyDao.getEarliestDateKey(userId)?.let { key ->
-            try {
-                LocalDate.parse(key)
-                    .atStartOfDay(java.time.ZoneId.systemDefault())
-                    .toInstant()
-                    .toEpochMilli()
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }
+    private suspend fun getEarliestLocalDayMillis(userId: String): Long? =
+        parseEarliestDateKeyMillis(
+            dailyDao.getEarliestDateKey(userId)
+        )
 
     suspend fun updatePlan(userId: String, dailyTarget: Int) {
         checkNotDeleting(userId)
@@ -927,9 +919,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun updateDisplayName(userId: String, displayName: String) {
         checkNotDeleting(userId)
-        val cleanName = displayName.trim().ifBlank { return }
-            .truncateSurrogateSafe(80).trimEnd()
-            .ifBlank { return }
+        // Round 41 Area A F1: bounded name extraction —
+        // a mega seed never trim-copies whole.
+        val cleanName = boundedCleanNameOrNull(displayName)
+            ?: return
         profileDao.updateDisplayNameField(userId, cleanName, System.currentTimeMillis())
     }
 
@@ -991,7 +984,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     suspend fun createCustomCounter(userId: String, name: String, targetCount: Long): String {
         checkNotDeleting(userId)
-        val cleanName = name.trim().truncateSurrogateSafe(80).trimEnd()
+        val cleanName = boundedCleanNameOrNull(name).orEmpty()
         require(cleanName.isNotBlank()) { "Counter name cannot be empty." }
         val clampedTarget = targetCount.coerceIn(1L, 100_000_000L)
         val id = UUID.randomUUID().toString()
@@ -8076,11 +8069,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         ): Map<String, String> {
             val map = raw as? Map<*, *> ?: return emptyMap()
             fun validPair(k: Any?, v: Any?): Pair<String, String>? {
+                // Round 41 Area A F1: length judged
+                // BEFORE isNotBlank — a mega key/value
+                // was whitespace-scanned whole on
+                // every sync before the cap rejected it.
                 val key = (k as? String)?.takeIf {
-                    it.isNotBlank() && it.length <= 64
+                    it.length <= 64 && it.isNotBlank()
                 } ?: return null
                 val value = (v as? String)?.takeIf {
-                    it.isNotBlank() && it.length <= 64
+                    it.length <= 64 && it.isNotBlank()
                 } ?: return null
                 return key to value
             }
@@ -8383,7 +8380,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     it <= Long.MAX_VALUE.toDouble()
             }?.toLong()
             is Float -> salvageCloudLong(raw.toDouble())
-            is String -> raw.trim().toLongOrNull()
+            // Round 41 Area A F1: span-judge before
+            // parse (BackupCodec pattern) — a mega
+            // digit/padding string was trim-copied and
+            // parsed whole on every sync. Padded-valid
+            // values (span <= 32) still salvage.
+            is String -> BackupCodec.boundedTrimmedSpan(raw, 32)
+                ?.toLongOrNull()
             else -> null
         }
 
@@ -8476,9 +8479,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 millis(data["createdAt"])
             ).filter { it > 0L }.minOrNull() ?: 0L
             return SalvagedCloudProfile(
+                // Round 41 Area A F1: bounded name
+                // extraction, no isNotBlank scan /
+                // trim copy of a mega cloud name;
+                // blank still reads as absent (null),
+                // never as the "Friend" fallback.
                 displayName = (data["displayName"] as? String)
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { cleanProfileName(it) },
+                    ?.let { boundedCleanNameOrNull(it) },
                 dailyTarget = salvageCloudLong(data["dailyTarget"])
                     ?.coerceIn(1L, ONE_CRORE)?.toInt(),
                 reminder1Hour = salvageCloudLong(data["reminder1Hour"])
@@ -8494,7 +8501,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 remindersEnabled = when (val raw =
                     data["remindersEnabled"]) {
                     is Boolean -> raw
-                    is String -> when (raw.trim().lowercase()) {
+                    // Round 41 Area A F1: span <= 8
+                    // judged before trim/lowercase —
+                    // mega padding around "true" still
+                    // salvages, mega content drops.
+                    is String -> when (
+                        BackupCodec.boundedTrimmedSpan(raw, 8)
+                            ?.lowercase()
+                    ) {
                         "true" -> true
                         "false" -> false
                         else -> null
@@ -8502,7 +8516,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     else -> null
                 },
                 themeMode = (data["themeMode"] as? String)
-                    ?.takeIf { it.isNotBlank() }
+                    ?.takeIf {
+                        it.length <= 64 && it.isNotBlank()
+                    }
                     ?.let {
                         com.example.ui.theme.AppThemeMode
                             .fromStorageKey(it).storageKey
@@ -9028,11 +9044,56 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         internal fun cleanProfileName(
             raw: String,
             fallback: String = "Friend"
-        ): String = raw.trim().truncateSurrogateSafe(80).trimEnd()
-            .ifBlank {
-                fallback.trim().truncateSurrogateSafe(80).trimEnd()
-                    .ifBlank { "Friend" }
+        ): String = boundedCleanNameOrNull(raw)
+            ?: boundedCleanNameOrNull(fallback)
+            ?: "Friend"
+
+        /**
+         * Round 41 Area A F1: bounded name cleaning.
+         * The old trim() copied a corrupt mega cloud /
+         * counter name whole (every sync, at the
+         * sanitizeCloudName choke) before the 80-char
+         * cap cut it. Here only the first 80 chars
+         * past the leading whitespace are ever copied
+         * — exactly what trim-then-truncate kept —
+         * so padded-valid and over-cap names clean
+         * identically, and an all-whitespace name
+         * reads as absent (null) with no copy at all.
+         * Pure for tests.
+         */
+        internal fun boundedCleanNameOrNull(
+            raw: String
+        ): String? {
+            val first = raw.indexOfFirst { !it.isWhitespace() }
+            if (first < 0) return null
+            return raw.substring(
+                first, minOf(raw.length, first + 80)
+            ).truncateSurrogateSafe(80).trimEnd()
+                .ifBlank { null }
+        }
+
+        /**
+         * Round 41 Area A F1: earliest-day dateKey is
+         * judged by length (exactly 10, yyyy-MM-dd)
+         * before LocalDate.parse — a corrupt mega
+         * dateKey was handed to the parser whole on
+         * every profile heal. Pure for tests.
+         */
+        internal fun parseEarliestDateKeyMillis(
+            key: String?,
+            zoneId: java.time.ZoneId =
+                java.time.ZoneId.systemDefault()
+        ): Long? {
+            if (key == null || key.length != 10) return null
+            return try {
+                LocalDate.parse(key)
+                    .atStartOfDay(zoneId)
+                    .toInstant()
+                    .toEpochMilli()
+            } catch (_: Exception) {
+                null
             }
+        }
 
         internal fun sanitizeCloudName(name: String, fallback: String): String =
             cleanProfileName(name, fallback)

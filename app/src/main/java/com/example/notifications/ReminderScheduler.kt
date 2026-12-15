@@ -3,6 +3,8 @@ package com.example.notifications
 import com.example.safeGetBoolean
 import com.example.safeGetInt
 import com.example.safeGetLong
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayDailyTarget
 import com.example.safeGetString
 
 import android.Manifest
@@ -123,11 +125,16 @@ object ReminderScheduler {
         firebaseUid: String?,
         targetUid: String?
     ): Boolean {
-        val target = targetUid?.trim()?.takeIf { it.isNotBlank() }
-            ?: return false
+        // Round 41 Area A F3: bounded uid judge —
+        // a mega stored config uid was trim-copied
+        // and trusted as the reminder identity.
+        val target = WidgetAndFloatingBridge
+            .boundedUidOrNull(targetUid) ?: return false
         if (signedOut) return false
-        if (authAvailable && !firebaseUid.isNullOrBlank()) {
-            return firebaseUid == target
+        val firebase = WidgetAndFloatingBridge
+            .boundedUidOrNull(firebaseUid)
+        if (authAvailable && firebase != null) {
+            return firebase == target
         }
         return true
     }
@@ -166,7 +173,15 @@ object ReminderScheduler {
         ?: (savedConfigUserId != null && savedConfigUserId == uid)
 
     fun isTargetIncomplete(todayCount: Long, dailyTarget: Long): Boolean {
-        return todayCount < dailyTarget.coerceAtLeast(1L)
+        // Round 41 Area A F4: corrupt target (Int.MAX)
+        // / negative today judged clamped, matching
+        // the tray text — raw row untouched.
+        return boundedDisplayCount(todayCount) <
+            boundedDisplayDailyTarget(
+                dailyTarget.coerceIn(
+                    1L, Int.MAX_VALUE.toLong()
+                ).toInt()
+            ).toLong()
     }
 
     /**
@@ -207,7 +222,8 @@ object ReminderScheduler {
         dbOverride: AppDatabase? = null,
         todayKey: String = LocalDate.now().toString()
     ): Boolean {
-        if (userId.isBlank()) return false
+        val cleanUserId = WidgetAndFloatingBridge
+            .boundedUidOrNull(userId) ?: return false
         // Only today's completion retracts today's
         // reminder; a backdated write must not.
         if (todayKey != LocalDate.now().toString()) {
@@ -219,10 +235,10 @@ object ReminderScheduler {
                     context.applicationContext
                 )
             val profile = db.userProfileDao()
-                .getProfile(userId) ?: return false
+                .getProfile(cleanUserId) ?: return false
             if (!profile.setupCompleted) return false
             val todayCount = db.dailyCountDao()
-                .getDay(userId, todayKey)?.count ?: 0L
+                .getDay(cleanUserId, todayKey)?.count ?: 0L
             if (isTargetIncomplete(
                     todayCount,
                     profile.dailyTarget.toLong()
@@ -345,7 +361,9 @@ object ReminderScheduler {
         val prefs = context.applicationContext.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.safeGetBoolean(KEY_HAS_CFG, false)) return null
         return SavedReminderSchedule(
-            userId = prefs.safeGetString(KEY_CFG_USER_ID, null)?.takeIf { it.isNotBlank() },
+            userId = WidgetAndFloatingBridge.boundedUidOrNull(
+                prefs.safeGetString(KEY_CFG_USER_ID, null)
+            ),
             enabled = prefs.safeGetBoolean(KEY_CFG_ENABLED, true),
             r1Hour = prefs.safeGetInt(KEY_CFG_R1_HOUR, 18).coerceIn(0, 23),
             r1Minute = prefs.safeGetInt(KEY_CFG_R1_MIN, 0).coerceIn(0, 59),
@@ -364,7 +382,8 @@ object ReminderScheduler {
         r2Minute: Int
     ) {
         val existingUid = getSavedScheduleConfig(context)?.userId
-        val resolvedUid = userId?.takeIf { it.isNotBlank() } ?: existingUid
+        val resolvedUid = WidgetAndFloatingBridge
+            .boundedUidOrNull(userId) ?: existingUid
         context.applicationContext
             .getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -425,7 +444,9 @@ object ReminderScheduler {
         // out — saving a config then would resurrect one that
         // cancelAll just wiped.
         if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
-        if (userId.isNullOrBlank()) {
+        if (WidgetAndFloatingBridge
+                .boundedUidOrNull(userId) == null
+        ) {
             if (enabled) return
         } else if (!reminderUidAllowedNow(appContext, userId)) {
             return
@@ -802,16 +823,23 @@ object ReminderScheduler {
     }
 
     private suspend fun resolveReminderUserId(context: Context, db: AppDatabase): String? {
-        runCatching { Firebase.auth.currentUser?.uid }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
+        // Round 41 Area A F3: every stored source is
+        // bounded-judged; a mega config/DB uid reads
+        // as absent instead of becoming the identity.
+        WidgetAndFloatingBridge.boundedUidOrNull(
+            runCatching { Firebase.auth.currentUser?.uid }
+                .getOrNull()
+        )?.let { return it }
+        getSavedScheduleConfig(context)?.userId?.let {
             return it
         }
-        getSavedScheduleConfig(context)?.userId?.takeIf { it.isNotBlank() }?.let {
-            return it
-        }
-        WidgetAndFloatingBridge.getStoredActiveUserId(context)?.takeIf { it.isNotBlank() }?.let {
-            return it
-        }
-        return db.userProfileDao().getLatestUserId()
+        WidgetAndFloatingBridge
+            .getStoredActiveUserId(context)?.let {
+                return it
+            }
+        return WidgetAndFloatingBridge.boundedUidOrNull(
+            db.userProfileDao().getLatestUserId()
+        )
     }
 
     /**
@@ -940,7 +968,11 @@ object ReminderScheduler {
         val r1M = profile?.reminder1Minute ?: savedCfg?.r1Minute ?: 0
         val r2H = profile?.reminder2Hour ?: savedCfg?.r2Hour ?: 21
         val r2M = profile?.reminder2Minute ?: savedCfg?.r2Minute ?: 0
-        val dailyTarget = (profile?.dailyTarget ?: 2600).coerceAtLeast(1).toLong()
+        // Round 41 Area A F4: tray target clamped
+        // to 1..ONE_CRORE (was Int.MAX/day raw).
+        val dailyTarget = boundedDisplayDailyTarget(
+            profile?.dailyTarget ?: 2600
+        ).toLong()
 
         val activeSlot = slotOverride
             ?: findDueCatchUpSlots(appContext, now).firstOrNull()
@@ -1083,8 +1115,12 @@ object ReminderScheduler {
 
         val formatter = NumberFormat.getNumberInstance(Locale.US)
         val targetStr = formatter.format(dailyTarget)
-        val todayStr = formatter.format(todayCount)
-        val remainingStr = formatter.format((dailyTarget - todayCount).coerceAtLeast(0L))
+        // F4: negative / over-cap today never renders raw.
+        val displayToday = boundedDisplayCount(todayCount)
+        val todayStr = formatter.format(displayToday)
+        val remainingStr = formatter.format(
+            (dailyTarget - displayToday).coerceAtLeast(0L)
+        )
 
         val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP

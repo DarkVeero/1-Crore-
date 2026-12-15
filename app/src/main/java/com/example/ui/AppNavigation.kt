@@ -789,9 +789,27 @@ private fun AuthenticatedAppRoot(
                     }
 
                     PostLoginDestination.SETUP -> {
-                        val initialSetupName = uiState.profile?.displayName?.takeIf { it.isNotBlank() }
-                            ?: AuthFlowStore.getSignupDisplayName(context, currentUserId)
-                            ?: fallbackDisplayName
+                        // Round 41 Area A F2: bounded seed —
+                        // a corrupt mega profile/signup/
+                        // Firebase name was fed whole into
+                        // SetupScreen state and trim-scanned
+                        // on every recomposition. Each
+                        // candidate is judged through the
+                        // bounded display cap (blank-within-
+                        // cap falls through, as before);
+                        // sign-in itself is untouched.
+                        val initialSetupName =
+                            capErrorDetailTextOrNull(
+                                uiState.profile?.displayName,
+                                com.example.MAX_DISPLAY_NAME_CHARS
+                            ) ?: capErrorDetailTextOrNull(
+                                AuthFlowStore.getSignupDisplayName(
+                                    context, currentUserId
+                                ),
+                                com.example.MAX_DISPLAY_NAME_CHARS
+                            ) ?: com.example.boundedNameForDisplay(
+                                fallbackDisplayName, "Friend"
+                            )
                         SetupScreen(
                             initialName = initialSetupName,
                             initialDailyTarget = uiState.dailyTarget,

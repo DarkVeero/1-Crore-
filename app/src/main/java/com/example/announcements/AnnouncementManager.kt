@@ -3538,8 +3538,14 @@ object AnnouncementFrequencyStore {
             AnnouncementAudience.UNKNOWN -> false
             AnnouncementAudience.INCOMPLETE_DAILY_TARGET -> {
                 if (audienceContext == null) return false
-                val target = audienceContext.dailyTarget.coerceAtLeast(1).toLong()
-                audienceContext.todayCount < target
+                // Round 41 Area A F4: clamped pair.
+                val target = com.example
+                    .boundedDisplayDailyTarget(
+                        audienceContext.dailyTarget
+                    ).toLong()
+                com.example.boundedDisplayCount(
+                    audienceContext.todayCount
+                ) < target
             }
             AnnouncementAudience.INACTIVE_DAYS -> {
                 if (audienceContext == null) return false

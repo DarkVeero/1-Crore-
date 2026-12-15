@@ -36,6 +36,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.boundedDisplayCount
+import com.example.boundedDisplayDailyTarget
 import com.example.ui.MainUiState
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.StatsMilestoneBadgesSection
@@ -55,7 +57,10 @@ fun StatsScreen(uiState: MainUiState) {
     val today = uiState.currentDate
     val last14Days = (13 downTo 0).map { offset ->
         val d = today.minusDays(offset.toLong())
-        d to (byDate[d.toString()]?.count ?: 0L)
+        // Round 41 Area A F4: chart days clamped.
+        d to boundedDisplayCount(
+            byDate[d.toString()]?.count ?: 0L
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -118,7 +123,13 @@ fun StatsScreen(uiState: MainUiState) {
                         )
                         StatCell(
                             label = "BEST DAY",
-                            value = if (best != null) formatNumber(best.count) else "0",
+                            value = if (best != null) {
+                                formatNumber(
+                                    boundedDisplayCount(best.count)
+                                )
+                            } else {
+                                "0"
+                            },
                             subtext = best?.let { formatDateLabel(it.dateKey, uiState.currentDate) } ?: "No data yet",
                             modifier = Modifier.weight(1f)
                         )
@@ -329,8 +340,15 @@ internal fun last14DaysChartDescription(
     dailyTarget: Long
 ): String {
     val entries = days.joinToString(", ") { (date, count) ->
-        "${date.format(CHART_DATE_FORMATTER)}: ${formatNumber(count)}"
+        "${date.format(CHART_DATE_FORMATTER)}: " +
+            formatNumber(boundedDisplayCount(count))
     }
     return "Last 14 days chart. Daily target " +
-        "${formatNumber(dailyTarget)}. $entries"
+        "${formatNumber(
+            boundedDisplayDailyTarget(
+                dailyTarget.coerceIn(
+                    1L, Int.MAX_VALUE.toLong()
+                ).toInt()
+            ).toLong()
+        )}. $entries"
 }

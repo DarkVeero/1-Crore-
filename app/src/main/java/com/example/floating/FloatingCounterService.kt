@@ -1323,7 +1323,7 @@ fun FloatingCounterBubbleComposable(
                     // gesture fires (see onBubbleTap).
                     role = Role.Button
                     contentDescription = if (isGroupMode) {
-                        "$spokenGroupName floating button total ${formatNumber(state.activeGroupTotal)}"
+                        "$spokenGroupName floating button total ${formatNumber(state.activeGroupTotal.coerceAtLeast(0L))}"
                     } else {
                         "1 Crore floating button"
                     }
@@ -1363,7 +1363,7 @@ fun FloatingCounterBubbleComposable(
                         )
                     }
                     Text(
-                        text = formatNumber(state.activeGroupTotal),
+                        text = formatNumber(state.activeGroupTotal.coerceAtLeast(0L)),
                         style = MaterialTheme.typography.titleSmall.copy(
                             fontSize = 14.sp,
                             lineHeight = 16.sp,
