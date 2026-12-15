@@ -352,7 +352,8 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     suspend fun searchKeyword(question: String): QaSearchOutcome {
         val key = cacheKey(question)
         searchCache[key]?.let { cached ->
-            if (System.currentTimeMillis() - cached.atMillis < SEARCH_CACHE_TTL_MILLIS) {
+            // Round 12 Area C (P3-6): backwards clock = stale.
+            if (isCacheFresh(cached.atMillis, System.currentTimeMillis(), SEARCH_CACHE_TTL_MILLIS)) {
                 return cached.outcome
             }
         }

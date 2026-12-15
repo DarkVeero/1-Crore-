@@ -572,31 +572,47 @@ object AnnouncementNotificationHelper {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
         return runCatching {
             val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-            connection.connectTimeout = 5000
-            connection.readTimeout = 8000
-            connection.doInput = true
-            connection.connect()
-            if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) return null
-            val bytes = connection.inputStream.use { stream ->
-                val buffer = ByteArray(8192)
-                val out = java.io.ByteArrayOutputStream()
-                var read: Int
-                var total = 0
-                while (stream.read(buffer).also { read = it } != -1) {
-                    total += read
-                    if (total > 4 * 1024 * 1024) return null
-                    out.write(buffer, 0, read)
+            // Round 12 Area C (P3-4): disconnect on EVERY path —
+            // non-OK, oversized, undecodable and thrown alike.
+            // The connection was never disconnected, so each
+            // banner fetch held its socket until GC/timeout.
+            try {
+                connection.connectTimeout = 5000
+                connection.readTimeout = 8000
+                connection.doInput = true
+                connection.connect()
+                if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) {
+                    return@runCatching null
                 }
-                out.toByteArray()
+                val bytes = connection.inputStream.use { stream ->
+                    val buffer = ByteArray(8192)
+                    val out = java.io.ByteArrayOutputStream()
+                    var read: Int
+                    var total = 0
+                    while (stream.read(buffer).also { read = it } != -1) {
+                        total += read
+                        if (total > 4 * 1024 * 1024) return@runCatching null
+                        out.write(buffer, 0, read)
+                    }
+                    out.toByteArray()
+                }
+                val bounds = android.graphics.BitmapFactory.Options()
+                    .apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory
+                    .decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    return@runCatching null
+                }
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                var sampleSize = 1
+                while (longest / sampleSize > 1024) sampleSize *= 2
+                val options = android.graphics.BitmapFactory.Options()
+                    .apply { inSampleSize = sampleSize }
+                android.graphics.BitmapFactory
+                    .decodeByteArray(bytes, 0, bytes.size, options)
+            } finally {
+                runCatching { connection.disconnect() }
             }
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            val longest = maxOf(bounds.outWidth, bounds.outHeight)
-            var sampleSize = 1
-            while (longest / sampleSize > 1024) sampleSize *= 2
-            val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
         }.getOrNull()
     }
 

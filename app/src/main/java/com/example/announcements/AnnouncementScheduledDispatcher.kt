@@ -472,6 +472,12 @@ object AnnouncementScheduledDispatcher {
                     item, ownerUid, storeOwner, pendingOwner
                 )
             ) continue
+            // Round 12 Area C (P3-5): never re-arm (or dispatch)
+            // a tombstoned item — a stored copy that outlived
+            // its delete was armed again on every app start /
+            // boot. Version-aware, fresh read per item, the
+            // armFuture rule.
+            if (tombstoneBlocksItem(appContext, ownerUid, item)) continue
             // Fix 113 (Round 6 P2-1): never re-arm an alarm for a paused
             // announcement — a reload must not resurrect its push.
             if (!item.active) continue

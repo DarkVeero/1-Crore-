@@ -1405,7 +1405,12 @@ object LocalDataSync {
                     // type='notes' readiness/merge queries.
                     type = obj.strOr("type", "book").trim().lowercase()
                         .ifBlank { "book" },
-                    source = obj.strOr("source", "drive").ifBlank { "drive" },
+                    // Round 12 Area C (P3-3): normalize source /
+                    // language like type — " DawatEIslami " /
+                    // " UR " rows missed the exact
+                    // source/language comparisons downstream.
+                    source = obj.strOr("source", "drive").trim().lowercase()
+                        .ifBlank { "drive" },
                     driveUrl = obj.strOr("driveUrl", ""),
                     downloadUrl = obj.strOr("downloadUrl", ""),
                     coverUrl = obj.strOr("coverUrl", ""),
@@ -1422,7 +1427,8 @@ object LocalDataSync {
                     year = obj.strOrNull("year")?.takeIf { !(it.length == 4 && it.all { c -> c.isDigit() }) },
                     yearUr = obj.strOrNull("yearUr"),
                     audience = obj.strOrNull("audience"),
-                    language = obj.strOr("language", "ur").ifBlank { "ur" },
+                    language = obj.strOr("language", "ur").trim().lowercase()
+                        .ifBlank { "ur" },
                     sizeBytes = obj.optLong("sizeBytes", 0L),
                     sizeMB = obj.optDouble("sizeMB", 0.0),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),

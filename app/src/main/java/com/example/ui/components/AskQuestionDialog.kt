@@ -79,6 +79,7 @@ import com.example.qa.QaConfigStore
 import com.example.qa.QaEntry
 import com.example.qa.QaRepository
 import com.example.qa.QaTopicRow
+import com.example.qa.runCatchingCancellable
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -909,7 +910,11 @@ fun AskQuestionDialog(
                 bookTopicResults = outcome.entries
                 bookTopicLoading = false
                 if (isOnline && outcome.rerankable && outcome.entries.size >= 2) {
-                    val reranked = runCatching {
+                    // Round 12 Area C (P3-1): runCatchingCancellable —
+                    // plain runCatching swallowed cancellation and
+                    // the dead scope kept writing state / logging
+                    // the question as unanswered.
+                    val reranked = runCatchingCancellable {
                         bookRepository.rerankTopicBooks(query, outcome.entries)
                     }.getOrNull()
                     if (reranked != null && token == searchToken && bookTopicQuery == query) {
@@ -1061,7 +1066,7 @@ fun AskQuestionDialog(
                     // rerank is skipped offline — the keyword match
                     // shows directly.
                     if (isOnline && books.aiFindable && books.entries.isNotEmpty()) {
-                        val reranked = runCatching {
+                        val reranked = runCatchingCancellable {
                             bookRepository.rerankBooks(question, books.entries)
                         }.getOrNull()
                         if (reranked != null && token == searchToken && page == 0) {
@@ -1126,7 +1131,7 @@ fun AskQuestionDialog(
                         // Stage 1 found nothing, so the unanswered
                         // log below waits for it instead of firing
                         // at once on an empty first pass.
-                        val found = runCatching {
+                        val found = runCatchingCancellable {
                             qaRepository.aiFindAnswers(question, outcome.entries)
                         }.getOrNull()
                         if (found != null) {

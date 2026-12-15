@@ -145,6 +145,26 @@ internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<
         Result.failure(e)
     }
 
+/**
+ * Round 12 Area C (P3-6): a TTL cache entry is fresh only when
+ * its age is in [0, ttl). A backwards clock jump made the age
+ * negative, which the old `age < ttl` check read as fresh —
+ * the entry then stayed "fresh" until the clock caught back
+ * up past cachedAt + ttl.
+ */
+internal fun isCacheFresh(cachedAtMillis: Long, nowMillis: Long, ttlMillis: Long): Boolean =
+    (nowMillis - cachedAtMillis) in 0 until ttlMillis
+
+// Round 12 Area C (owner-decision text): the website pill text
+// is cloud-set; bound its display length so an over-long value
+// cannot stretch the pill across the card. Blank/absent keeps
+// the built-in default, exactly as before.
+internal const val MAX_WEBSITE_BUTTON_TEXT_LENGTH = 40
+
+internal fun boundedWebsiteButtonText(raw: String?): String =
+    raw?.trim()?.take(MAX_WEBSITE_BUTTON_TEXT_LENGTH)
+        ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_BUTTON_TEXT
+
 object QaConfigStore {
     private const val CONFIG_DOC_ID = "main"
     private const val CACHE_TTL_MILLIS = 60L * 60L * 1000L // 1 hour
@@ -162,7 +182,7 @@ object QaConfigStore {
      */
     suspend fun fetch(context: Context): QaConfig {
         val now = System.currentTimeMillis()
-        cached?.let { if (now - cachedAtMillis < CACHE_TTL_MILLIS) return it }
+        cached?.let { if (isCacheFresh(cachedAtMillis, now, CACHE_TTL_MILLIS)) return it }
         val loaded = try {
             val firestore = FirebaseFirestore.getInstance(
                 context.applicationContext.getString(R.string.firestore_database_id)
@@ -192,8 +212,9 @@ object QaConfigStore {
                         ?.mapNotNull { it as? String }
                         ?.filter { it.isNotBlank() }
                         ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar"),
-                    websiteButtonText = (data["websiteButtonText"] as? String)
-                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_BUTTON_TEXT,
+                    websiteButtonText = boundedWebsiteButtonText(
+                        data["websiteButtonText"] as? String
+                    ),
                     websiteUrl = (data["websiteUrl"] as? String)
                         ?.takeIf { it.isNotBlank() } ?: DEFAULT_WEBSITE_URL
                 )

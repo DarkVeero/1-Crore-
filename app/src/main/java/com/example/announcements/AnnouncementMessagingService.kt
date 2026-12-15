@@ -444,7 +444,13 @@ class AnnouncementFcmRetryWorker(
             // See scheduleMidnightRetryIfCapBlocked below.
             scheduleMidnightRetryIfCapBlocked(applicationContext)
             Result.success()
-        }.getOrDefault(Result.retry())
+        }.getOrElse { e ->
+            // Round 12 Area C (P3-2): cancellation is not a
+            // failure to retry — plain getOrDefault swallowed
+            // it and reported retry from a cancelled worker.
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Result.retry()
+        }
     }
 
     // Fix (Round 11 C-NEW-7): after this run, if a non-urgent item is
@@ -489,6 +495,9 @@ class AnnouncementFcmRetryWorker(
                 nowMillis = now
             )
         }.onFailure { e ->
+            // Round 12 Area C (P3-2): a cancelled worker must
+            // not arm the midnight retry from its dead scope.
+            if (e is kotlinx.coroutines.CancellationException) throw e
             Log.w(TAG, "scheduleMidnightRetryIfCapBlocked: audience resolution failed; arming midnight retry anyway", e)
         }.getOrNull()
         val userId = audienceContext?.first

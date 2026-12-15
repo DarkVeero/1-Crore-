@@ -748,7 +748,10 @@ fun ScheduleAnnouncementDialog(
 
                             val cleanLink = linkUrl.trim()
                             if (isLinkType && !isValidHttpUrl(cleanLink)) {
-                                validationError = "Please enter a valid https:// link URL."
+                                // Round 12 Area C: message matches
+                                // isValidHttpUrl — http:// is
+                                // accepted too (policy unchanged).
+                                validationError = "Link URL must start with https:// or http://."
                                 return@BlackPillButton
                             }
 
