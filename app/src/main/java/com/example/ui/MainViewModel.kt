@@ -46,6 +46,7 @@ import com.example.groups.GroupJoinFailureKind
 import com.example.groups.PendingInviteStore
 import com.example.groups.dropFutureGroupDays
 import com.example.groups.filterDaysFromGroupAndJoin
+import com.example.groups.freshOtherMemberHistoryDays
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizedSelfGroupDaysMerge
@@ -5992,29 +5993,77 @@ class MainViewModel(
         ) {
             val result = GroupRepository.fetchMemberHistory(appContext, groupId, memberId)
             if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
+            // Round 23 Area B F2: re-read the FRESH group
+            // after the fetch — the group/member captured
+            // at open predates a removal landed during the
+            // fetch, and the old code still displayed the
+            // removed member's days sanitized against the
+            // stale row. The registry re-read
+            // (getGroupsForUser) also drops a group the
+            // viewer left/was removed from or deleted
+            // locally; an account switch mid-fetch shows
+            // nothing either. No fresh viewer/member
+            // roster = no display, whatever the fetch
+            // returned.
+            val freshGroup = if (groupActorStillCurrent(currentUserId)) {
+                GroupRepository.getGroupsForUser(appContext, currentUserId)
+                    .firstOrNull { it.id == groupId }
+            } else {
+                null
+            }
+            val freshMember = freshGroup?.members
+                ?.firstOrNull { it.userId == memberId }
+            fun showMembersOnly() {
+                memberHistoryStateFlow.value = MemberHistoryUiState(
+                    groupId = groupId,
+                    memberId = memberId,
+                    displayName = displayName,
+                    days = emptyList(),
+                    dailyTarget = 0,
+                    isLoading = false,
+                    errorMessage =
+                        "This history is only available to group members."
+                )
+            }
+            if (freshGroup == null || freshMember == null ||
+                freshGroup.members.none { it.userId == currentUserId }
+            ) {
+                showMembersOnly()
+                return@launchTracked
+            }
             result.fold(
                 onSuccess = { doc ->
-                    // Fix 321: same creation-date guard — a doc written
-                    // by the member's OLD app carries personal days from
-                    // before the group existed; they never show here.
-                    val days = sanitizeGroupMemberDays(filterDaysFromGroupAndJoin(doc.days, group.createdAtMillis, member.joinedAtMillis), member).entries.map { (dateKey, count) ->
-                        DailyCountEntity(
-                            userId = memberId,
-                            dateKey = dateKey,
-                            count = count,
-                            pendingSync = false,
-                            dailyTarget = doc.dailyTarget
+                    // Fix 321 creation-date guard + Round 23
+                    // F2: filter/sanitize against the FRESH
+                    // group/member, never the captured row.
+                    val freshDays = freshOtherMemberHistoryDays(
+                        freshGroup, currentUserId, memberId, doc.days
+                    )
+                    if (freshDays == null) {
+                        showMembersOnly()
+                    } else {
+                        val days = freshDays.entries.map { (dateKey, count) ->
+                            DailyCountEntity(
+                                userId = memberId,
+                                dateKey = dateKey,
+                                count = count,
+                                pendingSync = false,
+                                dailyTarget = doc.dailyTarget
+                            )
+                        }
+                        memberHistoryStateFlow.value = MemberHistoryUiState(
+                            groupId = groupId,
+                            memberId = memberId,
+                            displayName = doc.displayName.trim().ifBlank {
+                                freshMember.displayName.trim()
+                                    .ifBlank { displayName }
+                            },
+                            days = days,
+                            dailyTarget = doc.dailyTarget,
+                            isLoading = false,
+                            errorMessage = null
                         )
                     }
-                    memberHistoryStateFlow.value = MemberHistoryUiState(
-                        groupId = groupId,
-                        memberId = memberId,
-                        displayName = doc.displayName.trim().ifBlank { displayName },
-                        days = days,
-                        dailyTarget = doc.dailyTarget,
-                        isLoading = false,
-                        errorMessage = null
-                    )
                 },
                 onFailure = { err ->
                     memberHistoryStateFlow.value = MemberHistoryUiState(

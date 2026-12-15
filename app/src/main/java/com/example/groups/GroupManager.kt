@@ -426,6 +426,30 @@ data class PreparedInviteLinkCopy(
     val inviteCode: String = ""
 )
 
+/**
+ * Round 23 Area B F1: an invite-publish verdict is bound
+ * to ONE code. [boundCode] is the code the publish
+ * transaction proved resolves ([ShareInviteOutcome.Published]),
+ * or — for the warn-and-share [ShareInviteOutcome.Unpublished]
+ * arm — the code that publish attempt actually carried
+ * (including a code the attempt itself minted/adopted
+ * while healing). A verdict for code X must never hand
+ * out whatever code Y the local registry holds when the
+ * publish lands: Y is unproven and may be dead or
+ * another group's colliding code. Callers compare the
+ * CURRENT local code against [boundCode] and republish
+ * (or block) on a mismatch.
+ */
+internal data class InvitePublishVerdict(
+    val outcome: ShareInviteOutcome,
+    val boundCode: String = ""
+)
+
+/** Round 23 Area B F1: republish the current code, or use the verdict. */
+internal enum class InvitePublishBoundStep {
+    UseVerdict, RepublishCurrent
+}
+
 object GroupRepository {
 
     // Round 7 Area A P1: account-deletion guard for the group
@@ -9314,13 +9338,134 @@ object GroupRepository {
     }
 
     /**
+     * Round 23 Area B F1: publish attempts one copy/share
+     * tap may spend chasing a code that keeps changing
+     * under it (initial publish + republishes of the
+     * current code). Bounded so a churning registry
+     * settles as NotReady/blocked, never a publish loop.
+     */
+    internal const val MAX_BOUND_INVITE_PUBLISH_ATTEMPTS = 3
+
+    /**
+     * Round 23 Area B F1 (copy): a Published verdict for
+     * code X copies ONLY X, and only while the current
+     * local code still IS X exactly (the Round 22
+     * exact-only copy contract). Current Y (a refresh /
+     * regeneration landed during the publish) is
+     * unproven — republish Y to prove it, bounded; still
+     * mismatched after that, copy nothing (NotReady). A
+     * current code that merely normalizes to X
+     * (abc234 / ABC-234) keeps the exact-only verdict
+     * (BlockedInvalidCode), never a republish loop over
+     * the same normalized code. Non-Published verdicts
+     * copy nothing whatever the current code is.
+     */
+    internal fun copyInvitePublishBoundStep(
+        currentCode: String,
+        verdict: InvitePublishVerdict,
+        publishAttempts: Int
+    ): InvitePublishBoundStep =
+        if (verdict.outcome == ShareInviteOutcome.Published &&
+            currentCode != verdict.boundCode &&
+            GroupLogic.normalizeInviteCode(currentCode) !=
+            verdict.boundCode &&
+            publishAttempts < MAX_BOUND_INVITE_PUBLISH_ATTEMPTS
+        ) {
+            InvitePublishBoundStep.RepublishCurrent
+        } else {
+            InvitePublishBoundStep.UseVerdict
+        }
+
+    /** Round 23 Area B F1 (copy): terminal outcome once no republish runs. */
+    internal fun copyInviteLinkBoundOutcome(
+        currentCode: String,
+        verdict: InvitePublishVerdict
+    ): CopyInviteLinkOutcome = when {
+        verdict.outcome != ShareInviteOutcome.Published ->
+            copyInviteLinkDecision(
+                exactCode = InviteLink.isExactInviteCode(currentCode),
+                publishOwed = true,
+                publishOutcome = verdict.outcome
+            )
+        currentCode == verdict.boundCode &&
+            InviteLink.isExactInviteCode(verdict.boundCode) ->
+            CopyInviteLinkOutcome.Ready
+        GroupLogic.normalizeInviteCode(currentCode) ==
+            verdict.boundCode ->
+            // Proven code, but the stored form is not the
+            // exact shape copy requires (Round 22).
+            CopyInviteLinkOutcome.BlockedInvalidCode
+        else ->
+            // Published X, current Y, republishes spent:
+            // Y was never proven — copy nothing.
+            CopyInviteLinkOutcome.NotReady
+    }
+
+    /**
+     * Round 23 Area B F1 (share): a shareable verdict
+     * (Published, or Unpublished warn-and-share) is bound
+     * to its code the same way. Current Y differing from
+     * the bound code is republished so Y gets its own
+     * verdict — Y may be another group's colliding code,
+     * and the X verdict says nothing about it. A current
+     * code that normalizes to the bound code shares the
+     * BOUND code (abc234 stored, ABC234 proven/attempted);
+     * an invalid current code that is the very code just
+     * attempted (legacy heal could not fix it) settles
+     * BlockedInvalidCode instead of republishing it.
+     */
+    internal fun shareInvitePublishBoundStep(
+        currentCode: String,
+        verdict: InvitePublishVerdict,
+        publishAttempts: Int
+    ): InvitePublishBoundStep =
+        if ((verdict.outcome == ShareInviteOutcome.Published ||
+                verdict.outcome == ShareInviteOutcome.Unpublished) &&
+            GroupLogic.normalizeInviteCode(currentCode) !=
+            verdict.boundCode &&
+            publishAttempts < MAX_BOUND_INVITE_PUBLISH_ATTEMPTS
+        ) {
+            InvitePublishBoundStep.RepublishCurrent
+        } else {
+            InvitePublishBoundStep.UseVerdict
+        }
+
+    /** Round 23 Area B F1 (share): terminal outcome once no republish runs. */
+    internal fun shareInviteBoundOutcome(
+        currentCode: String,
+        verdict: InvitePublishVerdict
+    ): ShareInviteOutcome = when {
+        verdict.outcome != ShareInviteOutcome.Published &&
+            verdict.outcome != ShareInviteOutcome.Unpublished ->
+            verdict.outcome
+        !InviteLink.isValidInviteCode(currentCode) ->
+            ShareInviteOutcome.BlockedInvalidCode
+        GroupLogic.normalizeInviteCode(currentCode) ==
+            verdict.boundCode ->
+            verdict.outcome
+        else ->
+            // Shareable verdict for X, current Y,
+            // republishes spent: Y is unproven and may
+            // belong to another group — block the share.
+            ShareInviteOutcome.BlockedCollision
+    }
+
+    /**
      * Owner order (Round 21): verify the invite link may be
      * copied. Membership is proven like Share; the
      * publish runs first (same transaction as Share)
-     * and only a Published outcome — with the CURRENT
-     * local exact code, a collision regeneration may have
-     * minted a fresh one — is Ready. Unpublished/invalid/
-     * collision/not-member copy nothing.
+     * and only a Published verdict is Ready.
+     * Round 23 Area B F1: that verdict is bound to the
+     * code it proved — the old code published local X,
+     * then copied whatever current Y the registry held
+     * when the publish landed, and Y was never proven
+     * (dead, or another group's). Current != proven
+     * republishes the current code to prove IT (bounded);
+     * still mismatched copies nothing (NotReady). The
+     * copied code is the proven bound code itself, so
+     * the full link handed to the clipboard is the one
+     * publication proved. Unpublished/invalid/collision/
+     * not-member copy nothing.
      */
     suspend fun prepareInviteLinkCopy(
         context: Context,
@@ -9337,10 +9482,6 @@ object GroupRepository {
                 CopyInviteLinkOutcome.BlockedNotMember
             )
         }
-        val local = getGroupById(appContext, group.id)
-            ?: return PreparedInviteLinkCopy(
-                CopyInviteLinkOutcome.BlockedNotMember
-            )
         // Publication is proven by the publish transaction
         // on EVERY copy tap: no pending flag on this phone
         // does not prove the invite doc exists (creator
@@ -9363,40 +9504,72 @@ object GroupRepository {
             )
         }
         try {
-            markPendingInvitePublishSync(
-                appContext, group.id, pending = true,
-                userId = healedCreatorUserId(local)
-            )
-            val outcome = runCatchingCancellable {
-                writeGroupInviteOutcome(appContext, local)
-            }.getOrElse { err ->
-                Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
-                ShareInviteOutcome.Unpublished
-            }
-            if (!inviteMembershipValid(appContext, group.id, actorUserId)) {
-                return PreparedInviteLinkCopy(
-                    CopyInviteLinkOutcome.BlockedNotMember
+            var publishAttempts = 0
+            while (true) {
+                // Membership + the attempt's group are
+                // re-read every attempt: a republish must
+                // carry the CURRENT code, and a member who
+                // left/was removed mid-publish neither
+                // republishes nor copies.
+                if (!inviteMembershipValid(
+                        appContext, group.id, actorUserId
+                    )
+                ) {
+                    return PreparedInviteLinkCopy(
+                        CopyInviteLinkOutcome.BlockedNotMember
+                    )
+                }
+                val attemptGroup = getGroupById(appContext, group.id)
+                    ?: return PreparedInviteLinkCopy(
+                        CopyInviteLinkOutcome.BlockedNotMember
+                    )
+                markPendingInvitePublishSync(
+                    appContext, group.id, pending = true,
+                    userId = healedCreatorUserId(attemptGroup)
                 )
-            }
-            val current = getGroupById(appContext, group.id)
-                ?: return PreparedInviteLinkCopy(
-                    CopyInviteLinkOutcome.BlockedNotMember
+                publishAttempts++
+                val verdict = runCatchingCancellable {
+                    writeGroupInviteOutcome(appContext, attemptGroup)
+                }.getOrElse { err ->
+                    Log.w(
+                        LOG_TAG,
+                        "Invite publish failed for ${group.id}", err
+                    )
+                    InvitePublishVerdict(
+                        ShareInviteOutcome.Unpublished,
+                        GroupLogic.normalizeInviteCode(
+                            attemptGroup.inviteCode
+                        )
+                    )
+                }
+                if (!inviteMembershipValid(
+                        appContext, group.id, actorUserId
+                    )
+                ) {
+                    return PreparedInviteLinkCopy(
+                        CopyInviteLinkOutcome.BlockedNotMember
+                    )
+                }
+                val current = getGroupById(appContext, group.id)
+                    ?: return PreparedInviteLinkCopy(
+                        CopyInviteLinkOutcome.BlockedNotMember
+                    )
+                if (copyInvitePublishBoundStep(
+                        current.inviteCode, verdict, publishAttempts
+                    ) == InvitePublishBoundStep.RepublishCurrent
+                ) {
+                    continue
+                }
+                val decision = copyInviteLinkBoundOutcome(
+                    current.inviteCode, verdict
                 )
-            val decision = copyInviteLinkDecision(
-                exactCode = InviteLink.isExactInviteCode(current.inviteCode),
-                publishOwed = true,
-                publishOutcome = outcome
-            )
-            return if (decision == CopyInviteLinkOutcome.Ready &&
-                InviteLink.isExactInviteCode(current.inviteCode)
-            ) {
-                PreparedInviteLinkCopy(decision, current.inviteCode)
-            } else if (decision == CopyInviteLinkOutcome.Ready) {
-                PreparedInviteLinkCopy(
-                    CopyInviteLinkOutcome.BlockedInvalidCode
-                )
-            } else {
-                PreparedInviteLinkCopy(decision)
+                return if (decision == CopyInviteLinkOutcome.Ready) {
+                    // The PROVEN code, never a re-read
+                    // current code the verdict did not cover.
+                    PreparedInviteLinkCopy(decision, verdict.boundCode)
+                } else {
+                    PreparedInviteLinkCopy(decision)
+                }
             }
         } finally {
             _shareInviteBusyGroupIds.update { it - group.id }
@@ -9411,6 +9584,13 @@ object GroupRepository {
      * sending invitees into that group. Unpublished (offline /
      * not creator / timeout) still shares with a warning: the
      * code is this group's own and the pending retry heals it.
+     * Round 23 Area B F1: either verdict is bound to the
+     * code it proved/attempted — the old code then shared
+     * whatever current Y the registry held, and Y could be
+     * another group's colliding code the X verdict never
+     * judged. Current != bound republishes Y for its own
+     * verdict (bounded); still mismatched blocks the
+     * share, and the message carries the bound code.
      * P3: the publish runs in [sharePublishScope] with the
      * pending flag marked first, so leaving the screen neither
      * cancels it before the flag lands nor frees the busy
@@ -9466,48 +9646,98 @@ object GroupRepository {
                 }
                 fun shareMembershipValid(): Boolean =
                     inviteMembershipValid(appContext, group.id, actorUserId)
-                if (!shareMembershipValid()) {
-                    return@async ShareInviteOutcome.BlockedNotMember
+                // Round 23 Area B F1: publish from the
+                // CURRENT local copy (never the detail
+                // snapshot), and bind the share to the
+                // verdict's code. A code that changed
+                // under the publish is republished for its
+                // own verdict; a verdict that still does
+                // not cover the current code blocks.
+                var publishAttempts = 0
+                var currentGroup: GroupItem? = null
+                var boundVerdict: InvitePublishVerdict? = null
+                var outcome: ShareInviteOutcome? = null
+                while (outcome == null) {
+                    if (!shareMembershipValid()) {
+                        return@async ShareInviteOutcome.BlockedNotMember
+                    }
+                    val attemptGroup = getGroupById(appContext, group.id)
+                        ?: return@async ShareInviteOutcome.BlockedNotMember
+                    // Owed from the first instant: a process death
+                    // mid-publish still retries on refresh. A landed
+                    // publish clears it (clearAllPendingInvitePublish).
+                    markPendingInvitePublishSync(
+                        appContext, group.id, pending = true,
+                        userId = healedCreatorUserId(attemptGroup)
+                    )
+                    publishAttempts++
+                    val verdict = runCatchingCancellable {
+                        writeGroupInviteOutcome(appContext, attemptGroup)
+                    }.getOrElse { err ->
+                        Log.w(
+                            LOG_TAG,
+                            "Invite publish failed for ${group.id}", err
+                        )
+                        InvitePublishVerdict(
+                            ShareInviteOutcome.Unpublished,
+                            GroupLogic.normalizeInviteCode(
+                                attemptGroup.inviteCode
+                            )
+                        )
+                    }
+                    // Round 15 P2-2: BlockedNotMember here means
+                    // the publish transaction PROVED the sharer
+                    // is no longer a cloud member, or the group
+                    // is gone — the local membership recheck
+                    // below cannot see either, so block now.
+                    if (verdict.outcome ==
+                        ShareInviteOutcome.BlockedCollision ||
+                        verdict.outcome ==
+                        ShareInviteOutcome.BlockedInvalidCode ||
+                        verdict.outcome ==
+                        ShareInviteOutcome.BlockedNotMember
+                    ) {
+                        return@async verdict.outcome
+                    }
+                    // Round 14 P3-3: no local copy = deleted/left
+                    // during the publish — never fall back to the
+                    // stale snapshot; membership re-verified too.
+                    if (!shareMembershipValid()) {
+                        return@async ShareInviteOutcome.BlockedNotMember
+                    }
+                    val current = getGroupById(appContext, group.id)
+                        ?: return@async ShareInviteOutcome.BlockedNotMember
+                    if (shareInvitePublishBoundStep(
+                            current.inviteCode, verdict, publishAttempts
+                        ) == InvitePublishBoundStep.RepublishCurrent
+                    ) {
+                        continue
+                    }
+                    val terminal = shareInviteBoundOutcome(
+                        current.inviteCode, verdict
+                    )
+                    if (terminal != verdict.outcome) {
+                        // Current code the verdict does not
+                        // cover (mismatch with republishes
+                        // spent, or invalid): block, never
+                        // share it under the X verdict.
+                        return@async terminal
+                    }
+                    currentGroup = current
+                    boundVerdict = verdict
+                    outcome = terminal
                 }
-                // Owed from the first instant: a process death
-                // mid-publish still retries on refresh. A landed
-                // publish clears it (clearAllPendingInvitePublish).
-                markPendingInvitePublishSync(
-                    appContext, group.id, pending = true,
-                    userId = healedCreatorUserId(group)
+                // The message carries the BOUND code (the
+                // proven/attempted one), with the current
+                // group's name — never a re-read code the
+                // verdict did not cover. A collision
+                // regeneration's fresh code arrives as the
+                // bound code, so P3-14 still shares it.
+                val shareGroup = currentGroup!!.copy(
+                    inviteCode = boundVerdict!!.boundCode
                 )
-                val outcome = runCatchingCancellable {
-                    writeGroupInviteOutcome(appContext, group)
-                }.getOrElse { err ->
-                    Log.w(LOG_TAG, "Invite publish failed for ${group.id}", err)
-                    ShareInviteOutcome.Unpublished
-                }
-                // Round 15 P2-2: BlockedNotMember here means
-                // the publish transaction PROVED the sharer
-                // is no longer a cloud member, or the group
-                // is gone — the local membership recheck
-                // below cannot see either, so block now.
-                if (outcome == ShareInviteOutcome.BlockedCollision ||
-                    outcome == ShareInviteOutcome.BlockedInvalidCode ||
-                    outcome == ShareInviteOutcome.BlockedNotMember
-                ) {
-                    return@async outcome
-                }
-                // P3-14: a collision regeneration may have minted a
-                // fresh code — share the CURRENT local copy's code.
-                // Round 14 P3-3: no local copy = deleted/left
-                // during the publish — never fall back to the
-                // stale snapshot; membership re-verified too.
-                if (!shareMembershipValid()) {
-                    return@async ShareInviteOutcome.BlockedNotMember
-                }
-                val currentGroup = getGroupById(appContext, group.id)
-                    ?: return@async ShareInviteOutcome.BlockedNotMember
-                if (!InviteLink.isValidInviteCode(currentGroup.inviteCode)) {
-                    return@async ShareInviteOutcome.BlockedInvalidCode
-                }
                 val message = GroupLogic.buildMergedWhatsAppInviteMessage(
-                    group = currentGroup
+                    group = shareGroup
                 )
                 lastSharedInviteMessageForTest = message
                 withContext(Dispatchers.Main) {
@@ -9516,7 +9746,7 @@ object GroupRepository {
                         putExtra(Intent.EXTRA_TEXT, message)
                         putExtra(
                             Intent.EXTRA_SUBJECT,
-                            "Join ${GroupLogic.sanitizeShareGroupName(currentGroup.name)} on 1 Crore"
+                            "Join ${GroupLogic.sanitizeShareGroupName(shareGroup.name)} on 1 Crore"
                         )
                     }
                     // P3-8: WhatsApp Business counts too —
@@ -9549,7 +9779,7 @@ object GroupRepository {
                         appContext.startActivity(chooser)
                     }
                 }
-                outcome
+                outcome!!
             } finally {
                 _shareInviteBusyGroupIds.update { it - group.id }
             }
@@ -9822,8 +10052,8 @@ object GroupRepository {
         group: GroupItem,
         collisionAttempts: Int = 0
     ): Boolean =
-        writeGroupInviteOutcome(context, group, collisionAttempts) ==
-            ShareInviteOutcome.Published
+        writeGroupInviteOutcome(context, group, collisionAttempts)
+            .outcome == ShareInviteOutcome.Published
 
     // Round 9 Area B Share P2: the outcome form — a known
     // collision (including a regeneration that failed or may
@@ -9836,8 +10066,17 @@ object GroupRepository {
         // Round 16 Area B P2-3: one creator-heal + republish
         // per call, never a loop.
         creatorHealAttempted: Boolean = false
-    ): ShareInviteOutcome {
-        if (!GROUPS_CLOUD_SYNC_ENABLED) return ShareInviteOutcome.Unpublished
+    ): InvitePublishVerdict {
+        // Round 23 Area B F1: every verdict carries the
+        // code it proved/attempted (boundCode) — callers
+        // must never hand out a different current code
+        // under this verdict.
+        if (!GROUPS_CLOUD_SYNC_ENABLED) {
+            return InvitePublishVerdict(
+                ShareInviteOutcome.Unpublished,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
+        }
         // Round 8 Share S4: every early return below still
         // MARKS the publish pending (keyed to the creator).
         // The old bare `return false` shared a dead link with
@@ -9850,7 +10089,10 @@ object GroupRepository {
                 context, group.id, pending = true,
                 userId = healedCreatorUserId(group)
             )
-            return ShareInviteOutcome.Unpublished
+            return InvitePublishVerdict(
+                ShareInviteOutcome.Unpublished,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull()
         if (authUser == null || authUser.uid.isBlank()) {
@@ -9858,7 +10100,10 @@ object GroupRepository {
                 context, group.id, pending = true,
                 userId = healedCreatorUserId(group)
             )
-            return ShareInviteOutcome.Unpublished
+            return InvitePublishVerdict(
+                ShareInviteOutcome.Unpublished,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         val code = GroupLogic.normalizeInviteCode(group.inviteCode)
         if (!isValidFirestoreId(group.id)) {
@@ -9866,7 +10111,9 @@ object GroupRepository {
                 context, group.id, pending = true,
                 userId = healedCreatorUserId(group)
             )
-            return ShareInviteOutcome.BlockedInvalidCode
+            return InvitePublishVerdict(
+                ShareInviteOutcome.BlockedInvalidCode, code
+            )
         }
         if (!InviteLink.isValidInviteCode(code)) {
             // Round 18 Area B P3-7: a legacy 4..10-char code
@@ -10095,7 +10342,9 @@ object GroupRepository {
                         // entry (+ backoff), not just the
                         // current creator's.
                         clearAllPendingInvitePublish(context, group.id)
-                        ShareInviteOutcome.Published
+                        InvitePublishVerdict(
+                            ShareInviteOutcome.Published, code
+                        )
                     }
                     InvitePublishResult.Collision -> {
                         // Round 3 Area B P3-14: the code belongs to
@@ -10140,7 +10389,10 @@ object GroupRepository {
                             // Known collision, no fresh code:
                             // the local code is another
                             // group's — never share it.
-                            ShareInviteOutcome.BlockedCollision
+                            InvitePublishVerdict(
+                                ShareInviteOutcome.BlockedCollision,
+                                code
+                            )
                         }
                     }
                     InvitePublishResult.NotCreatorMember,
@@ -10163,7 +10415,10 @@ object GroupRepository {
                                 userId = healedCreatorUserId(group)
                             )
                         }
-                        shareOutcomeForInvitePublishResult(publish)
+                        InvitePublishVerdict(
+                            shareOutcomeForInvitePublishResult(publish),
+                            code
+                        )
                     }
                     InvitePublishResult.CreatorHealNeeded -> {
                         // Owed by the healed creator (superseded
@@ -10182,7 +10437,9 @@ object GroupRepository {
                         )
                         val snapshot = creatorHealSnapshot.get()
                         if (creatorHealAttempted || snapshot == null) {
-                            ShareInviteOutcome.Unpublished
+                            InvitePublishVerdict(
+                                ShareInviteOutcome.Unpublished, code
+                            )
                         } else {
                             when (healGroupCreatorInFirestore(
                                 context, snapshot, actorUserId
@@ -10201,10 +10458,16 @@ object GroupRepository {
                                         context,
                                         "invite|${group.id}|$effectiveCreator"
                                     )
-                                    ShareInviteOutcome.Unpublished
+                                    InvitePublishVerdict(
+                                        ShareInviteOutcome.Unpublished,
+                                        code
+                                    )
                                 }
                                 CreatorHealOutcome.Failed ->
-                                    ShareInviteOutcome.Unpublished
+                                    InvitePublishVerdict(
+                                        ShareInviteOutcome.Unpublished,
+                                        code
+                                    )
                             }
                         }
                     }
@@ -10213,7 +10476,9 @@ object GroupRepository {
                         // for every creator, and the share is
                         // blocked (P2-2).
                         clearAllPendingInvitePublish(context, group.id)
-                        ShareInviteOutcome.BlockedNotMember
+                        InvitePublishVerdict(
+                            ShareInviteOutcome.BlockedNotMember, code
+                        )
                     }
                     null -> {
                         // Timeout: unknown whether it landed.
@@ -10228,7 +10493,9 @@ object GroupRepository {
                                 userId = healedCreatorUserId(group)
                             )
                         }
-                        ShareInviteOutcome.Unpublished
+                        InvitePublishVerdict(
+                            ShareInviteOutcome.Unpublished, code
+                        )
                     }
                 }
             },
@@ -10250,8 +10517,11 @@ object GroupRepository {
                 ) {
                     recordPendingOpDenied(context, "invite|${group.id}|${cloudCreatorId.get() ?: healedCreatorUserId(group)}")
                 }
-                shareOutcomeForPublishDenial(
-                    publishDenialProvenRemoved
+                InvitePublishVerdict(
+                    shareOutcomeForPublishDenial(
+                        publishDenialProvenRemoved
+                    ),
+                    code
                 )
             }
         )
@@ -10279,12 +10549,15 @@ object GroupRepository {
         // stranded it (their refresh filters it out / the
         // rules deny their create).
         creatorUserId: String = group.creatorUserId
-    ): ShareInviteOutcome {
+    ): InvitePublishVerdict {
         val freshCode = freshCheckedInviteCode(context) ?: run {
             markPendingInvitePublishForCreator(
                 context, group.id, creatorUserId
             )
-            return ShareInviteOutcome.BlockedCollision
+            return InvitePublishVerdict(
+                ShareInviteOutcome.BlockedCollision,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         val updated = updateGroupInviteCodeInFirestore(
             context, group.id, group.inviteCode, freshCode
@@ -10292,7 +10565,10 @@ object GroupRepository {
             markPendingInvitePublishForCreator(
                 context, group.id, creatorUserId
             )
-            return ShareInviteOutcome.BlockedCollision
+            return InvitePublishVerdict(
+                ShareInviteOutcome.BlockedCollision,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         mirrorInviteCodeLocally(
             context, group.id, updated.inviteCode, updated.updatedAtMillis
@@ -10490,14 +10766,17 @@ object GroupRepository {
         group: GroupItem,
         actorUserId: String,
         collisionAttempts: Int
-    ): ShareInviteOutcome {
+    ): InvitePublishVerdict {
         fun blocked(
             pendingKey: String = healedCreatorUserId(group)
-        ): ShareInviteOutcome {
+        ): InvitePublishVerdict {
             markPendingInvitePublishForCreator(
                 context, group.id, pendingKey
             )
-            return ShareInviteOutcome.BlockedInvalidCode
+            return InvitePublishVerdict(
+                ShareInviteOutcome.BlockedInvalidCode,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         if (collisionAttempts >= 3 ||
             deletionBlocked(context, actorUserId) ||
@@ -10524,7 +10803,10 @@ object GroupRepository {
                 validGroupId = isValidFirestoreId(group.id)
             )
         ) {
-            return ShareInviteOutcome.BlockedNotMember
+            return InvitePublishVerdict(
+                ShareInviteOutcome.BlockedNotMember,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         val snap = snapResult.getOrNull() ?: run {
             // Cloud state unknown (offline / timeout): keep
@@ -10533,7 +10815,10 @@ object GroupRepository {
                 context, group.id, pending = true,
                 userId = healedCreatorUserId(group)
             )
-            return ShareInviteOutcome.Unpublished
+            return InvitePublishVerdict(
+                ShareInviteOutcome.Unpublished,
+                GroupLogic.normalizeInviteCode(group.inviteCode)
+            )
         }
         if (!actorStillSignedIn(actorUserId)) return blocked()
         val cloudData = if (snap.exists()) snap.data else null
@@ -10613,7 +10898,12 @@ object GroupRepository {
                     context, group.id, pending = true,
                     userId = healedCreatorUserId(group)
                 )
-                return ShareInviteOutcome.Unpublished
+                // Bound to the minted code mirrored above:
+                // warn-and-share may hand out THAT code,
+                // never a different current one.
+                return InvitePublishVerdict(
+                    ShareInviteOutcome.Unpublished, freshCode
+                )
             }
             LegacyInviteCodeHealDecision.RegenerateCloudCode -> {
                 val freshCode = freshCheckedInviteCode(context)
@@ -11152,7 +11442,7 @@ object GroupRepository {
                 getGroupById(context, group.id)
                     ?.takeIf { InviteLink.isValidInviteCode(it.inviteCode) }
                     ?: return if (
-                        healOutcome ==
+                        healOutcome.outcome ==
                         ShareInviteOutcome.BlockedInvalidCode
                     ) {
                         PushGroupOutcome.Denied

@@ -369,6 +369,43 @@ fun sanitizedSelfGroupDaysMerge(
 )
 
 /**
+ * Round 23 Area B F2: another member's fetched history
+ * days, judged against the FRESH group re-read AFTER
+ * the fetch — never the group/member captured when the
+ * screen opened. The captured copy predates a removal
+ * landed during the fetch (the removed member's days
+ * still displayed, sanitized against their stale
+ * aggregates) and predates aggregate moves (the stale
+ * caps cut or admitted days the fresh row would not).
+ * Null = display nothing: no fresh group, the viewer
+ * is no longer on its roster, or the member is no
+ * longer on it. Otherwise the doc days are filtered
+ * to the fresh creation/join dates and sanitized
+ * against the fresh member row.
+ */
+fun freshOtherMemberHistoryDays(
+    freshGroup: GroupItem?,
+    viewerUserId: String,
+    memberId: String,
+    docDays: Map<String, Long>,
+    today: LocalDate = LocalDate.now()
+): Map<String, Long>? {
+    val group = freshGroup ?: return null
+    if (group.members.none { it.userId == viewerUserId }) {
+        return null
+    }
+    val freshMember = group.members
+        .firstOrNull { it.userId == memberId } ?: return null
+    return sanitizeGroupMemberDays(
+        filterDaysFromGroupAndJoin(
+            docDays, group.createdAtMillis, freshMember.joinedAtMillis
+        ),
+        freshMember,
+        today
+    )
+}
+
+/**
  * Round 1 Area B P1-1 + P2-9: the days a member_history mirror push
  * may write. The old push preserved only doc days BEFORE this phone's
  * ledger cutover date and took everything on/after it from the local
