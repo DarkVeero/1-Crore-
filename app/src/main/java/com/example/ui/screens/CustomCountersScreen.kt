@@ -716,8 +716,11 @@ fun CustomCounterDetailScreen(
             ),
             // Round 33 Area A F5: permanent cap gets
             // the cap message, not "please wait".
+            // Round 43 Area A F2: exact-cap only —
+            // corrupt over-cap confirms through to
+            // the DAO heal (see MainViewModel).
             refusalNotice = if (
-                counter.currentCount >=
+                counter.currentCount ==
                 DuroodRepository.MAX_COUNT
             ) {
                 capFeedbackMessage(
@@ -733,7 +736,7 @@ fun CustomCounterDetailScreen(
                 // Round 32 Area A F10: refusal (fence,
                 // or the counter already at the cap)
                 // keeps the dialog and typed amount.
-                if (counter.currentCount >= 100_000_000L) {
+                if (counter.currentCount == 100_000_000L) {
                     false
                 } else {
                     val accepted = onAddCustomAmount(amount) {

@@ -111,13 +111,20 @@ interface DailyCountDao {
     @Query("SELECT * FROM daily_counts WHERE userId = :userId ORDER BY dateKey DESC LIMIT :limit")
     fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>>
 
-    @Query("SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE userId = :userId")
+    // Round 43 Area A F3: per-row clamp in SQL,
+    // mirroring boundedDisplayCount. The raw SUM let
+    // one corrupt Long.MAX day poison the all-time
+    // total (every badge earned) and two near-MAX
+    // days overflowed SQLite SUM (VM fell back to 0,
+    // the widget path crashed). Legit rows
+    // (0..100M) sum byte-identically.
+    @Query("SELECT COALESCE(SUM(MIN(MAX(count, 0), 100000000)), 0) FROM daily_counts WHERE userId = :userId")
     fun observeTotalCount(userId: String): Flow<Long>
 
-    @Query("SELECT COALESCE(SUM(count), 0) FROM daily_counts WHERE userId = :userId")
+    @Query("SELECT COALESCE(SUM(MIN(MAX(count, 0), 100000000)), 0) FROM daily_counts WHERE userId = :userId")
     suspend fun getTotalCountOnce(userId: String): Long
 
-    @Query("SELECT COALESCE(MAX(count), 0) FROM daily_counts WHERE userId = :userId AND dateKey = :dateKey")
+    @Query("SELECT COALESCE(MAX(MIN(MAX(count, 0), 100000000)), 0) FROM daily_counts WHERE userId = :userId AND dateKey = :dateKey")
     fun observeDayCount(userId: String, dateKey: String): Flow<Long>
 
     @Query(
@@ -138,9 +145,16 @@ interface DailyCountDao {
     // keeps the whole count, which is genuinely all unsynced. A manual
     // reduction below the baseline contributes 0 (the pending-days
     // count still surfaces it).
+    // Round 43 Area A F3: same per-row clamp — a
+    // corrupt count/baseline pair overflowed this
+    // SUM (or the subtraction) exactly like the
+    // all-time total. Baseline -1 (never synced)
+    // still contributes the whole clamped count.
     @Query(
         "SELECT COALESCE(SUM(CASE WHEN lastSyncedCount >= 0 " +
-            "THEN MAX(count - lastSyncedCount, 0) ELSE count END), 0) " +
+            "THEN MAX(MIN(MAX(count, 0), 100000000) - " +
+            "MIN(MAX(lastSyncedCount, 0), 100000000), 0) " +
+            "ELSE MIN(MAX(count, 0), 100000000) END), 0) " +
             "FROM daily_counts WHERE userId = :userId AND pendingSync = 1"
     )
     fun observePendingDuroodTotal(userId: String): Flow<Long>
@@ -196,12 +210,33 @@ interface DailyCountDao {
     suspend fun incrementDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0): Long {
         if (delta <= 0L) return 0L
         val existing = getDay(userId, dateKey)
-        // Round 2 Area A P3-9: a tap never lowers the count — a row
-        // already above the 100M cap (poisoned cloud value) used to be
-        // clamped DOWN to the cap by the next tap.
-        val newCount = maxOf(existing?.count ?: 0L, ((existing?.count ?: 0L) + delta).coerceIn(0L, 100_000_000L))
-        val added = newCount - (existing?.count ?: 0L)
-        if (added <= 0L) return 0L
+        // Round 43 Area A F2: heal a corrupt
+        // out-of-range row to its clamped (displayed)
+        // base BEFORE the delta. The old raw-base math
+        // turned -5 + 1 into 0 with added=5 (display
+        // 0 -> 0 while session/flash/sync consumed 5),
+        // and a Long.MAX row stayed unexportable
+        // forever. This supersedes the Round 2
+        // "tap never lowers over-cap" rule: display
+        // already judged the row as 100M, so healing
+        // to 100M changes nothing the user sees, and
+        // added is the actual display delta.
+        val base = (existing?.count ?: 0L)
+            .coerceIn(0L, 100_000_000L)
+        val newCount = if (delta >= 100_000_000L - base) {
+            100_000_000L
+        } else {
+            base + delta
+        }
+        val added = newCount - base
+        // Zero-move at the legit cap writes nothing
+        // (Round 28 F10); a corrupt over-cap row
+        // still writes its heal even though added=0.
+        if (added <= 0L &&
+            (existing?.count ?: 0L) == newCount
+        ) {
+            return 0L
+        }
         // R4-C9: stamp the day with the target in force when it is first created;
         // later increments keep the recorded target (never overwrite it with
         // today's target, or History would re-judge old days).
@@ -230,20 +265,35 @@ interface DailyCountDao {
 
     @Transaction
     suspend fun adjustDay(userId: String, dateKey: String, delta: Long, nowMillis: Long, target: Int = 0) {
-        if (delta == 0L) return
         val existing = getDay(userId, dateKey)
+        // Round 43 Area A F2: heal to the clamped
+        // base before the delta (see incrementDay) —
+        // an edit delta computed from the clamped
+        // dialog-open count lands exactly on the
+        // typed value. A zero delta on a legit row
+        // writes nothing; on a corrupt row it writes
+        // the heal alone.
+        val base = (existing?.count ?: 0L)
+            .coerceIn(0L, 100_000_000L)
+        if (delta == 0L &&
+            (existing == null || existing.count == base)
+        ) {
+            return
+        }
         // Round 3 Area A P3: logging/editing an absent date to 0 (or
         // below) must not create a zero row that then syncs/shows in
         // History. Only a positive result creates the row.
         if (existing == null && delta < 0L) return
-        // Round 3 Area A P3: an adjust never lowers a count already
-        // above the 100M cap by clamping it down (positive delta on a
-        // poisoned row); a deliberate negative adjust lowers from the
-        // actual value.
-        val rawCount = (existing?.count ?: 0L) + delta
         val newCount = when {
-            delta > 0L -> maxOf(existing?.count ?: 0L, rawCount.coerceIn(0L, 100_000_000L))
-            else -> rawCount.coerceAtLeast(0L)
+            delta > 0L ->
+                if (delta >= 100_000_000L - base) {
+                    100_000_000L
+                } else {
+                    base + delta
+                }
+            delta < 0L ->
+                if (delta <= -base) 0L else base + delta
+            else -> base
         }
         upsertDay(
             DailyCountEntity(
@@ -460,12 +510,22 @@ interface CustomCounterDao {
         if (delta <= 0L) return 0L
         val existing = getCounter(counterId) ?: return -1L
         if (existing.userId != userId || existing.isDeleted) return -1L
-        val newCount = maxOf(
-            existing.currentCount,
-            (existing.currentCount + delta).coerceIn(0L, 100_000_000L)
-        )
-        val added = newCount - existing.currentCount
-        if (added <= 0L) return 0L
+        // Round 43 Area A F2: clamped-base heal,
+        // day twin (see incrementDay). added is the
+        // actual display delta; a corrupt over-cap
+        // row writes its heal even at added=0, a
+        // legit at-cap row writes nothing.
+        val base = existing.currentCount
+            .coerceIn(0L, 100_000_000L)
+        val newCount = if (delta >= 100_000_000L - base) {
+            100_000_000L
+        } else {
+            base + delta
+        }
+        val added = newCount - base
+        if (added <= 0L && existing.currentCount == newCount) {
+            return 0L
+        }
         upsertCounter(
             existing.copy(
                 currentCount = newCount,
@@ -482,16 +542,30 @@ interface CustomCounterDao {
     // incrementCounter, but negative deltas are allowed (edit dialog).
     @Transaction
     suspend fun adjustCounter(userId: String, counterId: String, delta: Long, nowMillis: Long) {
-        if (delta == 0L) return
         val existing = getCounter(counterId) ?: return
         if (existing.userId != userId || existing.isDeleted) return
-        // Round 3 Area A P3: same over-cap rule as adjustDay — a
-        // positive adjust must not clamp a >100M count down to the cap.
-        val rawCount = existing.currentCount + delta
-        val newCount = if (delta > 0L) {
-            maxOf(existing.currentCount, rawCount.coerceIn(0L, 100_000_000L))
-        } else {
-            rawCount.coerceAtLeast(0L)
+        // Round 43 Area A F2: clamped-base heal,
+        // day twin (see adjustDay). The edit delta
+        // (typed - clamped dialog-open) now lands
+        // exactly on the typed value even from a
+        // corrupt raw row; a zero delta heals a
+        // corrupt row and writes nothing on a legit
+        // one.
+        val base = existing.currentCount
+            .coerceIn(0L, 100_000_000L)
+        if (delta == 0L && existing.currentCount == base) {
+            return
+        }
+        val newCount = when {
+            delta > 0L ->
+                if (delta >= 100_000_000L - base) {
+                    100_000_000L
+                } else {
+                    base + delta
+                }
+            delta < 0L ->
+                if (delta <= -base) 0L else base + delta
+            else -> base
         }
         upsertCounter(
             existing.copy(

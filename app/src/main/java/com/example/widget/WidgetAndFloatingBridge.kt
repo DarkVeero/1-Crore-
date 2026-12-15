@@ -1096,7 +1096,10 @@ object WidgetAndFloatingBridge {
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putLong(KEY_CACHED_TODAY_COUNT, todayCount.coerceAtLeast(0L))
+            .putLong(
+                KEY_CACHED_TODAY_COUNT,
+                com.example.boundedDisplayCount(todayCount)
+            )
             .putLong(KEY_CACHED_TOTAL_COUNT, totalCount.coerceAtLeast(0L))
             .putString(KEY_CACHED_DATE_KEY, dateKey)
             .apply()
@@ -1131,7 +1134,9 @@ object WidgetAndFloatingBridge {
         }
         val storedDate = prefs.safeGetString(KEY_CACHED_DATE_KEY, null)
         val today = if (storedDate == todayKey) {
-            prefs.safeGetLong(KEY_CACHED_TODAY_COUNT, 0L).coerceAtLeast(0L)
+            com.example.boundedDisplayCount(
+                prefs.safeGetLong(KEY_CACHED_TODAY_COUNT, 0L)
+            )
         } else {
             0L
         }
@@ -1196,6 +1201,35 @@ object WidgetAndFloatingBridge {
         return getStoredActiveUserId(appContext) != null
     }
 
+    /**
+     * Round 43 Area A F3: belt-and-braces around the
+     * widget count reads. The SQL total is per-row
+     * clamped now, but this path had NO catch at all
+     * — a database failure (the old SUM overflow)
+     * crashed widget refresh/tap. Null on failure:
+     * callers fall back to the cached counts and
+     * never cache a fabricated 0/0 over them.
+     * Today is display-clamped; the total arrives
+     * clamped per row from SQL.
+     */
+    private suspend fun readCountsOrNull(
+        db: AppDatabase,
+        userId: String,
+        todayKey: String
+    ): Pair<Long, Long>? = try {
+        val dailyDao = db.dailyCountDao()
+        val todayCount = com.example.boundedDisplayCount(
+            dailyDao.getDay(userId, todayKey)?.count ?: 0L
+        )
+        val totalCount = dailyDao.getTotalCountOnce(userId)
+            .coerceAtLeast(0L)
+        todayCount to totalCount
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
     suspend fun readCountsFromDatabase(
         context: Context,
         db: AppDatabase = AppDatabase.getInstance(context),
@@ -1203,9 +1237,17 @@ object WidgetAndFloatingBridge {
         todayKey: String = LocalDate.now().toString()
     ): WidgetCountsSnapshot {
         val userId = resolveUserId(context, db, userIdOverride)
-        val dailyDao = db.dailyCountDao()
-        val todayCount = dailyDao.getDay(userId, todayKey)?.count ?: 0L
-        val totalCount = dailyDao.getTotalCountOnce(userId)
+        val counts = readCountsOrNull(db, userId, todayKey)
+        if (counts == null) {
+            val (cachedToday, cachedTotal) =
+                getCachedCounts(context, todayKey)
+            return WidgetCountsSnapshot(
+                userId = userId,
+                todayCount = cachedToday,
+                totalCount = cachedTotal
+            )
+        }
+        val (todayCount, totalCount) = counts
         cacheLatestCounts(context, todayCount, totalCount, todayKey, userId = userId)
         return WidgetCountsSnapshot(
             userId = userId,
@@ -1308,10 +1350,18 @@ object WidgetAndFloatingBridge {
                 )
             }
         }
-        val todayCount = dailyDao.getDay(userId, todayKey)?.count ?: 0L
-        val totalCount = dailyDao.getTotalCountOnce(userId)
-        cacheLatestCounts(appContext, todayCount, totalCount, todayKey, userId = userId)
-        OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount, userId = userId)
+        // Round 43 Area A F3: a failed post-tap read
+        // must not crash the tap or cache 0/0 — fall
+        // back to the cached counts for the snapshot
+        // and skip the cache/widget push; the tap
+        // itself already landed and still syncs.
+        val readCounts = readCountsOrNull(db, userId, todayKey)
+        val (todayCount, totalCount) = readCounts
+            ?: getCachedCounts(appContext, todayKey)
+        if (readCounts != null) {
+            cacheLatestCounts(appContext, todayCount, totalCount, todayKey, userId = userId)
+            OneCroreWidgetProvider.updateAllWidgetsWithCounts(appContext, todayCount, totalCount, userId = userId)
+        }
         // Round 32 Area A F3: a floating-pill / widget
         // tap that completes today's target retracts a
         // posted reminder even when the VM (and its
@@ -1393,13 +1443,23 @@ object WidgetAndFloatingBridge {
             return
         }
         bridgeScope.launch {
-            val snap = readCountsFromDatabase(appContext)
-            OneCroreWidgetProvider.updateAllWidgetsWithCounts(
-                context = appContext,
-                todayCount = snap.todayCount,
-                totalCount = snap.totalCount,
-                userId = snap.userId
-            )
+            // Round 43 Area A F3: refresh never crashes
+            // the process on a database failure.
+            try {
+                val snap = readCountsFromDatabase(appContext)
+                OneCroreWidgetProvider.updateAllWidgetsWithCounts(
+                    context = appContext,
+                    todayCount = snap.todayCount,
+                    totalCount = snap.totalCount,
+                    userId = snap.userId
+                )
+            } catch (
+                e: kotlinx.coroutines.CancellationException
+            ) {
+                throw e
+            } catch (_: Exception) {
+                // Cached counts stay on the widget.
+            }
         }
     }
 

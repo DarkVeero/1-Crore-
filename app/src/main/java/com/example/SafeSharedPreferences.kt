@@ -136,12 +136,20 @@ internal fun corruptRawChunkKey(key: String, index: Int): String =
 // with the corrupt suffix escapes to a distinct
 // base so its slot never collides with another
 // key's preserved chunk.
-internal fun corruptRawBase(key: String): String =
-    if (Regex("#corrupt_raw(#\\d+)?$").containsMatchIn(key)) {
+internal fun corruptRawBase(key: String): String {
+    // Round 43 Area A F1: judge only a bounded tail —
+    // a corrupt mega key was regex-scanned whole on
+    // every preserve/read. Real chunk suffixes are
+    // "#corrupt_raw" plus at most a few digits.
+    val tail = if (key.length <= 64) key else key.takeLast(64)
+    return if (
+        Regex("#corrupt_raw(#\\d+)?$").containsMatchIn(tail)
+    ) {
         key + "#escaped" + CORRUPT_RAW_SUFFIX
     } else {
         corruptRawKey(key)
     }
+}
 
 internal fun corruptRawChunkKeyFor(
     key: String,
@@ -153,19 +161,97 @@ internal fun corruptRawChunkKeyFor(
 private fun corruptRawMarkerKey(key: String): String =
     corruptRawBase(key) + "#marker"
 
-private fun corruptRawFingerprint(repr: String): String {
-    val sample = if (repr.length <= 16_384) {
-        repr
-    } else {
-        repr.take(8_192) + repr.takeLast(8_192)
+// Round 43 Area A F1 (+ Area C collision shape):
+// the fingerprint is a FULL-content hash, streamed
+// char by char into the digest with a reused buffer
+// — no mega copy, no head/tail sample. Two distinct
+// raw values that share a length and head/tail (the
+// old sampled fingerprint) no longer collide and
+// skip preservation. UTF-16 code units are fed
+// directly, so even lone-surrogate differences hash
+// distinctly. Blankness is judged in the same single
+// pass, before any isBlank()/split() scan.
+private fun hashCharsStreaming(
+    value: String,
+    digest: java.security.MessageDigest
+): Boolean {
+    var blank = true
+    val buffer = ByteArray(8_192)
+    var used = 0
+    for (ch in value) {
+        if (!ch.isWhitespace()) blank = false
+        buffer[used++] = (ch.code ushr 8).toByte()
+        buffer[used++] = ch.code.toByte()
+        if (used == buffer.size) {
+            digest.update(buffer)
+            used = 0
+        }
     }
+    if (used > 0) digest.update(buffer, 0, used)
+    return blank
+}
+
+private fun hexOf(bytes: ByteArray): String =
+    bytes.joinToString("") { "%02x".format(it) }
+
+/** Fingerprint + isBlank, one streaming pass. */
+private fun corruptRawFingerprintAndBlank(
+    repr: String
+): Pair<String, Boolean> {
     val digest = java.security.MessageDigest
         .getInstance("SHA-256")
-        .digest(sample.toByteArray(Charsets.UTF_8))
-    return repr.length.toString() + ":" +
-        digest.joinToString("") { "%02x".format(it) }
-            .take(32)
+    val blank = hashCharsStreaming(repr, digest)
+    return (repr.length.toString() + ":" +
+        hexOf(digest.digest())) to blank
 }
+
+/**
+ * Set fingerprint: order-independent full-content
+ * hash. Every element is hashed streaming (length-
+ * prefixed) and combined by XOR + bytewise sum, so
+ * distinct sets — including ones differing only
+ * beyond the preserved-repr entry cap — do not
+ * collide. Returns fingerprint + all-blank.
+ */
+private fun corruptRawSetFingerprintAndBlank(
+    raw: Set<*>
+): Pair<String, Boolean> {
+    val xorAcc = ByteArray(32)
+    val sumAcc = ByteArray(32)
+    var totalChars = 0L
+    var allBlank = true
+    for (item in raw) {
+        val text = when (item) {
+            is String -> item
+            else -> item.toString()
+        }
+        totalChars += text.length
+        val digest = java.security.MessageDigest
+            .getInstance("SHA-256")
+        // Length prefix: element boundaries matter.
+        val len = text.length.toLong()
+        digest.update(
+            ByteArray(8) { i ->
+                (len ushr (56 - i * 8)).toByte()
+            }
+        )
+        if (!hashCharsStreaming(text, digest)) {
+            allBlank = false
+        }
+        val hashed = digest.digest()
+        for (i in hashed.indices) {
+            xorAcc[i] = (xorAcc[i].toInt() xor
+                hashed[i].toInt()).toByte()
+            sumAcc[i] = (sumAcc[i] + hashed[i]).toByte()
+        }
+    }
+    return ("set:" + raw.size + ":" + totalChars + ":" +
+        hexOf(xorAcc) + hexOf(sumAcc)) to allBlank
+}
+
+// A legit marker is a chunk count plus at most 16
+// fingerprints — well under this cap.
+private const val CORRUPT_MARKER_MAX_CHARS = 4_096
 
 private fun readCorruptMarker(
     prefs: SharedPreferences,
@@ -174,9 +260,20 @@ private fun readCorruptMarker(
     val raw = prefs.safeGetString(
         corruptRawMarkerKey(key), null
     ) ?: return null to emptyList()
-    val parts = raw.split("\n")
+    // Round 43 Area A F1: length-judge first — a
+    // corrupt mega marker was split() whole on every
+    // preserve/read. Only a bounded prefix is parsed;
+    // a legit marker fits whole, and a valid prefix
+    // of a junk-appended marker still short-circuits.
+    val bounded = if (raw.length <= CORRUPT_MARKER_MAX_CHARS) {
+        raw
+    } else {
+        raw.take(CORRUPT_MARKER_MAX_CHARS)
+    }
+    val parts = bounded.split("\n")
     return parts.firstOrNull()?.toIntOrNull() to
-        parts.drop(1).filter { it.isNotBlank() }
+        parts.drop(1)
+            .filter { it.length in 1..256 && it.isNotBlank() }
             .takeLast(16)
 }
 
@@ -228,6 +325,86 @@ internal fun SharedPreferences.Editor.removeCorruptRaw(
     return this
 }
 
+/**
+ * Bounded preserved repr for a corrupt set: at most
+ * 4,096 entries, each capped, joined within the
+ * preserve budget. Small legit sets keep the exact
+ * sorted-join form they always had.
+ */
+private fun boundedSetRepr(raw: Set<*>, maxChars: Int): String {
+    val items = raw.asSequence()
+        .take(4_096)
+        .map { item ->
+            val text = when (item) {
+                is String -> item
+                else -> item.toString()
+            }
+            if (text.length <= 4_096) text
+            else text.take(4_096)
+        }
+        .sorted().toList()
+    val builder = StringBuilder()
+    for (item in items) {
+        val extra = item.length +
+            if (builder.isEmpty()) 0 else 1
+        if (builder.length + extra > maxChars) {
+            val room = maxChars - builder.length -
+                if (builder.isEmpty()) 0 else 1
+            if (room > 0) {
+                if (builder.isNotEmpty()) builder.append('\n')
+                builder.append(item.take(room))
+            }
+            break
+        }
+        if (builder.isNotEmpty()) builder.append('\n')
+        builder.append(item)
+    }
+    if (raw.size > 4_096) {
+        val note = "\n[+" + (raw.size - 4_096) + " more]"
+        if (builder.length + note.length <= maxChars) {
+            builder.append(note)
+        }
+    }
+    return builder.toString()
+}
+
+/**
+ * True when [repr] is already one preserved entry
+ * in [existing] — judged WITHOUT concatenating
+ * repr copies (Round 43 Area A F1: the old
+ * startsWith(repr + "\n") / endsWith / in checks
+ * copied a mega repr up to three times).
+ */
+private fun alreadyPreservedEntry(
+    existing: String,
+    repr: String
+): Boolean {
+    if (existing == repr) return true
+    if (existing.startsWith(repr) &&
+        existing.getOrNull(repr.length) == '\n'
+    ) {
+        return true
+    }
+    if (existing.endsWith(repr) &&
+        existing.getOrNull(
+            existing.length - repr.length - 1
+        ) == '\n'
+    ) {
+        return true
+    }
+    var from = 0
+    while (true) {
+        val at = existing.indexOf(repr, from)
+        if (at < 0) return false
+        if (at > 0 && existing[at - 1] == '\n' &&
+            existing.getOrNull(at + repr.length) == '\n'
+        ) {
+            return true
+        }
+        from = at + 1
+    }
+}
+
 internal fun SharedPreferences.preserveCorruptRaw(
     key: String,
     raw: Any?
@@ -236,27 +413,27 @@ internal fun SharedPreferences.preserveCorruptRaw(
     runCatching {
         val maxChars = CORRUPT_RAW_CHUNK_CHARS *
             CORRUPT_RAW_MAX_CHUNKS
+        // Round 43 Area A F1: fingerprint FIRST
+        // (streaming, full-content, blank judged in
+        // the same pass) and marker short-circuit
+        // before any repr build / preserved-copy
+        // join. A repeat corrupt read of a mega raw
+        // now costs one streaming hash, no copies.
+        val (fingerprint, blank) = when (raw) {
+            is Set<*> -> corruptRawSetFingerprintAndBlank(raw)
+            is String -> corruptRawFingerprintAndBlank(raw)
+            else -> corruptRawFingerprintAndBlank(
+                raw.toString()
+            )
+        }
+        if (blank) return@runCatching
+        val (_, marked) = readCorruptMarker(this, key)
+        if (fingerprint in marked) return@runCatching
         val repr = when (raw) {
-            is Set<*> -> {
-                // Bounded scan: a mega set never
-                // stringifies/sorts whole per read.
-                val items = raw.asSequence()
-                    .take(4_096)
-                    .map { it.toString().take(4_096) }
-                    .sorted().toList()
-                val joined = items.joinToString("\n")
-                if (raw.size > 4_096) {
-                    joined + "\n[+" +
-                        (raw.size - 4_096) + " more]"
-                } else joined
-            }
+            is Set<*> -> boundedSetRepr(raw, maxChars)
             is String -> raw
             else -> raw.toString()
         }
-        if (repr.isBlank()) return@runCatching
-        val fingerprint = corruptRawFingerprint(repr)
-        val (_, marked) = readCorruptMarker(this, key)
-        if (fingerprint in marked) return@runCatching
         val existing = readPreservedCorruptRaw(key)
         if (existing == null) {
             // Partial chunk set present: refuse to
@@ -270,12 +447,14 @@ internal fun SharedPreferences.preserveCorruptRaw(
                 }
             if (anyChunk) return@runCatching
         }
+        // Length pre-check: a repr over the whole
+        // budget can never be an existing entry
+        // (existing is capped at the budget), so the
+        // entry search is skipped entirely.
         val alreadyPreserved = existing != null &&
+            repr.length <= maxChars &&
             existing.length <= maxChars &&
-            (existing == repr ||
-                existing.startsWith(repr + "\n") ||
-                existing.endsWith("\n" + repr) ||
-                ("\n" + repr + "\n") in existing)
+            alreadyPreservedEntry(existing, repr)
         val editor = edit()
         if (alreadyPreserved) {
             // Record the fingerprint so the next
@@ -291,24 +470,50 @@ internal fun SharedPreferences.preserveCorruptRaw(
             ).apply()
             return@runCatching
         }
-        var merged = when {
-            existing.isNullOrBlank() -> repr
-            else -> existing + "\n" + repr
-        }
-        if (merged.length > maxChars) {
-            merged = if (repr.length >= maxChars) {
-                repr.take(maxChars)
-            } else {
-                val excess = merged.length - maxChars
-                val cut = merged.indexOf('\n', excess)
-                if (cut in 0 until merged.length - repr.length) {
-                    merged.substring(cut + 1)
+        // Round 43 Area A F1: merged is built bounded
+        // — the old existing + "\n" + repr copied a
+        // mega repr whole, then take()d it down.
+        // existing is capped at maxChars; only the
+        // bounded head/suffix ever materialises.
+        val merged: String = when {
+            existing.isNullOrBlank() ->
+                if (repr.length <= maxChars) repr
+                else repr.take(maxChars)
+            repr.length >= maxChars -> repr.take(maxChars)
+            existing.length + 1 + repr.length <= maxChars ->
+                existing + "\n" + repr
+            else -> {
+                // Drop oldest entries until the newest
+                // fits; search only the capped existing.
+                val excess = existing.length + 1 +
+                    repr.length - maxChars
+                val cut = existing.indexOf('\n', excess)
+                if (cut in excess until existing.length - 1) {
+                    existing.substring(cut + 1) +
+                        "\n" + repr
                 } else {
                     repr
                 }
             }
         }
-        if (merged == existing) return@runCatching
+        if (merged == existing) {
+            // Already preserved (e.g. the bounded head
+            // of an over-budget repr): record the
+            // fingerprint so repeats short-circuit
+            // before the preserved-copy join.
+            if (existing != null) {
+                val chunks = existing.chunked(
+                    CORRUPT_RAW_CHUNK_CHARS
+                ).size
+                editor.putString(
+                    corruptRawMarkerKey(key),
+                    (listOf(chunks.toString()) +
+                        (marked + fingerprint).takeLast(16))
+                        .joinToString("\n")
+                ).apply()
+            }
+            return@runCatching
+        }
         val chunks = merged.chunked(CORRUPT_RAW_CHUNK_CHARS)
             .take(CORRUPT_RAW_MAX_CHUNKS)
         chunks.forEachIndexed { index, chunk ->
@@ -329,6 +534,16 @@ internal fun SharedPreferences.preserveCorruptRaw(
     }
 }
 
+// Round 43 Area A F1: preserving-getter caps,
+// judged by length/size BEFORE any scan/copy.
+// A legit numeric/boolean string (sign + digits,
+// optional padding) fits in 64 chars; a legit set
+// entry fits in 512 (the single-String branch's
+// long-standing cap).
+private const val PRESERVING_NUMERIC_MAX_CHARS = 64
+private const val PRESERVING_SET_ENTRY_MAX_CHARS = 512
+private const val PRESERVING_SET_MAX_EXAMINED = 8_192
+
 internal fun SharedPreferences.safeGetStringSetPreserving(
     key: String
 ): Set<String> {
@@ -340,16 +555,52 @@ internal fun SharedPreferences.safeGetStringSetPreserving(
     val raw = rawPrefValue(key) ?: return emptySet()
     return when (raw) {
         // One owed entry stored as a bare String.
-        is String -> if (raw.isNotBlank() &&
-            raw.length <= 512
+        // Length first: a mega string was blank-
+        // scanned whole before the 512 cap judged it.
+        is String -> if (raw.length <=
+            PRESERVING_SET_ENTRY_MAX_CHARS &&
+            raw.isNotBlank()
         ) {
             setOf(raw)
         } else {
             preserveCorruptRaw(key, raw)
             emptySet()
         }
-        is Set<*> -> raw.map { it.toString() }
-            .filter { it.isNotBlank() }.toSet()
+        is Set<*> -> {
+            // Bounded examination: the old branch
+            // mapped/filtered the whole corrupt set,
+            // stringifying and blank-scanning every
+            // mega entry. Entries are length-judged
+            // first; anything oversized, non-scalar
+            // or beyond the examined cap is preserved
+            // aside whole, and only the valid bounded
+            // entries recover.
+            val recovered = LinkedHashSet<String>()
+            var examined = 0
+            var corrupt = false
+            for (item in raw) {
+                if (examined >= PRESERVING_SET_MAX_EXAMINED) {
+                    corrupt = true
+                    break
+                }
+                examined++
+                val text = when (item) {
+                    is String -> item
+                    is Number, is Boolean -> item.toString()
+                    else -> null
+                }
+                if (text == null ||
+                    text.length >
+                    PRESERVING_SET_ENTRY_MAX_CHARS
+                ) {
+                    corrupt = true
+                    continue
+                }
+                if (text.isNotBlank()) recovered.add(text)
+            }
+            if (corrupt) preserveCorruptRaw(key, raw)
+            recovered
+        }
         else -> {
             preserveCorruptRaw(key, raw)
             emptySet()
@@ -407,7 +658,15 @@ internal fun SharedPreferences.safeGetLongPreserving(
     val raw = rawPrefValue(key) ?: return default
     val recovered = when (raw) {
         is Number -> raw.toLongLosslessOrNull()
-        is String -> raw.trim().toLongOrNull()
+        // Length first: trim() copied/scanned a mega
+        // corrupt string before any cap judged it.
+        is String -> if (
+            raw.length <= PRESERVING_NUMERIC_MAX_CHARS
+        ) {
+            raw.trim().toLongOrNull()
+        } else {
+            null
+        }
         else -> null
     }
     if (recovered == null) preserveCorruptRaw(key, raw)
@@ -425,7 +684,13 @@ internal fun SharedPreferences.safeGetIntPreserving(
         is Number -> raw.toLongLosslessOrNull()
             ?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }
             ?.toInt()
-        is String -> raw.trim().toIntOrNull()
+        is String -> if (
+            raw.length <= PRESERVING_NUMERIC_MAX_CHARS
+        ) {
+            raw.trim().toIntOrNull()
+        } else {
+            null
+        }
         else -> null
     }
     if (recovered == null) preserveCorruptRaw(key, raw)
@@ -439,7 +704,13 @@ internal fun SharedPreferences.safeGetBooleanPreserving(
     runCatching { getBoolean(key, default) }
         .onSuccess { return it }
     val raw = rawPrefValue(key) ?: return default
-    val recovered = (raw as? String)?.trim()?.lowercase()
+    // Length first: trim()/lowercase() copied a mega
+    // corrupt string before any cap judged it.
+    val recovered = (raw as? String)
+        ?.takeIf {
+            it.length <= PRESERVING_NUMERIC_MAX_CHARS
+        }
+        ?.trim()?.lowercase()
         ?.let {
             when (it) {
                 "true" -> true

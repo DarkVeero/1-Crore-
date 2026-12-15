@@ -267,8 +267,11 @@ class AreaARound2Test {
         }
     }
 
-    // P3-9: cloud counts are capped entering Room; a tap never
-    // lowers a count already above the cap.
+    // P3-9: cloud counts are capped entering Room.
+    // Round 43 Area A F2 supersedes "a tap never
+    // lowers over-cap": display already judged the
+    // row as 100M, so a tap heals it to 100M (added
+    // 0) and it becomes exportable again.
     @Test
     fun cloudCountCapAndTapNeverLowers() = runBlocking {
         val resolvedDay = DuroodRepository.resolveDailyCountConflict(
@@ -291,10 +294,13 @@ class AreaARound2Test {
         db.dailyCountDao().upsertDay(
             DailyCountEntity(userId = userId, dateKey = today, count = 150_000_000L)
         )
-        db.dailyCountDao().incrementDay(userId, today, 1L, System.currentTimeMillis())
         assertEquals(
-            "tap lowered an over-cap day",
-            150_000_000L, db.dailyCountDao().getDay(userId, today)!!.count
+            0L,
+            db.dailyCountDao().incrementDay(userId, today, 1L, System.currentTimeMillis())
+        )
+        assertEquals(
+            "tap did not heal an over-cap day to the displayed cap",
+            100_000_000L, db.dailyCountDao().getDay(userId, today)!!.count
         )
         db.customCounterDao().upsertCounter(
             CustomCounterEntity(
@@ -302,10 +308,13 @@ class AreaARound2Test {
                 currentCount = 150_000_000L
             )
         )
-        db.customCounterDao().incrementCounter(userId, "big", 1L, System.currentTimeMillis())
         assertEquals(
-            "tap lowered an over-cap counter",
-            150_000_000L, db.customCounterDao().getCounter("big")!!.currentCount
+            0L,
+            db.customCounterDao().incrementCounter(userId, "big", 1L, System.currentTimeMillis())
+        )
+        assertEquals(
+            "tap did not heal an over-cap counter to the displayed cap",
+            100_000_000L, db.customCounterDao().getCounter("big")!!.currentCount
         )
     }
 

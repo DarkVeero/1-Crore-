@@ -2546,7 +2546,12 @@ class MainViewModel(
         // 0 on a collector date mismatch.
         val persistedTodayForTapDate =
             persistedTodayForCapCheck(tapDate)
-        if (persistedTodayForTapDate >= DuroodRepository.MAX_COUNT) {
+        // Round 43 Area A F2: exact-cap only — a
+        // corrupt over-cap row must reach the DAO so
+        // the tap heals it to the displayed 100M
+        // (added=0, cap message below); refusing
+        // here left it corrupt/unexportable forever.
+        if (persistedTodayForTapDate == DuroodRepository.MAX_COUNT) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = 1L, added = 0L)
             return
@@ -2631,7 +2636,7 @@ class MainViewModel(
         // losing the typed amount.
         val persistedToday =
             persistedTodayForCapCheck(tapDate)
-        if (persistedToday >= DuroodRepository.MAX_COUNT) {
+        if (persistedToday == DuroodRepository.MAX_COUNT) {
             statusMessageFlow.value =
                 capFeedbackMessage(requested = amount, added = 0L)
             return false
@@ -2755,8 +2760,11 @@ class MainViewModel(
         // for a permanent cap).
         val counter = uiState.value.customCounters
             .firstOrNull { it.id == counterId }
+        // Round 43 Area A F2: exact-cap only (see
+        // onTapPlusOne) — corrupt over-cap reaches
+        // the DAO heal instead of refusing forever.
         if (counter != null &&
-            counter.currentCount >=
+            counter.currentCount ==
             DuroodRepository.MAX_COUNT
         ) {
             statusMessageFlow.value =
@@ -2801,9 +2809,17 @@ class MainViewModel(
             // on top of the LIVE count, and set name/target without
             // touching the count.
             val delta = currentCount - countAtDialogOpen
-            if (delta != 0L) {
-                repository.adjustCustomCounter(currentUserId, counterId, delta)
-            }
+            // Round 43 Area A F2: always adjust — the
+            // DAO heals a corrupt row to its clamped
+            // base before applying the delta, so the
+            // typed count lands exactly (raw -100,
+            // typed 5 -> 5; raw Long.MAX, typed
+            // 99,999,999 -> 99,999,999), and an
+            // unchanged Save (delta 0) still heals a
+            // corrupt row to the displayed value. A
+            // zero delta on a legit row writes nothing
+            // in the DAO.
+            repository.adjustCustomCounter(currentUserId, counterId, delta)
             repository.updateCustomCounterMeta(
                 userId = currentUserId,
                 counterId = counterId,
@@ -8745,7 +8761,10 @@ class MainViewModel(
         val todayKey = today.toString()
         return days
             .filter { it.dateKey in cutoffKey..todayKey }
-            .sumOf { it.count.coerceAtLeast(0L) }
+            // Round 43 Area A F3: per-row clamp —
+            // two corrupt near-MAX days overflowed
+            // this sum exactly like the SQL total.
+            .sumOf { boundedDisplayCount(it.count) }
     }
 
     /**

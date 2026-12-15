@@ -269,7 +269,10 @@ class AreaARound3Test {
         assertEquals("baseline -1 blocks deleted-elsewhere purge", -1L, counter.lastSyncedCount)
     }
 
-    // P3: adjust never lowers over-cap; log 0 creates no row; rebase cap.
+    // P3: log 0 creates no row; rebase cap.
+    // Round 43 Area A F2 supersedes "adjust never
+    // lowers over-cap": adjust heals to the clamped
+    // base first, then applies the delta.
     @Test
     fun adjustCapLogZeroAndRebaseCap() = runBlocking {
         val userId = "r3a_adjust_user"
@@ -278,9 +281,9 @@ class AreaARound3Test {
             DailyCountEntity(userId = userId, dateKey = today, count = 150_000_000L)
         )
         db.dailyCountDao().adjustDay(userId, today, 5L, 1_000L)
-        assertEquals(150_000_000L, db.dailyCountDao().getDay(userId, today)!!.count)
+        assertEquals(100_000_000L, db.dailyCountDao().getDay(userId, today)!!.count)
         db.dailyCountDao().adjustDay(userId, today, -10L, 2_000L)
-        assertEquals(149_999_990L, db.dailyCountDao().getDay(userId, today)!!.count)
+        assertEquals(99_999_990L, db.dailyCountDao().getDay(userId, today)!!.count)
 
         db.customCounterDao().upsertCounter(
             CustomCounterEntity(
@@ -289,7 +292,7 @@ class AreaARound3Test {
             )
         )
         db.customCounterDao().adjustCounter(userId, "big", 5L, 1_000L)
-        assertEquals(150_000_000L, db.customCounterDao().getCounter("big")!!.currentCount)
+        assertEquals(100_000_000L, db.customCounterDao().getCounter("big")!!.currentCount)
 
         // Absent date to 0 / below: no row.
         val past = LocalDate.now().minusDays(3).toString()
