@@ -337,6 +337,16 @@ fun SettingsScreen(
             // clear the in-flight flag, so a slower first
             // file can no longer overwrite the second pick.
             val restoreClaim = transfer.claimRestoreRead()
+            // Round 13 Area A P3-4: -1 = a delete-confirm is
+            // in flight; the pick must not stash a restore
+            // mid-delete.
+            if (restoreClaim < 0L) {
+                setLocalNotice(
+                    "Account deletion is starting - restore " +
+                        "was not read. Please try again."
+                )
+                return@rememberLauncherForActivityResult
+            }
             settingsAppScope.launch {
                 try {
                     // Round 2 Area A P2-8: read off Main, size-capped,
@@ -791,13 +801,26 @@ fun SettingsScreen(
                             "Signing out — please wait"
                         deleteConfirmInFlight || uiState.isDeletingAccount ->
                             "Account deletion in progress — please wait"
+                        // Round 13 Area A P3-4: delete blocks
+                        // while an export picker/write or a
+                        // restore read runs, like logout.
+                        exportInFlightLocal ||
+                            uiState.isExportingBackup ->
+                            "Backup export in progress — please wait"
+                        restoreReadInFlight ||
+                            uiState.isRestoringBackup ->
+                            "Backup restore in progress — please wait"
                         else ->
                             "Permanently remove all cloud & phone data"
                     },
                     onClick = {
                         if (!uiState.isSigningOut &&
                             !deleteConfirmInFlight &&
-                            !uiState.isDeletingAccount
+                            !uiState.isDeletingAccount &&
+                            !exportInFlightLocal &&
+                            !restoreReadInFlight &&
+                            !uiState.isExportingBackup &&
+                            !uiState.isRestoringBackup
                         ) showDeleteDialog = true
                     },
                     testTag = "settings_delete_account_row"

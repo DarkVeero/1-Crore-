@@ -444,20 +444,39 @@ class BackupTransferState {
     // longer slip into the verify window and strand the
     // confirmed delete (its drop notice died with the VM).
     val deleteConfirmInFlight = MutableStateFlow(false)
+    // Round 13 Area A P3-4: one gate lock serializes the
+    // export / restore-read / delete-confirm CLAIMS against
+    // each other. The export picker+write and the restore
+    // read live in this state (not the VM account-operation
+    // flag, which releases after export generation), so a
+    // delete could start while a picker write was still in
+    // flight and hand back a resurrectable backup of the
+    // deleted account — or stash a restore JSON mid-delete.
+    // Delete now blocks while export/restore-read runs, like
+    // logout already did; the claims check each other under
+    // this lock so the check-and-claim cannot race.
+    private val transferGateLock = Any()
     private val deleteClaimLock = Any()
     private var deleteClaimGeneration = 0L
     private var activeDeleteClaim: Long? = null
 
-    /** Claim the delete-confirm fence; null = already claimed. */
+    /** Claim the delete-confirm fence; null = already
+     *  claimed, or an export / restore-read is in flight
+     *  (P3-4: delete blocks until they finish). */
     fun claimDeleteConfirmToken(): Long? =
-        synchronized(deleteClaimLock) {
-            if (deleteConfirmInFlight.value) {
-                return@synchronized null
+        synchronized(transferGateLock) {
+            synchronized(deleteClaimLock) {
+                if (deleteConfirmInFlight.value ||
+                    exportInFlight.value ||
+                    restoreReadInFlight.value
+                ) {
+                    return@synchronized null
+                }
+                deleteConfirmInFlight.value = true
+                val token = ++deleteClaimGeneration
+                activeDeleteClaim = token
+                token
             }
-            deleteConfirmInFlight.value = true
-            val token = ++deleteClaimGeneration
-            activeDeleteClaim = token
-            token
         }
 
     fun claimDeleteConfirm(): Boolean =
@@ -503,12 +522,19 @@ class BackupTransferState {
     private var activeRestoreClaim: Long? = null
 
     /** Claim the restore-read slot, superseding any older
-     *  read still in flight. Returns the claim token. */
-    fun claimRestoreRead(): Long = synchronized(restoreClaimLock) {
-        val token = ++restoreClaimGeneration
-        activeRestoreClaim = token
-        restoreReadInFlight.value = true
-        token
+     *  read still in flight. Returns the claim token, or -1
+     *  when a delete-confirm is in flight (P3-4: a pick
+     *  landing mid-delete must not stash a restore). */
+    fun claimRestoreRead(): Long = synchronized(transferGateLock) {
+        synchronized(restoreClaimLock) {
+            if (deleteConfirmInFlight.value) {
+                return@synchronized -1L
+            }
+            val token = ++restoreClaimGeneration
+            activeRestoreClaim = token
+            restoreReadInFlight.value = true
+            token
+        }
     }
 
     fun isRestoreClaimCurrent(token: Long): Boolean =
@@ -552,13 +578,20 @@ class BackupTransferState {
     private var exportClaimGeneration = 0L
     private var activeExportClaim: Long? = null
 
-    /** Claim the export slot; null = an export already runs. */
-    fun claimExport(): Long? = synchronized(exportClaimLock) {
-        if (exportInFlight.value) return@synchronized null
-        exportInFlight.value = true
-        val token = ++exportClaimGeneration
-        activeExportClaim = token
-        token
+    /** Claim the export slot; null = an export already
+     *  runs, or a delete-confirm is in flight (P3-4). */
+    fun claimExport(): Long? = synchronized(transferGateLock) {
+        synchronized(exportClaimLock) {
+            if (exportInFlight.value ||
+                deleteConfirmInFlight.value
+            ) {
+                return@synchronized null
+            }
+            exportInFlight.value = true
+            val token = ++exportClaimGeneration
+            activeExportClaim = token
+            token
+        }
     }
 
     fun stashExportBytes(bytes: ByteArray, claim: Long? = null): Boolean =
@@ -617,6 +650,13 @@ class MainViewModel(
     // clear the NEW sync's flags mid-run. Only the latest generation's
     // finally clears the flags.
     private var syncGeneration = 0
+    // Round 13 Area A P2-2: bumped on every reminder edit
+    // (at entry, before the async write). A schedule path
+    // holding a pre-edit profile snapshot (ensure on open,
+    // post-sync re-arm, a superseded edit) must never land
+    // its stale times over the newer edit — see
+    // scheduleRemindersFromLatestProfile.
+    private val reminderEditGeneration = AtomicLong(0L)
     // Round 4 Area A P1/P2: delete / restore / export are mutually
     // exclusive account operations. A double-tap on Delete launched
     // two deletes (double group-leave, double tombstone); an export
@@ -757,30 +797,29 @@ class MainViewModel(
     // only, not loss; pending rows still sync via the 5-min loop /
     // SyncWorker). It lives in the same SharedPreferences the
     // widget/floating bridge uses, so app taps and widget/floating taps
-    // share ONE countdown that survives a kill. Reads/resets go through
-    // the bridge's public helpers; the increment writes the same file
-    // (the bridge's name/key are private there — see the companion
-    // constants, which must match). A lost increment in a read/write race
-    // between the Main-thread tap path and the bridge's IO scope only
-    // delays the flush by one tap.
+    // share ONE countdown that survives a kill. Every read/write
+    // goes through the bridge's locked helpers.
     private fun getPersistedUnsyncedTapCount(): Int =
         WidgetAndFloatingBridge.getUnsyncedTapCount(appContext).toInt().coerceAtLeast(0)
 
-    private fun incrementPersistedUnsyncedTapCount(): Int {
-        val next = getPersistedUnsyncedTapCount() + 1
-        appContext.getSharedPreferences(BATCH_SYNC_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putLong(KEY_BATCH_UNSYNCED_TAP_COUNT, next.toLong()).apply()
-        return next
-    }
-
-    private fun resetPersistedUnsyncedTapCount() {
-        WidgetAndFloatingBridge.resetUnsyncedTapCount(appContext)
-    }
+    // Round 13 Area A P3-2: main taps go through the
+    // bridge's atomic recordUnsyncedTap (Round 12 P3-9) —
+    // the VM's own unlocked prefs read-modify-write lost
+    // increments racing widget/floating taps and could
+    // resurrect the count after a threshold reset. True =
+    // batch threshold reached (counter already reset).
+    private fun recordPersistedUnsyncedTap(): Boolean =
+        WidgetAndFloatingBridge.recordUnsyncedTap(appContext)
 
     private var initialLoadJob: Job? = null
     private var globalStatsRefreshJob: Job? = null
     private var globalStatsRetryJob: Job? = null
     private var globalStatsListenerRemover: (() -> Unit)? = null
+    // Round 13 Area A P3-5: identity of the current global
+    // stats listener. An error callback captures its attach
+    // generation; a stale listener's late error must not
+    // remove the NEWER listener that replaced it.
+    private var globalStatsListenerGeneration = 0L
     // Round 10 Area A P3-6: true only once a SERVER snapshot/fetch
     // has landed this session. A cache-source snapshot used to
     // stop bootstrap recovery (removing the listener) before the
@@ -1562,6 +1601,61 @@ class MainViewModel(
         }
     }
 
+    private fun sameReminderConfig(
+        a: UserProfileEntity,
+        b: UserProfileEntity
+    ): Boolean =
+        a.remindersEnabled == b.remindersEnabled &&
+            a.reminder1Hour == b.reminder1Hour &&
+            a.reminder1Minute == b.reminder1Minute &&
+            a.reminder2Hour == b.reminder2Hour &&
+            a.reminder2Minute == b.reminder2Minute &&
+            a.remindersUpdatedAtMillis == b.remindersUpdatedAtMillis
+
+    /**
+     * Round 13 Area A P2-2: schedule reminders from the
+     * LATEST profile, never a stale snapshot. The ensure /
+     * post-sync / edit paths each held a profile read (or
+     * edit args) across an async gap; a newer reminder edit
+     * landing in that gap scheduled its times, then the
+     * stale path landed last and overwrote them. Generation
+     * check before scheduling (re-read if an edit landed
+     * during the read) plus a latest-profile re-check after
+     * scheduling (an edit landing while this schedule waited
+     * on the scheduler lock re-arms the latest times).
+     * Returns the profile whose times are armed, or null
+     * when there is no setup-complete profile.
+     */
+    private suspend fun scheduleRemindersFromLatestProfile(
+    ): UserProfileEntity? {
+        while (true) {
+            val generationAtRead = reminderEditGeneration.get()
+            val profile = repository.getProfileOnce(currentUserId)
+                ?: return null
+            if (!profile.setupCompleted) return null
+            if (generationAtRead != reminderEditGeneration.get()) {
+                continue
+            }
+            ReminderScheduler.scheduleReminders(
+                context = appContext,
+                enabled = profile.remindersEnabled,
+                r1Hour = profile.reminder1Hour,
+                r1Minute = profile.reminder1Minute,
+                r2Hour = profile.reminder2Hour,
+                r2Minute = profile.reminder2Minute,
+                userId = currentUserId
+            )
+            val latest = repository.getProfileOnce(currentUserId)
+            if (latest != null && latest.setupCompleted &&
+                (generationAtRead != reminderEditGeneration.get() ||
+                    !sameReminderConfig(latest, profile))
+            ) {
+                continue
+            }
+            return profile
+        }
+    }
+
     fun ensureRemindersScheduled() {
         // Bug-hunt 6 Dec 2026: this launch runs at ViewModel init with
         // no catch — a Room read throw (or a schedule throw) crashed
@@ -1569,18 +1663,7 @@ class MainViewModel(
         // never a crash.
         launchTracked {
             try {
-                val profile = repository.getProfileOnce(currentUserId)
-                if (profile != null && profile.setupCompleted) {
-                    ReminderScheduler.scheduleReminders(
-                        context = appContext,
-                        enabled = profile.remindersEnabled,
-                        r1Hour = profile.reminder1Hour,
-                        r1Minute = profile.reminder1Minute,
-                        r2Hour = profile.reminder2Hour,
-                        r2Minute = profile.reminder2Minute,
-                        userId = currentUserId
-                    )
-                }
+                scheduleRemindersFromLatestProfile()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1653,8 +1736,7 @@ class MainViewModel(
         }
              
             SyncWorker.enqueueWhenOnline(appContext)
-            if (incrementPersistedUnsyncedTapCount() >= BATCH_SYNC_TAP_THRESHOLD) {
-                resetPersistedUnsyncedTapCount()
+            if (recordPersistedUnsyncedTap()) {
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     triggerSync(silent = true)
                 }
@@ -1723,8 +1805,7 @@ class MainViewModel(
         launchSafe {
             repository.incrementCustomCounter(currentUserId, counterId, 1L)
             SyncWorker.enqueueWhenOnline(appContext)
-            if (incrementPersistedUnsyncedTapCount() >= BATCH_SYNC_TAP_THRESHOLD) {
-                resetPersistedUnsyncedTapCount()
+            if (recordPersistedUnsyncedTap()) {
                 if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                     triggerSync(silent = true)
                 }
@@ -1845,18 +1926,21 @@ class MainViewModel(
         r2Hour: Int,
         r2Minute: Int
     ) {
+        // P2-2: bump at entry so any schedule path holding a
+        // pre-edit snapshot knows it is stale, even before
+        // this edit's async write lands.
+        reminderEditGeneration.incrementAndGet()
         launchSafe {
             repository.updateReminders(currentUserId, enabled, r1Hour, r1Minute, r2Hour, r2Minute)
-            ReminderScheduler.scheduleReminders(
-                context = appContext,
-                enabled = enabled,
-                r1Hour = r1Hour,
-                r1Minute = r1Minute,
-                r2Hour = r2Hour,
-                r2Minute = r2Minute,
-                userId = currentUserId
-            )
-            statusMessageFlow.value = if (enabled) "Reminders updated" else "Reminders paused"
+            // P2-2: arm the LATEST profile — a second edit
+            // landing during this write supersedes these args.
+            val scheduled = scheduleRemindersFromLatestProfile()
+            statusMessageFlow.value =
+                if (scheduled?.remindersEnabled ?: enabled) {
+                    "Reminders updated"
+                } else {
+                    "Reminders paused"
+                }
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 triggerSync(silent = true)
@@ -2117,6 +2201,12 @@ class MainViewModel(
                     return@launch
                 }
                 val hadPendingSyncBefore = repository.getProfileOnce(currentUserId)?.pendingSync == true
+                // Round 13 Area A P3-2: snapshot the batch
+                // counter this sync covers — on success only
+                // these taps are cleared (subtract), never
+                // taps that land during the sync.
+                val unsyncedTapsAtSyncStart =
+                    getPersistedUnsyncedTapCount().toLong()
                 isSyncingFlow.value = true
                 // Fix R5-S-P3-4 (Round 5): syncWithCloud already applies
                 // the same 10s timeout internally — the outer wrapper
@@ -2132,7 +2222,12 @@ class MainViewModel(
                     // resets the single shared persisted counter (the two
                     // lines used to reset an in-memory var + the bridge's
                     // persisted one separately).
-                    resetPersistedUnsyncedTapCount()
+                    // Round 13 Area A P3-2: subtract only the
+                    // snapshot — zeroing also wiped taps that
+                    // landed during this sync.
+                    WidgetAndFloatingBridge.subtractUnsyncedTaps(
+                        appContext, unsyncedTapsAtSyncStart
+                    )
                     val profile = repository.getProfileOnce(currentUserId)
                     if (profile != null && !hadPendingSyncBefore && !profile.pendingSync) {
                         ThemePreferenceStore.setThemeMode(
@@ -2141,15 +2236,11 @@ class MainViewModel(
                         )
                     }
                     if (profile != null && profile.setupCompleted) {
-                        ReminderScheduler.scheduleReminders(
-                            context = appContext,
-                            enabled = profile.remindersEnabled,
-                            r1Hour = profile.reminder1Hour,
-                            r1Minute = profile.reminder1Minute,
-                            r2Hour = profile.reminder2Hour,
-                            r2Minute = profile.reminder2Minute,
-                            userId = currentUserId
-                        )
+                        // P2-2: re-read latest before arming —
+                        // a reminder edit landing during the
+                        // sync must not be overwritten by this
+                        // post-sync snapshot.
+                        scheduleRemindersFromLatestProfile()
                     }
                 }
                 // Fix 140 (Round 9 L1-P1-4): the group push runs
@@ -2610,6 +2701,10 @@ class MainViewModel(
     ): Boolean {
         if (deleteInFlight) return false
         if (globalStatsListenerRemover != null) return true
+        // P3-5: capture this attach's identity for its error
+        // callback (set before attaching, so even a
+        // synchronous error carries it).
+        val myListenerGeneration = ++globalStatsListenerGeneration
         val remover = attachObserver(
             { stats, fromServer ->
                 if (!deleteInFlight) {
@@ -2631,7 +2726,9 @@ class MainViewModel(
                 }
             },
             { error ->
-                handleGlobalStatsListenerError(error)
+                handleGlobalStatsListenerError(
+                    error, myListenerGeneration
+                )
             }
         )
         return if (remover != null) {
@@ -2642,12 +2739,22 @@ class MainViewModel(
         }
     }
 
-    internal fun handleGlobalStatsListenerError(error: Exception) {
+    internal fun handleGlobalStatsListenerError(
+        error: Exception,
+        listenerGeneration: Long = globalStatsListenerGeneration
+    ) {
         Log.w(
             DuroodRepository.GLOBAL_STATS_LOG_TAG,
             "Global stats snapshot listener error: ${error::class.java.simpleName}: ${error.message}"
         )
         viewModelScope.launch {
+            // P3-5: only the CURRENT listener's error removes
+            // it. A stale error landing after a re-attach used
+            // to invoke the newer listener's remover and kill
+            // live updates until the next recovery cycle.
+            if (listenerGeneration != globalStatsListenerGeneration) {
+                return@launch
+            }
             globalStatsListenerRemover?.invoke()
             globalStatsListenerRemover = null
             if (!deleteInFlight && !globalStatsServerConfirmed) {
@@ -6272,6 +6379,21 @@ class MainViewModel(
             )
             return
         }
+        // Round 13 Area A P3-4: no delete while an export
+        // picker/write or a restore read is in flight (like
+        // logout). Those live in BackupTransferState, past
+        // the account-operation flag's release, so the flag
+        // below never saw them.
+        if (backupTransferState.exportInFlight.value ||
+            backupTransferState.restoreReadInFlight.value
+        ) {
+            dropDelete(
+                "Account deletion did not start — a backup " +
+                    "export or restore is in progress. Nothing " +
+                    "was deleted; please try again."
+            )
+            return
+        }
         // Round 4 Area A P2: double-tap guard, claimed synchronously
         // before launching — a second tap used to launch a second
         // delete (double group-leave / tombstone / wipe). Also
@@ -6951,12 +7073,10 @@ class MainViewModel(
         // Settings still shows it after a restart.
         private const val SYNC_ERROR_PREFS_NAME = "one_crore_sync_prefs"
         private const val KEY_LAST_SYNC_ERROR = "last_sync_error"
-        // Fix 163 (Round 10 L3-P3-3): MUST match WidgetAndFloatingBridge's
-        // private PREFS_NAME / KEY_UNSYNCED_TAP_COUNT — the app taps and
-        // the widget/floating taps share one persisted 100-tap countdown
-        // in that file. If the bridge ever renames them, this breaks
-        // silently (two counters), so keep the names in sync.
-        private const val BATCH_SYNC_PREFS_NAME = "one_crore_widget_floating_prefs"
-        private const val KEY_BATCH_UNSYNCED_TAP_COUNT = "unsynced_tap_count"
+        // Fix 163 (Round 10 L3-P3-3) + Round 13 Area A P3-2:
+        // app taps and widget/floating taps share one
+        // persisted 100-tap countdown, owned by
+        // WidgetAndFloatingBridge (recordUnsyncedTap /
+        // subtractUnsyncedTaps) — no mirrored prefs keys here.
     }
 }

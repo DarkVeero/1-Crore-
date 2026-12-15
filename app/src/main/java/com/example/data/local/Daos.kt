@@ -397,6 +397,13 @@ interface CustomCounterDao {
     @Query("SELECT * FROM custom_counters WHERE userId = :userId AND isDeleted = 0")
     suspend fun getActiveCounters(userId: String): List<CustomCounterEntity>
 
+    // Round 13 Area A P3-11: cap checks count rows in SQL —
+    // loading every active counter (up to 1,000) just to
+    // compare its size against the cap ran on every cloud
+    // pull insert.
+    @Query("SELECT COUNT(*) FROM custom_counters WHERE userId = :userId AND isDeleted = 0")
+    suspend fun countActiveCounters(userId: String): Int
+
     @Query("SELECT * FROM custom_counters WHERE userId = :userId AND pendingSync = 1")
     suspend fun getPendingCounters(userId: String): List<CustomCounterEntity>
 
@@ -613,7 +620,7 @@ interface CustomCounterDao {
         cap: Int
     ): Int {
         if (getCounter(entity.id) != null) return -1
-        if (getActiveCounters(entity.userId).size >= cap) return 0
+        if (countActiveCounters(entity.userId) >= cap) return 0
         upsertCounter(entity)
         return 1
     }

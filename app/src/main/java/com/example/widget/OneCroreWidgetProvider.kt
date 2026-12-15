@@ -65,7 +65,12 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             intent.action == ACTION_WIDGET_REFRESH
         ) {
             val expected = widgetActionToken(context)
-            if (intent.getStringExtra(EXTRA_WIDGET_TOKEN) != expected) return
+            // Round 13 Area A P3-8: blank = token could not be
+            // persisted; custom actions stay disabled rather
+            // than trusting an unverified token.
+            if (expected.isBlank() ||
+                intent.getStringExtra(EXTRA_WIDGET_TOKEN) != expected
+            ) return
         }
         when (intent.action) {
             ACTION_WIDGET_ENABLE_FLOATING_BROADCAST -> {
@@ -99,20 +104,64 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         private const val TOKEN_PREFS_NAME = "one_crore_widget_token_prefs"
         private const val KEY_WIDGET_TOKEN = "widget_action_token"
 
+        // Round 13 Area A P3-8: a token whose commit() failed
+        // lives only in prefs memory — embedding it in a
+        // PendingIntent unverified meant every widget tap
+        // failed the token check after process death, with no
+        // retry. Track it so later calls retry the commit;
+        // until it persists, callers get "" and embed nothing.
+        private var unverifiedWidgetToken: String? = null
+
+        /** Retry a token commit; true only when it persisted. */
+        internal fun persistWidgetToken(
+            attempts: Int = 3,
+            commit: () -> Boolean
+        ): Boolean {
+            repeat(attempts.coerceAtLeast(1)) {
+                if (commit()) return true
+            }
+            return false
+        }
+
+        /** Only a persisted (non-blank) token may be embedded. */
+        internal fun shouldEmbedWidgetToken(token: String): Boolean =
+            token.isNotBlank()
+
         internal fun widgetActionToken(context: Context): String =
             synchronized(tokenLock) { widgetActionTokenLocked(context) }
 
         private fun widgetActionTokenLocked(context: Context): String {
             val prefs = context.applicationContext
                 .getSharedPreferences(TOKEN_PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.getString(KEY_WIDGET_TOKEN, null)?.takeIf { it.isNotBlank() }?.let { return it }
-            val token = java.util.UUID.randomUUID().toString()
+            val existing = prefs.getString(KEY_WIDGET_TOKEN, null)
+                ?.takeIf { it.isNotBlank() }
+            if (existing != null && existing != unverifiedWidgetToken) {
+                return existing
+            }
+            val token = existing ?: java.util.UUID.randomUUID().toString()
             // Round 3 Area A P3: commit, not apply — a PendingIntent
             // carrying this token can outlive the process, and an
             // async apply lost on process death made every widget
             // tap fail the token check after restart.
-            prefs.edit().putString(KEY_WIDGET_TOKEN, token).commit()
-            return token
+            // P3-8: the commit result was ignored — retry it,
+            // and never hand out a token that did not persist.
+            val persisted = persistWidgetToken {
+                prefs.edit().putString(KEY_WIDGET_TOKEN, token).commit()
+            }
+            return if (persisted) {
+                unverifiedWidgetToken = null
+                token
+            } else {
+                unverifiedWidgetToken = token
+                ""
+            }
+        }
+
+        private fun Intent.putWidgetToken(context: Context) {
+            val token = widgetActionToken(context)
+            if (shouldEmbedWidgetToken(token)) {
+                putExtra(EXTRA_WIDGET_TOKEN, token)
+            }
         }
 
         // Round 2 Area A P3-15: MainActivity is exported; only the
@@ -132,8 +181,9 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             val action = sanitizeWidgetAction(
                 intent?.getStringExtra(EXTRA_WIDGET_ACTION)
             ) ?: return null
-            return if (intent?.getStringExtra(EXTRA_WIDGET_TOKEN) ==
-                widgetActionToken(context)
+            val expected = widgetActionToken(context)
+            return if (expected.isNotBlank() &&
+                intent?.getStringExtra(EXTRA_WIDGET_TOKEN) == expected
             ) {
                 action
             } else {
@@ -187,7 +237,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP
                     putExtra(EXTRA_WIDGET_ACTION, ACTION_WIDGET_ENABLE_FLOATING)
-                    putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
+                    putWidgetToken(appContext)
                 }
                 val startedMain = runCatching {
                     appContext.startActivity(launchIntent)
@@ -221,7 +271,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_WIDGET_ACTION, ACTION_WIDGET_ADD_CUSTOM)
-                putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
+                putWidgetToken(appContext)
             }
             val addCustomPendingIntent = PendingIntent.getActivity(
                 appContext,
@@ -237,7 +287,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(EXTRA_WIDGET_ACTION, ACTION_WIDGET_OPEN_COUNTER)
-                putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
+                putWidgetToken(appContext)
             }
             val openCounterPendingIntent = PendingIntent.getActivity(
                 appContext,
@@ -267,7 +317,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             }
             val floatingBroadcastIntent = Intent(appContext, OneCroreWidgetProvider::class.java).apply {
                 action = ACTION_WIDGET_ENABLE_FLOATING_BROADCAST
-                putExtra(EXTRA_WIDGET_TOKEN, widgetActionToken(appContext))
+                putWidgetToken(appContext)
             }
             val floatingPendingIntent = PendingIntent.getBroadcast(
                 appContext,

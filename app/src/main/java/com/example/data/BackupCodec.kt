@@ -64,7 +64,12 @@ data class BackupPayload(
     val displayNameUpdatedAtMillis: Long = 0L,
     val dailyTargetUpdatedAtMillis: Long = 0L,
     val remindersUpdatedAtMillis: Long = 0L,
-    val themeUpdatedAtMillis: Long = 0L
+    val themeUpdatedAtMillis: Long = 0L,
+    // Round 13 Area A P3-9: profile fields dropped as
+    // invalid (e.g. an over-long display name) — counted in
+    // the restore skipped total instead of silently
+    // truncated.
+    val droppedProfileFields: Int = 0
 )
 
 object BackupCodec {
@@ -517,7 +522,12 @@ object BackupCodec {
             val name = item.optString("name", "").trim()
             val target = boundedLong(item, "targetCount", 1L..MAX_COUNT)
             val current = boundedLong(item, "currentCount", 0L..MAX_COUNT)
-            if (isValidId(id) && name.isNotEmpty() &&
+            // Round 13 Area A P3-9: an over-long counter name
+            // was silently truncated to 80 — the entry is
+            // invalid (encode refuses it too), so it is
+            // dropped and counted as skipped.
+            if (isValidId(id) &&
+                name.length in 1..MAX_DISPLAY_NAME_LENGTH &&
                 target != null && current != null &&
                 !hasFractionalLongField(item, "lastSyncedCount") &&
                 !hasFractionalLongField(item, "updatedAtMillis")
@@ -529,7 +539,7 @@ object BackupCodec {
                     item, "updatedAtMillis", 0L..maxAllowedMillis()
                 )?.takeIf { isAllowedMillis(it) } ?: 0L
                 val candidate = BackupCustomCounter(
-                    id, name.take(80), target, current, counterBaseline, counterUpdatedAt
+                    id, name, target, current, counterBaseline, counterUpdatedAt
                 )
                 // Whole-entry winner by (updatedAt, count) —
                 // an equal-count newer rename/target used to
@@ -638,9 +648,16 @@ object BackupCodec {
                 }
             }
         }
+        // P3-9: same rule for the profile display name — an
+        // over-long name is dropped and counted, never
+        // silently truncated to a different name.
+        val rawDisplayName = profileObj?.optString("displayName")
+            ?.trim()?.takeIf { it.isNotBlank() }
+        val displayNameInvalid = rawDisplayName != null &&
+            rawDisplayName.length > MAX_DISPLAY_NAME_LENGTH
         return BackupPayload(
-            displayName = profileObj?.optString("displayName")?.trim()
-                ?.takeIf { it.isNotBlank() }?.take(MAX_DISPLAY_NAME_LENGTH),
+            displayName = rawDisplayName?.takeIf { !displayNameInvalid },
+            droppedProfileFields = if (displayNameInvalid) 1 else 0,
             // Round 9 Area A P3: bounded reads — optInt wrapped
             // crafted >2^31 values back into these ranges.
             dailyTarget = profileObj?.let { boundedInt(it, "dailyTarget", 1..10_000_000) },

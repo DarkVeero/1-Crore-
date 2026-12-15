@@ -340,6 +340,30 @@ object WidgetAndFloatingBridge {
     }
 
     /**
+     * Round 13 Area A P3-2: a successful sync clears only the
+     * taps that were in its snapshot. Zeroing the counter
+     * also wiped taps that landed DURING the sync, delaying
+     * their batch flush by a full threshold. Subtract the
+     * snapshot atomically (floor 0 — a threshold reset during
+     * the sync may already have cleared part of it).
+     */
+    internal fun subtractUnsyncedTaps(context: Context, amount: Long) {
+        if (amount <= 0L) return
+        synchronized(deletionGuardLock) {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val current = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                .coerceAtLeast(0L)
+            prefs.edit()
+                .putLong(
+                    KEY_UNSYNCED_TAP_COUNT,
+                    (current - amount).coerceAtLeast(0L)
+                )
+                .apply()
+        }
+    }
+
+    /**
      * Atomically count one unsynced tap. Returns true when
      * the batch threshold was reached (counter reset to 0,
      * caller should sync now).

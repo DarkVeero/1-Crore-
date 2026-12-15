@@ -133,6 +133,18 @@ import java.util.Locale
 internal const val ARABIC_GREETING = "صَلُّوا عَلَيْهِ\nوَسَلِّمُوا تَسْلِيمًا"
 internal const val HOME_AYAT_BASE_FONT_SIZE_SP = 22f
 
+// Round 13 Area A P3-10: Home previewed EVERY custom counter
+// eagerly inside its scroll Column — at the 1,000-counter cap
+// that composed 1,000 rows (each with a progress bar) on
+// every Home entry. Preview a bounded slice; the full list
+// lives on CustomCountersScreen (already a LazyColumn).
+internal const val HOME_CUSTOM_COUNTER_PREVIEW_LIMIT = 10
+
+internal fun <T> homeCustomCounterPreview(
+    counters: List<T>,
+    limit: Int = HOME_CUSTOM_COUNTER_PREVIEW_LIMIT
+): List<T> = counters.take(limit.coerceAtLeast(0))
+
 internal fun arabicGraphemeEndIndices(text: String): List<Int> {
     val ends = mutableListOf<Int>()
     var i = 0
@@ -180,7 +192,9 @@ fun HomeScreen(
     onDismissUpdateDialog: () -> Unit,
     onMinimiseUpdateDownload: () -> Unit = {},
     onCancelUpdateDownload: () -> Unit,
-    onUpdateNow: () -> Unit
+    onUpdateNow: () -> Unit,
+    // P3-10: "View all" target for the bounded Home preview.
+    onOpenCustomCounters: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -662,14 +676,35 @@ fun HomeScreen(
                             .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            uiState.customCounters.forEachIndexed { index, counter ->
+                            // P3-10: bounded preview only (see
+                            // HOME_CUSTOM_COUNTER_PREVIEW_LIMIT).
+                            val previewCounters =
+                                homeCustomCounterPreview(uiState.customCounters)
+                            previewCounters.forEachIndexed { index, counter ->
                                 HomeCustomCounterRow(
                                     counter = counter,
                                     onClick = { onOpenCustomCounter(counter.id) }
                                 )
-                                if (index < uiState.customCounters.lastIndex) {
+                                if (index < previewCounters.lastIndex) {
                                     HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                                 }
+                            }
+                            if (uiState.customCounters.size >
+                                previewCounters.size
+                            ) {
+                                HorizontalDivider(color = palette.hairline, thickness = 1.dp)
+                                Text(
+                                    text = "View all ${uiState.customCounters.size} counters",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(onClick = onOpenCustomCounters)
+                                        .minimumInteractiveComponentSize()
+                                        .padding(horizontal = 18.dp, vertical = 14.dp)
+                                        .testTag("home_custom_counters_view_all")
+                                )
                             }
                         }
                     }

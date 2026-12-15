@@ -20,7 +20,6 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.CollectionReference
-import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
@@ -1210,7 +1209,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             Result.success(
                 RestoreOutcome(
                     restoredItems = restoredItems,
-                    skippedEntries = payload.droppedDays + payload.droppedCounters + payload.droppedGroups + payload.droppedLedgerDays + restoreSkippedCounters,
+                    skippedEntries = payload.droppedDays + payload.droppedCounters + payload.droppedProfileFields + payload.droppedGroups + payload.droppedLedgerDays + restoreSkippedCounters,
                     groupsJson = payload.groups,
                     groupDailyLedger = payload.groupDailyLedger,
                     warning = restoreWarnings.joinToString(" ")
@@ -1239,13 +1238,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * and targets are bounded on the way back in, exactly
      * like the pull merge bounds them.
      */
+    // Round 13 Area A P3-1: heal returns the FRESH model it
+    // wrote (null = not healed). The merge used to resolve
+    // against the stale fetch-time salvage, so a change
+    // landing between the sync fetch and the heal was
+    // merged as if it never happened.
     private suspend fun healMalformedCloudDay(
         uid: String,
         salvaged: FirestoreDailyCount
-    ): Boolean {
+    ): FirestoreDailyCount? {
         val docRef = firestore.collection("users").document(uid)
             .collection("daily_counts").document(salvaged.dateKey)
-        var healed = false
+        var healedModel: FirestoreDailyCount? = null
         firestore.runTransaction { tx ->
             val snap = tx.get(docRef)
             if (!snap.exists()) return@runTransaction null
@@ -1260,23 +1264,23 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            healed = true
+            healedModel = healedDayModel(uid, fresh)
             null
         }.await()
-        return healed
+        return healedModel
     }
 
     private suspend fun healMalformedCloudCounter(
         uid: String,
         salvaged: FirestoreCustomCounter
-    ): Boolean {
+    ): FirestoreCustomCounter? {
         // A locally deleted counter must stay deleted — its
         // cloud doc is being removed, never healed back.
         val localCounter = customDao.getCounter(salvaged.id)
-        if (localCounter?.isDeleted == true) return false
+        if (localCounter?.isDeleted == true) return null
         val docRef = firestore.collection("users").document(uid)
             .collection("custom_counters").document(salvaged.id)
-        var healed = false
+        var healedModel: FirestoreCustomCounter? = null
         firestore.runTransaction { tx ->
             val snap = tx.get(docRef)
             if (!snap.exists()) return@runTransaction null
@@ -1297,10 +1301,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            healed = true
+            // P3-1: fresh model for the merge snapshot.
+            healedModel = healedCounterModel(
+                uid = uid,
+                fresh = fresh,
+                localName = localCounter?.name,
+                localTargetCount = localCounter?.targetCount
+            )
             null
         }.await()
-        return healed
+        return healedModel
     }
 
     /**
@@ -1776,10 +1786,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
             } else if (cloudProfileSnap != null && freshLocalProfile != null &&
-                freshLocalProfile.pendingSync && freshLocalProfile.setupCompleted
+                freshLocalProfile.setupCompleted
             ) {
                 // Cloud doc exists without setup (or unparseable):
                 // push the fresh local row whole, as before.
+                // Round 13 Area A P2-1: REGARDLESS of pendingSync
+                // — a malformed cloud profile with a synced
+                // (non-pending) local row fell through every
+                // branch and sync reported plain success while
+                // the damaged doc stayed unhealed forever.
                 var pushProfile = freshLocalProfile
                 val cloudStarted = cloudStartedMillis.takeIf { it > 0L }
                 if (cloudStarted != null && (pushProfile.startedAtMillis <= 0L || cloudStarted < pushProfile.startedAtMillis)) {
@@ -1794,7 +1809,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
                 profileSnapshotBeforePush = pushProfile
-                val updatePayload = mapOf(
+                // P2-1: userId rides along (a malformed userId
+                // field was never overwritten), and a missing /
+                // malformed createdAt is re-stamped — otherwise
+                // the doc stayed unparseable after the "heal".
+                val updatePayload = mutableMapOf<String, Any>(
+                    "userId" to uid,
                     "startedAtMillis" to pushProfile.startedAtMillis,
                     "displayName" to pushProfile.displayName.ifBlank { "Friend" }.take(80),
                     "dailyTarget" to pushProfile.dailyTarget.toLong(),
@@ -1811,6 +1831,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     "themeUpdatedAtMillis" to pushProfile.themeUpdatedAtMillis,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                if (rawCreatedAtMillis <= 0L) {
+                    updatePayload["createdAt"] =
+                        FieldValue.serverTimestamp()
+                }
                 try {
                     updateProfileGuarded(uid, updatePayload)
                 } catch (e: CancellationException) {
@@ -1824,6 +1848,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                     throw e
                 }
+            } else {
+                // P2-1: no local row to heal from — report the
+                // damaged cloud profile instead of plain
+                // success (see malformedCloudProfileWarning).
+                malformedCloudProfileWarning(
+                    cloudDocExists = cloudProfileSnap?.exists() == true,
+                    cloudProfileParsed = cloudProfile != null,
+                    localSetupCompleted =
+                        freshLocalProfile?.setupCompleted == true
+                )?.let { syncWarnings.add(it) }
             }
 
             // 2. Fetch cloud daily counts
@@ -1884,14 +1918,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // read count with getLong, which throws on the
             // malformed type that made toObject fail.
             for ((dateKey, salvaged) in salvagedDayModels) {
-                val healed = try {
+                // P3-1: the merge snapshot takes the FRESH
+                // healed model, not the fetch-time salvage.
+                val healedModel = try {
                     healMalformedCloudDay(uid, salvaged)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    false
+                    null
                 }
-                if (!healed) {
+                if (healedModel != null) {
+                    cloudByDate[dateKey] = healedModel
+                } else {
                     cloudByDate.remove(dateKey)
                     malformedDayKeys.add(dateKey)
                 }
@@ -2129,14 +2167,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 if (customDao.getCounter(counterId)?.isDeleted == true) {
                     continue
                 }
-                val healed = try {
+                val healedModel = try {
                     healMalformedCloudCounter(uid, salvaged)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    false
+                    null
                 }
-                if (!healed) {
+                if (healedModel != null) {
+                    // P3-1: fresh healed model in the merge
+                    // snapshot (see the day twin).
+                    cloudCustomById[counterId] = healedModel
+                } else {
                     cloudCustomById.remove(counterId)
                     malformedCounterIds.add(counterId)
                 }
@@ -2268,6 +2310,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // a snapshot count from before the loop — a local
             // create landing mid-pull no longer slips past.
             var capSkippedCloudCounters = 0
+            // Round 13 Area A P3-3: other-account skips are
+            // counted and warned, not silent.
+            var otherAccountCloudCounters = 0
             for ((counterId, cloudCounter) in cloudCustomById) {
                 if (counterId in pushedManualCustomIds) continue
                 val snapshotLocal = localCustomMap[counterId]
@@ -2280,7 +2325,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // Round 3 Area A P2-4: a row owned by ANOTHER user on
                 // this phone must never be stolen by the merge — the
                 // local==null insert below re-owned it to this uid.
-                if (freshLocal != null && freshLocal.userId != uid) continue
+                if (freshLocal != null && freshLocal.userId != uid) {
+                    otherAccountCloudCounters++
+                    continue
+                }
                 val local = if (freshLocal != null && freshLocal.userId == uid && (snapshotLocal == null ||
                     freshLocal.currentCount != snapshotLocal.currentCount || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis ||
                     freshLocal.name != snapshotLocal.name || freshLocal.targetCount != snapshotLocal.targetCount)
@@ -2325,7 +2373,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     )) {
                         1 -> localCustomMap[counterId] = inserted
                         0 -> capSkippedCloudCounters++
-                        else -> Unit // appeared meanwhile; next sync merges
+                        else -> {
+                            // Appeared meanwhile. Same account:
+                            // next sync merges it. Another
+                            // account's row: P3-3 — count it
+                            // for the warning below instead of
+                            // skipping silently forever.
+                            val appeared = customDao.getCounter(counterId)
+                            if (appeared != null &&
+                                appeared.userId != uid
+                            ) {
+                                otherAccountCloudCounters++
+                            }
+                        }
                     }
                 } else {
                     val cloudName = cloudCounter.name.ifBlank { local.name }
@@ -2423,6 +2483,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         "and sync again to bring them down."
                 )
             }
+            otherAccountCounterWarning(otherAccountCloudCounters)
+                ?.let { syncWarnings.add(it) }
 
             val pendingCustom = customDao.getPendingCounters(uid)
                 .filter { !it.isDeleted && it.id !in malformedCounterIds }
@@ -3819,38 +3881,62 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // sign into). Retry the wipe once for a transient
             // network drop, then proceed regardless and log it.
             var cloudWipeError: Exception? = null
+            // Round 13 Area A P3-12: page through each
+            // collection in bounded batches — the wipe loaded
+            // EVERY day/counter doc into memory first (years
+            // of days + up to 1,000 counters) before deleting
+            // any. Each page is fetched with limit(), batch-
+            // deleted, and the next page fetched, so memory
+            // stays at one page however large the account is.
+            // Fix 125 (Round 8 S-P3-1): the wipe must NOT delete the
+            // profile doc itself — it holds the deletion tombstone,
+            // the resurrection guard. Deleting it would silently
+            // reopen Round 7 S-P2-2 the first time a wipe ever
+            // succeeds. The cleanup job never deletes profile
+            // docs either.
+            suspend fun wipeCollectionPaged(
+                collection: CollectionReference
+            ) {
+                var previousPageIds: Set<String> = emptySet()
+                while (true) {
+                    val snapshot = withTimeoutOrNull(phaseBudget()) {
+                        collection.limit(DELETE_WIPE_PAGE_SIZE)
+                            .get(Source.SERVER).await()
+                    } ?: throw TimeoutException(
+                        "cloud wipe list timed out"
+                    )
+                    if (snapshot.documents.isEmpty()) return
+                    val pageIds = snapshot.documents
+                        .map { it.id }.toSet()
+                    if (!wipePageMadeProgress(
+                            previousPageIds, pageIds
+                        )
+                    ) {
+                        throw IllegalStateException(
+                            "cloud wipe deletes are not landing"
+                        )
+                    }
+                    previousPageIds = pageIds
+                    val batch = firestore.batch()
+                    for (doc in snapshot.documents) {
+                        batch.delete(doc.reference)
+                    }
+                    // Landing-unknown wipe is still just
+                    // residue (cleanup cron) — caught below
+                    // as cloudWipeError, Auth delete proceeds.
+                    awaitLanding(
+                        batch.commit(), phaseBudget(),
+                        "cloud wipe commit"
+                    )
+                    if (snapshot.size() < DELETE_WIPE_PAGE_SIZE) {
+                        return
+                    }
+                }
+            }
             for (attempt in 0..1) {
                 try {
-                    val docsToDelete = mutableListOf<DocumentReference>()
-                    val snapshot = withTimeoutOrNull(phaseBudget()) {
-                        countsRef.get(Source.SERVER).await()
-                    } ?: throw TimeoutException("cloud wipe list timed out")
-                    for (doc in snapshot.documents) {
-                        docsToDelete.add(doc.reference)
-                    }
-                    val customSnap = withTimeoutOrNull(phaseBudget()) {
-                        customRef.get(Source.SERVER).await()
-                    } ?: throw TimeoutException("cloud wipe list timed out")
-                    for (doc in customSnap.documents) {
-                        docsToDelete.add(doc.reference)
-                    }
-                    // Fix 125 (Round 8 S-P3-1): the wipe must NOT delete the
-                    // profile doc itself — it holds the deletion tombstone,
-                    // the resurrection guard. Deleting it would silently
-                    // reopen Round 7 S-P2-2 the first time a wipe ever
-                    // succeeds. The cleanup job never deletes profile
-                    // docs either.
-
-                    for (chunk in docsToDelete.chunked(500)) {
-                        val batch = firestore.batch()
-                        for (ref in chunk) {
-                            batch.delete(ref)
-                        }
-                        // Landing-unknown wipe is still just
-                        // residue (cleanup cron) — caught below
-                        // as cloudWipeError, Auth delete proceeds.
-                        awaitLanding(batch.commit(), phaseBudget(), "cloud wipe commit")
-                    }
+                    wipeCollectionPaged(countsRef)
+                    wipeCollectionPaged(customRef)
                     cloudWipeError = null
                     break
                 } catch (e: CancellationException) {
@@ -5697,6 +5783,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Round 6 Area A P2: per-phase delete bounds.
         const val DELETE_PHASE_TIMEOUT_MS = 20_000L
         const val DELETE_AUTH_TIMEOUT_MS = 30_000L
+        // Round 13 Area A P3-12: delete-wipe page size (one
+        // Firestore batch per page; batch cap is 500).
+        const val DELETE_WIPE_PAGE_SIZE = 500L
 
         /**
          * Round 7 Area A P1 (delete timeout landing semantics):
@@ -5905,6 +5994,111 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             "manualEditAtMillis" to
                 boundedCloudMillis(fresh.manualEditAtMillis, nowMillis)
         )
+
+        /**
+         * Round 13 Area A P3-1: the healed day as the merge
+         * snapshot must see it — the FRESH in-transaction
+         * salvage, bounded exactly like [healedDayFields]
+         * writes it. Returning this (instead of a Boolean)
+         * keeps the merge from resolving against the stale
+         * fetch-time salvage.
+         */
+        internal fun healedDayModel(
+            uid: String,
+            fresh: FirestoreDailyCount,
+            nowMillis: Long = System.currentTimeMillis()
+        ): FirestoreDailyCount = FirestoreDailyCount(
+            id = fresh.dateKey,
+            userId = uid,
+            dateKey = fresh.dateKey,
+            count = fresh.count.coerceIn(0L, MAX_COUNT),
+            clientUpdatedAt =
+                boundedCloudMillis(fresh.clientUpdatedAt, nowMillis),
+            manualEditAtMillis =
+                boundedCloudMillis(fresh.manualEditAtMillis, nowMillis),
+            dailyTarget = sanitizeCloudDailyTarget(fresh.dailyTarget)
+        )
+
+        /** Counter twin of [healedDayModel]. */
+        internal fun healedCounterModel(
+            uid: String,
+            fresh: FirestoreCustomCounter,
+            localName: String?,
+            localTargetCount: Long?,
+            nowMillis: Long = System.currentTimeMillis()
+        ): FirestoreCustomCounter = FirestoreCustomCounter(
+            id = fresh.id,
+            userId = uid,
+            name = sanitizeCloudName(
+                fresh.name.takeIf { it != "Counter" }
+                    ?: localName ?: fresh.name,
+                "Counter"
+            ),
+            targetCount = sanitizeCloudTarget(
+                fresh.targetCount.takeIf { it != 1L }
+                    ?: localTargetCount
+                    ?: fresh.targetCount
+            ),
+            currentCount = fresh.currentCount.coerceIn(0L, MAX_COUNT),
+            clientUpdatedAt =
+                boundedCloudMillis(fresh.clientUpdatedAt, nowMillis),
+            manualEditAtMillis =
+                boundedCloudMillis(fresh.manualEditAtMillis, nowMillis)
+        )
+
+        /**
+         * Round 13 Area A P2-1: a malformed cloud profile
+         * (doc exists, parse failed) that this phone cannot
+         * heal from a setup-complete local row must be
+         * REPORTED — sync used to fall through every profile
+         * branch when the local row was not pending and
+         * report plain success, forever.
+         */
+        internal fun malformedCloudProfileWarning(
+            cloudDocExists: Boolean,
+            cloudProfileParsed: Boolean,
+            localSetupCompleted: Boolean
+        ): String? =
+            if (cloudDocExists && !cloudProfileParsed &&
+                !localSetupCompleted
+            ) {
+                "Your profile record in the cloud is damaged " +
+                    "and could not be repaired from this phone — " +
+                    "please contact support."
+            } else {
+                null
+            }
+
+        /**
+         * Round 13 Area A P3-3: cloud counters skipped
+         * because a local row with the same id belongs to
+         * another account on this phone were silent — sync
+         * reported plain success while those counters never
+         * downloaded.
+         */
+        internal fun otherAccountCounterWarning(
+            count: Int
+        ): String? = if (count <= 0) {
+            null
+        } else {
+            "$count counter(s) from the cloud were not " +
+                "downloaded — a counter with the same id on " +
+                "this phone belongs to another account. " +
+                "Please contact support."
+        }
+
+        /**
+         * Round 13 Area A P3-12: delete-wipe page progress —
+         * a page that returns the same ids after a successful
+         * batch delete means the deletes are not landing;
+         * stop instead of paging forever.
+         */
+        internal fun wipePageMadeProgress(
+            previousPageIds: Set<String>,
+            currentPageIds: Set<String>
+        ): Boolean =
+            previousPageIds.isEmpty() ||
+                currentPageIds != previousPageIds
 
         /**
          * Round 12 Area A P3-1: sync warning for cloud docs

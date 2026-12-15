@@ -67,6 +67,21 @@ object NetworkMonitor {
             activeOnline
         }
 
+    /**
+     * Round 13 Area A P3-7: registerNetworkCallback can throw
+     * (SecurityException / callback limit) — unguarded, it
+     * crashed the collector. Returns false on failure; the
+     * caller falls back to the last known state.
+     */
+    internal fun tryRegisterNetworkCallback(
+        register: () -> Unit
+    ): Boolean = try {
+        register()
+        true
+    } catch (_: Exception) {
+        false
+    }
+
     fun observeOnline(context: Context): Flow<Boolean> = callbackFlow {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (cm == null) {
@@ -75,7 +90,8 @@ object NetworkMonitor {
             return@callbackFlow
         }
 
-        trySend(isActiveNetworkOnline(cm))
+        val lastKnownOnline = isActiveNetworkOnline(cm)
+        trySend(lastKnownOnline)
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             // Round 10 Area A P3-4: only the active/default
@@ -122,7 +138,18 @@ object NetworkMonitor {
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        cm.registerNetworkCallback(request, callback)
+        // P3-7: registration failure falls back to the last
+        // known state instead of crashing the collector. The
+        // flow closes with that value; direct
+        // isCurrentlyOnline checks still gate every sync.
+        val registered = tryRegisterNetworkCallback {
+            cm.registerNetworkCallback(request, callback)
+        }
+        if (!registered) {
+            trySend(lastKnownOnline)
+            close()
+            return@callbackFlow
+        }
 
         awaitClose {
             try {

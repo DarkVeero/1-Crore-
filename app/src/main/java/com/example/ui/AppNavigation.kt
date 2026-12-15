@@ -1152,6 +1152,9 @@ internal fun MainTabScaffold(
                             onOpenCustomCounter = { counterId ->
                                 navController.navigate("custom_counter_detail/$counterId")
                             },
+                            onOpenCustomCounters = {
+                                navController.navigate(ROUTE_CUSTOM_COUNTERS)
+                            },
                             onOpenStats = { navigateToTab(AppTab.STATS.route) },
                             onOpenGroups = {
                                 navController.navigate(ROUTE_GROUPS)

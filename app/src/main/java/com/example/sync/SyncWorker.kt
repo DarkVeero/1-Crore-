@@ -57,10 +57,32 @@ class SyncWorker(
         // Round 3 Area B P3-13: current-user pending only — another
         // account's pending group ops on this phone must not wake
         // this user's worker into a full refresh.
-        val hasPendingGroupOps =
+        // Round 13 Area A P3-6: this read sat OUTSIDE every
+        // guard — a throw (corrupted pending-ops prefs) escaped
+        // doWork as a worker failure and killed the periodic
+        // series. Wrap and classify like the sync halves:
+        // transient -> retry, non-retryable -> success.
+        val pendingGroupOpsResult = runCatchingCancellable {
             com.example.groups.GroupRepository.hasPendingGroupOps(
                 applicationContext, currentUser.uid
             )
+        }
+        val pendingGroupOpsError = pendingGroupOpsResult.exceptionOrNull()
+        if (pendingGroupOpsError != null) {
+            return if (shouldRetrySyncWork(
+                    syncError = pendingGroupOpsError,
+                    groupError = null,
+                    isNonRetryable = { isNonRetryableFailure(it) },
+                    isAlreadyInProgress = { isAlreadyInProgressSync(it) }
+                )
+            ) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        }
+        val hasPendingGroupOps =
+            pendingGroupOpsResult.getOrDefault(false)
         // Round 12 Area A P3-8: runCatching swallowed
         // CancellationException — a cancelled worker ran the
         // group half anyway and reported retry/success
