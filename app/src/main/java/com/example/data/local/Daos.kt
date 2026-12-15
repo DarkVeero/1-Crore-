@@ -21,6 +21,40 @@ interface UserProfileDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProfile(profile: UserProfileEntity)
 
+    // Round 5 Area A P2: profile field edits are single atomic
+    // UPDATEs touching only their own fields. The old
+    // read-copy-upsert in the repository lost a concurrent edit to
+    // a DIFFERENT field (name vs plan vs reminders landing together
+    // overwrote each other with the stale snapshot's values).
+    @Query("UPDATE user_profiles SET dailyTarget = :dailyTarget, setupCompleted = 1, pendingSync = 1, updatedAtMillis = :nowMillis WHERE userId = :userId")
+    suspend fun updatePlanFields(userId: String, dailyTarget: Int, nowMillis: Long): Int
+
+    @Query("UPDATE user_profiles SET displayName = :displayName, pendingSync = 1, updatedAtMillis = :nowMillis WHERE userId = :userId")
+    suspend fun updateDisplayNameField(userId: String, displayName: String, nowMillis: Long): Int
+
+    @Query(
+        "UPDATE user_profiles SET remindersEnabled = :enabled, " +
+            "reminder1Hour = :r1Hour, reminder1Minute = :r1Minute, " +
+            "reminder2Hour = :r2Hour, reminder2Minute = :r2Minute, " +
+            "pendingSync = 1, updatedAtMillis = :nowMillis WHERE userId = :userId"
+    )
+    suspend fun updateReminderFields(
+        userId: String, enabled: Boolean,
+        r1Hour: Int, r1Minute: Int, r2Hour: Int, r2Minute: Int,
+        nowMillis: Long
+    ): Int
+
+    // Atomic startedAt pull-earlier: only moves when the stored
+    // value is absent or later, never overwrites other fields.
+    @Query(
+        "UPDATE user_profiles SET startedAtMillis = :startedAtMillis " +
+            "WHERE userId = :userId AND (startedAtMillis <= 0 OR startedAtMillis > :startedAtMillis)"
+    )
+    suspend fun updateStartedAtIfEarlier(userId: String, startedAtMillis: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertProfileIfAbsent(profile: UserProfileEntity): Long
+
     @Query("UPDATE user_profiles SET lastSyncedAtMillis = :syncedAt, pendingSync = 0 WHERE userId = :userId")
     suspend fun markProfileSynced(userId: String, syncedAt: Long)
 
@@ -278,8 +312,11 @@ interface DailyCountDao {
     // Fix 144 (Round 9 L3-P1-1): compare-and-clear that also records the
     // baseline — same guard as markDaySyncedIfUnchanged, plus the cloud
     // count the row is synced to.
-    @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
-    suspend fun markDaySyncedIfUnchangedWithBaseline(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, baseline: Long): Int
+    // Round 5 Area A P2: the dailyTarget guard (sentinel -1 = no
+    // check, legacy callers) — a same-millisecond target edit kept
+    // count+updatedAt identical and was cleared unpushed.
+    @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0 AND (:dailyTarget < 0 OR dailyTarget = :dailyTarget)")
+    suspend fun markDaySyncedIfUnchangedWithBaseline(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, baseline: Long, dailyTarget: Int = -1): Int
 
     // Round 2 Area A P3-10: compare-and-clear for the post-push
     // reconciliation — same atomic guard as
@@ -288,14 +325,14 @@ interface DailyCountDao {
     // must clear only if it is still exactly the pushed row, and an
     // edit landing between the reconcile read and the clear must
     // stay pending (the old unconditional mark cleared it unpushed).
-    @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis")
-    suspend fun markDaySyncedIfUnchangedAnyManual(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, baseline: Long): Int
+    @Query("UPDATE daily_counts SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND (:dailyTarget < 0 OR dailyTarget = :dailyTarget)")
+    suspend fun markDaySyncedIfUnchangedAnyManual(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, baseline: Long, dailyTarget: Int = -1): Int
 
     // Round 2 Area A P3-10: atomic adopt-cloud-count for reconcile —
     // the upsert-from-read could overwrite an edit landing between
     // the read and the write.
-    @Query("UPDATE daily_counts SET count = :finalCount, pendingSync = 0, isManualEdit = 0, lastSyncedCount = :finalCount, updatedAtMillis = MAX(updatedAtMillis, :nowMillis) WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
-    suspend fun adoptCloudDayCountIfUnchanged(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, finalCount: Long, nowMillis: Long): Int
+    @Query("UPDATE daily_counts SET count = :finalCount, pendingSync = 0, isManualEdit = 0, lastSyncedCount = :finalCount, updatedAtMillis = MAX(updatedAtMillis, :nowMillis) WHERE userId = :userId AND dateKey = :dateKey AND count = :count AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0 AND (:dailyTarget < 0 OR dailyTarget = :dailyTarget)")
+    suspend fun adoptCloudDayCountIfUnchanged(userId: String, dateKey: String, count: Long, updatedAtMillis: Long, finalCount: Long, nowMillis: Long, dailyTarget: Int = -1): Int
 
     @Query("UPDATE daily_counts SET pendingSync = 1 WHERE userId = :userId")
     suspend fun markAllDaysPendingSync(userId: String)
@@ -483,15 +520,24 @@ interface CustomCounterDao {
 
     // Fix 186 (Lane B audit, 1 Dec): compare-and-clear that also records
     // the baseline — mirroring markDaySyncedIfUnchangedWithBaseline.
-    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
-    suspend fun markCounterSyncedIfUnchangedWithBaseline(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long): Int
+    // Round 5 Area A P2: name/target guards (sentinels "" / -1 =
+    // no check) — a same-millisecond rename kept
+    // count+updatedAt identical and was cleared unpushed.
+    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0 AND (:name = '' OR name = :name) AND (:targetCount < 0 OR targetCount = :targetCount)")
+    suspend fun markCounterSyncedIfUnchangedWithBaseline(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long, name: String = "", targetCount: Long = -1L): Int
 
     // Round 2 Area A P3-10: counter twins of the day queries above.
-    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis")
-    suspend fun markCounterSyncedIfUnchangedAnyManual(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long): Int
+    @Query("UPDATE custom_counters SET pendingSync = 0, isManualEdit = 0, lastSyncedCount = :baseline WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND (:name = '' OR name = :name) AND (:targetCount < 0 OR targetCount = :targetCount)")
+    suspend fun markCounterSyncedIfUnchangedAnyManual(id: String, currentCount: Long, updatedAtMillis: Long, baseline: Long, name: String = "", targetCount: Long = -1L): Int
 
-    @Query("UPDATE custom_counters SET currentCount = :finalCount, pendingSync = 0, isManualEdit = 0, lastSyncedCount = :finalCount, updatedAtMillis = MAX(updatedAtMillis, :nowMillis) WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0")
-    suspend fun adoptCloudCounterCountIfUnchanged(id: String, currentCount: Long, updatedAtMillis: Long, finalCount: Long, nowMillis: Long): Int
+    @Query("UPDATE custom_counters SET currentCount = :finalCount, pendingSync = 0, isManualEdit = 0, lastSyncedCount = :finalCount, updatedAtMillis = MAX(updatedAtMillis, :nowMillis) WHERE id = :id AND currentCount = :currentCount AND updatedAtMillis = :updatedAtMillis AND isManualEdit = 0 AND (:name = '' OR name = :name) AND (:targetCount < 0 OR targetCount = :targetCount)")
+    suspend fun adoptCloudCounterCountIfUnchanged(id: String, currentCount: Long, updatedAtMillis: Long, finalCount: Long, nowMillis: Long, name: String = "", targetCount: Long = -1L): Int
+
+    // Round 5 Area A P2: atomic counter delete — the old
+    // read-copy-upsert could overwrite a tap landing in between
+    // (and a tap after it resurrected the count on a deleted row).
+    @Query("UPDATE custom_counters SET isDeleted = 1, pendingSync = 1, updatedAtMillis = :nowMillis WHERE id = :id AND userId = :userId")
+    suspend fun markCounterDeleted(userId: String, id: String, nowMillis: Long): Int
 
     @Query("DELETE FROM custom_counters WHERE id = :id")
     suspend fun hardDeleteCounter(id: String)

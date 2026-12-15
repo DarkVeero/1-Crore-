@@ -108,20 +108,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     suspend fun ensureLocalProfile(userId: String, fallbackName: String) {
-        val existing = profileDao.getProfile(userId)
-        if (existing == null) {
-            val cleanName = fallbackName.trim().ifBlank { "Friend" }.take(80)
-            profileDao.upsertProfile(
-                UserProfileEntity(
-                    userId = userId,
-                    displayName = cleanName,
-                    dailyTarget = DEFAULT_DAILY_TARGET,
-                    setupCompleted = false,
-                    pendingSync = false,
-                    updatedAtMillis = System.currentTimeMillis()
-                )
+        // Round 5 Area A P2: insert-if-absent in one statement —
+        // the read-then-upsert could overwrite a profile created
+        // (and edited) between the check and the write.
+        val cleanName = fallbackName.trim().ifBlank { "Friend" }.take(80)
+        profileDao.insertProfileIfAbsent(
+            UserProfileEntity(
+                userId = userId,
+                displayName = cleanName,
+                dailyTarget = DEFAULT_DAILY_TARGET,
+                setupCompleted = false,
+                pendingSync = false,
+                updatedAtMillis = System.currentTimeMillis()
             )
-        }
+        )
     }
 
     suspend fun ensureExistingAccountSetupCompleted(
@@ -139,21 +139,25 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         ).minOrNull() ?: now
 
         if (existing != null && existing.setupCompleted) {
-            if (existing.startedAtMillis <= 0L || preservedStartedAt < existing.startedAtMillis) {
-                // Fix 135 (Round 9 B3): copy from a fresh read, not the
-                // snapshot above — a Settings edit landing in between
-                // would be overwritten by the stale fields.
-                val fresh = profileDao.getProfile(userId) ?: existing
-                if (fresh.startedAtMillis <= 0L || preservedStartedAt < fresh.startedAtMillis) {
-                    profileDao.upsertProfile(fresh.copy(startedAtMillis = preservedStartedAt))
-                }
-            }
+            // Round 5 Area A P2: atomic field update — touches
+            // startedAtMillis only, so a Settings edit landing at
+            // the same moment survives (Fix 135's fresh-read copy
+            // still raced the write itself).
+            profileDao.updateStartedAtIfEarlier(userId, preservedStartedAt)
             return
         }
 
-        // Fix 135 (Round 9 B3): same fresh read for the setup-completion
-        // upsert — base it on the latest row, not the snapshot above.
-        val freshExisting = profileDao.getProfile(userId) ?: existing
+        // Round 5 Area A P2: the setup-completion read + upsert run
+        // in ONE Room transaction, so a concurrent field edit
+        // cannot land between them and be overwritten by the copy.
+        localDb.withTransaction {
+        val freshExisting = profileDao.getProfile(userId)
+        if (freshExisting != null && freshExisting.setupCompleted) {
+            // Setup completed concurrently — only the startedAt
+            // pull-earlier applies, never a full-row overwrite.
+            profileDao.updateStartedAtIfEarlier(userId, preservedStartedAt)
+            return@withTransaction
+        }
         val cleanName = freshExisting?.displayName?.takeIf { it.isNotBlank() && it != "Friend" }
             ?: fallbackName.trim().ifBlank { freshExisting?.displayName ?: "Friend" }.ifBlank { "Friend" }.take(80)
         val target = freshExisting?.dailyTarget?.takeIf { it > 0 } ?: DEFAULT_DAILY_TARGET
@@ -167,6 +171,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             updatedAtMillis = now
         )
         profileDao.upsertProfile(updated)
+        }
     }
 
     suspend fun completeSetup(
@@ -175,6 +180,9 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         dailyTarget: Int,
         fallbackStartedAtMillis: Long = 0L
     ) {
+        // Round 5 Area A P2: read + upsert in one transaction
+        // (see ensureExistingAccountSetupCompleted).
+        localDb.withTransaction {
         val existing = profileDao.getProfile(userId)
         val cleanName = displayName.trim()
             .ifBlank { existing?.displayName.orEmpty() }
@@ -198,6 +206,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             updatedAtMillis = now
         )
         profileDao.upsertProfile(updated)
+        }
     }
 
     private suspend fun getEarliestLocalDayMillis(userId: String): Long? {
@@ -214,28 +223,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     suspend fun updatePlan(userId: String, dailyTarget: Int) {
-        val clampedTarget = dailyTarget.coerceIn(1, ONE_CRORE.toInt())
-        val existing = profileDao.getProfile(userId) ?: return
-        profileDao.upsertProfile(
-            existing.copy(
-                dailyTarget = clampedTarget,
-                setupCompleted = true,
-                pendingSync = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
+        // Round 5 Area A P2: atomic field update (see Daos).
+        profileDao.updatePlanFields(
+            userId, dailyTarget.coerceIn(1, ONE_CRORE.toInt()),
+            System.currentTimeMillis()
         )
     }
 
     suspend fun updateDisplayName(userId: String, displayName: String) {
         val cleanName = displayName.trim().ifBlank { return }.take(80)
-        val existing = profileDao.getProfile(userId) ?: return
-        profileDao.upsertProfile(
-            existing.copy(
-                displayName = cleanName,
-                pendingSync = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-        )
+        profileDao.updateDisplayNameField(userId, cleanName, System.currentTimeMillis())
     }
 
     suspend fun updateReminders(
@@ -246,17 +243,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         r2Hour: Int,
         r2Minute: Int
     ) {
-        val existing = profileDao.getProfile(userId) ?: return
-        profileDao.upsertProfile(
-            existing.copy(
-                remindersEnabled = enabled,
-                reminder1Hour = r1Hour.coerceIn(0, 23),
-                reminder1Minute = r1Minute.coerceIn(0, 59),
-                reminder2Hour = r2Hour.coerceIn(0, 23),
-                reminder2Minute = r2Minute.coerceIn(0, 59),
-                pendingSync = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
+        profileDao.updateReminderFields(
+            userId, enabled,
+            r1Hour.coerceIn(0, 23), r1Minute.coerceIn(0, 59),
+            r2Hour.coerceIn(0, 23), r2Minute.coerceIn(0, 59),
+            System.currentTimeMillis()
         )
     }
 
@@ -344,7 +335,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Fix R2-U-P3-2: atomic DAO transaction (see Daos.adjustCounter).
         customDao.adjustCounter(userId, counterId, delta, System.currentTimeMillis())
         // Round 4 Area A P2: same conflict re-base as above.
-        if (delta != 0L) rebaseConflictBlockedCounter(userId, counterId)
+        rebaseConflictBlockedCounter(userId, counterId)
     }
 
     /** R3-P2-35: set only a custom counter's name/target, leaving the live
@@ -360,18 +351,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         customDao.updateCounterMeta(
             userId, counterId, name, targetCount, System.currentTimeMillis()
         )
+        // Round 5 Area A P2: a meta re-edit also re-bases a
+        // conflict-blocked counter. The edit dialog's same-count
+        // re-assert (delta 0) reaches only this path — adjust is
+        // skipped — so without this the block never cleared and
+        // the user's deliberate re-edit stayed un-uploaded forever.
+        rebaseConflictBlockedCounter(userId, counterId)
     }
 
     suspend fun deleteCustomCounter(userId: String, counterId: String) {
-        val existing = customDao.getCounter(counterId) ?: return
-        if (existing.userId != userId) return
-        customDao.upsertCounter(
-            existing.copy(
-                isDeleted = true,
-                pendingSync = true,
-                updatedAtMillis = System.currentTimeMillis()
-            )
-        )
+        // Round 5 Area A P2: atomic mark-deleted (see Daos).
+        customDao.markCounterDeleted(userId, counterId, System.currentTimeMillis())
     }
 
     suspend fun exportBackupJson(
@@ -443,6 +433,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     IllegalArgumentException("Backup file is empty — nothing to restore.")
                 )
             }
+            // Round 5 Area A P3: a GROUPS-ONLY backup (no profile,
+            // days or counters) restores its groups but must not
+            // complete setup — it used to create a "Friend" profile
+            // with setupCompleted=true, skipping Setup entirely,
+            // exactly like the empty backup Round 4 fixed.
+            val hasPersonalContent = payload.displayName != null ||
+                payload.dailyTarget != null || payload.startedAtMillis != null ||
+                payload.days.isNotEmpty() || payload.customCounters.isNotEmpty()
             val existingProfile = profileDao.getProfile(userId)
             val now = System.currentTimeMillis()
             val backupStarted = payload.startedAtMillis?.takeIf { it > 0L }
@@ -470,10 +468,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             )).copy(
                 displayName = payload.displayName ?: existingProfile?.displayName ?: "Friend",
                 dailyTarget = payload.dailyTarget ?: existingProfile?.dailyTarget ?: DEFAULT_DAILY_TARGET,
-                // Round 4 Area A P3: setup completes only when the
-                // backup actually carries a profile or data (checked
-                // above) or was already complete locally.
-                setupCompleted = hasBackupContent ||
+                // Round 4 Area A P3 + Round 5 P3: setup completes
+                // only when the backup carries PERSONAL profile/data
+                // (groups alone do not count) or was already
+                // complete locally.
+                setupCompleted = hasPersonalContent ||
                     (existingProfile?.setupCompleted == true),
                 reminder1Hour = payload.reminder1Hour ?: existingProfile?.reminder1Hour ?: 18,
                 reminder1Minute = payload.reminder1Minute ?: existingProfile?.reminder1Minute ?: 0,
@@ -529,8 +528,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     val mergedCount = maxOf(localExisting?.count ?: 0L, backupCount)
                     // R4-C9: restore the day's own target from the backup when present,
                     // else keep the local row's target, else the profile target.
+                    // Round 5 Area A P3: fall back to the BACKUP
+                    // profile's target before the local/default —
+                    // a backup carrying dailyTarget=3100 but days
+                    // without their own target restored those days
+                    // judged by 2600 on a fresh phone.
                     val restoredTarget = payload.dayDailyTargets[dateKey]?.takeIf { it > 0 }
                         ?: localExisting?.dailyTarget?.takeIf { it > 0 }
+                        ?: payload.dailyTarget?.takeIf { it > 0 }
                         ?: existingProfile?.dailyTarget?.takeIf { it > 0 }
                         ?: DEFAULT_DAILY_TARGET
                     dailyDao.upsertDay(
@@ -974,13 +979,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }.toMap()
 
             // 3. Push explicit manual edits first so intentional reductions stay authoritative.
-            // S-P2-1: one WriteBatch commit for all of them instead of one network call per day.
+            // S-P2-1 + Round 5 P1: one transaction per chunk, conflict
+            // check inside it on fresh reads (see pushManualDaysToCloudBatch).
             val pushedManualDateKeys = mutableSetOf<String>()
             val localDaysBeforeMerge = dailyDao.getAllDays(uid)
             val manualEditDays = localDaysBeforeMerge.filter { it.isManualEdit && it.pendingSync }
             val conflictedManualDateKeys = pushManualDaysToCloudBatch(
-                uid, manualEditDays, { cloudByDate.containsKey(it) }, countsCollection.path,
-                cloudCountByDate = { cloudByDate[it]?.count }
+                uid, manualEditDays, countsCollection.path
             )
             for (local in manualEditDays) {
                 // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
@@ -999,7 +1004,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // cloud absolutely, so the row is synced to the
                     // pushed count itself.
                     // Round 2 Area A P3-10: atomic compare-and-clear.
-                    dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count)
+                    dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count, dailyTarget = local.dailyTarget)
                     pushedManualDateKeys.add(local.dateKey)
                 }
             }
@@ -1053,8 +1058,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
             // Manual edits that turned pending mid-sync go out in one batch too (S-P2-1).
             val conflictedMergeManualDateKeys = pushManualDaysToCloudBatch(
-                uid, manualDaysFromMerge, { cloudByDate.containsKey(it) }, countsCollection.path,
-                cloudCountByDate = { cloudByDate[it]?.count }
+                uid, manualDaysFromMerge, countsCollection.path
             )
             for (local in manualDaysFromMerge) {
                 // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
@@ -1068,7 +1072,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // Fix 144 (Round 9 L3-P1-1): same re-baseline as the
                     // pre-merge manual push above.
                     // Round 2 Area A P3-10: atomic compare-and-clear.
-                    dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count)
+                    dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count, dailyTarget = local.dailyTarget)
                     pushedManualDateKeys.add(local.dateKey)
                 }
             }
@@ -1096,12 +1100,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // would lose those taps; the push step sends the delta.
                 val cloudCount = cloudDay.count.coerceIn(0L, MAX_COUNT)
                 val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
-                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.count <= cloudCount && currentLocal.count <= baseline) {
+                // Round 5 Area A P2: a pending day TARGET that
+                // differs from the cloud snapshot must upload, not
+                // be cleared here — a target edit landing after
+                // the pending-push pass was marked synced by this
+                // loop and reverted by the next pull.
+                val metadataPending = currentLocal != null &&
+                    currentLocal.dailyTarget > 0 &&
+                    currentLocal.dailyTarget != cloudDay.dailyTarget
+                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && !metadataPending && currentLocal.count <= cloudCount && currentLocal.count <= baseline) {
                     // Fix 135 (Round 9 B1): atomic compare-and-clear, not
                     // the unconditional mark — a manual edit landing between
                     // the getDay above and the clear was marked synced
                     // without being uploaded, and the next sync reverted it.
-                    dailyDao.markDaySyncedIfUnchangedWithBaseline(uid, dateKey, currentLocal.count, currentLocal.updatedAtMillis, cloudCount)
+                    dailyDao.markDaySyncedIfUnchangedWithBaseline(uid, dateKey, currentLocal.count, currentLocal.updatedAtMillis, cloudCount, dailyTarget = currentLocal.dailyTarget)
                 }
             }
 
@@ -1257,8 +1269,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     // metadata. The cloud only wins when it actually
                     // changed since the last sync; a genuine two-phone
                     // conflict (both changed) still resolves by timestamp.
-                    val preferCloudMetadata = (!local.pendingSync || cloudUpdatedMillis > local.updatedAtMillis) &&
-                        cloudUpdatedMillis > lastSyncedAtMillis
+                    // Round 5 Area A P2: pending local metadata
+                    // must upload — it never loses the merge. The
+                    // old rule let a newer cloud clientUpdatedAt
+                    // win, but that stamp is bumped by ANY tap
+                    // push from another phone, so a pending rename
+                    // was reverted by an unrelated count push
+                    // carrying the old name. Cloud metadata wins
+                    // only over a non-pending local row, and only
+                    // when it changed since the last sync
+                    // (Fix 118).
+                    val preferCloudMetadata = preferCloudCounterMetadata(
+                        localPendingSync = local.pendingSync,
+                        cloudUpdatedMillis = cloudUpdatedMillis,
+                        lastSyncedAtMillis = lastSyncedAtMillis
+                    )
                     val resolvedName = if (preferCloudMetadata) cloudName else local.name
                     val resolvedTarget = if (preferCloudMetadata) cloudTarget else local.targetCount
                     // Fix 186 (Lane B audit, 1 Dec): count resolution
@@ -1361,11 +1386,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 // would lose those taps.
                 val cloudCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
                 val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
-                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && currentLocal.currentCount <= cloudCount && currentLocal.currentCount <= baseline) {
+                // Round 5 Area A P2: same metadata guard as the
+                // days ensure loop — a rename/target edit landing
+                // after the pending-push pass must upload on the
+                // next sync, not be cleared here unpushed.
+                val metadataPending = currentLocal != null &&
+                    (currentLocal.name != cloudCounter.name ||
+                        currentLocal.targetCount != cloudCounter.targetCount.coerceAtLeast(1L))
+                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && !metadataPending && currentLocal.currentCount <= cloudCount && currentLocal.currentCount <= baseline) {
                     // Fix 135 (Round 9 B1): atomic compare-and-clear, same
                     // as the days loop above — a rename or count reduction
                     // landing between the read and the clear stays pending.
-                    customDao.markCounterSyncedIfUnchangedWithBaseline(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis, cloudCount)
+                    customDao.markCounterSyncedIfUnchangedWithBaseline(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis, cloudCount, name = currentLocal.name, targetCount = currentLocal.targetCount)
                 }
             }
 
@@ -1466,7 +1498,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     earliestDayMillis?.takeIf { it > 0L }
                 ).minOrNull()
                 if (earliestStart != null && (profileAfterCounts.startedAtMillis <= 0L || earliestStart < profileAfterCounts.startedAtMillis)) {
-                    profileDao.upsertProfile(profileAfterCounts.copy(startedAtMillis = earliestStart))
+                    // Round 5 Area A P2: atomic field update.
+                    profileDao.updateStartedAtIfEarlier(uid, earliestStart)
                 }
             }
 
@@ -1500,16 +1533,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     /**
-     * S-P2-1 (SM-A1): push authoritative manual-edit days in ONE WriteBatch
-     * commit instead of one network call per day. Manual edits are
-     * authoritative by design (an intentional reduction stays authoritative),
-     * so batching changes nothing semantically — same writes, one round trip.
-     * Days are marked synced only after the batch commits; a failed commit
-     * throws, the sync aborts, and the next sync retries — same as before.
-     * Chunked at 500 ops (Firestore WriteBatch limit). Step 5's pending
-     * days go out the same way, in one race-safe transaction per chunk
-     * (pushPendingDaysRaceSafeBatch, Fix 115) instead of one transaction
-     * per day.
+     * S-P2-1 (SM-A1) + Round 5 Area A P1: push authoritative
+     * manual-edit days in ONE transaction per chunk instead of one
+     * network call per day — and, since Round 5, instead of a
+     * WriteBatch checked against a stale snapshot. Days are marked
+     * synced only after the transaction commits; a failed commit
+     * throws, the sync aborts, and the next sync retries.
      */
     /**
      * Fix 162 (Round 10 L3-P3-2): a manual day edit starts from the cloud
@@ -1590,6 +1619,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     private fun clearManualEditConflict(uid: String, dateKey: String) {
+        // Round 5 Area A P2: a queued-but-unshown conflict for a
+        // block that just cleared (applied / re-based) must not
+        // surface as "not uploaded" afterwards.
+        synchronized(manualEditConflictLock) {
+            newManualEditConflicts.removeAll { it.userId == uid && it.dateKey == dateKey }
+        }
         appContext?.getSharedPreferences(manualEditConflictPrefsName, Context.MODE_PRIVATE)
             ?.edit()
             ?.remove(conflictPrefsKey(uid, dateKey))
@@ -1662,6 +1697,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         record: Boolean = true
     ): Boolean {
         val key = counterConflictKey(counter.id)
+        // Round 5 Area A P2: cloud already equals the manual
+        // edit — it is APPLIED, not conflicted (another device
+        // set the same value, or the cloud moved onto it). The
+        // old block kept it pending forever until a re-edit, and
+        // the stale prefs block then re-based that re-edit to a
+        // wrong baseline. Clear the block and let the push land.
+        if (cloudCount == counter.currentCount) {
+            clearManualEditConflict(uid, key)
+            return false
+        }
         if (getBlockedManualEditCloudCount(uid, key) != null) {
             if (record) {
                 recordManualEditConflict(uid, key, counter.currentCount, cloudCount, counter.name)
@@ -1698,6 +1743,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // conflicts, and record them after the commit succeeds.
         record: Boolean = true
     ): Boolean {
+        // Round 5 Area A P2: cloud == local manual count means
+        // the edit is already applied in the cloud — not a
+        // conflict. Clear any stale block (see counter twin).
+        if (cloudCount == day.count) {
+            clearManualEditConflict(uid, day.dateKey)
+            return false
+        }
         if (getBlockedManualEditCloudCount(uid, day.dateKey) != null) {
             // Round 2 Area A P2-4: a prefs block may have been recorded
             // by a background instance whose in-memory list never
@@ -1737,79 +1789,84 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private suspend fun pushManualDaysToCloudBatch(
         uid: String,
         days: List<DailyCountEntity>,
-        existsInCloud: (String) -> Boolean,
-        collectionPath: String,
-        // Fix 162 (Round 10 L3-P3-2): the cloud count per day, from the
-        // fresh fetch at the start of this sync run. A manual write is an
-        // absolute set — it must not land when the cloud moved since the
-        // edit's baseline (see isManualEditConflicted).
-        cloudCountByDate: (String) -> Long?
+        collectionPath: String
         // Returns the dateKeys whose write was rejected as conflicted, so
         // callers never mark them synced — the edit stays pending until
         // the user re-edits that day.
     ): List<String> {
         if (days.isEmpty()) return emptyList()
         val conflicted = mutableListOf<String>()
-        for (chunk in days.chunked(500)) {
-            val batch = firestore.batch()
-            var hasWrites = false
-            // Round 3 Area A P3: conflicts recorded only after this
-            // chunk's commit succeeds (or there was nothing to commit).
-            val chunkConflicts = mutableListOf<ManualEditConflict>()
-            for (day in chunk) {
-                val docRef = firestore.collection("users").document(uid)
-                    .collection("daily_counts").document(day.dateKey)
-                if (existsInCloud(day.dateKey)) {
-                    // Fix 162: the pre-edit count check — if the cloud
-                    // value changed since this edit started, reject the
-                    // write instead of silently overwriting it.
-                    val cloudCount = cloudCountByDate(day.dateKey)
-                    if (cloudCount != null &&
-                        isManualEditConflicted(uid, day, cloudCount, record = false)
-                    ) {
-                        conflicted.add(day.dateKey)
-                        chunkConflicts.add(
-                            ManualEditConflict(day.dateKey, day.count, cloudCount, uid)
-                        )
-                        continue
+        // Round 5 Area A P1: this was a WriteBatch whose conflict
+        // check ran against the cloud snapshot fetched at the
+        // START of the sync. Another device moving the same day
+        // between that fetch and the batch commit was silently
+        // overwritten by the absolute manual set — the exact
+        // overwrite Fix 162 exists to prevent. Now one Firestore
+        // TRANSACTION per chunk: every doc is read INSIDE the
+        // transaction and the conflict check runs on that fresh
+        // read, so a concurrent cloud move either lands before
+        // the read (conflict, rejected) or forces the transaction
+        // to retry against the new value. Chunked at 100 docs,
+        // like the pending-days transaction.
+        for (chunk in days.chunked(100)) {
+            // Conflicts recorded only after the transaction
+            // commits (the lambda may retry/abort).
+            val txConflicts = mutableListOf<ManualEditConflict>()
+            try {
+                firestore.runTransaction { tx ->
+                    txConflicts.clear()
+                    // Firestore transactions require all reads
+                    // before any write.
+                    val snaps = chunk.map { day ->
+                        val docRef = firestore.collection("users").document(uid)
+                            .collection("daily_counts").document(day.dateKey)
+                        day to (docRef to tx.get(docRef))
                     }
-                    val updatePayload = mutableMapOf<String, Any>(
-                        "count" to day.count,
-                        "clientUpdatedAt" to day.updatedAtMillis,
-                        "manualEditAtMillis" to day.updatedAtMillis,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    // R4-C9: sync the day's own target; never overwrite a recorded target with 0.
-                    if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
-                    batch.update(docRef, updatePayload)
-                    hasWrites = true
-                } else {
-                    val createPayload = mutableMapOf<String, Any>(
-                        "userId" to uid,
-                        "dateKey" to day.dateKey,
-                        "count" to day.count,
-                        "clientUpdatedAt" to day.updatedAtMillis,
-                        "manualEditAtMillis" to day.updatedAtMillis,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    // R4-C9: a new cloud day carries the target recorded on the device.
-                    if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
-                    batch.set(docRef, createPayload)
-                    hasWrites = true
-                }
+                    for ((day, refAndSnap) in snaps) {
+                        val (docRef, snap) = refAndSnap
+                        if (snap.exists()) {
+                            val cloudCount = (snap.getLong("count") ?: 0L)
+                                .coerceIn(0L, MAX_COUNT)
+                            if (isManualEditConflicted(uid, day, cloudCount, record = false)) {
+                                txConflicts.add(
+                                    ManualEditConflict(day.dateKey, day.count, cloudCount, uid)
+                                )
+                                continue
+                            }
+                            val updatePayload = mutableMapOf<String, Any>(
+                                "count" to day.count,
+                                "clientUpdatedAt" to day.updatedAtMillis,
+                                "manualEditAtMillis" to day.updatedAtMillis,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                            // R4-C9: sync the day's own target; never overwrite a recorded target with 0.
+                            if (day.dailyTarget > 0) updatePayload["dailyTarget"] = day.dailyTarget
+                            tx.update(docRef, updatePayload)
+                        } else {
+                            val createPayload = mutableMapOf<String, Any>(
+                                "userId" to uid,
+                                "dateKey" to day.dateKey,
+                                "count" to day.count,
+                                "clientUpdatedAt" to day.updatedAtMillis,
+                                "manualEditAtMillis" to day.updatedAtMillis,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                            // R4-C9: a new cloud day carries the target recorded on the device.
+                            if (day.dailyTarget > 0) createPayload["dailyTarget"] = day.dailyTarget
+                            tx.set(docRef, createPayload)
+                        }
+                    }
+                    null
+                }.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.WRITE, collectionPath, auth)
+                throw e
             }
-            if (hasWrites) {
-                try {
-                    batch.commit().await()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    handleFirestoreError(e, OperationType.WRITE, collectionPath, auth)
-                    throw e
-                }
-            }
-            recordManualEditConflicts(chunkConflicts)
+            recordManualEditConflicts(txConflicts)
+            conflicted.addAll(txConflicts.map { it.dateKey })
         }
         return conflicted
     }
@@ -2038,7 +2095,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // Round 2 Area A P3-10: atomic compare-and-adopt.
                         dailyDao.adoptCloudDayCountIfUnchanged(
                             uid, dateKey, snap.first, snap.second,
-                            finalCount.coerceIn(0L, MAX_COUNT), System.currentTimeMillis()
+                            finalCount.coerceIn(0L, MAX_COUNT), System.currentTimeMillis(),
+                            dailyTarget = snap.fourth
                         )
                     }
                 } else {
@@ -2055,7 +2113,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         // Round 2 Area A P3-10: atomic compare-and-clear.
                         dailyDao.markDaySyncedIfUnchangedAnyManual(
                             uid, dateKey, snap.first, snap.second,
-                            finalCount.coerceIn(0L, MAX_COUNT)
+                            finalCount.coerceIn(0L, MAX_COUNT),
+                            dailyTarget = snap.fourth
                         )
                     }
                 }
@@ -2243,14 +2302,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
                 customDao.adoptCloudCounterCountIfUnchanged(
                     snapshot.id, snapshot.currentCount, snapshot.updatedAtMillis,
-                    finalCount, System.currentTimeMillis()
+                    finalCount, System.currentTimeMillis(),
+                    name = snapshot.name, targetCount = snapshot.targetCount
                 )
             }
             return@withContext
         }
         if (localAfter.currentCount == snapshot.currentCount && localAfter.updatedAtMillis == snapshot.updatedAtMillis) {
             customDao.markCounterSyncedIfUnchangedAnyManual(
-                snapshot.id, snapshot.currentCount, snapshot.updatedAtMillis, finalCount
+                snapshot.id, snapshot.currentCount, snapshot.updatedAtMillis, finalCount,
+                name = snapshot.name, targetCount = snapshot.targetCount
             )
         }
         }
@@ -4039,6 +4100,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             id.length in 1..128 && Regex("^[a-zA-Z0-9_\\-]+$").matches(id)
 
         /**
+         * Round 5 Area A P2: counter metadata merge rule. Pending
+         * local metadata (rename/target not yet uploaded) always
+         * wins and uploads; cloud metadata wins only over a
+         * non-pending row when it changed since the last sync.
+         */
+        internal fun preferCloudCounterMetadata(
+            localPendingSync: Boolean,
+            cloudUpdatedMillis: Long,
+            lastSyncedAtMillis: Long
+        ): Boolean = !localPendingSync && cloudUpdatedMillis > lastSyncedAtMillis
+
+        /**
          * Pure conflict resolution rule for daily counts:
          * - If no local record exists (`local == null`), pull the cloud count (`pendingSync = false`).
          * - A MANUAL correction on another phone wins over this phone's OLDER
@@ -4084,6 +4157,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // R4-C9: keep the day's recorded target; adopt the cloud's target only
             // when this device never recorded one for the day.
             val resolvedTarget = local.dailyTarget.takeIf { it > 0 } ?: safeCloudTarget
+            // Round 5 Area A P2: pending target metadata must
+            // upload. A day whose only change was its dailyTarget
+            // (count == baseline == cloud) had pendingSync cleared
+            // by the equal-count branches below before the push
+            // step, so the new target never reached the cloud and
+            // the next pull reverted it.
+            val metadataPending = local.pendingSync &&
+                resolvedTarget > 0 && resolvedTarget != safeCloudTarget
             // Round 1 Area A (manual-correction resurrection): the baseline
             // says which cloud count this row already incorporates. If a
             // manual correction exists in the cloud and the cloud count
@@ -4104,7 +4185,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 val unsyncedTaps = (local.count - local.lastSyncedCount).coerceAtLeast(0L)
                 return local.copy(
                     count = minOf(MAX_COUNT, safeCloudCount + unsyncedTaps),
-                    pendingSync = unsyncedTaps > 0L,
+                    pendingSync = unsyncedTaps > 0L || metadataPending,
                     isManualEdit = false,
                     dailyTarget = resolvedTarget,
                     lastSyncedCount = safeCloudCount
@@ -4128,7 +4209,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             ) {
                 return local.copy(
                     count = safeCloudCount,
-                    pendingSync = false,
+                    pendingSync = metadataPending,
                     isManualEdit = false,
                     updatedAtMillis = maxOf(local.updatedAtMillis, safeManualEditAt),
                     dailyTarget = resolvedTarget,
@@ -4157,7 +4238,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 val resolved = maxOf(local.count, safeCloudCount)
                 local.copy(
                     count = resolved,
-                    pendingSync = local.count > safeCloudCount,
+                    pendingSync = local.count > safeCloudCount || metadataPending,
                     isManualEdit = false,
                     updatedAtMillis = if (safeCloudCount > local.count) maxOf(local.updatedAtMillis, safeCloudUpdatedAt) else local.updatedAtMillis,
                     dailyTarget = resolvedTarget,
@@ -4168,7 +4249,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 when {
                     safeCloudCount > local.count -> local.copy(
                         count = safeCloudCount,
-                        pendingSync = false,
+                        pendingSync = metadataPending,
                         isManualEdit = false,
                         updatedAtMillis = maxOf(local.updatedAtMillis, safeCloudUpdatedAt),
                         dailyTarget = resolvedTarget,
@@ -4180,7 +4261,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         dailyTarget = resolvedTarget
                     )
                     else -> local.copy(
-                        pendingSync = false,
+                        pendingSync = metadataPending,
                         isManualEdit = false,
                         dailyTarget = resolvedTarget,
                         lastSyncedCount = local.count

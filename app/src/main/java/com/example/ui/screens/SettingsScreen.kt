@@ -571,8 +571,19 @@ fun SettingsScreen(
                 }
                 SettingsActionRow(
                     title = "Logout",
-                    subtitle = "Sign out of this device",
-                    onClick = { showLogoutDialog = true },
+                    // Round 5 Area A P2: logout is blocked while
+                    // account deletion runs — signing out mid-delete
+                    // stranded it half-done (tombstone written,
+                    // Auth user gone from the session, retry
+                    // impossible without signing back in).
+                    subtitle = if (uiState.isDeletingAccount) {
+                        "Account deletion in progress — please wait"
+                    } else {
+                        "Sign out of this device"
+                    },
+                    onClick = {
+                        if (!uiState.isDeletingAccount) showLogoutDialog = true
+                    },
                     testTag = "settings_logout_row"
                 )
                 HorizontalDivider(color = palette.hairline)
@@ -925,7 +936,12 @@ fun SettingsScreen(
                     }
                     BlackPillButton(
                         text = "Logout",
+                        // Round 5 Area A P2: re-check at confirm —
+                        // a delete may have started while this
+                        // dialog was open.
+                        enabled = !uiState.isDeletingAccount,
                         onClick = {
+                            if (uiState.isDeletingAccount) return@BlackPillButton
                             showLogoutDialog = false
                             // Round 1 A-P2-1: sign-out cleanup (floating
                             // button, widget user, reminders) lives inside
@@ -1296,7 +1312,13 @@ private fun EditNameDialog(
         text = {
             OutlinedTextField(
                 value = name,
-                onValueChange = { if (it.length <= 60) name = it },
+                // Round 5 Area A P3: a stored name over 60 chars
+                // (cloud/restore allow 80) froze this field — every
+                // edit, even deleting a character, stayed over 60
+                // and was rejected. Shortening is always allowed.
+                onValueChange = {
+                    if (it.length <= 60 || it.length < name.length) name = it
+                },
                 label = { Text("Display Name") },
                 singleLine = true,
                 colors = appOutlinedTextFieldColors(),
@@ -1347,6 +1369,10 @@ private fun EditPlanDialog(
     // huge years -> 1/day) with no warning. Surface it and block
     // Save until the years value is in range; editing the daily
     // field recomputes years back into range.
+    // Round 5 Area A P3: remaining == 0 (target complete) — the
+    // years conversion divided zero and overwrote the daily field
+    // with 1/day when the user touched Years. Years is inert then.
+    val targetComplete = remainingCount <= 0L
     val parsedYears = yearsInput.toDoubleOrNull()
     val yearsOutOfRange = remainingCount > 0L &&
         parsedYears != null && parsedYears > 0.0 &&
@@ -1364,7 +1390,9 @@ private fun EditPlanDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = yearsInput,
+                    enabled = !targetComplete,
                     onValueChange = { raw ->
+                        if (targetComplete) return@OutlinedTextField
                         val filtered = raw.filter { it.isDigit() || it == '.' }
                         if (filtered.count { it == '.' } <= 1) {
                             yearsInput = filtered
@@ -1378,7 +1406,14 @@ private fun EditPlanDialog(
                         }
                     },
                     label = { Text("Years to finish") },
-                    supportingText = if (yearsOutOfRange) {
+                    supportingText = if (targetComplete) {
+                        {
+                            Text(
+                                "Target complete — years no longer applies.",
+                                color = palette.onCardSubtext
+                            )
+                        }
+                    } else if (yearsOutOfRange) {
                         {
                             Text(
                                 "That needs a daily target outside 1 to 10,000,000.",
@@ -1405,7 +1440,7 @@ private fun EditPlanDialog(
                         val filtered = raw.filter { it.isDigit() }.take(12)
                         dailyInput = filtered
                         val daily = filtered.toLongOrNull()
-                        if (daily != null && daily > 0L) {
+                        if (daily != null && daily > 0L && !targetComplete) {
                             val computedYears = remainingCount.toDouble() / (daily * 365.0)
                             yearsInput = String.format(Locale.US, "%.2f", computedYears)
                         }

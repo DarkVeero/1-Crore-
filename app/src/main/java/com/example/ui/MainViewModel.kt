@@ -205,6 +205,9 @@ data class MainUiState(
     val pendingSyncDuroodCount: Long = 0L,
     val isOnline: Boolean = true,
     val isSyncing: Boolean = false,
+    // Round 5 Area A P2: account deletion in flight — Settings
+    // blocks Logout (and the VM blocks mutations) until it ends.
+    val isDeletingAccount: Boolean = false,
     val statusMessage: String? = null,
     val lastSyncErrorMessage: String? = null,
     val accountCreatedAtMillis: Long = 0L,
@@ -379,8 +382,10 @@ class MainViewModel(
         java.util.concurrent.atomic.AtomicBoolean(false)
     // True only while a delete owns the flag — triggerSync is
     // blocked (and the in-flight sync cancelled) for its duration.
-    @Volatile
-    private var deleteInFlight = false
+    // Round 5 Area A P2: a StateFlow so the UI can block Logout
+    // while a delete runs; mutations check it in the VM.
+    private val deleteInFlightFlow = MutableStateFlow(false)
+    private val deleteInFlight: Boolean get() = deleteInFlightFlow.value
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     // R1 sync-error surfacing: the last sync failure, if any — shown
     // persistently in Settings DATA & BACKUP until the next successful sync.
@@ -745,14 +750,17 @@ class MainViewModel(
     }
 
     private val statusAndThemeFlow = combine(
-        isSyncingFlow,
+        combine(isSyncingFlow, deleteInFlightFlow) { syncing, deleting ->
+            syncing to deleting
+        },
         statusMessageFlow,
         lastSyncErrorFlow,
         initializedFlow,
         ThemePreferenceStore.themeModeFlow(appContext)
-    ) { isSyncing, statusMsg, lastSyncError, initialized, themeMode ->
+    ) { syncingAndDeleting, statusMsg, lastSyncError, initialized, themeMode ->
         StatusAndThemeUi(
-            isSyncing = isSyncing,
+            isSyncing = syncingAndDeleting.first,
+            isDeletingAccount = syncingAndDeleting.second,
             statusMessage = statusMsg,
             lastSyncErrorMessage = lastSyncError,
             initialized = initialized,
@@ -783,6 +791,7 @@ class MainViewModel(
             pendingSyncDuroodCount = base.pendingDuroodTotal,
             isOnline = isOnline,
             isSyncing = statusAndTheme.isSyncing,
+            isDeletingAccount = statusAndTheme.isDeletingAccount,
             statusMessage = statusAndTheme.statusMessage,
             lastSyncErrorMessage = statusAndTheme.lastSyncErrorMessage,
             accountCreatedAtMillis = accountCreatedAtMillis,
@@ -1280,6 +1289,7 @@ class MainViewModel(
     fun getUnsyncedTapCountForTest(): Int = getPersistedUnsyncedTapCount()
 
     fun onTapPlusOne() {
+        if (blockedByDelete()) return
         // C-P3-1: snapshot the persisted base only when no tap is pending;
         // later taps in the same burst share the same base.
         if (optimisticTapDeltaFlow.value == 0L) {
@@ -1499,8 +1509,21 @@ class MainViewModel(
         }
     }
 
+    // Round 5 Area A P2: while account deletion runs, every
+    // mutation is refused. A tap/edit landing mid-delete wrote
+    // rows after the wipe (resurrecting counts under the deleted
+    // uid) or raced the group-leave loop; only sync was blocked.
+    private fun blockedByDelete(): Boolean {
+        if (!deleteInFlight) return false
+        statusMessageFlow.value = "Account deletion in progress — please wait."
+        return true
+    }
+
     private fun launchSafe(block: suspend () -> Unit) {
         viewModelScope.launch {
+            // Checked at EXECUTION too: a mutation queued just
+            // before Delete was tapped must not run during it.
+            if (blockedByDelete()) return@launch
             try {
                 block()
             } catch (e: CancellationException) {
@@ -4674,6 +4697,7 @@ class MainViewModel(
         targetPeriodEndDateKey: String = "",
         onCreated: (GroupItem) -> Unit = {}
     ) {
+        if (blockedByDelete()) return
         // P3-19: one create at a time — a double-tap used to create
         // two groups (two codes, two slots). Duplicate taps while a
         // create is running are ignored; the first tap's callback
@@ -4744,6 +4768,7 @@ class MainViewModel(
         // whether the persisted invite may be cleared.
         onJoinFailed: (Throwable) -> Unit = {}
     ) {
+        if (blockedByDelete()) return
         pendingJoinRequests.addLast(PendingJoinRequest(code, onJoined, onJoinFailed))
         if (isJoiningGroupFlow.value) return
         isJoiningGroupFlow.value = true
@@ -4794,6 +4819,7 @@ class MainViewModel(
     }
 
     fun onRenameGroup(groupId: String, newName: String) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             val result = GroupRepository.renameGroup(
                 context = appContext,
@@ -4823,6 +4849,7 @@ class MainViewModel(
         targetPeriodStartDateKey: String = "",
         targetPeriodEndDateKey: String = ""
     ) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             val result = GroupRepository.setWeeklyTarget(
                 context = appContext,
@@ -4853,6 +4880,7 @@ class MainViewModel(
     }
 
     fun onLeaveGroup(groupId: String, onLeft: () -> Unit = {}) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             val before = GroupRepository.getGroupById(appContext, groupId)
             val result = GroupRepository.leaveGroup(appContext, currentUserId, groupId)
@@ -4879,6 +4907,7 @@ class MainViewModel(
     }
 
     fun onDeleteGroup(groupId: String, onDeleted: () -> Unit = {}) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             closeGroupDetail(groupId)
             dirtyGroupSyncIds.remove(groupId)
@@ -4897,6 +4926,7 @@ class MainViewModel(
     }
 
     fun onAddGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             // Fix 142 (Round 9 L2-P1-2): the row's tap target is disabled
             // while the cloud write runs — a tap with no visible effect
@@ -4921,6 +4951,7 @@ class MainViewModel(
     }
 
     fun onRemoveGroupOwner(groupId: String, memberUserId: String, memberDisplayName: String) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             // Fix 142 (Round 9 L2-P1-2): same busy-row rule as add.
             groupOwnerActionUserIdFlow.value = memberUserId
@@ -4943,6 +4974,7 @@ class MainViewModel(
     }
 
     fun onRemoveGroupMember(groupId: String, memberUserId: String, memberDisplayName: String) {
+        if (blockedByDelete()) return
         viewModelScope.launch {
             // Fix 244: same busy-row rule as the owner actions (Fix 142) —
             // the row goes busy while the cloud removal runs instead of
@@ -4968,6 +5000,7 @@ class MainViewModel(
     }
 
     fun onAdjustMainGroupCount(groupId: String, delta: Long) {
+        if (blockedByDelete()) return
         if (delta == 0L) return
         viewModelScope.launch {
             val today = refreshCurrentDate()
@@ -4995,6 +5028,7 @@ class MainViewModel(
     }
 
     fun onIncrementCustomZikrGroup(groupId: String, delta: Long) {
+        if (blockedByDelete()) return
         if (delta == 0L) return
         viewModelScope.launch {
             val today = refreshCurrentDate()
@@ -5039,7 +5073,7 @@ class MainViewModel(
                 "Another account operation is in progress — please wait."
             return
         }
-        deleteInFlight = true
+        deleteInFlightFlow.value = true
         // Round 4 Area A P1: cancel the in-flight sync and block new
         // ones (triggerSync checks deleteInFlight) so nothing
         // re-pushes counts while the account is being deleted. The
@@ -5050,7 +5084,7 @@ class MainViewModel(
         isSyncingFlow.value = false
         syncInFlight.set(false)
         fun releaseDeleteGuard() {
-            deleteInFlight = false
+            deleteInFlightFlow.value = false
             accountOperationInFlight.set(false)
         }
         val deleteJob = viewModelScope.launch {
@@ -5245,6 +5279,7 @@ class MainViewModel(
 
     private data class StatusAndThemeUi(
         val isSyncing: Boolean,
+        val isDeletingAccount: Boolean,
         val statusMessage: String?,
         val lastSyncErrorMessage: String?,
         val initialized: Boolean,

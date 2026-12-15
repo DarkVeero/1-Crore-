@@ -21,6 +21,10 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray
     ) {
         val (cachedToday, cachedTotal) = WidgetAndFloatingBridge.getCachedCounts(context)
+        // Round 5 Area A P3: same push lock as
+        // updateAllWidgetsWithCounts — a system update must not
+        // interleave with a counts push.
+        synchronized(pushLock) {
         for (appWidgetId in appWidgetIds) {
             // Round 4 Area A P3: a FRESH RemoteViews per widget id —
             // RemoteViews is a mutable action list, and handing the
@@ -29,6 +33,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             // widget until the next push).
             val views = buildRemoteViews(context, cachedToday, cachedTotal)
             appWidgetManager.updateAppWidget(appWidgetId, views)
+        }
         }
         // Also refresh asynchronously from the local Room database to guarantee exact live values
         WidgetAndFloatingBridge.refreshWidgetsFromDatabaseAsync(context)
@@ -58,6 +63,16 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
+        // Round 5 Area A P3: push dedup state + token creation
+        // are touched from the main thread, the bridge IO scope
+        // and broadcast receivers concurrently. Unsynchronized,
+        // two pushes interleaved (older counts landing after
+        // newer, dedup vars describing neither) and two first
+        // token calls minted DIFFERENT tokens — the PendingIntent
+        // carried one, prefs kept the other, every widget tap
+        // failed the token check.
+        private val pushLock = Any()
+        private val tokenLock = Any()
         private var lastPushedToday: Long? = null
         private var lastPushedTotal: Long? = null
         private var lastPushedFloating: Boolean? = null
@@ -69,7 +84,10 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         private const val TOKEN_PREFS_NAME = "one_crore_widget_token_prefs"
         private const val KEY_WIDGET_TOKEN = "widget_action_token"
 
-        internal fun widgetActionToken(context: Context): String {
+        internal fun widgetActionToken(context: Context): String =
+            synchronized(tokenLock) { widgetActionTokenLocked(context) }
+
+        private fun widgetActionTokenLocked(context: Context): String {
             val prefs = context.applicationContext
                 .getSharedPreferences(TOKEN_PREFS_NAME, Context.MODE_PRIVATE)
             prefs.getString(KEY_WIDGET_TOKEN, null)?.takeIf { it.isNotBlank() }?.let { return it }
@@ -266,6 +284,9 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             // previous user's numbers on the widget.
             userId: String? = null
         ) {
+            // Round 5 Area A P3: the whole check-push-record
+            // sequence is one critical section (see pushLock).
+            synchronized(pushLock) {
             val appContext = context.applicationContext
             val activeUserId = WidgetAndFloatingBridge.getStoredActiveUserId(appContext)
             val ownerId = userId?.trim()?.takeIf { it.isNotBlank() }
@@ -315,6 +336,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 lastPushedTotal = totalCount
                 lastPushedFloating = isFloatingRunning
                 lastPushedUserId = effectiveUserId
+            }
             }
         }
     }
