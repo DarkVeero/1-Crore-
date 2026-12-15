@@ -2795,7 +2795,11 @@ class ExampleRobolectricTest {
         assertTrue(staleCacheFallback.items.isEmpty())
         assertTrue(staleCacheFallback.hadTransientError)
 
-        // 3. List fetch: live server snapshot filters out inactive & expired docs and keeps test-join-2
+        // 3. List fetch (Fix 117 archive): live server
+        // snapshot returns paused + expired docs once
+        // started, priority-sorted — the history list is
+        // a full archive. The live popup path still
+        // rejects them (isEligibleToShow below).
         val liveList = repo.fetchAnnouncementListWithTimeoutRetry(
             nowMillis = nowMs,
             timeoutMs = 70L,
@@ -2814,7 +2818,42 @@ class ExampleRobolectricTest {
             fetchDefault = { DuroodRepository.AnnouncementSnapshotBatch(isFromCache = true, docs = emptyList()) }
         )
         assertFalse(liveList.hadTransientError)
-        assertEquals(listOf("test-join-2"), liveList.items.map { it.id })
+        assertEquals(
+            listOf("test-join-2", "test-salam-1", "expired-1"),
+            liveList.items.map { it.id }
+        )
+        // Priority 10 first; the two priority-0 archive
+        // entries follow newest-start first (salam started
+        // an hour ago, expired two hours ago).
+        assertEquals(
+            listOf(10, 0, 0),
+            liveList.items.map { it.priority }
+        )
+        // Archive membership is not live eligibility:
+        // paused and expired items never show, the live
+        // join item does.
+        val byId = liveList.items.associateBy { it.id }
+        assertFalse(
+            com.example.announcements.AnnouncementFrequencyStore
+                .isEligibleToShow(
+                    context, "u_archive_test",
+                    byId.getValue("test-salam-1"), nowMs
+                )
+        )
+        assertFalse(
+            com.example.announcements.AnnouncementFrequencyStore
+                .isEligibleToShow(
+                    context, "u_archive_test",
+                    byId.getValue("expired-1"), nowMs
+                )
+        )
+        assertTrue(
+            com.example.announcements.AnnouncementFrequencyStore
+                .isEligibleToShow(
+                    context, "u_archive_test",
+                    byId.getValue("test-join-2"), nowMs
+                )
+        )
         assertEquals("Join my channel", liveList.items.first().buttonText)
         assertEquals("https://whatsapp.com/channel/0029VbASCFE4tRs0xSB7E61B", liveList.items.first().buttonUrl)
 
@@ -3900,10 +3939,33 @@ class ExampleRobolectricTest {
                     updatedAtMillis = now - 4L * com.example.announcements.AnnouncementItem.ONE_DAY_MILLIS
                 )
             )
-            com.example.announcements.AnnouncementFrequencyStore.setLastActiveForTest(
-                context = context,
-                userId = uid,
-                lastActiveMillis = now - 4L * com.example.announcements.AnnouncementItem.ONE_DAY_MILLIS
+            // Round 20 Area A P2-2: last-active comes only
+            // from counted days (Fix 70) — the 4-days-ago
+            // row above IS the seam. Wait for the warm
+            // history flow to reflect the delete/upsert
+            // before refreshing.
+            val audienceDeadline1 =
+                System.currentTimeMillis() + 3_000L
+            var audience1 = viewModel.resolveCurrentAudienceContext(
+                nowMillis = now + 30L * 60_000L
+            )
+            while ((audience1.todayCount != 0L ||
+                    audience1.lastActiveAtMillis >
+                    now - 3L * com.example.announcements
+                        .AnnouncementItem.ONE_DAY_MILLIS) &&
+                System.currentTimeMillis() < audienceDeadline1
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20L)
+                audience1 = viewModel.resolveCurrentAudienceContext(
+                    nowMillis = now + 30L * 60_000L
+                )
+            }
+            assertEquals(0L, audience1.todayCount)
+            assertTrue(
+                audience1.lastActiveAtMillis <=
+                    now - 3L * com.example.announcements
+                        .AnnouncementItem.ONE_DAY_MILLIS
             )
             val inactiveAnn = com.example.announcements.AnnouncementItem(
                 id = "run6_target_inactive",
@@ -3925,11 +3987,40 @@ class ExampleRobolectricTest {
             }
             assertEquals("run6_target_inactive", latestState?.activeAnnouncement?.id)
 
-            // Active user (lastActive 1 day ago) must NOT receive inactive_days=3
-            com.example.announcements.AnnouncementFrequencyStore.setLastActiveForTest(
-                context = context,
-                userId = uid,
-                lastActiveMillis = now - 1L * com.example.announcements.AnnouncementItem.ONE_DAY_MILLIS
+            // Active user (last counted day yesterday) must
+            // NOT receive inactive_days=3. Real row, same
+            // as above — no test seam.
+            db.dailyCountDao().deleteAllForUser(uid)
+            db.dailyCountDao().upsertDay(
+                DailyCountEntity(
+                    userId = uid,
+                    dateKey = LocalDate.now().minusDays(1).toString(),
+                    count = 2600L,
+                    updatedAtMillis = now - 1L * com.example.announcements.AnnouncementItem.ONE_DAY_MILLIS
+                )
+            )
+            val audienceDeadline2 =
+                System.currentTimeMillis() + 3_000L
+            var audience2 = viewModel.resolveCurrentAudienceContext(
+                nowMillis = now + 45L * 60_000L
+            )
+            while ((audience2.todayCount != 0L ||
+                    audience2.lastActiveAtMillis <=
+                    now - 3L * com.example.announcements
+                        .AnnouncementItem.ONE_DAY_MILLIS) &&
+                System.currentTimeMillis() < audienceDeadline2
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20L)
+                audience2 = viewModel.resolveCurrentAudienceContext(
+                    nowMillis = now + 45L * 60_000L
+                )
+            }
+            assertEquals(0L, audience2.todayCount)
+            assertTrue(
+                audience2.lastActiveAtMillis >
+                    now - 3L * com.example.announcements
+                        .AnnouncementItem.ONE_DAY_MILLIS
             )
             viewModel.performAnnouncementRefresh(nowMillis = now + 45L * 60_000L) {
                 DuroodRepository.AnnouncementFetchResult(items = listOf(inactiveAnn), hadTransientError = false)

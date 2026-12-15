@@ -548,7 +548,15 @@ class AreaARound16Test {
         assertEquals(
             1_000L, countsPrefs.getLong("cached_total_count", 0L)
         )
-        assertEquals(7L, countsPrefs.getLong("unsynced_tap_count", 0L))
+        // Round 20 Area A P3-8: the unsynced-tap counter
+        // migrated to the backup-excluded identity file
+        // (owner uid_a known, so the count carries over)
+        // and is scrubbed from the backed-up counts file.
+        assertFalse(countsPrefs.contains("unsynced_tap_count"))
+        assertEquals(
+            7L,
+            WidgetAndFloatingBridge.getUnsyncedTapCount(context)
+        )
 
         fun excludes(resId: Int): List<Pair<String, String>> {
             val parser = context.resources.getXml(resId)

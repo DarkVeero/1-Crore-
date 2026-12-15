@@ -189,7 +189,12 @@ object GlobalStatsCache {
 
     fun formatUsersLine(userCount: Long): String {
         val formatted = NumberFormat.getNumberInstance(Locale.US).format(userCount)
-        return "$formatted users"
+        // Round 20 Area A P3-7: "1 users" grammar.
+        return if (userCount == 1L) {
+            "$formatted user"
+        } else {
+            "$formatted users"
+        }
     }
 
     fun formatSubtitleLine(
@@ -226,7 +231,15 @@ object GlobalStatsCache {
         nowMillis: Long = System.currentTimeMillis()
     ): String {
         if (fetchedAtMillis <= 0L) return "recently"
-        val diff = (nowMillis - fetchedAtMillis).coerceAtLeast(0L)
+        // P3-7: a future stamp is not "Updated just now"
+        // — show the actual date (clock moved back /
+        // restored cache).
+        if (fetchedAtMillis > nowMillis) {
+            return SimpleDateFormat(
+                "dd MMM, h:mm a", Locale.US
+            ).format(Date(fetchedAtMillis))
+        }
+        val diff = nowMillis - fetchedAtMillis
         return when {
             diff < 60_000L -> "just now"
             diff < 3_600_000L -> "${diff / 60_000L}m ago"

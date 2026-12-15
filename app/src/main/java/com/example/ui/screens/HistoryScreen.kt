@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.local.DailyCountEntity
+import com.example.groups.GroupLogic
 import com.example.ui.MainUiState
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
@@ -69,6 +70,32 @@ internal fun isValidLogPastDate(
     today: LocalDate
 ): Boolean = !date.isAfter(today) &&
     !date.isBefore(LocalDate.of(2000, 1, 1))
+
+/** Round 20 Area A P3-9: why a typed log date cannot
+ *  save, in words — the dialog used to just disable Save
+ *  silently. Today IS allowed (the dialog is "Log a
+ *  Date" now, not "Log Past Date"); future and
+ *  pre-2000 dates say so. Null = valid. */
+internal fun logDateError(
+    dateInput: String,
+    today: LocalDate
+): String? {
+    val trimmed = GroupLogic.normalizeDigitInput(dateInput)
+        .trim()
+    if (trimmed.isEmpty()) return "Enter a date as YYYY-MM-DD."
+    val date = try {
+        LocalDate.parse(trimmed)
+    } catch (_: Exception) {
+        return "Enter a valid date as YYYY-MM-DD."
+    }
+    return when {
+        date.isAfter(today) ->
+            "Date cannot be in the future."
+        date.isBefore(LocalDate.of(2000, 1, 1)) ->
+            "Earliest date is 2000-01-01."
+        else -> null
+    }
+}
 
 private data class PendingReduction(
     val dateKey: String,
@@ -441,6 +468,8 @@ private fun EditDayCountDialog(
     val palette = AppThemeColors.palette
     var input by remember(dateKey) { mutableStateOf(currentCount.toString()) }
     val parsed = input.toLongOrNull()?.takeIf { it in 0L..100_000_000L }
+    // P3-5: over-max typed value warns, never truncates.
+    val overMax = (input.toLongOrNull() ?: 0L) > 100_000_000L
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -458,9 +487,16 @@ private fun EditDayCountDialog(
                 OutlinedTextField(
                     value = input,
                     onValueChange = { raw ->
-                        input = raw.filter { it.isDigit() }.take(9)
+                        input = GroupLogic.normalizeDigitInput(raw)
+                            .filter { it.isDigit() }.take(12)
                     },
                     label = { Text("Durood Count") },
+                    isError = overMax,
+                    supportingText = if (overMax) {
+                        { Text("Maximum is 100,000,000.") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = appOutlinedTextFieldColors(),
@@ -499,13 +535,13 @@ private fun AddPastDateDialog(
     val palette = AppThemeColors.palette
     var dateInput by remember(today) { mutableStateOf(today.minusDays(1).toString()) }
     var countInput by remember { mutableStateOf("") }
-    val validDate = try {
-        val d = LocalDate.parse(dateInput.trim())
-        isValidLogPastDate(d, today)
-    } catch (_: Exception) {
-        false
-    }
+    // P3-9: named error instead of a silently disabled
+    // Save; today allowed (dialog renamed "Log a Date").
+    val dateError = logDateError(dateInput, today)
+    val validDate = dateError == null
     val parsedCount = countInput.toLongOrNull()?.takeIf { it in 0L..100_000_000L }
+    val countOverMax =
+        (countInput.toLongOrNull() ?: 0L) > 100_000_000L
     // Round 3 Area A P3: logging a NEW date as 0 creates no row —
     // Save stays disabled instead of closing as if it saved. Zero
     // is only meaningful as a reduction of an existing day.
@@ -519,7 +555,7 @@ private fun AddPastDateDialog(
         shape = RoundedCornerShape(16.dp),
         title = {
             Text(
-                text = "Log Past Date",
+                text = "Log a Date",
                 style = MaterialTheme.typography.titleLarge,
                 color = palette.onCard
             )
@@ -528,15 +564,33 @@ private fun AddPastDateDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = dateInput,
-                    onValueChange = { dateInput = it.take(10) },
+                    // P3-9: no silent take(10) truncation —
+                    // a longer paste shows the date error
+                    // instead of quietly becoming a
+                    // different valid date. Urdu digits
+                    // normalize (P3-4).
+                    onValueChange = {
+                        dateInput = GroupLogic
+                            .normalizeDigitInput(it)
+                    },
                     label = { Text("Date (YYYY-MM-DD)") },
+                    isError = dateError != null,
+                    supportingText = dateError?.let { error ->
+                        { Text(error) }
+                    },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = countInput,
-                    onValueChange = { raw -> countInput = raw.filter { it.isDigit() }.take(9) },
+                    onValueChange = { raw -> countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
+                    isError = countOverMax,
+                    supportingText = if (countOverMax) {
+                        { Text("Maximum is 100,000,000.") }
+                    } else {
+                        null
+                    },
                     label = {
                         val existing = existingByDate[dateInput.trim()]
                         Text(if (existing != null) "Count (current: ${formatNumber(existing)})" else "Count")

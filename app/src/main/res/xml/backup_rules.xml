@@ -8,8 +8,9 @@
   old phone's session before sign-in.
   Everything else stays backed up by default — including
   the Room database (one_crore_db, the counts) and the
-  widget counts prefs (cached counts + unsynced-tap
-  counter) — counts durability is kept.
+  widget counts prefs (cached counts) — counts
+  durability is kept. The unsynced-tap counter lives
+  in the excluded identity file (Round 20 P3-8).
   This file is used on API < 31; API 31+ uses
   data_extraction_rules.xml.
 -->

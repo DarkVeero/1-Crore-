@@ -178,6 +178,58 @@ internal fun directTapFailureMessage(
     }
 
 
+/** Round 20 Area A P3-7: restore success wording —
+ *  singular/plural record + entry, and a profile-only
+ *  restore (0 records) says so instead of "Restored 0
+ *  records safely". */
+internal fun restoreSuccessMessage(
+    totalRestored: Int,
+    restoredGroups: Int,
+    restoredLedgerDays: Int,
+    skippedEntries: Int,
+    warning: String?,
+    groupRestoreFailed: Boolean
+): String {
+    val base = when {
+        totalRestored == 1 ->
+            "Restored 1 record safely " +
+                "(higher local counts preserved)."
+        totalRestored > 1 ->
+            "Restored $totalRestored records safely " +
+                "(higher local counts preserved)."
+        else ->
+            "Restored your profile safely " +
+                "(higher local counts preserved)."
+    }
+    return base +
+        (if (restoredGroups > 0) {
+            " Includes $restoredGroups " +
+                "group${if (restoredGroups == 1) "" else "s"}."
+        } else {
+            ""
+        }) +
+        (if (restoredLedgerDays > 0) {
+            " Includes $restoredLedgerDays group history " +
+                "day${if (restoredLedgerDays == 1) "" else "s"}."
+        } else {
+            ""
+        }) +
+        (if (skippedEntries == 1) {
+            " 1 entry skipped."
+        } else if (skippedEntries > 1) {
+            " $skippedEntries entries skipped."
+        } else {
+            ""
+        }) +
+        (warning?.let { " $it" } ?: "") +
+        (if (groupRestoreFailed) {
+            " Groups could not be restored — " +
+                "try restoring again."
+        } else {
+            ""
+        })
+}
+
 fun resolvePostLoginDestination(
     isLoading: Boolean,
     hasOfflineLoadError: Boolean,
@@ -2859,17 +2911,17 @@ class MainViewModel(
             statusMessageFlow.value = result.fold(
                 onSuccess = { outcome ->
                     val totalRestored = outcome.restoredItems + restoredGroups
-                    // Round 1 Area A: parentheses — without them the
-                    // else branches swallowed the following terms, so
-                    // the ledger/skipped notes only appeared when no
-                    // groups were restored.
-                    "Restored $totalRestored records safely (higher local counts preserved)." +
-                        (if (restoredGroups > 0) " Includes $restoredGroups group${if (restoredGroups == 1) "" else "s"}." else "") +
-                        (if (restoredLedgerDays > 0) " Includes $restoredLedgerDays group history day${if (restoredLedgerDays == 1) "" else "s"}." else "") +
-                        (if (outcome.skippedEntries > 0) " ${outcome.skippedEntries} entries skipped." else "") +
+                    // P3-7: grammar + profile-only wording
+                    // in restoreSuccessMessage.
+                    restoreSuccessMessage(
+                        totalRestored = totalRestored,
+                        restoredGroups = restoredGroups,
+                        restoredLedgerDays = restoredLedgerDays,
+                        skippedEntries = outcome.skippedEntries,
                         // Round 6 Area A P2: stale-backup warning.
-                        (outcome.warning?.let { " $it" } ?: "") +
-                        (if (groupRestoreFailed) " Groups could not be restored — try restoring again." else "")
+                        warning = outcome.warning,
+                        groupRestoreFailed = groupRestoreFailed
+                    )
                 },
                 onFailure = { error ->
                     when {

@@ -129,10 +129,18 @@ private val cachedSyncTimeFormat = ThreadLocal.withInitial<SimpleDateFormat> {
 
 fun formatNumber(value: Long): String = cachedNumberFormat.get()!!.format(value)
 
-fun formatSyncTime(millis: Long): String {
+fun formatSyncTime(
+    millis: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): String {
     if (millis <= 0L) return "Not synced yet"
-    val diff = System.currentTimeMillis() - millis
+    val diff = nowMillis - millis
     return when {
+        // Round 20 Area A P3-7: a future stamp (clock
+        // moved back / restored backup) is not "Just
+        // now" — show the actual date.
+        diff < 0L ->
+            cachedSyncTimeFormat.get()!!.format(Date(millis))
         diff < 60_000L -> "Just now"
         diff < 3_600_000L -> "${diff / 60_000L}m ago"
         else -> cachedSyncTimeFormat.get()!!.format(Date(millis))
@@ -403,6 +411,8 @@ fun formatOfflineSyncBadgeLabel(
         } else {
             "Saved on phone, will sync"
         }
+        // P3-7: never "Synced · Not synced yet".
+        lastSyncedAtMillis <= 0L -> "Not synced yet"
         else -> "Synced · ${formatSyncTime(lastSyncedAtMillis)}"
     }
 }

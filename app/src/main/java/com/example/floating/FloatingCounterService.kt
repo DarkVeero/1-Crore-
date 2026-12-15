@@ -571,7 +571,9 @@ internal object FloatingOverlayController {
                         if (flashGeneration.get() == tapFlashGeneration &&
                             bubbleView === bubble
                         ) {
-                            FloatingCounterManager.onFlashFinished(resultValue)
+                            FloatingCounterManager.onFlashFinished(
+                                resultValue, tapPillGeneration
+                            )
                             bubble.fadeBackToLogo()
                         }
                     }
@@ -589,7 +591,9 @@ internal object FloatingOverlayController {
                 if (!flashScheduled && flashGeneration.get() == tapFlashGeneration) {
                     flashClearRunnable?.let { mainHandler.removeCallbacks(it) }
                     flashClearRunnable = null
-                    FloatingCounterManager.onFlashFinished()
+                    FloatingCounterManager.onFlashFinished(
+                        expectedGeneration = tapPillGeneration
+                    )
                     if ((hadPendingFlash || flashShown) &&
                         FloatingCounterManager.state.value.mode != FloatingTargetMode.GROUP &&
                         bubbleView === bubble
@@ -984,10 +988,16 @@ fun FloatingCounterBubbleComposable(
     if (!state.isRunning) return
 
     val flashingNum = state.flashingNumber
-    LaunchedEffect(flashingNum) {
+    // Round 20 Area A P3-3: the flash timer belongs to
+    // this pill generation — a restart with the same
+    // flashing number must not be cleared by it.
+    val pillGeneration = FloatingCounterManager.generation
+    LaunchedEffect(flashingNum, pillGeneration) {
         if (flashingNum != null) {
             delay(flashDurationMillis)
-            FloatingCounterManager.onFlashFinished(flashingNum)
+            FloatingCounterManager.onFlashFinished(
+                flashingNum, pillGeneration
+            )
         }
     }
 

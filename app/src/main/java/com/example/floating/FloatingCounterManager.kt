@@ -99,7 +99,30 @@ object FloatingCounterManager {
     // resurrected the old pill / retargeted the new one on landing.
     private val generationCounter = java.util.concurrent.atomic.AtomicLong(0L)
     val generation: Long get() = generationCounter.get()
-    private fun bumpGeneration(): Long = generationCounter.incrementAndGet()
+
+    // Round 20 Area A P3-3: the pill generation that
+    // STARTED the current drag, captured under the
+    // deletion-guard lock in onDragStarted. Hover/end
+    // act only while it still equals [generation] — a
+    // drag that began on a pill since stopped/restarted
+    // must not hover, un-drag, or (dropped on the close
+    // target) STOP the new pill. Guarded by the
+    // deletion-guard lock; bumpGeneration (start/stop,
+    // under that lock) clears it.
+    private var dragGeneration: Long? = null
+
+    private fun bumpGeneration(): Long {
+        dragGeneration = null
+        return generationCounter.incrementAndGet()
+    }
+
+    /** P3-3 decision: a drag callback may act only for
+     *  the generation that started the drag. */
+    internal fun dragCallbackApplies(
+        dragGeneration: Long?,
+        currentGeneration: Long
+    ): Boolean = dragGeneration != null &&
+        dragGeneration == currentGeneration
 
     @Volatile
     private var overlayPermissionOverrideForTest: Boolean? = null
@@ -1054,11 +1077,18 @@ object FloatingCounterManager {
             // landed), but if the pill was stopped/switched while it
             // was in flight, completion must not resurrect/retarget
             // state. Only the same generation updates the UI state.
-            if (generation == tapGeneration) {
+            // Round 20 Area A P3-3: the generation check sits
+            // INSIDE the update mutation, under the lock
+            // start/stop bump under — checking before the
+            // update let a stop+restart of the same group
+            // land between check and mutation, and the old
+            // tap's session/pulse stamped onto the new pill.
+            WidgetAndFloatingBridge.withDeletionGuardLock {
                 // S-P3-3: atomic increment — the old read-modify-write
                 // could lose a tap when two taps landed at once.
                 _state.update {
-                    if (!it.isRunning || it.mode != FloatingTargetMode.GROUP ||
+                    if (generation != tapGeneration ||
+                        !it.isRunning || it.mode != FloatingTargetMode.GROUP ||
                         it.activeGroupId != updatedGroup.id
                     ) {
                         it
@@ -1104,72 +1134,125 @@ object FloatingCounterManager {
         // Round 3 Area A P2-6: same generation guard as the group
         // path — a tap landing after stop/switch counted in Room but
         // must not resurrect the pill or flash on the new one.
-        if (generation != tapGeneration || !_state.value.isRunning ||
-            _state.value.mode != FloatingTargetMode.MAIN
-        ) {
-            return _state.value.sessionCount to snapshot
-        }
+        // Round 20 Area A P3-3: check inside the mutation
+        // under the start/stop lock (group twin above) —
+        // the pre-check raced a stop+restart landing
+        // between it and updateAndGet.
         // S-P3-3: atomic increment via updateAndGet — the returned count
         // is the one actually committed, so rapid taps can no longer
         // compute the same nextSessionCount twice.
-        val updatedState = _state.updateAndGet {
-            if (!it.isRunning || it.mode != FloatingTargetMode.MAIN) {
-                it
-            } else {
-                it.copy(
-                    sessionCount = it.sessionCount + 1L,
-                    flashingNumber = it.sessionCount + 1L,
-                    isDragging = false,
-                    isOverCloseTarget = false
-                )
+        val updatedState =
+            WidgetAndFloatingBridge.withDeletionGuardLock {
+                _state.updateAndGet {
+                    if (generation != tapGeneration ||
+                        !it.isRunning ||
+                        it.mode != FloatingTargetMode.MAIN
+                    ) {
+                        it
+                    } else {
+                        it.copy(
+                            sessionCount = it.sessionCount + 1L,
+                            flashingNumber = it.sessionCount + 1L,
+                            isDragging = false,
+                            isOverCloseTarget = false
+                        )
+                    }
+                }
             }
-        }
         val nextSessionCount = updatedState.sessionCount
         return nextSessionCount to snapshot
     }
 
-    fun onFlashFinished(expectedNumber: Long? = null) {
+    fun onFlashFinished(
+        expectedNumber: Long? = null,
+        expectedGeneration: Long? = null
+    ) {
         // Round 3 Area A P3: atomic — the read-copy-write could clear
         // a newer tap's flash (or resurrect a stopped pill's fields).
-        _state.update {
-            if (expectedNumber == null || it.flashingNumber == expectedNumber) {
-                it.copy(flashingNumber = null)
-            } else {
-                it
+        // Round 20 Area A P3-3: generation checked inside
+        // the mutation under the start/stop lock — a flash
+        // timer from a stopped pill cleared the restarted
+        // pill's flash when the numbers happened to match.
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            _state.update {
+                if ((expectedGeneration == null ||
+                        generation == expectedGeneration) &&
+                    (expectedNumber == null ||
+                        it.flashingNumber == expectedNumber)
+                ) {
+                    it.copy(flashingNumber = null)
+                } else {
+                    it
+                }
             }
         }
     }
 
     fun onDragStarted() {
-        val current = _state.value
-        if (current.isRunning) {
-            _state.value = current.copy(
-                isDragging = true,
-                isOverCloseTarget = false
-            )
+        // P3-3: capture the dragging pill's generation and
+        // set the drag state in one lock section (the old
+        // read-copy-write could resurrect a stopped pill's
+        // fields onto its replacement).
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (_state.value.isRunning) {
+                dragGeneration = generation
+                _state.update {
+                    if (it.isRunning) {
+                        it.copy(
+                            isDragging = true,
+                            isOverCloseTarget = false
+                        )
+                    } else {
+                        it
+                    }
+                }
+            }
         }
     }
 
     fun onDragTargetHoverChanged(hovered: Boolean) {
-        val current = _state.value
-        if (current.isRunning && current.isDragging && current.isOverCloseTarget != hovered) {
-            _state.value = current.copy(isOverCloseTarget = hovered)
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            if (!dragCallbackApplies(dragGeneration, generation)) {
+                return@withDeletionGuardLock
+            }
+            _state.update {
+                if (it.isRunning && it.isDragging &&
+                    it.isOverCloseTarget != hovered
+                ) {
+                    it.copy(isOverCloseTarget = hovered)
+                } else {
+                    it
+                }
+            }
         }
     }
 
-    fun onDragEnded(context: Context, droppedOnClose: Boolean): Boolean {
-        val current = _state.value
-        if (!current.isRunning) return false
-        if (droppedOnClose) {
-            stopFloatingButton(context)
-            return true
+    fun onDragEnded(context: Context, droppedOnClose: Boolean): Boolean =
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            // P3-3: only the generation that started the
+            // drag may end it. A stale drag ending over
+            // the close target stopped whatever pill was
+            // running by then; a stale plain end un-dragged
+            // the new pill mid-drag.
+            if (!dragCallbackApplies(dragGeneration, generation)) {
+                return@withDeletionGuardLock false
+            }
+            dragGeneration = null
+            if (!_state.value.isRunning) {
+                return@withDeletionGuardLock false
+            }
+            if (droppedOnClose) {
+                stopFloatingButton(context)
+                return@withDeletionGuardLock true
+            }
+            _state.update {
+                it.copy(
+                    isDragging = false,
+                    isOverCloseTarget = false
+                )
+            }
+            false
         }
-        _state.value = current.copy(
-            isDragging = false,
-            isOverCloseTarget = false
-        )
-        return false
-    }
 
     /**
      * Round 15 Area A P3-7: clamp a bubble offset inside
@@ -1205,7 +1288,9 @@ object FloatingCounterManager {
     }
 
     fun resetForTest(context: Context) {
-        bumpGeneration()
+        WidgetAndFloatingBridge.withDeletionGuardLock {
+            bumpGeneration()
+        }
         overlayPermissionOverrideForTest = null
         runCatching { FloatingOverlayController.removeOverlayViews() }
         context.applicationContext

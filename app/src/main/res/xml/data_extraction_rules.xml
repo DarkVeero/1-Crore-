@@ -6,7 +6,8 @@
   cloud backup and device transfer — see backup_rules.xml.
   Everything else (Room counts database, widget counts
   prefs, settings) transfers/backups by default, so
-  counts durability is kept.
+  counts durability is kept. The unsynced-tap counter
+  lives in the excluded identity file (Round 20 P3-8).
 -->
 <data-extraction-rules>
     <cloud-backup>

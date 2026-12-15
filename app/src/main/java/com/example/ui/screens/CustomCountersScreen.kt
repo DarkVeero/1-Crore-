@@ -67,6 +67,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.CustomCounterEntity
+import com.example.groups.GroupLogic
 import com.example.ui.MainUiState
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.DailyProgressRing
@@ -645,6 +646,14 @@ private fun CreateOrEditCustomCounterDialog(
     } else {
         0L
     }
+    // Round 20 Area A P3-5: typed over the 100,000,000
+    // max warns and blocks Save — take(9) used to
+    // silently truncate 1000000000 to a valid-looking
+    // 100000000.
+    val targetOverMax =
+        (targetInput.toLongOrNull() ?: 0L) > 100_000_000L
+    val countOverMax =
+        (countInput.toLongOrNull() ?: 0L) > 100_000_000L
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -671,8 +680,14 @@ private fun CreateOrEditCustomCounterDialog(
                 )
                 OutlinedTextField(
                     value = targetInput,
-                    onValueChange = { raw -> targetInput = raw.filter { it.isDigit() }.take(9) },
+                    onValueChange = { raw -> targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
                     label = { Text("Target Count") },
+                    isError = targetOverMax,
+                    supportingText = if (targetOverMax) {
+                        { Text("Maximum is 100,000,000.") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = appOutlinedTextFieldColors(),
@@ -683,8 +698,14 @@ private fun CreateOrEditCustomCounterDialog(
                 if (initialCount != null) {
                     OutlinedTextField(
                         value = countInput,
-                        onValueChange = { raw -> countInput = raw.filter { it.isDigit() }.take(9) },
+                        onValueChange = { raw -> countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12) },
                         label = { Text("Current Count") },
+                        isError = countOverMax,
+                        supportingText = if (countOverMax) {
+                            { Text("Maximum is 100,000,000.") }
+                        } else {
+                            null
+                        },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = appOutlinedTextFieldColors(),
@@ -745,7 +766,7 @@ private fun CustomCounterAmountDialog(
                 )
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(9) },
+                    onValueChange = { raw -> input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9) },
                     label = { Text("Enter Amount") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),

@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.DuroodRepository
+import com.example.groups.GroupLogic
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.formatNumber
@@ -50,17 +51,51 @@ import kotlin.math.roundToInt
  * enabled on the clamped plan.
  */
 internal fun setupDailyOverMax(dailyInput: String): Boolean =
-    (dailyInput.toLongOrNull() ?: 0L) >
+    (GroupLogic.normalizeDigitInput(dailyInput)
+        .toLongOrNull() ?: 0L) >
         DuroodRepository.ONE_CRORE
 
 internal fun setupYearsOutOfRange(yearsInput: String): Boolean {
-    val parsedYears = yearsInput.toDoubleOrNull()
+    val parsedYears = GroupLogic.normalizeDigitInput(yearsInput)
+        .toDoubleOrNull()
     if (parsedYears == null || parsedYears <= 0.0) return false
     val impliedDaily = DuroodRepository.ONE_CRORE.toDouble() /
         (parsedYears * 365.0)
     return impliedDaily >
         DuroodRepository.ONE_CRORE.toDouble() ||
         impliedDaily < 1.0
+}
+
+/** Round 20 Area A P3-4: a years value the user typed
+ *  that cannot stand as a plan — blank (cleared), not a
+ *  number, zero/negative, or implying a daily target
+ *  outside 1..10,000,000. While the years field holds
+ *  such a value, Start is disabled and the summary shows
+ *  invalid instead of the old clamped/stale plan. (A
+ *  daily-driven plan whose formatted years read "0.00"
+ *  at the 10,000,000/day max is NOT this: that value was
+ *  computed, not typed — see yearsEditInvalid.) */
+internal fun setupYearsInputInvalid(yearsInput: String): Boolean {
+    val parsed = GroupLogic.normalizeDigitInput(yearsInput)
+        .trim().toDoubleOrNull()
+    return parsed == null || parsed <= 0.0 ||
+        setupYearsOutOfRange(yearsInput)
+}
+
+/** P3-4 summary daily line: the TYPED daily value, never
+ *  the clamped one; invalid years edit shows invalid. */
+internal fun setupSummaryDailyText(
+    dailyInput: String,
+    yearsEditInvalid: Boolean
+): String {
+    if (yearsEditInvalid) return "—"
+    val typed = GroupLogic.normalizeDigitInput(dailyInput)
+        .toLongOrNull()
+    return if (typed != null && typed > 0L) {
+        "${formatNumber(typed)} / day"
+    } else {
+        "—"
+    }
 }
 
 @Composable
@@ -79,6 +114,12 @@ fun SetupScreen(
         mutableStateOf(String.format(Locale.US, "%.2f", yrs))
     }
 
+    // P3-4: true while the YEARS field holds a typed
+    // value that is not a valid plan (cleared / zero /
+    // out of range). Editing daily clears it (the daily
+    // value drives, years reformats); a computed "0.00"
+    // years at max daily never sets it.
+    var yearsEditInvalid by remember { mutableStateOf(false) }
     // C-P3-2: typed 0 must stay 0 (Start disabled) — the old coerceIn
     // turned 0 into 1 and enabled Start with a 1/day plan.
     val parsedDaily = dailyInput.toIntOrNull()?.takeIf { it > 0 }?.coerceIn(1, DuroodRepository.ONE_CRORE.toInt()) ?: 0
@@ -174,30 +215,55 @@ fun SetupScreen(
                     OutlinedTextField(
                         value = yearsInput,
                         onValueChange = { raw ->
-                            val filtered = raw.filter { it.isDigit() || it == '.' }
+                            // P3-4: Urdu/Arabic-Indic digits
+                            // normalize to ASCII first — the
+                            // isDigit filter kept them and
+                            // toDoubleOrNull then failed.
+                            val filtered = GroupLogic
+                                .normalizeDigitInput(raw)
+                                .filter { it.isDigit() || it == '.' }
                             if (filtered.count { it == '.' } <= 1) {
                                 yearsInput = filtered
                                 val yrs = filtered.toDoubleOrNull()
-                                if (yrs != null && yrs > 0.0) {
+                                if (yrs != null && yrs > 0.0 &&
+                                    !setupYearsOutOfRange(filtered)
+                                ) {
+                                    // In-range: implied daily is
+                                    // within 1..ONE_CRORE, no
+                                    // clamp needed or shown.
                                     val computedDaily = ceil(
                                         DuroodRepository.ONE_CRORE.toDouble() / (yrs * 365.0)
-                                    ).toLong().coerceIn(1L, DuroodRepository.ONE_CRORE)
+                                    ).toLong()
                                     dailyInput = computedDaily.toString()
+                                    yearsEditInvalid = false
+                                } else {
+                                    // Cleared / zero / out of
+                                    // range: do NOT write a
+                                    // clamped daily — summary
+                                    // shows invalid, Start off.
+                                    yearsEditInvalid = true
                                 }
                             }
                         },
                         label = { Text("Years to complete 1 Crore") },
-                        supportingText = if (yearsOutOfRange) {
+                        supportingText = if (yearsEditInvalid) {
                             {
                                 Text(
-                                    "That needs a daily target outside 1 to 10,000,000.",
+                                    when {
+                                        yearsInput.isBlank() ->
+                                            "Enter the years, or edit the daily target below."
+                                        yearsOutOfRange ->
+                                            "That needs a daily target outside 1 to 10,000,000."
+                                        else ->
+                                            "Enter a valid number of years."
+                                    },
                                     color = palette.onCardSubtext
                                 )
                             }
                         } else {
                             null
                         },
-                        isError = yearsOutOfRange,
+                        isError = yearsEditInvalid,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         colors = appOutlinedTextFieldColors(),
@@ -215,8 +281,11 @@ fun SetupScreen(
                             // max) with no warning. Keep
                             // enough digits for the over-max
                             // warning to show and block Start.
-                            val filtered = raw.filter { it.isDigit() }.take(12)
+                            val filtered = GroupLogic
+                                .normalizeDigitInput(raw)
+                                .filter { it.isDigit() }.take(12)
                             dailyInput = filtered
+                            yearsEditInvalid = false
                             val daily = filtered.toLongOrNull()
                             if (daily != null && daily > 0L) {
                                 val computedYears = DuroodRepository.ONE_CRORE.toDouble() / (daily * 365.0)
@@ -264,7 +333,11 @@ fun SetupScreen(
                                     color = palette.onCardSubtext
                                 )
                                 Text(
-                                    text = if (parsedDaily > 0) "${formatNumber(parsedDaily.toLong())} / day" else "—",
+                                    // P3-4: typed value, not
+                                    // the clamped parsedDaily.
+                                    text = setupSummaryDailyText(
+                                        dailyInput, yearsEditInvalid
+                                    ),
                                     style = MaterialTheme.typography.titleLarge,
                                     color = palette.onCard,
                                     fontWeight = FontWeight.Bold
@@ -277,11 +350,28 @@ fun SetupScreen(
                                     color = palette.onCardSubtext
                                 )
                                 Text(
-                                    text = if (yearsValue > 0.0) {
-                                        val rounded = (yearsValue * 10.0).roundToInt() / 10.0
-                                        "≈ $rounded years"
-                                    } else {
-                                        "—"
+                                    text = when {
+                                        // Typed years, honestly,
+                                        // even when invalid as a
+                                        // plan; blank shows —.
+                                        yearsEditInvalid -> {
+                                            val typedYears = yearsInput
+                                                .toDoubleOrNull()
+                                            if (typedYears != null &&
+                                                typedYears > 0.0
+                                            ) {
+                                                val rounded = (typedYears * 10.0).roundToInt() / 10.0
+                                                "≈ $rounded years"
+                                            } else {
+                                                "—"
+                                            }
+                                        }
+                                        dailyOverMax -> "—"
+                                        yearsValue > 0.0 -> {
+                                            val rounded = (yearsValue * 10.0).roundToInt() / 10.0
+                                            "≈ $rounded years"
+                                        }
+                                        else -> "—"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     color = palette.onCard
@@ -295,7 +385,8 @@ fun SetupScreen(
             BlackPillButton(
                 text = "Start Journey",
                 enabled = parsedDaily > 0 && !dailyOverMax &&
-                    !yearsOutOfRange && nameInput.isNotBlank() &&
+                    !yearsOutOfRange && !yearsEditInvalid &&
+                    nameInput.isNotBlank() &&
                     nameInput.trim().length <= 60,
                 onClick = {
                     onCompleteSetup(nameInput.trim(), parsedDaily)

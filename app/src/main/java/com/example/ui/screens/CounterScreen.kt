@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.ui.MainUiState
+import com.example.groups.GroupLogic
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.DailyProgressRing
 import com.example.ui.components.FaintGridBackground
@@ -270,7 +271,7 @@ internal fun CustomAmountDialog(
                 )
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { raw -> input = raw.filter { it.isDigit() }.take(9) },
+                    onValueChange = { raw -> input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9) },
                     label = { Text("Enter Amount") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),

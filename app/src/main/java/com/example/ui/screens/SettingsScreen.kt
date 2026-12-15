@@ -74,6 +74,7 @@ import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementOwnerConfig
 import com.example.data.DuroodRepository
+import com.example.groups.GroupLogic
 import com.example.notifications.ReminderScheduler
 import com.example.ui.BackupTransferState
 import com.example.ui.MainUiState
@@ -864,6 +865,8 @@ fun SettingsScreen(
                     SettingsActionRow(
                         title = "Change Password",
                         subtitle = "Re-authenticate and update your password",
+                        // P3-6: not an "Edit" row.
+                        actionLabel = "Change",
                         onClick = { showChangePasswordDialog = true },
                         testTag = "settings_change_password_row"
                     )
@@ -871,6 +874,7 @@ fun SettingsScreen(
                 }
                 SettingsActionRow(
                     title = "Logout",
+                    actionLabel = "Sign out",
                     // Round 5 Area A P2: logout is blocked while
                     // account deletion runs — signing out mid-delete
                     // stranded it half-done (tombstone written,
@@ -889,6 +893,7 @@ fun SettingsScreen(
                 HorizontalDivider(color = palette.hairline)
                 SettingsActionRow(
                     title = "Delete Account",
+                    actionLabel = "Delete",
                     subtitle = when {
                         uiState.isSigningOut ->
                             "Signing out — please wait"
@@ -1800,7 +1805,7 @@ private fun EditPlanDialog(
                     enabled = !targetComplete,
                     onValueChange = { raw ->
                         if (targetComplete) return@OutlinedTextField
-                        val filtered = raw.filter { it.isDigit() || it == '.' }
+                        val filtered = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() || it == '.' }
                         if (filtered.count { it == '.' } <= 1) {
                             yearsInput = filtered
                             val yrs = filtered.toDoubleOrNull()
@@ -1844,7 +1849,7 @@ private fun EditPlanDialog(
                         // 10000000 (the max) with no warning. Keep
                         // enough digits for the over-max warning
                         // above to show and block Save instead.
-                        val filtered = raw.filter { it.isDigit() }.take(12)
+                        val filtered = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
                         dailyInput = filtered
                         val daily = filtered.toLongOrNull()
                         if (daily != null && daily > 0L && !targetComplete) {

@@ -46,10 +46,14 @@ object WidgetAndFloatingBridge {
     // written under it were orphaned on sign-in (nothing migrates them), so
     // the write paths refuse to count under it — see incrementCountAndSync.
     const val FALLBACK_USER_ID = "local_default_user"
-    // Round 16 Area A (owner auto-backup): counts prefs
-    // (cached widget counts + unsynced-tap counter) stay in
-    // this file and ARE auto-backed up, like the Room
-    // database — counts durability is kept. Identity /
+    // Round 16 Area A (owner auto-backup): cached widget
+    // counts stay in this file and ARE auto-backed up,
+    // like the Room database — counts durability is kept.
+    // Round 20 Area A P3-8: the unsynced-tap counter moved
+    // to the identity file below — it is per-account
+    // session state, and restoring it ownerless onto a new
+    // phone attributed the old phone's taps to whoever
+    // signed in first. Identity /
     // session state (active uid, signed-out marker,
     // deletion guard) lives in IDENTITY_PREFS_NAME below,
     // which backup_rules.xml / data_extraction_rules.xml
@@ -68,6 +72,16 @@ object WidgetAndFloatingBridge {
     // may report as success without writing the map a
     // previous failed commit left unwritten).
     private const val KEY_IDENTITY_MIGRATED_AT = "identity_migrated_at"
+    // Round 20 Area A P3-2: attempt stamps forcing real
+    // writes on commit retries (a bare re-remove /
+    // re-put of values commit() already updated in memory
+    // is a no-change commit Android may report as success
+    // without writing the map a failed commit left
+    // unwritten).
+    private const val KEY_IDENTITY_WRITE_ATTEMPT =
+        "identity_write_attempt"
+    private const val KEY_COUNTS_SCRUB_ATTEMPT =
+        "counts_scrub_attempt"
     private const val KEY_ACTIVE_USER_ID = "active_user_id"
     private const val KEY_CACHED_TODAY_COUNT = "cached_today_count"
     private const val KEY_CACHED_TOTAL_COUNT = "cached_total_count"
@@ -157,6 +171,33 @@ object WidgetAndFloatingBridge {
     // migration from the unscrubbed counts file.
     @Volatile
     private var identityMigrationDurable: Boolean? = null
+
+    // Round 20 Area A P3-2: false once a setActiveUserId
+    // identity commit, an unsynced-counter migration
+    // commit, or a counts-file scrub commit has FAILED in
+    // this process. commit() updates memory even when the
+    // disk write fails, so the values read back fine while
+    // nothing is durable; the next identityPrefs access
+    // retries the write (stamped, so it really writes)
+    // instead of trusting the in-memory copy.
+    @Volatile
+    private var identityWriteDurable: Boolean? = null
+    @Volatile
+    private var unsyncedMigrationDurable: Boolean? = null
+    @Volatile
+    private var countsScrubDurable: Boolean? = null
+
+    /** P3-8 decision: a first sign-in with no previous
+     *  active user and no cached-counts owner is ownerless
+     *  — any standing unsynced-tap counter / cached counts
+     *  (e.g. restored from another phone's backup) belong
+     *  to nobody provable and must clear instead of being
+     *  attributed to this user. */
+    internal fun ownerlessFirstSignIn(
+        previousUserId: String?,
+        cachedOwner: String?
+    ): Boolean = previousUserId.isNullOrBlank() &&
+        cachedOwner.isNullOrBlank()
 
     /** Scrub the counts file only once the identity copy
      *  is durable: already migrated in an earlier process
@@ -255,13 +296,123 @@ object WidgetAndFloatingBridge {
                 identityCommitSucceeded = retry.commit()
                 identityMigrationDurable = identityCommitSucceeded
             }
-            if (identityScrubAllowed(
-                    alreadyMigrated, identityCommitSucceeded
-                ) && identityKeys.any { counts.contains(it) }
+            // P3-2: a failed setActiveUserId identity
+            // commit retries on access — re-commit every
+            // identity value now standing (memory is
+            // authoritative in-process) with a fresh stamp
+            // so the editor really writes.
+            if (identityWriteDurable == false) {
+                val retry = identity.edit()
+                for ((key, value) in identity.all) {
+                    when (value) {
+                        is String -> retry.putString(key, value)
+                        is Boolean -> retry.putBoolean(key, value)
+                        is Long -> retry.putLong(key, value)
+                        is Int -> retry.putInt(key, value)
+                        is Float -> retry.putFloat(key, value)
+                    }
+                }
+                retry.putLong(
+                    KEY_IDENTITY_WRITE_ATTEMPT,
+                    System.nanoTime()
+                )
+                identityWriteDurable = retry.commit()
+            }
+            // P3-8: unsynced-tap counter lives in this
+            // backup-excluded identity file now. Migrate a
+            // standing counts-file copy once: with a known
+            // owner (active / cached) the count carries
+            // over; ownerless (restored backup, identity
+            // fresh) it is dropped and the epoch bumped, so
+            // no snapshot from the old phone can subtract
+            // from this phone's taps. The counts copy is
+            // scrubbed only once the identity copy is
+            // durable (P3-2 commit honouring).
+            val unsyncedKeys = listOf(
+                KEY_UNSYNCED_TAP_COUNT, KEY_UNSYNCED_TAP_EPOCH
+            )
+            if (unsyncedKeys.any { counts.contains(it) }) {
+                if (!identity.contains(KEY_UNSYNCED_TAP_COUNT)) {
+                    val owner = identity.getString(
+                        KEY_ACTIVE_USER_ID, null
+                    ) ?: identity.getString(
+                        KEY_CACHED_USER_ID, null
+                    )
+                    val migrate = identity.edit()
+                    migrate.putLong(
+                        KEY_UNSYNCED_TAP_COUNT,
+                        if (owner.isNullOrBlank()) {
+                            0L
+                        } else {
+                            counts.getLong(
+                                KEY_UNSYNCED_TAP_COUNT, 0L
+                            ).coerceAtLeast(0L)
+                        }
+                    )
+                    migrate.putLong(
+                        KEY_UNSYNCED_TAP_EPOCH,
+                        counts.getLong(
+                            KEY_UNSYNCED_TAP_EPOCH, 0L
+                        ).coerceAtLeast(0L) +
+                            if (owner.isNullOrBlank()) 1L else 0L
+                    )
+                    migrate.putLong(
+                        KEY_IDENTITY_WRITE_ATTEMPT,
+                        System.nanoTime()
+                    )
+                    unsyncedMigrationDurable =
+                        migrate.commit()
+                } else if (unsyncedMigrationDurable == false) {
+                    val retry = identity.edit()
+                    retry.putLong(
+                        KEY_UNSYNCED_TAP_COUNT,
+                        identity.getLong(
+                            KEY_UNSYNCED_TAP_COUNT, 0L
+                        )
+                    )
+                    retry.putLong(
+                        KEY_UNSYNCED_TAP_EPOCH,
+                        identity.getLong(
+                            KEY_UNSYNCED_TAP_EPOCH, 0L
+                        )
+                    )
+                    retry.putLong(
+                        KEY_IDENTITY_WRITE_ATTEMPT,
+                        System.nanoTime()
+                    )
+                    unsyncedMigrationDurable =
+                        retry.commit()
+                }
+            }
+            // P3-2: scrub commit honoured + retried on
+            // access. The old code ignored the result:
+            // commit() removed the identity keys from
+            // memory even when the disk write failed, so
+            // the contains check never fired again and the
+            // backed-up counts file kept the identity keys
+            // (and, now, the unsynced counter) on disk.
+            val scrubKeys = buildList {
+                if (identityScrubAllowed(
+                        alreadyMigrated, identityCommitSucceeded
+                    )
+                ) {
+                    addAll(identityKeys)
+                }
+                if (unsyncedMigrationDurable != false) {
+                    addAll(unsyncedKeys)
+                }
+            }
+            if (scrubKeys.isNotEmpty() &&
+                (scrubKeys.any { counts.contains(it) } ||
+                    countsScrubDurable == false)
             ) {
                 val scrub = counts.edit()
-                identityKeys.forEach { scrub.remove(it) }
-                scrub.commit()
+                scrubKeys.forEach { scrub.remove(it) }
+                scrub.putLong(
+                    KEY_COUNTS_SCRUB_ATTEMPT,
+                    System.nanoTime()
+                )
+                countsScrubDurable = scrub.commit()
             }
             identity
         }
@@ -490,7 +641,7 @@ object WidgetAndFloatingBridge {
         if (userId.isNullOrBlank()) {
             identityEditor.remove(KEY_ACTIVE_USER_ID)
             identityEditor.putBoolean(KEY_SIGNED_OUT, true)
-            clearCachedCounts(prefs, editor, identityEditor)
+            clearCachedCounts(identity, editor, identityEditor)
         } else {
             val trimmed = userId.trim()
             identityEditor.putString(KEY_ACTIVE_USER_ID, trimmed)
@@ -501,18 +652,33 @@ object WidgetAndFloatingBridge {
             // the cache outlived it) — getCachedCounts already hid
             // it, but it must not survive to be re-attributed.
             val cachedOwner = identity.getString(KEY_CACHED_USER_ID, null)
+            // P3-8: ownerless first sign-in (no previous
+            // active user, no cached owner — e.g. counts
+            // restored from another phone) clears too: a
+            // standing unsynced-tap counter there belongs
+            // to nobody provable, not to this user.
             if ((previousUserId != null && previousUserId != trimmed) ||
-                (cachedOwner != null && cachedOwner != trimmed)
+                (cachedOwner != null && cachedOwner != trimmed) ||
+                ownerlessFirstSignIn(previousUserId, cachedOwner)
             ) {
-                clearCachedCounts(prefs, editor, identityEditor)
+                clearCachedCounts(identity, editor, identityEditor)
             }
         }
-        identityEditor.commit()
+        // P3-2: honour the identity commit. A failed
+        // commit updated memory only — the signed-out
+        // marker / new active uid was not durable, and
+        // nothing retried it. The stamp forces a real
+        // write; a failure is remembered and retried on
+        // the next identityPrefs access.
+        identityEditor.putLong(
+            KEY_IDENTITY_WRITE_ATTEMPT, System.nanoTime()
+        )
+        identityWriteDurable = identityEditor.commit()
         editor.apply()
     }
 
     private fun clearCachedCounts(
-        prefs: android.content.SharedPreferences,
+        identity: android.content.SharedPreferences,
         editor: android.content.SharedPreferences.Editor,
         identityEditor: android.content.SharedPreferences.Editor
     ) {
@@ -521,13 +687,15 @@ object WidgetAndFloatingBridge {
         editor.remove(KEY_CACHED_DATE_KEY)
         // Cache owner is widget identity: excluded file.
         identityEditor.remove(KEY_CACHED_USER_ID)
-        editor.putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+        // P3-8: unsynced-tap counter is identity-file
+        // state now (backup-excluded).
+        identityEditor.putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
         // P3-1: a new epoch — a sync snapshot from before
         // the account switch must not subtract from the
         // next account's taps.
-        editor.putLong(
+        identityEditor.putLong(
             KEY_UNSYNCED_TAP_EPOCH,
-            prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
+            identity.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                 .coerceAtLeast(0L) + 1L
         )
     }
@@ -558,8 +726,8 @@ object WidgetAndFloatingBridge {
     /** P3-1: count + epoch, read atomically under the lock. */
     fun unsyncedTapSnapshot(context: Context): UnsyncedTapSnapshot =
         synchronized(deletionGuardLock) {
-            val prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            // P3-8: identity file (backup-excluded).
+            val prefs = identityPrefs(context)
             UnsyncedTapSnapshot(
                 count = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
                     .coerceAtLeast(0L),
@@ -570,8 +738,7 @@ object WidgetAndFloatingBridge {
 
     fun resetUnsyncedTapCount(context: Context) {
         synchronized(deletionGuardLock) {
-            val prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = identityPrefs(context)
             prefs.edit()
                 .putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
                 // P3-1: new epoch (see UnsyncedTapSnapshot).
@@ -602,8 +769,7 @@ object WidgetAndFloatingBridge {
     ) {
         if (snapshot.count <= 0L) return
         synchronized(deletionGuardLock) {
-            val prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = identityPrefs(context)
             val epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
                 .coerceAtLeast(0L)
             if (epoch != snapshot.epoch) return
@@ -656,8 +822,7 @@ object WidgetAndFloatingBridge {
      */
     internal fun recordUnsyncedTap(context: Context): Boolean =
         synchronized(deletionGuardLock) {
-            val prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = identityPrefs(context)
             val (next, reached) = nextUnsyncedTapState(
                 prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
             )
@@ -706,8 +871,7 @@ object WidgetAndFloatingBridge {
         ) {
             return@synchronized false
         }
-        val prefs = context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = identityPrefs(context)
         val epoch = prefs.getLong(KEY_UNSYNCED_TAP_EPOCH, 0L)
             .coerceAtLeast(0L)
         if (epoch != expectedEpoch) return@synchronized false
@@ -1038,6 +1202,9 @@ object WidgetAndFloatingBridge {
         synchronized(deletionGuardLock) {
             pendingDeletionUserId = null
             identityMigrationDurable = null
+            identityWriteDurable = null
+            unsyncedMigrationDurable = null
+            countsScrubDurable = null
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
