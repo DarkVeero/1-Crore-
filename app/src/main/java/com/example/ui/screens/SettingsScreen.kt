@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1009,8 +1010,17 @@ fun SettingsScreen(
                         subtitle = "Re-authenticate and update your password",
                         // P3-6: not an "Edit" row.
                         actionLabel = "Change",
-                        onClick = { showChangePasswordDialog = true },
-                        testTag = "settings_change_password_row"
+                        // Round 30 Area A F2: fenced like
+                        // name/plan/reminder (Round 29) —
+                        // changing the password mid-delete /
+                        // mid-sign-out raced the teardown.
+                        onClick = {
+                            if (!saveBlocked) {
+                                showChangePasswordDialog = true
+                            }
+                        },
+                        testTag = "settings_change_password_row",
+                        enabled = !saveBlocked
                     )
                     HorizontalDivider(color = palette.hairline)
                 }
@@ -1347,6 +1357,16 @@ fun SettingsScreen(
             onDismiss = { showChangePasswordDialog = false },
             userEmail = effectiveEmail,
             isGoogleOnly = !hasPasswordLinked,
+            // Round 30 Area A F2: a delete/sign-out
+            // starting while the dialog is open fences
+            // its Update the same way (dialog stays
+            // open and honest, no success notice).
+            submitEnabled = !saveBlocked,
+            blockedMessage = if (saveBlocked) {
+                saveBlockedMessage
+            } else {
+                null
+            },
             onPasswordChanged = {
                 hasPasswordLinked = true
                 showChangePasswordDialog = false
@@ -1595,8 +1615,21 @@ private fun ChangePasswordDialog(
     onPasswordChanged: () -> Unit,
     userEmail: String? = null,
     isGoogleOnly: Boolean = false,
+    // Round 30 Area A F2: false while deleting /
+    // signing out — Update presents disabled and the
+    // submit path re-checks (same pattern as the
+    // name/plan/reminder dialogs, Round 29).
+    submitEnabled: Boolean = true,
+    blockedMessage: String? = null,
 ) {
     val palette = AppThemeColors.palette
+    // The re-auth + update run on the app scope; the
+    // fence must be judged live at each step, not as
+    // captured when Update was tapped.
+    val currentSubmitEnabled by
+        rememberUpdatedState(submitEnabled)
+    val currentBlockedMessage by
+        rememberUpdatedState(blockedMessage)
     var currentPassword by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var confirmNewPassword by remember { mutableStateOf("") }
@@ -1677,6 +1710,22 @@ private fun ChangePasswordDialog(
                         .testTag("change_password_confirm_input")
                 )
                 }
+                if (!isGoogleOnly && blockedMessage != null) {
+                    Text(
+                        text = blockedMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.error,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .testTag(
+                                "change_password_blocked_notice"
+                            )
+                            .semantics {
+                                liveRegion =
+                                    LiveRegionMode.Assertive
+                            }
+                    )
+                }
                 if (dialogError != null) {
                     Text(
                         text = dialogError.orEmpty(),
@@ -1709,8 +1758,15 @@ private fun ChangePasswordDialog(
                 }
                 BlackPillButton(
                     text = if (isSaving) "Updating..." else "Update",
-                    enabled = !isSaving,
+                    enabled = !isSaving && submitEnabled,
                     onClick = {
+                        // Round 30 Area A F2: backstop for
+                        // a tap racing the fence going up.
+                        if (!submitEnabled) {
+                            dialogError = blockedMessage
+                                ?: "Please wait."
+                            return@BlackPillButton
+                        }
                         if (!isGoogleOnly && currentPassword.isEmpty()) {
                             dialogError = "Please enter your current password."
                             return@BlackPillButton
@@ -1746,14 +1802,42 @@ private fun ChangePasswordDialog(
                                 // never run; and it would have linked with
                                 // an empty new password (the fields are
                                 // hidden in Google-only mode).
+                                // Round 30 Area A F2: re-judge
+                                // the fence live before each
+                                // auth step — a delete/sign-out
+                                // starting mid-flight must not
+                                // be raced, and no success is
+                                // reported into the teardown.
+                                // (Settings gating only; the
+                                // auth calls are unchanged.)
+                                if (!currentSubmitEnabled) {
+                                    isSaving = false
+                                    dialogError =
+                                        currentBlockedMessage
+                                            ?: "Please wait."
+                                    return@launch
+                                }
                                 val credential = EmailAuthProvider.getCredential(email, currentPassword)
                                 runAuthWithTimeout {
                                     user.reauthenticate(credential).await()
                                 }.getOrThrow()
+                                if (!currentSubmitEnabled) {
+                                    isSaving = false
+                                    dialogError =
+                                        currentBlockedMessage
+                                            ?: "Please wait."
+                                    return@launch
+                                }
                                 runAuthWithTimeout {
                                     user.updatePassword(newPassword).await()
                                 }.getOrThrow()
                                 isSaving = false
+                                if (!currentSubmitEnabled) {
+                                    dialogError =
+                                        currentBlockedMessage
+                                            ?: "Please wait."
+                                    return@launch
+                                }
                                 onPasswordChanged()
                             } catch (e: Exception) {
                                 isSaving = false

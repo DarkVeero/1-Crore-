@@ -903,6 +903,103 @@ class GroupWeeklyTop3Worker(
             return ReminderScheduler.areNotificationsAllowed(context, CHANNEL_ID)
         }
 
+        /**
+         * Round 30 Area A F1 (P2): retract posted Top 3
+         * tray items. The title is the group name and
+         * the body the ranked names + counts, but
+         * nothing ever cancelled them — sign-out /
+         * account deletion left the previous account's
+         * group readers in the tray for whoever used
+         * the phone next (the announcement tray's old
+         * hole, Round 29 Area C). Identity is the Top 3
+         * channel (API 26+, which also catches a
+         * hash-fallback id whose persisted mapping
+         * commit failed) plus every persisted
+         * per-uid/group/week id mapping — the mappings
+         * are the only identity pre-API-26, where
+         * notifications carry no channel. Fired keys
+         * and mappings stay: a re-sign-in must not
+         * repost the week, and the mappings are what a
+         * later per-group cancel reads. Other
+         * notifications (reminders, announcements) are
+         * untouched.
+         */
+        fun cancelAllTrayNotifications(context: Context) {
+            runCatching {
+                val appContext = context.applicationContext
+                val nm = appContext
+                    .getSystemService(Context.NOTIFICATION_SERVICE)
+                    as? NotificationManager ?: return
+                for (active in nm.activeNotifications) {
+                    if (Build.VERSION.SDK_INT >=
+                        Build.VERSION_CODES.O &&
+                        active.notification.channelId == CHANNEL_ID
+                    ) {
+                        nm.cancel(active.tag, active.id)
+                    }
+                }
+                val prefs = appContext.getSharedPreferences(
+                    PREFS_NAME, Context.MODE_PRIVATE
+                )
+                for ((key, value) in prefs.all) {
+                    if (key.startsWith(
+                            "group_top3_notification_id_"
+                        ) && value is Int && value != 0
+                    ) {
+                        nm.cancel(value)
+                    }
+                }
+            }
+        }
+
+        /**
+         * Round 30 Area A F1 (P2): retract one group's
+         * posted Top 3 items when this user leaves /
+         * is removed from / deletes it — the ranked
+         * names of a group they are no longer in must
+         * not stay in the tray. Cancels the persisted
+         * id mappings for this user+group (every week
+         * still mapped) and, for a hash-fallback post
+         * whose mapping commit failed, the derived ids
+         * for the recent closed weeks. Another
+         * account's items for the same group and this
+         * user's other groups are untouched.
+         */
+        fun cancelTrayNotificationsForGroup(
+            context: Context,
+            groupId: String,
+            userId: String
+        ) {
+            if (groupId.isBlank() || userId.isBlank()) return
+            runCatching {
+                val appContext = context.applicationContext
+                val nm = appContext
+                    .getSystemService(Context.NOTIFICATION_SERVICE)
+                    as? NotificationManager ?: return
+                val prefix =
+                    "group_top3_notification_id_${userId}_${groupId}_"
+                val prefs = appContext.getSharedPreferences(
+                    PREFS_NAME, Context.MODE_PRIVATE
+                )
+                for ((key, value) in prefs.all) {
+                    if (key.startsWith(prefix) &&
+                        value is Int && value != 0
+                    ) {
+                        nm.cancel(value)
+                    }
+                }
+                val today = LocalDate.now()
+                for (daysAgo in listOf(0L, 7L, 14L, 21L)) {
+                    val weekKey = GroupLogic.currentIsoWeekKey(
+                        today.minusDays(daysAgo)
+                    )
+                    nm.cancel(
+                        top3NotificationId(groupId, weekKey, userId)
+                    )
+                }
+            }
+        }
+
         fun ensureNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

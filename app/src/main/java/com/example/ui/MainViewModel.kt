@@ -64,6 +64,7 @@ import com.example.ui.theme.ThemePreferenceStore
 import com.example.update.ApkDownloadState
 import com.example.update.AppUpdateInfo
 import com.example.update.AppUpdateManager
+import com.example.update.UpdateDownloadCompleteReceiver
 import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
 import kotlinx.coroutines.CancellationException
@@ -5380,6 +5381,10 @@ class MainViewModel(
         if (updateStateFlow.value.isDownloading || updateStateFlow.value.isPreparingUpdate) return
         val update = targetUpdate ?: AppUpdateManager.getCachedAvailableUpdate(appContext)
         if (update == null) {
+            // Round 30 Area A F4: no cached update —
+            // a posted install tray item is stale.
+            UpdateDownloadCompleteReceiver
+                .cancelInstallNotification(appContext)
             if (downloadedApkFile != null || updateStateFlow.value.pendingInstallReady) {
                 activeDownloadId = null
                 downloadedApkFile = null
@@ -5406,6 +5411,10 @@ class MainViewModel(
         } else if (downloadedApkFile != null || updateStateFlow.value.pendingInstallReady) {
             activeDownloadId = null
             downloadedApkFile = null
+            // Round 30 Area A F4: ready state settled
+            // to nothing-ready — retract the tray item.
+            UpdateDownloadCompleteReceiver
+                .cancelInstallNotification(appContext)
             updateStateFlow.value = updateStateFlow.value.copy(
                 needsInstallPermission = false,
                 pendingInstallReady = false
@@ -5495,6 +5504,12 @@ class MainViewModel(
                 if (latest == null) {
                     activeDownloadId = null
                     downloadedApkFile = null
+                    // Round 30 Area A F4: the check
+                    // settled with nothing to install
+                    // (already installed / superseded) —
+                    // retract the stale tray item.
+                    UpdateDownloadCompleteReceiver
+                        .cancelInstallNotification(appContext)
                     updateStateFlow.value = UpdateUiState(isCheckSettled = true)
                 } else {
                     val autoShow = AppUpdateManager.shouldAutoShowDialog(appContext, latest)
@@ -5522,6 +5537,28 @@ class MainViewModel(
                     updateStateFlow.value = updateStateFlow.value.copy(isCheckSettled = true)
                 }
             }
+        }
+    }
+
+    /**
+     * Round 30 Area A F4 (P3): the "Update download
+     * complete" tray item was tapped but the update
+     * check settled with no APK ready (installed via
+     * the dialog meanwhile, superseded, file gone).
+     * The tap used to be consumed silently. Retract
+     * the tray item and say so — the Round 28 Area C
+     * wording when nothing newer exists; when an
+     * update exists but its APK is not downloaded,
+     * open its dialog instead of claiming latest.
+     */
+    fun onStaleUpdateInstallTap() {
+        UpdateDownloadCompleteReceiver
+            .cancelInstallNotification(appContext)
+        if (updateStateFlow.value.availableUpdate != null) {
+            openUpdateDialog()
+        } else {
+            statusMessageFlow.value =
+                "You are already on the latest version."
         }
     }
 
@@ -5581,6 +5618,9 @@ class MainViewModel(
         if (current?.isForced == true && !state.forcedEscapeAvailable) return
         activeDownloadJob?.cancel()
         activeDownloadJob = null
+        // Round 30 Area A F4: no download, no tray item.
+        UpdateDownloadCompleteReceiver
+            .cancelInstallNotification(appContext)
         AppUpdateManager.cancelDownload(appContext, activeDownloadId, current?.versionCode)
         activeDownloadId = null
         downloadedApkFile = null
@@ -5602,6 +5642,10 @@ class MainViewModel(
     // download is forgotten, and the user gets a clear in-app message — the
     // next "Update now" re-downloads fresh.
     private fun handleDamagedDownloadedApk(versionCode: Int?) {
+        // Round 30 Area A F4: the tray item pointed at
+        // this damaged file.
+        UpdateDownloadCompleteReceiver
+            .cancelInstallNotification(appContext)
         downloadedApkFile = null
         activeDownloadId = null
         AppUpdateManager.cleanupPartialApkFiles(appContext, versionCode)
@@ -5656,7 +5700,12 @@ class MainViewModel(
                 val launched = withContext(Dispatchers.IO) {
                     AppUpdateManager.launchApkInstaller(appContext, apkFile)
                 }
-                if (!launched) {
+                if (launched) {
+                    // Round 30 Area A F4: install path
+                    // taken — retract the tray item.
+                    UpdateDownloadCompleteReceiver
+                        .cancelInstallNotification(appContext)
+                } else {
                     updateStateFlow.value = updateStateFlow.value.copy(
                         errorMessage = "Could not open the Android installer for the downloaded APK."
                     )
@@ -5708,7 +5757,10 @@ class MainViewModel(
                     val launched = withContext(Dispatchers.IO) {
                         AppUpdateManager.launchApkInstaller(appContext, readyFile)
                     }
-                    if (!launched) {
+                    if (launched) {
+                        UpdateDownloadCompleteReceiver
+                            .cancelInstallNotification(appContext)
+                    } else {
                         updateStateFlow.value = state.copy(
                             errorMessage = "Could not open the Android installer. Please try again."
                         )
@@ -5800,7 +5852,10 @@ class MainViewModel(
             val launched = withContext(Dispatchers.IO) {
                 AppUpdateManager.launchApkInstaller(appContext, downloadState.apkFile)
             }
-                        if (!launched) {
+                        if (launched) {
+                            UpdateDownloadCompleteReceiver
+                                .cancelInstallNotification(appContext)
+                        } else {
                             updateStateFlow.value = updateStateFlow.value.copy(
                                 errorMessage = "Could not open the Android installer for this APK."
                             )

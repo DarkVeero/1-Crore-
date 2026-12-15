@@ -144,6 +144,40 @@ object BackupCodec {
         id.length in 1..MAX_ID_LENGTH && idRegex.matches(id)
 
     /**
+     * Round 30 Area A F5 (P3): strip a leading UTF-8
+     * BOM (U+FEFF). A valid backup re-saved by an
+     * editor that writes a BOM was refused as
+     * "Invalid backup file" — org.json does not skip
+     * U+FEFF. One shared strip point for the bounded
+     * read, decode and the round-trip gate; a BOM
+     * after leading whitespace (JSONObject skips the
+     * whitespace, then chokes) is stripped too.
+     * Anything else is left exactly as-is for the
+     * parser to judge. Pure for tests.
+     */
+    internal fun stripLeadingBom(text: String): String {
+        val firstContent = text.indexOfFirst {
+            it != '\uFEFF' && it != ' ' && it != '\t' &&
+                it != '\n' && it != '\r'
+        }
+        if (firstContent <= 0) {
+            // No leading run, or nothing but BOM /
+            // whitespace — either way there is no BOM
+            // hiding before content to strip... except
+            // a text that is only BOMs, which the
+            // parser refuses either way.
+            return if (firstContent == 0) {
+                text
+            } else {
+                text.replace("\uFEFF", "")
+            }
+        }
+        return text.substring(0, firstContent)
+            .replace("\uFEFF", "") +
+            text.substring(firstContent)
+    }
+
+    /**
      * Round 2 Area A P2-8: read a backup stream fully but bounded.
      * Throws IllegalStateException with a user-readable message when
      * the file is over [MAX_BACKUP_BYTES] instead of reading it all
@@ -164,7 +198,9 @@ object BackupCodec {
             }
             out.write(buffer, 0, read)
         }
-        return out.toString(Charsets.UTF_8.name())
+        return stripLeadingBom(
+            out.toString(Charsets.UTF_8.name())
+        )
     }
 
     private fun isValidDateKey(dateKey: String): Boolean {
@@ -469,7 +505,7 @@ object BackupCodec {
     }
 
     fun decode(jsonText: String): BackupPayload {
-        val root = JSONObject(jsonText)
+        val root = JSONObject(stripLeadingBom(jsonText))
         // Round 29 Area A F3 (fail closed, see
         // BACKUP_FORMAT_VERSION): refuse a backup this
         // build cannot fully understand instead of
@@ -902,7 +938,7 @@ object BackupCodec {
      */
     fun verifyBackupRoundTrip(jsonText: String): Result<BackupPayload> {
         return try {
-            val root = JSONObject(jsonText)
+            val root = JSONObject(stripLeadingBom(jsonText))
             val hasRecognizedStructure = root.has("dailyCounts") ||
                 root.has("profile") ||
                 root.has("customCounters") ||

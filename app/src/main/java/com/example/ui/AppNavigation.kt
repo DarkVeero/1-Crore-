@@ -1096,6 +1096,10 @@ internal fun MainTabScaffold(
             viewModel.openUpdateDialog()
             onConsumeOpenUpdateInstall()
         } else if (uiState.isUpdateCheckSettled) {
+            // Round 30 Area A F4: stale tray tap —
+            // retract it and surface an honest message
+            // instead of consuming it silently.
+            viewModel.onStaleUpdateInstallTap()
             onConsumeOpenUpdateInstall()
         }
     }

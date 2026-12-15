@@ -1156,6 +1156,22 @@ private fun AnimatedArabicGreeting(
     }
 }
 
+/**
+ * Round 30 Area A F3: is this status text the
+ * per-percent progress line from
+ * AppUpdateManager.formatDownloadProgressText
+ * ("Downloading 12.3 MB / 27.0 MB (45%)" or, with no
+ * known total, "Downloading update (12.3 MB)...")?
+ * Those re-emit as bytes land and must not ride a
+ * live region; every state text ("Syncing...",
+ * "Starting download...", "Downloading update...",
+ * "Download complete...") carries no size/percent
+ * and stays live. Pure for tests.
+ */
+internal fun isUpdateProgressText(text: String): Boolean =
+    text.startsWith("Downloading ") &&
+        (text.contains(" MB") || text.contains('%'))
+
 @Composable
 internal fun AppUpdateDialog(
     update: AppUpdateInfo,
@@ -1289,18 +1305,67 @@ internal fun AppUpdateDialog(
                                     .testTag("update_download_progress_bar")
                             )
                         }
-                        Text(
-                            text = downloadStatusText ?: if (isPreparing) {
+                        // Round 30 Area A F3: the status
+                        // node is a polite live region
+                        // (Round 29), but the per-percent
+                        // progress text ("Downloading
+                        // X / Y (pct%)", re-emitted every
+                        // >=1%) rode the same node — up to
+                        // ~100 announcements per download.
+                        // State changes (preparing /
+                        // downloading / complete) announce
+                        // on the status node; the changing
+                        // numbers get their own non-live
+                        // node. The progress bar keeps its
+                        // own semantics above.
+                        val rawStatusText = downloadStatusText
+                            ?: if (isPreparing) {
                                 "Syncing your counts to cloud before updating..."
                             } else {
                                 "Downloading update..."
+                            }
+                        val isProgressText = isDownloading &&
+                            isUpdateProgressText(rawStatusText)
+                        Text(
+                            text = if (isProgressText) {
+                                "Downloading update..."
+                            } else {
+                                rawStatusText
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.onCardSubtext,
                             modifier = Modifier
                                 .testTag("update_download_status_text")
-                                // Round 29 Area A F7: status
-                                // changes announce politely.
+                                .semantics {
+                                    liveRegion =
+                                        LiveRegionMode.Polite
+                                }
+                        )
+                        if (isProgressText) {
+                            Text(
+                                text = rawStatusText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.onCardSubtext,
+                                modifier = Modifier.testTag(
+                                    "update_download_progress_text"
+                                )
+                            )
+                        }
+                    }
+                    if (pendingInstallReady && !busy &&
+                        !needsInstallPermission
+                    ) {
+                        // Round 30 Area A F3: the complete
+                        // state announces too (permission
+                        // and error already have their own
+                        // live nodes below).
+                        Text(
+                            text = downloadStatusText
+                                ?: "Download complete",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.onCardSubtext,
+                            modifier = Modifier
+                                .testTag("update_download_status_text")
                                 .semantics {
                                     liveRegion =
                                         LiveRegionMode.Polite

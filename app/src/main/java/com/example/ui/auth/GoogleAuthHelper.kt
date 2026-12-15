@@ -16,6 +16,7 @@ import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.example.floating.FloatingCounterManager
+import com.example.notifications.GroupWeeklyTop3Worker
 import com.example.notifications.ReminderScheduler
 import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
@@ -670,6 +671,16 @@ fun signOutUser(
                 // to signOutUser), so it is covered.
                 runCatching { clearActiveUserAndPushClearedWidget(appContext) }
                 runCatching { ReminderScheduler.cancelAll(appContext) }
+                // Round 30 Area A F1 (P2): retract posted
+                // Group Weekly Top 3 tray items too —
+                // group name + ranked readers survived
+                // sign-out / deletion (delete reaches
+                // here via signOutUser) for the next
+                // account on this phone.
+                runCatching {
+                    GroupWeeklyTop3Worker
+                        .cancelAllTrayNotifications(appContext)
+                }
                 try {
                     // Bounded like the delete path (5s): an
                     // unbounded clearCredentialState could hang

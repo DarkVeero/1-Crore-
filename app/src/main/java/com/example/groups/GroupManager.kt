@@ -5517,6 +5517,12 @@ object GroupRepository {
             removeGroupLocally(context, groupId, actorUserId)
             com.example.floating.FloatingCounterManager
                 .onGroupRemovedOrLeft(context, groupId)
+            // Round 30 Area A F1: retract this group's
+            // posted Top 3 tray items for the actor.
+            com.example.notifications.GroupWeeklyTop3Worker
+                .cancelTrayNotificationsForGroup(
+                    context, groupId, actorUserId
+                )
             return true
         }
         if (outcome is GroupDeleteOutcome.NotOwnerInCloud && explicitOwnerDelete) {
@@ -5556,6 +5562,12 @@ object GroupRepository {
             removeGroupLocally(context, groupId, actorUserId)
             com.example.floating.FloatingCounterManager
                 .onGroupRemovedOrLeft(context, groupId)
+            // Round 30 Area A F1: retract this group's
+            // posted Top 3 tray items for the actor.
+            com.example.notifications.GroupWeeklyTop3Worker
+                .cancelTrayNotificationsForGroup(
+                    context, groupId, actorUserId
+                )
             return true
         }
         if (requireCloudDelete && !cloudDeleted) return false
@@ -5597,6 +5609,10 @@ object GroupRepository {
             markPendingDeleteInvite(context, groupId, inviteCode, actorUserId)
         }
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
+        com.example.notifications.GroupWeeklyTop3Worker
+            .cancelTrayNotificationsForGroup(
+                context, groupId, actorUserId
+            )
         if (cloudDeleted && inviteCode.isNotBlank()) {
             deleteGroupInviteBestEffort(context, inviteCode, groupId, actorUserId)
         }
@@ -5718,6 +5734,11 @@ object GroupRepository {
                         removeGroupLocally(context, groupId, userId)
                         com.example.floating.FloatingCounterManager
                             .onGroupRemovedOrLeft(context, groupId)
+                        com.example.notifications
+                            .GroupWeeklyTop3Worker
+                            .cancelTrayNotificationsForGroup(
+                                context, groupId, userId
+                            )
                         return Result.success(null)
                     }
                     if (requireCloudLeave) {
@@ -5736,6 +5757,10 @@ object GroupRepository {
                     removeGroupLocally(context, groupId, userId)
                     com.example.floating.FloatingCounterManager
                         .onGroupRemovedOrLeft(context, groupId)
+                    com.example.notifications.GroupWeeklyTop3Worker
+                        .cancelTrayNotificationsForGroup(
+                            context, groupId, userId
+                        )
                     return Result.success(null)
                 }
             }
@@ -5806,6 +5831,10 @@ object GroupRepository {
         // later rejoin starts clean instead of resurrecting old days.
         clearGroupDailyLedger(context, groupId, userId)
         com.example.floating.FloatingCounterManager.onGroupRemovedOrLeft(context, groupId)
+        com.example.notifications.GroupWeeklyTop3Worker
+            .cancelTrayNotificationsForGroup(
+                context, groupId, userId
+            )
         if (requireCloudLeave) {
             // Cloud removal already landed above — clear any stale
             // pending leave for this (group, user) (P1-2).
@@ -9541,6 +9570,10 @@ object GroupRepository {
                 }
                 com.example.floating.FloatingCounterManager
                     .onGroupRemovedOrLeft(context, staleId)
+                com.example.notifications.GroupWeeklyTop3Worker
+                    .cancelTrayNotificationsForGroup(
+                        context, staleId, userId
+                    )
             }
         }
         if (bulkMalformedRemote) {

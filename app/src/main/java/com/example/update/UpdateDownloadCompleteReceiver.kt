@@ -34,6 +34,25 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
         const val EXTRA_OPEN_UPDATE_INSTALL = "extra_open_update_install"
         private const val CHANNEL_ID = "one_crore_updates"
         private const val NOTIFICATION_ID = 7001
+
+        /**
+         * Round 30 Area A F4 (P3): retract the posted
+         * "Update download complete" tray item.
+         * Nothing ever cancelled 7001 — installing via
+         * the dialog, a superseded release, or an
+         * update check settling with nothing ready
+         * left it in the tray, and tapping the stale
+         * item opened the app to silence. Callers
+         * cancel when the install path is taken or
+         * the check settles with no APK ready.
+         */
+        fun cancelInstallNotification(context: Context) {
+            runCatching {
+                NotificationManagerCompat
+                    .from(context.applicationContext)
+                    .cancel(NOTIFICATION_ID)
+            }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
