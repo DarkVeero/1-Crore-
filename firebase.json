@@ -49,6 +49,10 @@
       {
         "source": "/Join/**",
         "destination": "/join.html"
+      },
+      {
+        "regex": "^/[Jj][Oo][Ii][Nn](/.*)?$",
+        "destination": "/join.html"
       }
     ],
     "headers": [
@@ -121,6 +125,15 @@
       },
       {
         "source": "/Join/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "regex": "^/[Jj][Oo][Ii][Nn](/.*)?$",
         "headers": [
           {
             "key": "Cache-Control",

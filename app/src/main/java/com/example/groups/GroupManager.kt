@@ -613,6 +613,83 @@ object GroupRepository {
         set.mapTo(mutableSetOf()) { parsePendingEntry(it).first }
 
     /**
+     * Round 12 Area B P2-3: runCatching that never swallows
+     * cancellation. Plain runCatching around the invite
+     * lookup / join transaction turned a cancelled join
+     * (screen closed, account switch) into a soft Error and
+     * the caller kept running in a dead scope — local-join
+     * fallback, ledger clear, pending-invite handling all
+     * executed for a join nobody was waiting for anymore.
+     */
+    internal suspend fun <T> runCatchingCancellable(
+        block: suspend () -> T
+    ): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    /**
+     * Round 12 Area B P2-3: true when a DIFFERENT account is
+     * signed in than [userId] — the operation was started
+     * for one account and the phone switched mid-flight (or
+     * a pending op for account A is being retried while B
+     * is signed in). Signed-out (no auth user) is NOT a
+     * mismatch: the offline/local paths own that case. A
+     * mismatch must classify TRANSIENT, never permanent —
+     * the rules' PERMISSION_DENIED for writing A's row as B
+     * used to kill A's pending invite / clear A's ledger.
+     */
+    internal fun authUidMismatch(userId: String): Boolean {
+        if (userId.isBlank()) return false
+        val uid = runCatching { Firebase.auth.currentUser?.uid }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: return false
+        return uid != userId
+    }
+
+    /** Pure form of [authUidMismatch] for tests. */
+    internal fun authUidMismatch(authUid: String?, userId: String): Boolean =
+        userId.isNotBlank() && !authUid.isNullOrBlank() && authUid != userId
+
+    /**
+     * Round 12 Area B P3-6: the rules' isValidId shape —
+     * 1..128 chars of [A-Za-z0-9_-]. A malformed id (slash,
+     * dot, over-long) can never name a real doc; passing it
+     * to document() throws or addresses a nested path and
+     * strands the delete retry forever.
+     */
+    internal fun isValidFirestoreId(id: String): Boolean =
+        id.length in 1..128 &&
+            id.all { it.isLetterOrDigit() && it.code < 128 || it == '_' || it == '-' }
+
+    /**
+     * Round 12 Area B P3-7: a legacy BARE dirty entry whose
+     * group is gone from the registry (or has no members
+     * left to push for) can never resolve — flush clears
+     * only keyed entries, so it excluded the group from
+     * Top 3 forever. Prune exactly those; a bare entry for
+     * a live group with members stays (it may be another
+     * account's unpushed taps).
+     */
+    internal fun pruneLegacyBareDirty(context: Context) {
+        val bareIds = readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
+            .filter { parsePendingEntry(it).second == null }
+            .map { parsePendingEntry(it).first }
+        if (bareIds.isEmpty()) return
+        val registry = readAllGroups(context)
+        val dead = bareIds.filter { groupId ->
+            val group = registry[groupId]
+            group == null || group.members.isEmpty()
+        }
+        if (dead.isEmpty()) return
+        updateStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS) { set ->
+            set.removeAll(dead.toSet())
+        }
+    }
+
+    /**
      * Round 3 Area B P2-4: pending-join checks are USER-KEYED
      * everywhere. The old any-user check let one account's pending
      * join preserve/block/append for another account signing in on
@@ -666,7 +743,9 @@ object GroupRepository {
      * worker excludes them WITHOUT marking fired.
      */
     internal fun top3ExcludedPendingGroupIds(context: Context, userId: String): Set<String> =
-        top3ExcludedPendingGroupIds(context, userId, includeDirty = true)
+        top3ExcludedPendingGroupIds(
+            context, userId, includeDirty = true, anyAccount = true
+        )
 
     /**
      * Round 8 Area B B3: the excluded groups whose exclusion
@@ -678,19 +757,30 @@ object GroupRepository {
      * 30s, burning quota against a flag only the periodic
      * run / the tap owner's next flush can clear. Dirty-only
      * exclusion waits for the 6-hour periodic run, unmarked.
+     * Round 12 Area B P2-4: immediate retry only for ops the
+     * CURRENT account can resolve (its own, or legacy bare
+     * under the refresh guards) — another account's pending
+     * op excludes the group (below) but retrying now cannot
+     * land it, so it waits for the periodic run.
      */
     internal fun top3ImmediateRetryExcludedGroupIds(
         context: Context,
         userId: String
     ): Set<String> =
-        top3ExcludedPendingGroupIds(context, userId, includeDirty = false)
+        top3ExcludedPendingGroupIds(
+            context, userId, includeDirty = false, anyAccount = false
+        )
 
     private fun top3ExcludedPendingGroupIds(
         context: Context,
         userId: String,
-        includeDirty: Boolean
+        includeDirty: Boolean,
+        anyAccount: Boolean
     ): Set<String> {
         if (userId.isBlank()) return emptySet()
+        // Round 12 Area B P3-7: dead legacy bare dirty first,
+        // or it excludes its group forever (see prune).
+        pruneLegacyBareDirty(context)
         val excluded = mutableSetOf<String>()
         for (key in listOf(
             KEY_PENDING_CREATE_SYNC_IDS, KEY_PENDING_JOIN_SYNC_IDS,
@@ -701,19 +791,31 @@ object GroupRepository {
             // mirror would have changed.
             KEY_PENDING_MIRROR_SYNC_IDS
         )) {
-            // pendingGroupIdsForUser includes legacy bare
-            // entries (owner unknown) — a legacy pending op
-            // excludes the group for whoever ranks, rather
-            // than ranking through an owed create/join/mirror.
-            excluded += pendingGroupIdsForUser(readStringSet(context, key), userId)
+            // Round 12 Area B P2-4: exclusion is ANY-account —
+            // another account's pending create/join/delete/
+            // mirror means the member list / history docs this
+            // ranking reads are about to change (or are stale),
+            // whoever ranks. The old current-account-only set
+            // ranked through them and marked the week fired.
+            // pendingGroupIdsForUser (immediate-retry form)
+            // includes legacy bare entries (owner unknown).
+            excluded += if (anyAccount) {
+                pendingGroupIdsAnyUser(readStringSet(context, key))
+            } else {
+                pendingGroupIdsForUser(readStringSet(context, key), userId)
+            }
         }
         // Pending self-leave entries are "groupId|uid"; a
         // legacy bare entry (no uid) excludes too (Round 6 P2
         // legacy) — its owner is unknown, so no account may
-        // rank the group until the entry resolves.
+        // rank the group until the entry resolves. P2-4:
+        // any account's leave excludes; only own/legacy
+        // leaves warrant immediate retry.
         readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS).forEach { entry ->
             val parts = entry.split("|", limit = 2)
-            if (parts.size < 2 || parts[1].isBlank() || parts[1] == userId) {
+            if (anyAccount || parts.size < 2 || parts[1].isBlank() ||
+                parts[1] == userId
+            ) {
                 excluded += parts[0]
             }
         }
@@ -729,13 +831,15 @@ object GroupRepository {
                 readStringSet(context, KEY_DIRTY_GROUP_SYNC_IDS)
             )
         }
-        // Owner-removals are "groupId|targetUid[|actorUid]":
-        // exclude when this user is the target (about to be
-        // removed) or the actor (removal not landed yet).
+        // Owner-removals are "groupId|targetUid[|actorUid]".
+        // P2-4: ANY pending removal excludes (the member
+        // list is about to change); immediate retry only
+        // when this user is target or actor (resolvable by
+        // this account's refresh).
         readStringSet(context, KEY_PENDING_OWNER_REMOVE_SYNC_IDS).forEach { entry ->
             val parts = entry.split("|", limit = 3)
-            if (parts.size >= 2 && (parts[1] == userId ||
-                    parts.getOrNull(2) == userId)
+            if (anyAccount || (parts.size >= 2 &&
+                    (parts[1] == userId || parts.getOrNull(2) == userId))
             ) {
                 excluded += parts[0]
             }
@@ -1788,6 +1892,42 @@ object GroupRepository {
             .apply()
     }
 
+    /**
+     * Round 12 Area B P2-1: baseline advance to a VERIFIED
+     * server row, bypassing the updatedAt guard — the
+     * server row may carry an older stamp than the local
+     * baseline (another device's clock) while its counted
+     * fields are at-or-beyond the attempted push. Refusing
+     * the advance there re-sent the delta (double-count).
+     * Stamp is raised past the existing baseline so later
+     * merge-advances keep their ordering guard.
+     */
+    private fun writeLastSyncedMemberVerified(
+        context: Context,
+        groupId: String,
+        member: GroupMemberProgress
+    ) {
+        if (groupId.isBlank() || member.userId.isBlank()) return
+        val existing = readLastSyncedMember(context, groupId, member.userId)
+        val stamp = maxOf(
+            member.updatedAtMillis,
+            (existing?.updatedAtMillis ?: 0L) + 1L
+        )
+        val raw = listOf(
+            member.lifetimeTotalCount.toString(),
+            member.todayCount.toString(),
+            member.todayDateKey,
+            member.weeklyCount.toString(),
+            member.weeklyDateKey,
+            stamp.toString()
+        ).joinToString("|")
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(lastSyncedMemberKey(groupId, member.userId), raw)
+            .apply()
+    }
+
     private fun clearLastSyncedMember(context: Context, groupId: String, userId: String) {
         if (groupId.isBlank() || userId.isBlank()) return
         context.applicationContext
@@ -1895,6 +2035,9 @@ object GroupRepository {
     suspend fun flushDirtyGroupsToCloud(context: Context, userId: String) {
         if (userId.isBlank()) return
         if (deletionBlocked(context, userId)) return
+        // Round 12 Area B P3-7: dead legacy bare dirty (no
+        // registry group / no members) can never flush.
+        pruneLegacyBareDirty(context)
         // P1-3: only THIS user's dirty entries (plus legacy bare).
         val dirtyIds = getDirtyGroupSyncIds(context, userId).toList()
         // R3-P2-23: only reset the floating batch counter when every dirty
@@ -2148,6 +2291,43 @@ object GroupRepository {
             ?: emptyMap()
     }
 
+    /**
+     * Round 12 Area B P3-4: the ledger day cap, newest-first.
+     * The old caps took the first 4,000 JSON keys / map
+     * entries in arbitrary order — a restored or clock-skewed
+     * ledger could keep ancient (or far-future) days and
+     * drop the newest real ones. Non-future days keep the
+     * newest 4,000 (the rules' history cap); future days
+     * (clock skew, preserved in storage per Round 11 P3-7)
+     * keep the SOONEST 4,000 separately, so a pile of future
+     * days can never crowd out real history, and the days
+     * that arrive first are the ones that survive.
+     */
+    internal fun capLedgerDays(
+        days: Map<String, Long>,
+        todayKey: String = LocalDate.now().toString()
+    ): Map<String, Long> {
+        val valid = days.filter { (dateKey, count) ->
+            isValidGroupDateKey(dateKey) && count in 1L..100_000_000L
+        }
+        if (valid.size <= 4_000) return valid
+        val past = valid.filterKeys { it <= todayKey }
+            .entries.sortedByDescending { it.key }.take(4_000)
+        val future = valid.filterKeys { it > todayKey }
+            .entries.sortedBy { it.key }.take(4_000)
+        return (past + future).associate { it.key to it.value }
+    }
+
+    /** True when storage holds future (not-yet-arrived) ledger days. */
+    internal fun hasFutureLedgerDays(
+        context: Context,
+        groupId: String,
+        userId: String,
+        todayKey: String = LocalDate.now().toString()
+    ): Boolean =
+        readGroupDailyLedger(context)[userId]?.get(groupId)
+            ?.keys?.any { it > todayKey } == true
+
     // Fix 322 Step 7: whole-ledger snapshot for backup export (a safe
     // copy — callers must not mutate the stored ledger through it).
     // Fix 324 Item 1: scoped to the exporting user — an old backup
@@ -2249,8 +2429,14 @@ object GroupRepository {
                     groupCount++
                     val days = linkedMapOf<String, Long>()
                     val dateKeys = daysObj.keys()
+                    // Round 12 Area B P3-4: collect, then cap
+                    // newest-first (capLedgerDays) — the old
+                    // first-4,000-keys cap kept arbitrary days
+                    // and could drop the newest real ones.
+                    // The generous scan bound only stops a
+                    // corrupt mega-JSON from looping forever.
                     var dayCount = 0
-                    while (dateKeys.hasNext() && dayCount < 4_000) {
+                    while (dateKeys.hasNext() && dayCount < 50_000) {
                         val dateKey = dateKeys.next()
                         dayCount++
                         if (!isValidGroupDateKey(dateKey)) continue
@@ -2270,7 +2456,10 @@ object GroupRepository {
                         val count = (rawCount as? Number)?.toLong() ?: continue
                         if (count in 1L..100_000_000L) days[dateKey] = count
                     }
-                    if (days.isNotEmpty()) groups[gid] = days
+                    if (days.isNotEmpty()) {
+                        groups[gid] = capLedgerDays(days)
+                            .toMutableMap()
+                    }
                 }
                 if (groups.isNotEmpty()) {
                     result[topKey] = groups
@@ -2334,6 +2523,14 @@ object GroupRepository {
         val updated = ((days[dateKey] ?: 0L) + delta)
             .coerceIn(0L, MAX_GROUP_DAY_COUNT)
         if (updated > 0L) days[dateKey] = updated else days.remove(dateKey)
+        // Round 12 Area B P3-4: storage cap newest-first, so
+        // a tap never rewrites an over-cap ledger that the
+        // next read would trim arbitrarily.
+        val capped = capLedgerDays(days)
+        if (capped.size != days.size) {
+            days.clear()
+            days.putAll(capped)
+        }
         if (days.isEmpty()) userLedger.remove(groupId)
         if (userLedger.isEmpty()) ledger.remove(userId)
         writeGroupDailyLedger(context, ledger)
@@ -2820,6 +3017,19 @@ object GroupRepository {
         if (deletionBlocked(context, userId)) {
             return Result.failure(deletionFailure())
         }
+        // Round 12 Area B P2-3: account switch — a join
+        // started for account A must not run (lookup, tx,
+        // local fallback, ledger clear) while B is signed
+        // in. Transient, so the pending invite survives for
+        // A's return; never permanent, never a local join.
+        if (authUidMismatch(userId)) {
+            return Result.failure(
+                GroupJoinException(
+                    GroupJoinFailureKind.TRANSIENT,
+                    "Couldn't join group right now. Check internet and try again."
+                )
+            )
+        }
         val code = GroupLogic.extractInviteCodeInput(rawInviteCode)
         // Round 6 Area B P2 (invalid code pending): codes are
         // exactly six alphanumeric characters (rules shape).
@@ -2863,7 +3073,7 @@ object GroupRepository {
                 hasPendingCreateForUser(context, localGroup.id, userId) ||
                 hasPendingJoinForUser(context, localGroup.id, userId)
             )
-        when (val lookup = fetchGroupByCodeFromFirestore(context, code)) {
+        when (val lookup = fetchGroupByCodeFromFirestore(context, code, expectedUserId = userId)) {
             is InviteLookupOutcome.Found -> {
                 foundViaCloud = true
                 targetGroup = lookup.group
@@ -2974,7 +3184,7 @@ object GroupRepository {
             val joinStillPending =
                 hasPendingJoinForUser(context, targetGroup.id, userId) ||
                     hasPendingCreateForUser(context, targetGroup.id, userId)
-            when (val lookup = fetchGroupByCodeFromFirestore(context, code)) {
+            when (val lookup = fetchGroupByCodeFromFirestore(context, code, expectedUserId = userId)) {
                 is InviteLookupOutcome.Found -> {
                     if (lookup.group.members.any { it.userId == userId }) {
                         val preserveMember =
@@ -3084,6 +3294,20 @@ object GroupRepository {
             member = memberPayload,
             nowMillis = nowMillis
         )
+        // Round 12 Area B P2-3: account switched while the
+        // join was in flight — apply NOTHING locally (no
+        // ledger clear, no pending-invite kill, no local
+        // fallback). Transient: the pending invite survives
+        // and a retry as this account takes the
+        // already-member path if the cloud join landed.
+        if (authUidMismatch(userId)) {
+            return Result.failure(
+                GroupJoinException(
+                    GroupJoinFailureKind.TRANSIENT,
+                    "Couldn't join group right now. Check internet and try again."
+                )
+            )
+        }
         if (cloudResult != null) {
             when (cloudResult) {
                 is CloudJoinOutcome.Success -> {
@@ -4914,6 +5138,10 @@ object GroupRepository {
         if (!GROUPS_CLOUD_SYNC_ENABLED) return false
         if (userId.isBlank() || groupId.isBlank()) return false
         if (deletionBlocked(context, userId)) return false
+        // Round 12 Area B P2-3: never write another account's
+        // history doc (account switch mid-mirror) — the rules
+        // deny it and the mirror would classify wrongly.
+        if (authUidMismatch(userId)) return false
         val db = firestoreOrNull(context) ?: return false
         return try {
             val cleanName = displayName.trim().ifBlank { "Friend" }.take(80)
@@ -4948,6 +5176,85 @@ object GroupRepository {
             throw e
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /**
+     * Round 12 Area B P2-2: mirror push as a TRANSACTION
+     * merge. The old fetch-merge-full-set ran under only the
+     * local mirrorMutex: another device's mirror landing
+     * between this phone's fetch and its set() was silently
+     * overwritten with the stale merge (newer days lost).
+     * Here the existing doc is re-read INSIDE the
+     * transaction and [computeDays] merges against that
+     * fresh copy on every attempt, so a concurrent mirror
+     * either lands first (and is merged) or retries against
+     * this write. Returns the days written, or null on
+     * failure/timeout (mirror stays owed; the merge is
+     * idempotent, so a commit-after-timeout retry is safe).
+     */
+    private suspend fun pushMemberHistoryMergedToCloud(
+        context: Context,
+        userId: String,
+        displayName: String,
+        groupId: String,
+        dailyTarget: Int,
+        computeDays: (existingDocDays: Map<String, Long>) -> Map<String, Long>
+    ): Map<String, Long>? {
+        if (!GROUPS_CLOUD_SYNC_ENABLED) return null
+        if (userId.isBlank() || groupId.isBlank()) return null
+        if (!isValidFirestoreId(groupId) || !isValidFirestoreId(userId)) {
+            return null
+        }
+        if (deletionBlocked(context, userId)) return null
+        if (authUidMismatch(userId)) return null
+        val db = firestoreOrNull(context) ?: return null
+        val docRef = db.collection("groups").document(groupId)
+            .collection("member_history").document(userId)
+        return try {
+            withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
+                db.runTransaction { tx ->
+                    val snap = tx.get(docRef)
+                    val existingDays = if (snap.exists()) {
+                        boundedHistoryDays(
+                            (snap.data?.get("days") as? Map<*, *>)
+                                ?.entries?.mapNotNull { (key, value) ->
+                                    val dateKey = key as? String
+                                        ?: return@mapNotNull null
+                                    val count = (value as? Number)
+                                        ?.toLong() ?: return@mapNotNull null
+                                    dateKey to count
+                                }?.toMap().orEmpty(),
+                            keepZeroDays = true
+                        )
+                    } else {
+                        emptyMap()
+                    }
+                    val daysMap = boundedHistoryDays(computeDays(existingDays))
+                    if (daysMap.isEmpty() && existingDays.isEmpty()) {
+                        return@runTransaction daysMap
+                    }
+                    tx.set(
+                        docRef,
+                        mapOf(
+                            "userId" to userId,
+                            "displayName" to displayName.trim()
+                                .ifBlank { "Friend" }.take(80),
+                            "dailyTarget" to
+                                dailyTarget.coerceIn(1, 10_000_000),
+                            "days" to daysMap,
+                            "updatedAtMillis" to System.currentTimeMillis()
+                        )
+                    )
+                    daysMap
+                }.await()
+            }
+        } catch (_: TimeoutCancellationException) {
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -5136,6 +5443,13 @@ object GroupRepository {
             markPendingMirrorSync(context, groupId, userId, pending = false)
             return
         }
+        // Round 12 Area B P2-2/P3-4: owed from the first
+        // instant — a cancellation anywhere below (fetch,
+        // refresh, push) leaves the flag set for the retry
+        // paths instead of silently dropping the mirror.
+        // Only a landed push with an unmoved ledger and no
+        // future days clears it (below).
+        markPendingMirrorSync(context, groupId, userId, pending = true)
         seedGroupDailyLedgerTodayIfMissing(context, groupId, group, userId)
         // P2-5: a failed doc fetch leaves the mirror OWED — mark it
         // so hasPendingGroupOps wakes SyncWorker and refresh retries
@@ -5199,7 +5513,7 @@ object GroupRepository {
                         )
                 )
         }
-        val profile = runCatching {
+        val profile = runCatchingCancellable {
             DuroodRepository(context.applicationContext).getProfileOnce(userId)
         }.getOrNull()
         val displayName = profile?.displayName?.takeIf { it.isNotBlank() }
@@ -5207,36 +5521,65 @@ object GroupRepository {
             ?: group.members.firstOrNull { it.userId == userId }?.displayName
             ?: "Friend"
         val ledgerDays = readGroupDailyLedgerForGroup(context, groupId, userId)
+        // Round 12 Area B P3-4: storage snapshot INCLUDING
+        // future days — the display-filtered read hid a
+        // future tap landing during the push.
+        val ledgerStorageBefore =
+            getGroupDailyLedgerSnapshot(context, userId)[groupId].orEmpty()
+        val memberRow = group.members.firstOrNull { it.userId == userId }
         val cleanDaysToPush = mergeMemberHistoryDaysForPush(
             existingDocDays = existingDoc.days,
             ledgerDays = ledgerDays,
             groupCreatedAtMillis = group.createdAtMillis,
-            member = group.members.firstOrNull { it.userId == userId },
+            member = memberRow,
             aggregatesConfirmed = aggregatesConfirmed
         )
         if (cleanDaysToPush.isEmpty() && existingDoc.days.isEmpty()) {
-            markPendingMirrorSync(context, groupId, userId, pending = false)
+            // P3-4: future days alone keep the mirror owed
+            // until their date arrives.
+            markPendingMirrorSync(
+                context, groupId, userId,
+                pending = hasFutureLedgerDays(context, groupId, userId)
+            )
             return
         }
-        val pushed = pushMemberHistoryToCloud(
+        // Round 12 Area B P2-2: transaction merge against the
+        // FRESH doc (see pushMemberHistoryMergedToCloud) —
+        // another device's mirror landing after our fetch is
+        // merged, never overwritten. The confirmed-aggregates
+        // cap applies only when the fresh doc is the one we
+        // judged; a changed doc reverts to the max-cap so
+        // legit other-device days are never trimmed as leak.
+        val pushedDays = pushMemberHistoryMergedToCloud(
             context = context,
             userId = userId,
             displayName = displayName,
             groupId = groupId,
-            days = cleanDaysToPush,
             dailyTarget = profile?.dailyTarget?.takeIf { it > 0 }
                 ?: existingDoc.dailyTarget.takeIf { it > 0 }
                 ?: 1
-        )
+        ) { freshDocDays ->
+            mergeMemberHistoryDaysForPush(
+                existingDocDays = freshDocDays,
+                ledgerDays = ledgerDays,
+                groupCreatedAtMillis = group.createdAtMillis,
+                member = memberRow,
+                aggregatesConfirmed = aggregatesConfirmed &&
+                    freshDocDays == existingDoc.days
+            )
+        }
         // P2-5: owed until the push lands — and still owed
         // when the ledger moved during the push (a tap added
         // days this doc does not carry yet). Clearing then
         // stranded those days until some later tap/flush.
+        // P3-4: future days keep it owed until they arrive.
         val ledgerMovedDuringPush =
-            readGroupDailyLedgerForGroup(context, groupId, userId) != ledgerDays
+            getGroupDailyLedgerSnapshot(context, userId)[groupId]
+                .orEmpty() != ledgerStorageBefore
         markPendingMirrorSync(
             context, groupId, userId,
-            pending = !pushed || ledgerMovedDuringPush
+            pending = pushedDays == null || ledgerMovedDuringPush ||
+                hasFutureLedgerDays(context, groupId, userId)
         )
     }
 
@@ -5292,11 +5635,43 @@ object GroupRepository {
     // store, or none of them.
     internal const val MAX_GROUP_DAY_COUNT = 100_000_000L
 
+    // Round 12 Area B P3-5: the lifetime invariant — a
+    // member row's lifetime never exceeds this (registry
+    // parse / rules bound). The delta clamp must respect
+    // it too: an add near the cap used to move today/week/
+    // ledger by the full amount while lifetime clamped
+    // short, so history sum and lifetime disagreed forever.
+    internal const val MAX_GROUP_LIFETIME_COUNT = 1_000_000_000_000L
+
+    /**
+     * Round 12 Area B P3-5: a partially-applied adjust —
+     * [appliedDelta] of [requestedDelta] landed (cap
+     * headroom ran out). Returned as Result.failure so the
+     * caller REPORTS it instead of a silent full success;
+     * the applied part is already persisted + dirty-flagged,
+     * and [group] is the updated copy.
+     */
+    class PartialGroupCountException(
+        val appliedDelta: Long,
+        val requestedDelta: Long,
+        val group: GroupItem
+    ) : IllegalStateException(
+        if (requestedDelta > 0L) {
+            "Only $appliedDelta of $requestedDelta was added — " +
+                "the count is at its maximum."
+        } else {
+            "Only ${-appliedDelta} of ${-requestedDelta} was " +
+                "reduced — nothing more can be reduced today."
+        }
+    )
+
     internal fun cappedGroupCountDelta(
         delta: Long,
         currentValues: List<Long>,
-        // Lifetime bounds a reduce only — it may legitimately
-        // pass the 100M day cap, so it never bounds an add.
+        // Lifetime bounds a reduce (floor) and, since Round
+        // 12 P3-5, an add too (MAX_GROUP_LIFETIME_COUNT
+        // headroom). Long.MAX_VALUE = lifetime unknown, no
+        // lifetime bound either way beyond the floor list.
         lifetimeTotalCount: Long = Long.MAX_VALUE
     ): Long {
         if (delta < 0L) {
@@ -5306,9 +5681,16 @@ object GroupRepository {
             return maxOf(delta, -floor)
         }
         if (delta == 0L) return delta
-        val headroom = currentValues.minOfOrNull {
+        var headroom = currentValues.minOfOrNull {
             (MAX_GROUP_DAY_COUNT - it.coerceAtLeast(0L)).coerceAtLeast(0L)
         } ?: MAX_GROUP_DAY_COUNT
+        if (lifetimeTotalCount != Long.MAX_VALUE) {
+            headroom = minOf(
+                headroom,
+                (MAX_GROUP_LIFETIME_COUNT -
+                    lifetimeTotalCount.coerceAtLeast(0L)).coerceAtLeast(0L)
+            )
+        }
         return minOf(delta, headroom)
     }
 
@@ -5375,6 +5757,9 @@ object GroupRepository {
         if (delta == 0L) {
             return Result.failure(IllegalArgumentException("Enter an amount greater than 0."))
         }
+        // Round 12 Area B P3-5: applied amount, for the
+        // partial-applied report after the lock.
+        var appliedDeltaOuter = delta
         // Registry-lock fix: the read->write segment (registry + ledger
         // + dirty flag) is synchronous prefs work — hold registryLock
         // so a refresh/listener merge cannot interleave and clobber
@@ -5487,6 +5872,15 @@ object GroupRepository {
         // so the contribution could never reach the cloud afterwards.
         // The persistent flag is what SyncWorker / the flush paths read.
         markGroupDirtyForSync(context, groupId, userId)
+        // Round 12 Area B P3-4: a future-dated tap (clock
+        // skew) sets the mirror OWED — the mirror excludes
+        // future days until their date arrives and keeps
+        // the flag while any exist, so the day mirrors on
+        // arrival instead of waiting for a later tap.
+        if (todayDateKey > LocalDate.now().toString()) {
+            markPendingMirrorSync(context, groupId, userId, pending = true)
+        }
+        appliedDeltaOuter = appliedDelta
         nextGroup
         }
         com.example.sync.SyncWorker.enqueueWhenOnline(context)
@@ -5499,6 +5893,15 @@ object GroupRepository {
                 runCatching { mirrorMemberHistoryForGroup(context, userId, groupId) }
                     .onFailure { err -> if (err is CancellationException && err !is TimeoutCancellationException) throw err }
             }
+        }
+        // Round 12 Area B P3-5: partial application is
+        // REPORTED, never a silent full success.
+        if (appliedDeltaOuter != delta) {
+            return Result.failure(
+                PartialGroupCountException(
+                    appliedDeltaOuter, delta, updatedGroup
+                )
+            )
         }
         return Result.success(updatedGroup)
     }
@@ -5552,6 +5955,7 @@ object GroupRepository {
         if (delta == 0L) {
             return Result.failure(IllegalArgumentException("Enter an amount greater than 0."))
         }
+        var appliedDeltaOuter = delta
         // Registry-lock fix: same synchronous segment as
         // adjustMainGroupCountLocked — see registryLock.
         val updatedGroup = synchronized(registryLock) {
@@ -5626,6 +6030,7 @@ object GroupRepository {
         // adjustMainGroupCountLocked — a custom-zikr contribution must
         // survive process death, not just the ViewModel's memory.
         markGroupDirtyForSync(context, groupId, userId)
+        appliedDeltaOuter = appliedDelta
         nextGroup
         }
         com.example.sync.SyncWorker.enqueueWhenOnline(context)
@@ -5635,6 +6040,14 @@ object GroupRepository {
             if (pushGroupMemberSnapshotToCloud(context, userId, groupId) == GroupStatsPushOutcome.SYNCED) {
                 clearGroupDirtyForSync(context, groupId, userId)
             }
+        }
+        // Round 12 Area B P3-5: partial reported (see Main path).
+        if (appliedDeltaOuter != delta) {
+            return Result.failure(
+                PartialGroupCountException(
+                    appliedDeltaOuter, delta, updatedGroup
+                )
+            )
         }
         return Result.success(updatedGroup)
     }
@@ -6995,16 +7408,28 @@ object GroupRepository {
 
     private suspend fun fetchGroupByCodeFromFirestore(
         context: Context,
-        inviteCode: String
+        inviteCode: String,
+        // Round 12 Area B P2-3: when the lookup serves a
+        // join for a specific account, a different signed-in
+        // account is a TRANSIENT error — never NotFound /
+        // permanent, which would kill that account's
+        // pending invite.
+        expectedUserId: String? = null
     ): InviteLookupOutcome {
         val unavailable = InviteLookupOutcome.Error(
             "Couldn't check invite code right now. Check internet and try again."
         )
+        if (expectedUserId != null && authUidMismatch(expectedUserId)) {
+            return unavailable
+        }
         val db = firestoreOrNull(context) ?: return unavailable
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return unavailable
         if (authUser.uid.isBlank()) return unavailable
 
-        val outcome = runCatching {
+        // P2-3: cancellation propagates — a cancelled lookup
+        // must not soft-fail into the caller's local-join
+        // fallback / ledger clear.
+        val outcome = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 // Groups sync (30 Nov 2026): resolve the code through the
                 // group_invites lookup — never a groups query (the groups
@@ -7069,6 +7494,12 @@ object GroupRepository {
 
         val error = outcome.exceptionOrNull()
         Log.w(LOG_TAG, "Invite code lookup failed for $inviteCode", error)
+        // P2-3: permanent only when genuine — an account
+        // switch during the lookup makes any denial
+        // transient for the account the invite belongs to.
+        if (expectedUserId != null && authUidMismatch(expectedUserId)) {
+            return unavailable
+        }
         val fsCode = (error as? FirebaseFirestoreException)?.code
         return when (fsCode) {
             FirebaseFirestoreException.Code.NOT_FOUND -> InviteLookupOutcome.NotFound
@@ -7087,10 +7518,31 @@ object GroupRepository {
         val db = firestoreOrNull(context) ?: return null
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return null
         if (authUser.uid.isBlank()) return null
+        // Round 12 Area B P2-3: the join tx writes
+        // member.userId's row — only that account may run
+        // it. "Some user signed in" let account B's session
+        // attempt A's join, collect a PERMISSION_DENIED,
+        // and classify it PERMANENT, killing A's pending
+        // invite. Mismatch is a transient Error (not null:
+        // null falls through to the local-join fallback and
+        // its ledger clear).
+        if (authUser.uid != member.userId) {
+            return CloudJoinOutcome.Error(
+                "Couldn't join group right now. Check internet and try again.",
+                permanent = false
+            )
+        }
+        if (!isValidFirestoreId(groupId)) {
+            return CloudJoinOutcome.Error(
+                "Couldn't join group right now. Check internet and try again.",
+                permanent = false
+            )
+        }
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
-        val result = runCatching {
+        // P2-3: cancellation propagates (see lookup).
+        val result = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
@@ -7131,8 +7583,12 @@ object GroupRepository {
             },
             onFailure = { err ->
                 Log.w(LOG_TAG, "Group $groupId join transaction failed", err)
+                // P2-3: permanent only when genuine — still
+                // signed in as the joining member. A switch
+                // mid-tx makes the denial transient.
                 val permanent = (err as? FirebaseFirestoreException)?.code ==
-                    FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                    !authUidMismatch(member.userId)
                 CloudJoinOutcome.Error(
                     if (permanent) "This invite code cannot be used."
                     else "Couldn't join group right now. Check internet and try again.",
@@ -7994,14 +8450,36 @@ object GroupRepository {
         actorUserId: String
     ): List<String> =
         (persistedMemberUserIds + cloudMemberUserIds + actorUserId)
-            .filter { it.isNotBlank() }.distinct()
+            // Round 12 Area B P3-6: malformed ids can never
+            // name a real history doc (rules isValidId) —
+            // document(malformed) throws / addresses a
+            // nested path and stranded the delete forever.
+            .filter { isValidFirestoreId(it) }.distinct()
+
+    // Round 12 Area B P3-6: Firestore transactions cap at
+    // 500 writes. A group with ~500+ members could never
+    // delete (history deletes + group delete in one tx
+    // failed forever). History cleanup chunks at this size
+    // per transaction; the group doc dies in the final
+    // chunk's transaction.
+    internal const val DELETE_HISTORY_CHUNK_SIZE = 400
+
+    /** Next chunk of history ids still to delete. */
+    internal fun nextDeleteHistoryChunk(
+        allIds: List<String>,
+        alreadyDeleted: Set<String>
+    ): List<String> =
+        allIds.filterNot { it in alreadyDeleted }
+            .take(DELETE_HISTORY_CHUNK_SIZE)
 
     private suspend fun deleteGroupInFirestoreBestEffort(
         context: Context,
         groupId: String,
         // Fix 315: member_history docs for these members, deleted
-        // in the same transaction as the group doc (a parent-doc
-        // delete never deletes its subcollections).
+        // with the group doc (a parent-doc delete never deletes
+        // its subcollections). Round 12 Area B P3-6: chunked
+        // across transactions for large groups (500-write tx
+        // cap); small groups still delete atomically in one.
         historyUserIds: List<String> = emptyList(),
         // Round 6 P1: last-member-leave deletes only land
         // when the actor is truly the sole cloud member,
@@ -8009,10 +8487,12 @@ object GroupRepository {
         // race window for a join landing in between).
         requireSoleMember: Boolean = false
     ): GroupDeleteOutcome {
+        // P3-6: malformed ids never reach document().
+        if (!isValidFirestoreId(groupId)) return GroupDeleteOutcome.Failed
         val db = firestoreOrNull(context) ?: return GroupDeleteOutcome.Failed
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull()
             ?: return GroupDeleteOutcome.Failed
-        if (authUser.uid.isBlank()) return GroupDeleteOutcome.Failed
+        if (!isValidFirestoreId(authUser.uid)) return GroupDeleteOutcome.Failed
 
         cloudGroupWritesForTest.incrementAndGet()
         val docRef = db.collection("groups").document(groupId)
@@ -8020,86 +8500,144 @@ object GroupRepository {
         val notSole = java.util.concurrent.atomic.AtomicReference<GroupItem?>(null)
         val deniedByServer = java.util.concurrent.atomic.AtomicBoolean(false)
         var deleted = false
-        runCatching {
-            withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
-                db.runTransaction { tx ->
-                    // Round 8 B1: reset per-attempt classification.
-                    notOwner.set(null)
-                    notSole.set(null)
-                    val snap = tx.get(docRef)
-                    if (!snap.exists()) {
-                        // Already gone in the cloud — the delete has
-                        // effectively landed (retry after a timeout
-                        // that committed, or another owner deleted).
-                        // Round 3 Area B P2-9: still clean up the
-                        // actor's ORPHANED history doc (subcollections
-                        // never cascade; rules allow deleting your own
-                        // orphan). Other members' orphans are theirs
-                        // to clean — deleting them here would be
-                        // denied and strand this delete.
-                        tx.delete(
-                            docRef.collection("member_history").document(authUser.uid)
+        // P3-6: history ids whose delete chunk has COMMITTED.
+        // Each round re-verifies ownership on the fresh cloud
+        // base before deleting its chunk, so a demotion /
+        // join mid-cleanup stops the delete; already-deleted
+        // history docs re-mirror from members' ledgers if the
+        // group survives. The group doc dies only in the
+        // final chunk's transaction. Bounded rounds; the
+        // pending-delete retry resumes (deletes idempotent).
+        val historyDeleted = mutableSetOf<String>()
+        var rounds = 0
+        while (!deleted && rounds < 100) {
+            rounds++
+            val chunkAttempted =
+                java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+            var roundDeleted: Boolean? = null
+            // P2-3 parity: cancellation propagates, never a
+            // soft Failed that callers act on in a dead scope.
+            runCatchingCancellable {
+                withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
+                    db.runTransaction { tx ->
+                        // Round 8 B1: reset per-attempt classification.
+                        notOwner.set(null)
+                        notSole.set(null)
+                        chunkAttempted.set(emptyList())
+                        val snap = tx.get(docRef)
+                        if (!snap.exists()) {
+                            // Already gone in the cloud — the delete has
+                            // effectively landed (retry after a timeout
+                            // that committed, or another owner deleted).
+                            // Round 3 Area B P2-9: still clean up the
+                            // actor's ORPHANED history doc (subcollections
+                            // never cascade; rules allow deleting your own
+                            // orphan). Other members' orphans are theirs
+                            // to clean — deleting them here would be
+                            // denied and strand this delete.
+                            tx.delete(
+                                docRef.collection("member_history")
+                                    .document(authUser.uid)
+                            )
+                            return@runTransaction true
+                        }
+                        val base = parseFirestoreGroupDoc(snap.id, snap.data)
+                            ?: return@runTransaction false
+                        val soleMember = base.members.size == 1 &&
+                            base.members.first().userId == authUser.uid
+                        // Round 7 Area B P2 (last-member NotOwner
+                        // self-leave): a leave-kind delete by a
+                        // plain member who is NOT actually last
+                        // (stale sole local copy, others joined in
+                        // the cloud) classified NotOwnerInCloud —
+                        // the refresh then restored the group
+                        // locally instead of letting them leave.
+                        // Member-but-not-sole is NotSoleMember
+                        // whatever their ownership; only a
+                        // non-member or a non-owner asking for a
+                        // real delete is NotOwner.
+                        if (requireSoleMember && !soleMember &&
+                            base.members.any { it.userId == authUser.uid }
+                        ) {
+                            notSole.set(base)
+                            return@runTransaction false
+                        }
+                        // P1-2: membership + ownership (effective owners
+                        // are members by construction; sole member is
+                        // the ownerless case). A departed owner can
+                        // never delete.
+                        if (base.members.none { it.userId == authUser.uid } ||
+                            (authUser.uid !in base.effectiveOwnerUserIds() &&
+                                !soleMember)
+                        ) {
+                            notOwner.set(base)
+                            return@runTransaction false
+                        }
+                        // P2-9: the actor's own history doc always goes,
+                        // even if the persisted member list missed it.
+                        // Round 5 Area B P3: union the CLOUD base's
+                        // members too — the local/persisted list can
+                        // miss members who joined from another device,
+                        // and their member_history docs orphaned when
+                        // the group doc died (subcollections never
+                        // cascade; only the owner deleting here could
+                        // still reach them).
+                        val allIds = deleteHistoryUserIds(
+                            historyUserIds,
+                            base.members.map { it.userId },
+                            authUser.uid
                         )
-                        return@runTransaction true
-                    }
-                    val base = parseFirestoreGroupDoc(snap.id, snap.data)
-                        ?: return@runTransaction false
-                    val soleMember = base.members.size == 1 &&
-                        base.members.first().userId == authUser.uid
-                    // Round 7 Area B P2 (last-member NotOwner
-                    // self-leave): a leave-kind delete by a
-                    // plain member who is NOT actually last
-                    // (stale sole local copy, others joined in
-                    // the cloud) classified NotOwnerInCloud —
-                    // the refresh then restored the group
-                    // locally instead of letting them leave.
-                    // Member-but-not-sole is NotSoleMember
-                    // whatever their ownership; only a
-                    // non-member or a non-owner asking for a
-                    // real delete is NotOwner.
-                    if (requireSoleMember && !soleMember &&
-                        base.members.any { it.userId == authUser.uid }
-                    ) {
-                        notSole.set(base)
-                        return@runTransaction false
-                    }
-                    // P1-2: membership + ownership (effective owners
-                    // are members by construction; sole member is
-                    // the ownerless case). A departed owner can
-                    // never delete.
-                    if (base.members.none { it.userId == authUser.uid } ||
-                        (authUser.uid !in base.effectiveOwnerUserIds() && !soleMember)
-                    ) {
-                        notOwner.set(base)
-                        return@runTransaction false
-                    }
-                    // P2-9: the actor's own history doc always goes,
-                    // even if the persisted member list missed it.
-                    // Round 5 Area B P3: union the CLOUD base's
-                    // members too — the local/persisted list can
-                    // miss members who joined from another device,
-                    // and their member_history docs orphaned when
-                    // the group doc died (subcollections never
-                    // cascade; only the owner deleting here could
-                    // still reach them).
-                    for (memberUserId in deleteHistoryUserIds(
-                        historyUserIds, base.members.map { it.userId }, authUser.uid
-                    )) {
-                        tx.delete(
-                            docRef.collection("member_history").document(memberUserId)
+                        val chunk = nextDeleteHistoryChunk(
+                            allIds, historyDeleted
                         )
-                    }
-                    tx.delete(docRef)
-                    true
-                }.await()?.let { deleted = it }
+                        chunkAttempted.set(chunk)
+                        for (memberUserId in chunk) {
+                            tx.delete(
+                                docRef.collection("member_history")
+                                    .document(memberUserId)
+                            )
+                        }
+                        // Final chunk (nothing left after this
+                        // one): the group doc dies atomically
+                        // with it. Earlier chunks commit history
+                        // deletes only and loop.
+                        if (allIds.all {
+                                it in historyDeleted || it in chunk
+                            }
+                        ) {
+                            tx.delete(docRef)
+                            true
+                        } else {
+                            false
+                        }
+                    }.await()?.let { roundDeleted = it }
+                }
+            }.onFailure { err ->
+                if ((err as? FirebaseFirestoreException)?.code ==
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED
+                ) {
+                    deniedByServer.set(true)
+                }
+                Log.i(
+                    LOG_TAG,
+                    "Group $groupId cloud delete deferred (${err.message})"
+                )
             }
-        }.onFailure { err ->
-            if ((err as? FirebaseFirestoreException)?.code ==
-                FirebaseFirestoreException.Code.PERMISSION_DENIED
-            ) {
-                deniedByServer.set(true)
+            when {
+                roundDeleted == true -> deleted = true
+                // Classification / failure / timeout: stop;
+                // the pending retry resumes from scratch.
+                notOwner.get() != null || notSole.get() != null ||
+                    deniedByServer.get() || roundDeleted == null -> break
+                else -> {
+                    // A history chunk committed; record it and
+                    // loop for the next. An empty chunk with
+                    // no group delete cannot progress — stop.
+                    val chunk = chunkAttempted.get()
+                    if (chunk.isEmpty()) break
+                    historyDeleted += chunk
+                }
             }
-            Log.i(LOG_TAG, "Group $groupId cloud delete deferred (${err.message})")
         }
         return classifyGroupDeleteOutcome(
             deleted = deleted,
@@ -8210,6 +8748,44 @@ object GroupRepository {
             serverMember.weeklyDateKey == attempted.weeklyDateKey
 
     /**
+     * Round 12 Area B P2-1: the attempted delta is already
+     * included in the server row — server counted fields are
+     * AT OR BEYOND the attempted row (another device pushed
+     * further after our commit landed, so exact-match failed
+     * and the next push re-sent the delta: double-count).
+     * Today/weekly compare within the same day/week; a
+     * NEWER day/week on the server carries the lifetime
+     * proof forward (the attempted day already rolled over).
+     * An older day/week proves nothing. On a match the
+     * baseline advances to the SERVER row, so the remaining
+     * delta is exactly local-minus-server.
+     */
+    internal fun statsPushDeltaAlreadyIncluded(
+        serverMember: GroupMemberProgress?,
+        attempted: GroupMemberProgress?
+    ): Boolean {
+        if (serverMember == null || attempted == null) return false
+        if (serverMember.lifetimeTotalCount <
+            attempted.lifetimeTotalCount
+        ) {
+            return false
+        }
+        val todayOk = when {
+            serverMember.todayDateKey > attempted.todayDateKey -> true
+            serverMember.todayDateKey == attempted.todayDateKey ->
+                serverMember.todayCount >= attempted.todayCount
+            else -> false
+        }
+        val weeklyOk = when {
+            serverMember.weeklyDateKey > attempted.weeklyDateKey -> true
+            serverMember.weeklyDateKey == attempted.weeklyDateKey ->
+                serverMember.weeklyCount >= attempted.weeklyCount
+            else -> false
+        }
+        return todayOk && weeklyOk
+    }
+
+    /**
      * Re-read the group doc from the SERVER (a cached read
      * could only show the old values) in NonCancellable, so a
      * genuine cancellation cannot interrupt the check either.
@@ -8235,14 +8811,36 @@ object GroupRepository {
         }.getOrNull() ?: return null
         val serverMember = verified.members
             .firstOrNull { it.userId == member.userId }
-        return if (statsPushCommittedOnServer(serverMember, attempted)) {
+        // Round 12 Area B P2-1: at-or-beyond, not exact —
+        // another device pushing past our landed commit
+        // must still reconcile the baseline.
+        return if (statsPushDeltaAlreadyIncluded(serverMember, attempted)) {
             verified
         } else {
             null
         }
     }
 
+    /**
+     * Round 12 Area B P2-1: once a stats push has STARTED
+     * it runs to completion in NonCancellable — caller
+     * cancellation (closeGroupDetail, account switch)
+     * before attemptedMember was set, or between commit
+     * and baseline reconcile, used to abandon the push
+     * with the server committed and the baseline stale:
+     * the next push re-sent the same delta (double-count).
+     * Cancellation while WAITING for statsPushMutex (in
+     * the caller) still works — nothing has started then.
+     */
     private suspend fun upsertMemberStatsTransactionBestEffort(
+        context: Context,
+        groupId: String,
+        member: GroupMemberProgress
+    ): MemberStatsTxResult = withContext(NonCancellable) {
+        upsertMemberStatsTransactionInner(context, groupId, member)
+    }
+
+    private suspend fun upsertMemberStatsTransactionInner(
         context: Context,
         groupId: String,
         member: GroupMemberProgress
@@ -8251,9 +8849,19 @@ object GroupRepository {
         // only failed PERMISSION_DENIED — the flag is ON since 30 Nov 2026,
         // so the guard below is defensive only now.
         if (!GROUPS_CLOUD_SYNC_ENABLED) return MemberStatsTxResult.Failed
+        if (!isValidFirestoreId(groupId) ||
+            !isValidFirestoreId(member.userId)
+        ) {
+            return MemberStatsTxResult.Failed
+        }
         val db = firestoreOrNull(context) ?: return MemberStatsTxResult.Failed
         val authUser = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return MemberStatsTxResult.Failed
-        if (authUser.uid.isBlank()) return MemberStatsTxResult.Failed
+        // Round 12 Area B P2-3: only the member's own account
+        // may push their row. "Some user signed in" let B's
+        // session push A's delta, collect PERMISSION_DENIED,
+        // and leave A's dirty/baseline state misjudged.
+        // Failed keeps the dirty flag for A's return.
+        if (authUser.uid != member.userId) return MemberStatsTxResult.Failed
         // Fix 188: the caller (pushGroupMemberSnapshotToCloud) holds
         // statsPushMutex across the snapshot read + this call, so the
         // baseline read below cannot race another push for this member.
@@ -8276,11 +8884,18 @@ object GroupRepository {
         // join for the same group must not re-add a removed member.
         val hasPendingJoin = hasPendingJoinForUser(context, groupId, member.userId)
         val attemptedMember = java.util.concurrent.atomic.AtomicReference<GroupMemberProgress?>(null)
+        // Round 12 Area B P2-1: NO timeout abandonment. The
+        // old 8s withTimeout cancelled await() while the
+        // transaction could still commit AFTER the verify
+        // read — baseline stale, delta re-sent, double-count.
+        // The push is NonCancellable end-to-end (wrapper
+        // above) and awaits the transaction's real outcome;
+        // Firestore's own retry/deadline bounds it. Failure
+        // paths below still verify at-or-beyond before
+        // reporting failure.
+        var verifiedFromFailure = false
         val mergedGroup = try {
-            // Fix 138 (Round 9 L1-P1-2): 8 s, like every other Firestore
-            // op — the old 3.5 s timeout fired first on slow mobile data.
-            withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
-                db.runTransaction { tx ->
+            db.runTransaction { tx ->
                     // Round 8 B1: reset per-attempt classification
                     // (and the timeout-verification candidate).
                     groupMissing.set(false)
@@ -8322,7 +8937,10 @@ object GroupRepository {
                         return if (clampNonNegative) d.coerceAtLeast(0L) else d
                     }
                     val dLifetime = delta(member.lifetimeTotalCount, seed?.lifetimeTotalCount ?: 0L)
-                    val newLifetime = ((baseMember?.lifetimeTotalCount ?: 0L) + dLifetime).coerceAtLeast(0L)
+                    // Round 12 Area B P3-5: lifetime invariant
+                    // on the cloud row too.
+                    val newLifetime = ((baseMember?.lifetimeTotalCount ?: 0L) + dLifetime)
+                        .coerceIn(0L, MAX_GROUP_LIFETIME_COUNT)
                     val dToday = if (member.todayDateKey == (seed?.todayDateKey ?: "")) {
                         delta(member.todayCount, seed?.todayCount ?: 0L)
                     } else {
@@ -8411,7 +9029,6 @@ object GroupRepository {
                     tx.set(docRef, toFirestoreMap(updated))
                     updated
                 }.await()
-            }
         } catch (e: TimeoutCancellationException) {
             // Fix 188: the 8 s timeout can fire after the commit landed
             // but before await() returned — treating that as failure
@@ -8425,14 +9042,29 @@ object GroupRepository {
                 db, groupId, member, attemptedMember.get()
             )
             if (verified != null) {
+                verifiedFromFailure = true
                 lastMemberStatsError = null
                 verified
             } else {
                 lastMemberStatsError = "Group sync timed out — will retry automatically."
-                Log.w(LOG_TAG, "Group $groupId stats push timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms", e)
+                Log.w(LOG_TAG, "Group $groupId stats push timed out", e)
                 null
             }
         } catch (e: FirebaseFirestoreException) {
+            // Round 12 Area B P2-1: verify before failing —
+            // DEADLINE_EXCEEDED / ABORTED can surface after
+            // the commit landed (or another device pushed
+            // past it). At-or-beyond on the server means the
+            // delta is included; reconcile instead of
+            // re-sending it next flush.
+            val verified = verifyStatsPushCommitted(
+                db, groupId, member, attemptedMember.get()
+            )
+            if (verified != null) {
+                verifiedFromFailure = true
+                lastMemberStatsError = null
+                verified
+            } else {
             // Fix 151 (Round 10 L1-P2-3a): Fix 138 already logged the
             // Firestore error code — but the surfaced message hid it.
             // Carry the code in the message too, so a PERMISSION_DENIED
@@ -8452,6 +9084,7 @@ object GroupRepository {
             }
             Log.w(LOG_TAG, "Group $groupId stats push failed (${e.code})", e)
             null
+            }
         } catch (e: CancellationException) {
             // Round 11 Area B P2-1: cancelling an in-flight
             // push (closeGroupDetail cancels the flush job)
@@ -8475,7 +9108,7 @@ object GroupRepository {
                     !deletionBlocked(context, member.userId)
                 ) {
                     withContext(NonCancellable) {
-                        writeLastSyncedMemberIfNewer(
+                        writeLastSyncedMemberVerified(
                             context, groupId, verifiedMember
                         )
                         upsertRemoteGroupLocally(
@@ -8488,9 +9121,23 @@ object GroupRepository {
             }
             throw e
         } catch (e: Exception) {
-            lastMemberStatsError = "Group sync failed — will retry automatically."
-            Log.w(LOG_TAG, "Group $groupId stats push failed", e)
-            null
+            // Round 12 Area B P2-1: generic exceptions verify
+            // too — the old path reported failure with no
+            // commit check, so a landed commit double-counted
+            // on the retry.
+            val verified = verifyStatsPushCommitted(
+                db, groupId, member, attemptedMember.get()
+            )
+            if (verified != null) {
+                verifiedFromFailure = true
+                lastMemberStatsError = null
+                verified
+            } else {
+                lastMemberStatsError =
+                    "Group sync failed — will retry automatically."
+                Log.w(LOG_TAG, "Group $groupId stats push failed", e)
+                null
+            }
         }
 
         if (mergedGroup != null) {
@@ -8501,7 +9148,18 @@ object GroupRepository {
                 // write and the local merge must complete, or the next
                 // push re-sends the same delta and double-counts.
                 withContext(NonCancellable) {
-                    writeLastSyncedMemberIfNewer(context, groupId, mergedMember)
+                    // Round 12 P2-1: a failure-path verified
+                    // server row advances the baseline
+                    // unconditionally (stamp guard bypass).
+                    if (verifiedFromFailure) {
+                        writeLastSyncedMemberVerified(
+                            context, groupId, mergedMember
+                        )
+                    } else {
+                        writeLastSyncedMemberIfNewer(
+                            context, groupId, mergedMember
+                        )
+                    }
                     // Round 10 Area B P1-1: this merge-back is
                     // NOT a listener merge — the pushed row must
                     // win over the still-set dirty flag, or the
@@ -9430,15 +10088,31 @@ object GroupRepository {
             // Area B P3-7: future days restore into storage
             // too (display/mirror exclude them until their
             // date arrives) instead of being dropped here.
-            for ((dateKey, backupCount) in backupDays.entries.take(4_000)) {
+            // Round 12 Area B P3-4: merge ALL backup days
+            // (max per day), then cap newest-first — the old
+            // take(4,000) in map order dropped arbitrary
+            // (possibly newest) days and a full local ledger
+            // rejected every new day outright.
+            var groupRestored = 0
+            for ((dateKey, backupCount) in backupDays) {
                 if (!isValidGroupDateKey(dateKey)) continue
                 if (backupCount !in 1L..100_000_000L) continue
-                if (dateKey !in days && days.size >= 4_000) continue
                 val merged = maxOf(days[dateKey] ?: 0L, backupCount)
                 if (merged != days[dateKey]) {
                     days[dateKey] = merged
-                    restoredDays++
+                    groupRestored++
                 }
+            }
+            if (groupRestored > 0) {
+                val capped = capLedgerDays(days)
+                days.clear()
+                days.putAll(capped)
+                restoredDays += groupRestored
+                // P3-4: restored days (future ones especially)
+                // are owed a mirror — future days stay owed
+                // until their date arrives (mirror keeps the
+                // flag while future days exist).
+                markPendingMirrorSync(context, groupId, userId, pending = true)
             }
         }
         if (restoredDays > 0) writeGroupDailyLedger(context, ledger)

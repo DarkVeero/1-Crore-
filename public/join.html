@@ -62,7 +62,18 @@
   var downloadEl = document.getElementById("download");
   var copyEl = document.getElementById("copyCode");
   document.getElementById("code").textContent = code || "------";
-  var inviteLink = location.origin + "/join/" + code;
+  // Round 12 Area B P3-2: the clipboard / fallback link is
+  // ALWAYS the canonical firebaseapp.com host the app's
+  // InviteLink parser accepts. location.origin broke the
+  // deferred join when this page was reached via the
+  // *.web.app alias — the copied link's host matched
+  // nothing the app recognizes, so first-open never
+  // offered the join. (Mixed-case /JoIn/ paths: hosting
+  // rewrites cover join/JOIN/Join plus a case-insensitive
+  // regex rewrite; the canonical link above is lowercase,
+  // so shared links never depend on that.)
+  var inviteLink =
+    "https://gen-lang-client-0318050933.firebaseapp.com/join/" + code;
   // intent:// opens the installed app directly; if the app is missing,
   // Android falls back to this same page (download stays visible).
   var intentUrl = "intent://join/" + code +
@@ -124,7 +135,21 @@
   // needs one acknowledging tap (the failure + code are
   // shown first); the next tap downloads anyway.
   var copyFailureAcknowledged = false;
-  function stampTried() {
+  // Round 12 Area B P3-3: auto intent attempts are BOUNDED
+  // per tab session. A slow no-app fallback reload (>15s)
+  // used to read as a revisit-after-install and retry the
+  // intent forever (intent -> slow fallback -> intent...).
+  // After this many auto attempts the page goes manual-only;
+  // the Open button always still works.
+  var MAX_AUTO_INTENT_ATTEMPTS = 3;
+  function autoIntentAttempts() {
+    try {
+      return parseInt(
+        sessionStorage.getItem("inviteIntentAttempts:" + code) || "0", 10
+      ) || 0;
+    } catch (e) { return 0; }
+  }
+  function stampTried(countAutoAttempt) {
     // Round 11 P3-4: when the intent was last attempted,
     // so a later same-tab revisit can tell the immediate
     // no-app fallback reload (seconds) from a revisit
@@ -135,7 +160,21 @@
       sessionStorage.setItem(
         "inviteTriedAt:" + code, String(Date.now())
       );
+      if (countAutoAttempt) {
+        sessionStorage.setItem(
+          "inviteIntentAttempts:" + code,
+          String(autoIntentAttempts() + 1)
+        );
+      }
     } catch (e) {}
+  }
+  // Round 12 P3-3: elapsed time clamped at 0 — a stamp in
+  // the future (clock skew / clock set back) gave a
+  // negative elapsed that read as "immediate fallback"
+  // for one branch and "not discarded" for the other.
+  function elapsedSince(stamp) {
+    if (!(stamp > 0)) return Infinity;
+    return Math.max(0, Date.now() - stamp);
   }
   function cancelAuto() {
     autoTimers.forEach(function (t) { clearTimeout(t); });
@@ -215,7 +254,7 @@
     // P2-2: an Open tap before the app exists must not
     // persist opened — the fallback reload auto-downloads.
     intentAttempted = true;
-    stampTried();
+    stampTried(false);
     markOpened();
   });
   // Deferred join: copy the invite link BEFORE the download
@@ -285,7 +324,7 @@
     autoTimers.push(setTimeout(function () {
       if (!appOpened && !document.hidden) {
         intentAttempted = true;
-        stampTried();
+        stampTried(true);
         location.href = intentUrl;
       }
     }, 600));
@@ -313,7 +352,7 @@
         );
         // Discarded while the app was in front, restored
         // well after any fallback reload would have run.
-        if (hiddenAt > 0 && Date.now() - hiddenAt > 15000) {
+        if (hiddenAt > 0 && elapsedSince(hiddenAt) > 15000) {
           alreadyOpened = true;
         }
       }
@@ -324,7 +363,7 @@
       appOpened = true;
       statusEl.textContent = "";
     } else if (alreadyTried && triedAt > 0 &&
-               Date.now() - triedAt <= 15000) {
+               elapsedSince(triedAt) <= 15000) {
       // Android just fell back here: the app is not
       // installed. Clear the hidden stamp so a later
       // manual reload of this tab still auto-downloads
@@ -332,6 +371,15 @@
       // tab.
       try { sessionStorage.removeItem("inviteHiddenAt:" + code); } catch (e) {}
       scheduleDownloadFlow();
+    } else if (autoIntentAttempts() >= MAX_AUTO_INTENT_ATTEMPTS) {
+      // Round 12 P3-3: auto attempts exhausted (slow
+      // fallback loop or repeated revisits without the
+      // app) — manual buttons only, never another auto
+      // intent/download cycle in this tab.
+      appOpened = true;
+      statusEl.textContent =
+        "Tap “Open in app & join” if the app is installed, " +
+        "or download it below.";
     } else {
       // First visit, or (Round 11 P3-4) a same-tab revisit
       // well after the last attempt — the user may have
@@ -339,7 +387,8 @@
       // before any download instead of re-downloading.
       // stampTried() at attempt time makes the immediate
       // no-app fallback reload take the download branch
-      // above, so this cannot loop.
+      // above; a SLOW fallback (>15s) retries the intent,
+      // bounded by MAX_AUTO_INTENT_ATTEMPTS (Round 12 P3-3).
       scheduleIntentFlow();
     }
   } else if (code) {

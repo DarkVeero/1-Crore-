@@ -6186,6 +6186,15 @@ class MainViewModel(
                     scheduleDebouncedOpenGroupFlush(groupId)
                 }
             }.onFailure { err ->
+                // Round 12 Area B P3-5: a partial add DID land
+                // (persisted + dirty) — flush it like a success
+                // and report the shortfall, never swallow it.
+                if (err is GroupRepository.PartialGroupCountException) {
+                    dirtyGroupSyncIds.add(groupId)
+                    if (openGroupIdFlow.value == groupId) {
+                        scheduleDebouncedOpenGroupFlush(groupId)
+                    }
+                }
                 statusMessageFlow.value = err.localizedMessage ?: "Failed to update group count."
             }
             reloadUserGroupsAndCelebrations()
@@ -6214,6 +6223,12 @@ class MainViewModel(
                     scheduleDebouncedOpenGroupFlush(groupId)
                 }
             }.onFailure { err ->
+                if (err is GroupRepository.PartialGroupCountException) {
+                    dirtyGroupSyncIds.add(groupId)
+                    if (openGroupIdFlow.value == groupId) {
+                        scheduleDebouncedOpenGroupFlush(groupId)
+                    }
+                }
                 statusMessageFlow.value = err.localizedMessage ?: "Failed to add zikr count."
             }
             reloadUserGroupsAndCelebrations()

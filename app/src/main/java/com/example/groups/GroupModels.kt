@@ -325,10 +325,17 @@ object GroupLogic {
     // to extract nothing. Param name stays exact "code"
     // (InviteLink/landing parity); a second code= param
     // rejects the match, exactly as both of those do.
+    // Round 12 Area B P3-1: code= need not be the FIRST
+    // param (?x=1&code=CODE resolves, as InviteLink and the
+    // landing URLSearchParams parse do), and a path tail
+    // after the value (?code=ABC234/extra) rejects — the
+    // value there is not exactly six chars in either of
+    // those parsers. The lookaheads reject a duplicate
+    // code= on EITHER side of the matched one.
     private val HTTPS_JOIN_QUERY_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-])(?!(?:&[^&\s]*)*&(?-i:code)=)""")
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
     private val SCHEME_JOIN_QUERY_LINK =
-        Regex("""(?i)onecrore://join/?\?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-])(?!(?:&[^&\s]*)*&(?-i:code)=)""")
+        Regex("""(?i)onecrore://join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/])""")
     // Exactly six alphanumeric characters after "Invite Code:"
     // — a hyphenated ABC-234 no longer normalizes into a valid
     // code here (the link/landing shape is strict; a bare
@@ -354,22 +361,25 @@ object GroupLogic {
         // P3-2: path and query forms compete on position —
         // the LAST invite link in the pasted text wins,
         // whichever form it takes.
-        listOf(
+        // Round 12 Area B P3-1: the "Invite Code:" label
+        // competes on position too — a label AFTER a link
+        // (the share message's own layout is link then
+        // label) wins over an earlier fake link in a group
+        // name, and a link after a label wins over it. The
+        // old link-first order let an early link beat the
+        // genuine label below it.
+        val candidates = listOf(
             HTTPS_JOIN_LINK, SCHEME_JOIN_LINK,
-            HTTPS_JOIN_QUERY_LINK, SCHEME_JOIN_QUERY_LINK
+            HTTPS_JOIN_QUERY_LINK, SCHEME_JOIN_QUERY_LINK,
+            INVITE_CODE_LABEL
         ).flatMap { it.findAll(trimmed) }
-            .maxByOrNull { it.range.first }
-            ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
-            ?.takeIf { it.length == 6 }?.let { return it }
-        val afterColon = INVITE_CODE_LABEL
-            .findAll(trimmed).lastOrNull()
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.let(::normalizeInviteCode)
-            ?.takeIf { it.length == 6 }
-        if (!afterColon.isNullOrBlank()) {
-            return afterColon
-        }
+            .mapNotNull { match ->
+                match.groupValues.getOrNull(1)
+                    ?.let(::normalizeInviteCode)
+                    ?.takeIf { it.length == 6 }
+                    ?.let { match.range.first to it }
+            }
+        candidates.maxByOrNull { it.first }?.second?.let { return it }
         return normalizeInviteCode(trimmed)
     }
 
