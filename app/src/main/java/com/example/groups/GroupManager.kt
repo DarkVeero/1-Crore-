@@ -814,8 +814,10 @@ object GroupRepository {
      * (adopted), owner-remove "groupId" /
      * "groupId|targetUid" / "groupId|targetUid|"
      * (refresh drops / owner-gates them) all stay
-     * owed exactly as before. A malformed entry is
-     * owed to nobody — a blank id names no group —
+     * owed exactly as before — EXCEPT pending-leave
+     * "groupId|" / "groupId| " (Round 32 Area B F2,
+     * see the leave branch below). A malformed entry
+     * is owed to nobody — a blank id names no group —
      * so pruning it under any session is safe.
      */
     internal fun isMalformedPendingEntry(
@@ -858,8 +860,26 @@ object GroupRepository {
                     target == null || target < 0L ||
                     parts[3] != target.toString()
             }
+            // Round 32 Area B F2: pending LEAVE is the
+            // exception — "groupId|" / "groupId| "
+            // (separator, blank uid) is malformed
+            // here, not legacy bare. Every other set's
+            // arm reads it via parsePendingEntry as
+            // owner-null and resolves it under its
+            // guards; the leave arm keyed on the uid
+            // segment, so a blank uid matched no
+            // account ever, never resolved, and its
+            // owner-null Top 3 exclusion (no expiry)
+            // blocked ranking forever. A pure bare
+            // "groupId" leave stays legacy (the arm
+            // drops it; Top 3 excludes until then).
+            KEY_PENDING_LEAVE_SYNC_IDS ->
+                parts.size > 2 ||
+                    !isValidFirestoreId(parts[0]) ||
+                    (parts.size == 2 && parts[1].isBlank()) ||
+                    !uidSegmentOk(parts.getOrNull(1))
             // Every other set: "groupId" /
-            // "groupId|userId" (create, join, leave,
+            // "groupId|userId" (create, join,
             // delete, rename, target, period, owner,
             // invite-publish, mirror, mirror
             // future-only, dirty).
@@ -1085,6 +1105,32 @@ object GroupRepository {
     }
 
     /**
+     * Round 32 Area B F2: a blank-owner pending-leave
+     * entry ("groupId|" / "groupId| ") names no
+     * account that could ever land it — the refresh
+     * leave arm drops it as legacy bare and the
+     * malformed prune removes it, but Top 3 read it
+     * as an owner-null exclusion with NO expiry, so
+     * ranking blocked forever whenever Top 3 ran
+     * before a refresh resolved it. Resolve it here
+     * the same way (drop the entry); a pure bare
+     * "groupId" leave keeps its legacy exclusion
+     * until refresh, and keyed leaves are untouched.
+     */
+    internal fun pruneBlankOwnerPendingLeaves(context: Context) {
+        val dead = readStringSet(
+            context, KEY_PENDING_LEAVE_SYNC_IDS
+        ).filter { entry ->
+            '|' in entry &&
+                parsePendingEntry(entry).second == null
+        }
+        if (dead.isEmpty()) return
+        updateStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS) { set ->
+            set.removeAll(dead.toSet())
+        }
+    }
+
+    /**
      * Round 3 Area B P2-4: pending-join checks are USER-KEYED
      * everywhere. The old any-user check let one account's pending
      * join preserve/block/append for another account signing in on
@@ -1213,6 +1259,9 @@ object GroupRepository {
         // Round 12 Area B P3-7: dead legacy bare dirty first,
         // or it excludes its group forever (see prune).
         pruneLegacyBareDirty(context)
+        // Round 32 Area B F2: blank-owner pending leaves
+        // resolve instead of excluding forever (see prune).
+        pruneBlankOwnerPendingLeaves(context)
         val excluded = mutableSetOf<String>()
         // Round 14 P3-9: other-account entries (groupId to
         // stamp id) — excluded only until their first-seen
@@ -1712,7 +1761,8 @@ object GroupRepository {
     internal fun pendingOpBackoffMillis(denied: Boolean): Long =
         if (denied) PENDING_OP_DENIED_BACKOFF_MILLIS else 0L
 
-    private fun isPendingOpDue(context: Context, opKey: String): Boolean {
+    // Internal for the Round 32 Area B F4 due-gate test.
+    internal fun isPendingOpDue(context: Context, opKey: String): Boolean {
         val nextAttempt = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getLong(KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX + opKey, 0L)
@@ -4346,7 +4396,12 @@ object GroupRepository {
         val resolvedEndKey: String
         if (type == GroupType.MAIN_DUROOD) {
             if (weeklyTargetCount == null || weeklyTargetCount < 1L || weeklyTargetCount > 100_000_000L) {
-                return Result.failure(IllegalArgumentException("Enter a weekly target between 1 and 100,000,000."))
+                // Round 32 Area B F3: label follows the
+                // selected period kind.
+                return Result.failure(IllegalArgumentException(
+                    "Enter a ${periodTargetKindLabel(targetPeriodKind).lowercase()} " +
+                        "target between 1 and 100,000,000."
+                ))
             }
             resolvedWeeklyTarget = weeklyTargetCount
             resolvedPeriodKind = targetPeriodKind
@@ -5083,7 +5138,13 @@ object GroupRepository {
                     .filterNot { it == userId }
             ),
             serverTotalCount = updatedMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
-            updatedAtMillis = maxOf(targetGroup.updatedAtMillis, nowMillis)
+            // Round 32 Area B F1: a future-clock local
+            // copy's stamp does not ride into the
+            // pending-join state (see clamp helper).
+            updatedAtMillis = clampStampToRulesWindow(
+                maxOf(targetGroup.updatedAtMillis, nowMillis),
+                nowMillis
+            )
         )
         // Round 6 P2: merge, don't overwrite — local intent
         // (dirty rows, pending rename/owners, another pending
@@ -5374,15 +5435,24 @@ object GroupRepository {
         val allGroups = readAllGroups(context)
         val group = allGroups[groupId]
             ?: return Result.failure(IllegalStateException("Group not found."))
+        // Round 32 Area B F3: messages name the
+        // effective period kind, not always "weekly".
+        val targetKindLabel = periodTargetKindLabel(
+            targetPeriodKind ?: group.targetPeriodKind
+        ).lowercase()
         if (!group.isOwner(userId)) {
-            return Result.failure(IllegalStateException("Only a group owner can set the weekly target."))
+            return Result.failure(IllegalStateException(
+                "Only a group owner can set the $targetKindLabel target."
+            ))
         }
         // Fix 324 Item 6 (G2): custom-zikr groups have no weekly target
         // (G1 ignores the weekly params at creation) — setting one is
         // rejected. Removing one (null) is always allowed, so a stale
         // target on such a group can still be cleared.
         if (group.type != GroupType.MAIN_DUROOD && targetCount != null) {
-            return Result.failure(IllegalStateException("Only Durood groups have a weekly target."))
+            return Result.failure(IllegalStateException(
+                "Only Durood groups have a $targetKindLabel target."
+            ))
         }
         val periodUnchanged = targetPeriodKind == null ||
             (group.targetPeriodKind == targetPeriodKind &&
@@ -5452,7 +5522,9 @@ object GroupRepository {
                 markPendingWeeklyTargetSync(context, groupId, null, pending = false, userId = userId)
                 markPendingTargetPeriodSync(context, groupId, null, "", "", pending = false, userId = userId)
                 correctLocalOwnersFromCloud(context, groupId, outcome.cloudGroup.effectiveOwnerUserIds())
-                Result.failure(IllegalStateException("Only a group owner can set the weekly target."))
+                Result.failure(IllegalStateException(
+                    "Only a group owner can set the $targetKindLabel target."
+                ))
             }
             is OwnerWriteOutcome.InvalidOwners -> {
                 // Never produced by the target transaction; same
@@ -7768,6 +7840,102 @@ object GroupRepository {
     }
 
     /**
+     * Round 32 Area B F1: future-clock stamps beyond
+     * the create path. Round 31 re-stamped a denied
+     * pending CREATE, but a join carrying a future
+     * joinedAt (local row written while the clock ran
+     * ahead, corrected since), a tap resolved against
+     * a future group stamp, and the stats transaction
+     * max+1 all kept stamping past the rules window
+     * (server time + 600s, isValidGroup /
+     * isValidMemberRow) — denied until real time
+     * caught up, and the join denial classified
+     * PERMANENT, killing the pending join. The rules
+     * judge a stamp only against request.time, never
+     * against the stored stamp (no monotonic arm in
+     * groupMemberStatsUpdate / groupSelfJoin /
+     * groupMemberRowsGuard), so re-stamping a
+     * beyond-window stamp back to [nowMillis] lands.
+     * Stamps inside the window stand (a small clock
+     * skew keeps its monotonic +1).
+     */
+    internal fun clampStampToRulesWindow(
+        stamp: Long,
+        nowMillis: Long
+    ): Long =
+        if (stamp > nowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS) {
+            nowMillis
+        } else {
+            stamp
+        }
+
+    /** True when [member] carries a beyond-window stamp. */
+    internal fun memberHasFutureStamp(
+        member: GroupMemberProgress,
+        nowMillis: Long
+    ): Boolean {
+        val limit = nowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS
+        return member.updatedAtMillis > limit ||
+            member.joinedAtMillis > limit
+    }
+
+    /** [member] with beyond-window stamps re-stamped to now. */
+    internal fun restampedFutureMember(
+        member: GroupMemberProgress,
+        nowMillis: Long
+    ): GroupMemberProgress = member.copy(
+        updatedAtMillis = clampStampToRulesWindow(
+            member.updatedAtMillis, nowMillis
+        ),
+        joinedAtMillis = clampStampToRulesWindow(
+            member.joinedAtMillis, nowMillis
+        )
+    )
+
+    /**
+     * Round 32 Area B F1: the stamp a tap / stats push
+     * resolves against an existing stamp. Normal case
+     * keeps the monotonic max(existing + 1, now),
+     * capped at the rules window; a beyond-window
+     * existing stamp (future clock, corrected since)
+     * stamps [nowMillis] instead of perpetuating
+     * future + 1 forever.
+     */
+    internal fun tapResolvedNowMillis(
+        existingStampMillis: Long,
+        nowMillis: Long
+    ): Long =
+        if (existingStampMillis >
+            nowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS
+        ) {
+            nowMillis
+        } else {
+            minOf(
+                maxOf(existingStampMillis + 1L, nowMillis),
+                nowMillis + GROUP_STAMP_FUTURE_WINDOW_MILLIS
+            )
+        }
+
+    /**
+     * Round 32 Area B F1: a join denial is PERMANENT
+     * only when it cannot be a future-stamp denial.
+     * A member row carrying beyond-window stamps is
+     * re-stampable, so its denial is transient — the
+     * pending join stays owed and the retry re-stamps
+     * (joinMemberInFirestoreTransaction) instead of
+     * the intent dying as "invite code cannot be
+     * used".
+     */
+    internal fun joinDenialIsPermanent(
+        member: GroupMemberProgress,
+        nowMillis: Long,
+        permissionDenied: Boolean,
+        stillSignedIn: Boolean
+    ): Boolean =
+        permissionDenied && stillSignedIn &&
+            !memberHasFutureStamp(member, nowMillis)
+
+    /**
      * The member row a join writes. An existing row's counts AND its
      * weeklyDateKey carry over — dropping the week key (the old
      * payload) zeroed the member's effective weekly count. A new
@@ -7791,7 +7959,15 @@ object GroupRepository {
             ?.takeIf { isValidIsoWeekKey(it) }
             ?: currentWeekKey,
         updatedAtMillis = nowMillis,
-        joinedAtMillis = existingMember?.joinedAtMillis?.takeIf { it > 0L } ?: nowMillis
+        // Round 32 Area B F1: a preserved joinedAt from
+        // a future-clock local row re-stamps to now —
+        // beyond the rules window it denied the join
+        // permanently. Inside the window it stands.
+        joinedAtMillis = clampStampToRulesWindow(
+            existingMember?.joinedAtMillis?.takeIf { it > 0L }
+                ?: nowMillis,
+            nowMillis
+        )
     )
 
     private fun currentWeekKey(today: LocalDate = LocalDate.now()): String {
@@ -7998,7 +8174,11 @@ object GroupRepository {
                 context, groupId, group, userId, todayDateKey
             )
         }
-        val resolvedNow = maxOf(group.updatedAtMillis + 1L, nowMillis)
+        // Round 32 Area B F1: a beyond-window future
+        // group stamp stamps now, never future + 1.
+        val resolvedNow = tapResolvedNowMillis(
+            group.updatedAtMillis, nowMillis
+        )
         // Round 9 Area B P3: the delta actually applied, capped
         // at add time (see cappedGroupCountDelta) — the ledger
         // day joins today/week so all three stores agree.
@@ -8032,6 +8212,13 @@ object GroupRepository {
                         weeklyCount = newWeekly,
                         weeklyDateKey = currentWeekKey,
                         updatedAtMillis = resolvedNow,
+                        // Round 32 Area B F1: heal a
+                        // beyond-window future joinedAt on
+                        // the local row too (it hid group
+                        // history and denied the push).
+                        joinedAtMillis = clampStampToRulesWindow(
+                            member.joinedAtMillis, nowMillis
+                        ),
                         // Round 6 P1: a counted row is real data,
                         // never a synthesized zero row.
                         statsRowSynthesized = false
@@ -8218,6 +8405,11 @@ object GroupRepository {
             return Result.failure(IllegalStateException("You are not a member of this group."))
         }
         var appliedDelta = delta
+        // Round 32 Area B F1: same future-stamp clamp
+        // as the Main Durood tap (see tapResolvedNowMillis).
+        val resolvedNow = tapResolvedNowMillis(
+            group.updatedAtMillis, nowMillis
+        )
         val newMembers = group.members.map { member ->
             if (member.userId == userId) {
                 val existingToday = if (member.todayDateKey == todayDateKey) member.todayCount else 0L
@@ -8240,7 +8432,12 @@ object GroupRepository {
                         .coerceIn(0L, 1_000_000_000_000L),
                     weeklyCount = (baseWeekly + appliedDelta)
                         .coerceIn(0L, MAX_GROUP_DAY_COUNT),
-                updatedAtMillis = maxOf(group.updatedAtMillis + 1L, nowMillis),
+                    updatedAtMillis = resolvedNow,
+                    // Round 32 Area B F1: joinedAt heal,
+                    // Main Durood twin.
+                    joinedAtMillis = clampStampToRulesWindow(
+                        member.joinedAtMillis, nowMillis
+                    ),
                     weeklyDateKey = currentWeekKey,
                     statsRowSynthesized = false
                 )
@@ -8267,7 +8464,7 @@ object GroupRepository {
         val nextGroup = group.copy(
             members = newMembers,
             serverTotalCount = newSum,
-            updatedAtMillis = maxOf(group.updatedAtMillis + 1L, nowMillis)
+            updatedAtMillis = resolvedNow
         )
         allGroups[groupId] = nextGroup
         writeAllGroups(context, allGroups)
@@ -8796,14 +8993,22 @@ object GroupRepository {
         // signed-in user's own entries ever retry).
         for (entry in readStringSet(context, KEY_PENDING_LEAVE_SYNC_IDS).toList()) {
             if (actorGone()) return false
-            val parts = entry.split("|", limit = 2)
-            if (parts.size < 2) {
+            // Round 32 Area B F2: parsePendingEntry like
+            // every other arm — a blank uid ("gid|" /
+            // "gid| ") is legacy bare (owner null) and
+            // takes the legacy-drop path. The old split
+            // saw parts[1] == "" != userId and skipped
+            // it forever (the malformed prune above
+            // normally removes it first; this arm stays
+            // correct on its own).
+            val (pendingGroupId, entryOwner) =
+                parsePendingEntry(entry)
+            if (entryOwner == null) {
                 Log.i(LOG_TAG, "Dropping legacy pending leave without owner: $entry")
                 markPendingLeaveSync(context, entry, "", pending = false)
                 continue
             }
-            val pendingGroupId = parts[0]
-            if (parts[1] != userId) continue
+            if (entryOwner != userId) continue
             if (!isPendingOpDue(context, "leave|$pendingGroupId|$userId")) continue
             when (removeMemberInFirestoreTransactionBestEffort(
                 context, pendingGroupId, userId, System.currentTimeMillis()
@@ -8855,6 +9060,12 @@ object GroupRepository {
                 Log.i(LOG_TAG, "Skipping legacy pending owner-removal for $pendingGroupId: signed-in user is not a local owner")
                 continue
             }
+            // Round 32 Area B F4: backoff before the
+            // legacy cloud-ownership fetch below — a
+            // backed-off removal cost a cloud read on
+            // every refresh. Classification unchanged
+            // when due.
+            if (!isPendingOpDue(context, "remove|$pendingGroupId|$userId")) continue
             if (actorUid == null && localGroup == null) {
                 // Legacy entry, no local copy to gate on:
                 // prove ownership from the cloud before
@@ -8893,7 +9104,6 @@ object GroupRepository {
                     CloudGroupFetch.Failed -> continue
                 }
             }
-            if (!isPendingOpDue(context, "remove|$pendingGroupId|$userId")) continue
             when (val outcome = removeMemberInFirestoreTransactionBestEffort(
                 context, pendingGroupId, pendingTargetUid,
                 System.currentTimeMillis(), actorUserId = userId
@@ -9032,6 +9242,14 @@ object GroupRepository {
                 markPendingRenameSync(context, pendingId, null, pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
             }
+            // Round 32 Area B F4: denied-backoff check
+            // BEFORE the demoted-owner cloud fetch below
+            // (the period WEEK-fetch pattern, Round 31
+            // F5) — a backed-off rename cost a cloud
+            // read on every refresh. The demoted
+            // classification itself is unchanged; it
+            // just runs when due.
+            if (!isPendingOpDue(context, "rename|$pendingId|$userId")) continue
             val storedName = readPendingRenameName(
                 context, pendingId, userId, entryOwner == null
             )?.takeIf { it.isNotBlank() }
@@ -9062,7 +9280,6 @@ object GroupRepository {
                 }
                 continue
             }
-            if (!isPendingOpDue(context, "rename|$pendingId|$userId")) continue
             when (val outcome = renameGroupInFirestoreTransactionBestEffort(
                 context = context,
                 groupId = pendingId,
@@ -9115,6 +9332,9 @@ object GroupRepository {
                 markPendingWeeklyTargetSync(context, pendingId, null, pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
             }
+            // Round 32 Area B F4: backoff before the
+            // demoted-owner fetch (see rename arm).
+            if (!isPendingOpDue(context, "target|$pendingId|$userId")) continue
             if (!pendingGroup.isOwner(userId)) {
                 when (val fetch = fetchCloudGroup(context, pendingId)) {
                     is CloudGroupFetch.Found -> {
@@ -9128,7 +9348,6 @@ object GroupRepository {
                 }
                 continue
             }
-            if (!isPendingOpDue(context, "target|$pendingId|$userId")) continue
             // Round 14 P2-7: missing value is NOT a removal —
             // reconstruct from the optimistic local target
             // and re-mark entry+value atomically (see
@@ -9201,6 +9420,13 @@ object GroupRepository {
                 markPendingTargetPeriodSync(context, pendingId, null, "", "", pending = false, userId = userId, clearLegacy = entryOwner == null)
                 continue
             }
+            // Round 32 Area B F4: backoff before BOTH
+            // fetches in this arm — the demoted-owner
+            // fetch below and the WEEK-default fetch
+            // (Round 31 F5 moved it ahead of the
+            // latter only). Demoted classification
+            // unchanged when due.
+            if (!isPendingOpDue(context, "period|$pendingId|$userId")) continue
             // Round 14 P2-7: a missing period value is not a
             // void intent — reconstruct from the optimistic
             // local period and re-mark entry+value atomically
@@ -9234,15 +9460,13 @@ object GroupRepository {
                 continue
             }
             val (kind, startKey, endKey) = pendingPeriod
-            // Round 31 Area B F5: the denied-backoff
-            // check runs BEFORE the WEEK-default cloud
-            // fetch below (the owner-intent arm's
-            // pattern) — a backed-off period entry used
-            // to cost a cloud get on every refresh
-            // before the due check ever ran. The
-            // WEEK-blank-custom-keys logic itself is
-            // unchanged; it just runs only when due.
-            if (!isPendingOpDue(context, "period|$pendingId|$userId")) continue
+            // Round 31 Area B F5 + Round 32 Area B F4:
+            // the denied-backoff check above runs
+            // before this WEEK-default cloud fetch too
+            // — a backed-off period entry costs no
+            // cloud get. The WEEK-blank-custom-keys
+            // logic itself is unchanged; it just runs
+            // only when due.
             if (kind == GroupPeriodKind.WEEK && startKey.isBlank() && endKey.isBlank()) {
                 when (val fetch = fetchCloudGroup(context, pendingId)) {
                     is CloudGroupFetch.Found -> {
@@ -10846,7 +11070,21 @@ object GroupRepository {
                             permanent = true
                         )
                     }
-                    val updatedMembers = base.members.plus(member)
+                    // Round 32 Area B F1: the pending-join
+                    // retry hands this transaction the
+                    // LOCAL row verbatim — a future-clock
+                    // joinedAt/updatedAt denied the join
+                    // until real time caught up (and the
+                    // denial classified permanent below).
+                    // Re-stamp beyond-window stamps to the
+                    // retry now; the group stamp clamps
+                    // the same way. Rules judge stamps
+                    // against server time only, so the
+                    // backwards re-stamp lands.
+                    val joinMember = restampedFutureMember(
+                        member, nowMillis
+                    )
+                    val updatedMembers = base.members.plus(joinMember)
                     val updated = base.copy(
                         // P1-4: tx writes the healed owner/creator
                         // list (departed owners dropped).
@@ -10854,7 +11092,10 @@ object GroupRepository {
                         ownerUserIds = base.effectiveOwnerUserIds(),
                         members = updatedMembers,
                         serverTotalCount = updatedMembers.sumOf { it.lifetimeTotalCount.coerceAtLeast(0L) },
-                        updatedAtMillis = maxOf(base.updatedAtMillis, nowMillis)
+                        updatedAtMillis = clampStampToRulesWindow(
+                            maxOf(base.updatedAtMillis, nowMillis),
+                            nowMillis
+                        )
                     )
                     tx.set(docRef, toFirestoreMap(updated))
                     CloudJoinOutcome.Success(updated)
@@ -10873,9 +11114,20 @@ object GroupRepository {
                 // Round 27 Area B F1: a sign-out mid-tx is
                 // transient too — permanent requires the
                 // joining member STILL signed in (strict).
-                val permanent = (err as? FirebaseFirestoreException)?.code ==
-                    FirebaseFirestoreException.Code.PERMISSION_DENIED &&
-                    actorStillSignedIn(member.userId)
+                // Round 32 Area B F1: a future-stamp denial
+                // is transient/re-stampable, never
+                // permanent — the original (pre-re-stamp)
+                // row's beyond-window stamps prove the
+                // clock, not the invite, may be at fault,
+                // so the pending join stays owed.
+                val permanent = joinDenialIsPermanent(
+                    member = member,
+                    nowMillis = nowMillis,
+                    permissionDenied =
+                        (err as? FirebaseFirestoreException)?.code ==
+                            FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                    stillSignedIn = actorStillSignedIn(member.userId)
+                )
                 CloudJoinOutcome.Error(
                     if (permanent) "This invite code cannot be used."
                     else "Couldn't join group right now. Check internet and try again.",
@@ -13718,6 +13970,32 @@ object GroupRepository {
                         newWeekly = healed.third
                             .coerceIn(0L, MAX_GROUP_DAY_COUNT)
                     }
+                    // Round 32 Area B F1: every stamp in
+                    // this payload clamps to the rules
+                    // window. The old max(base, local) + 1
+                    // perpetuated a future-clock local
+                    // stamp (denied until real time caught
+                    // up); beyond-window stamps re-stamp
+                    // to now — rules judge stamps against
+                    // server time, not the stored stamp,
+                    // so the backwards stamp lands and
+                    // the delta (count-based) is exact.
+                    val txNowMillis = System.currentTimeMillis()
+                    val rawMemberStamp = maxOf(
+                        baseMember?.updatedAtMillis ?: 0L,
+                        member.updatedAtMillis
+                    )
+                    val rawJoinedAtMillis = when {
+                        cloudRowRegressed && baseline != null &&
+                            baseline.joinedAtMillis > 0L ->
+                            baseline.joinedAtMillis
+                        member.joinedAtMillis > 0L ->
+                            member.joinedAtMillis
+                        baseMember != null &&
+                            baseMember.joinedAtMillis > 0L ->
+                            baseMember.joinedAtMillis
+                        else -> baseline?.joinedAtMillis ?: 0L
+                    }
                     val newMember = member.copy(
                         // Round 5 P1: this write lands a REAL row
                         // in the cloud doc, whatever the local
@@ -13751,23 +14029,22 @@ object GroupRepository {
                         // erase the cloud row's join date.
                         // Round 20 P2: a forged backdated/erased
                         // joinedAt restores the baseline's.
-                        joinedAtMillis = when {
-                            cloudRowRegressed && baseline != null &&
-                                baseline.joinedAtMillis > 0L ->
-                                baseline.joinedAtMillis
-                            member.joinedAtMillis > 0L ->
-                                member.joinedAtMillis
-                            baseMember != null &&
-                                baseMember.joinedAtMillis > 0L ->
-                                baseMember.joinedAtMillis
-                            else -> baseline?.joinedAtMillis ?: 0L
-                        },
+                        // Round 32 Area B F1: clamped to the
+                        // rules window (rawJoinedAtMillis).
+                        joinedAtMillis = clampStampToRulesWindow(
+                            rawJoinedAtMillis, txNowMillis
+                        ),
                         lifetimeTotalCount = newLifetime,
                         todayCount = newToday,
                         todayDateKey = member.todayDateKey,
                         weeklyCount = newWeekly,
                         weeklyDateKey = member.weeklyDateKey,
-                        updatedAtMillis = maxOf(baseMember?.updatedAtMillis ?: 0L, member.updatedAtMillis) + 1L,
+                        // Round 32 Area B F1: monotonic +1
+                        // inside the window, now beyond it
+                        // (see tapResolvedNowMillis).
+                        updatedAtMillis = tapResolvedNowMillis(
+                            rawMemberStamp, txNowMillis
+                        ),
                         // Round 13 P1: append this push's stamp
                         // to the CLOUD base's list (bounded) —
                         // proof of landing that survives later
@@ -13834,7 +14111,15 @@ object GroupRepository {
                         ownerUserIds = base.effectiveOwnerUserIds(),
                         members = updatedMembers,
                         serverTotalCount = newServerSum,
-                        updatedAtMillis = maxOf(base.updatedAtMillis, newMember.updatedAtMillis)
+                        // Round 32 Area B F1: group stamp
+                        // clamps to the rules window too.
+                        updatedAtMillis = clampStampToRulesWindow(
+                            maxOf(
+                                base.updatedAtMillis,
+                                newMember.updatedAtMillis
+                            ),
+                            txNowMillis
+                        )
                     )
                     tx.set(docRef, toFirestoreMap(updated))
                     updated
@@ -13965,6 +14250,44 @@ object GroupRepository {
                     // baseline onto a synthesized zero row
                     // (materialize-skip path returns the base).
                     if (!mergedMember.statsRowSynthesized) {
+                        // Round 32 Area B F1: a baseline
+                        // still carrying a beyond-window
+                        // future stamp (written before a
+                        // clock correction) is poison:
+                        // writeLastSyncedMemberIfNewer
+                        // would refuse this push's
+                        // correctly re-stamped (backwards)
+                        // advance and the delta would
+                        // re-send (double-count), while
+                        // the verified writer's raised
+                        // stamp would trip the forge
+                        // check on the next push. The
+                        // merged row is this push's
+                        // committed outcome, so drop the
+                        // poisoned baseline and advance
+                        // onto it fresh (a death between
+                        // the two writes seeds from the
+                        // cloud base, never double-counts).
+                        // A baseline newer only within the
+                        // window (another device's small
+                        // skew) keeps the existing guard.
+                        val currentBaseline =
+                            readLastSyncedMember(
+                                context, groupId,
+                                mergedMember.userId
+                            )
+                        if (currentBaseline != null &&
+                            currentBaseline.updatedAtMillis >
+                            System.currentTimeMillis() +
+                            GROUP_STAMP_FUTURE_WINDOW_MILLIS &&
+                            currentBaseline.updatedAtMillis >
+                            mergedMember.updatedAtMillis
+                        ) {
+                            clearLastSyncedMember(
+                                context, groupId,
+                                mergedMember.userId
+                            )
+                        }
                         if (verifiedFromFailure) {
                             writeLastSyncedMemberVerified(
                                 context, groupId, mergedMember

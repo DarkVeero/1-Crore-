@@ -35,6 +35,49 @@ enum class GroupPeriodKind(val wireValue: String) {
     }
 }
 
+/**
+ * Round 32 Area B F3: the ONE period-kind label
+ * source. The no-target line and the set/remove
+ * status messages always said "weekly" even for a
+ * Monthly/Custom group (the create dialog labels
+ * were fixed in Round 31; these were not).
+ */
+fun periodTargetKindLabel(kind: GroupPeriodKind): String =
+    when (kind) {
+        GroupPeriodKind.WEEK -> "Weekly"
+        GroupPeriodKind.MONTH -> "Monthly"
+        GroupPeriodKind.CUSTOM -> "Custom"
+    }
+
+/** No-target line: owner call-to-action / member note. */
+fun noPeriodTargetLabel(
+    kind: GroupPeriodKind,
+    isOwner: Boolean
+): String {
+    val label = periodTargetKindLabel(kind).lowercase()
+    return if (isOwner) {
+        "Set $label target"
+    } else {
+        "No $label target set yet."
+    }
+}
+
+/** Set/remove status message for [kind]. */
+fun periodTargetStatusMessage(
+    kind: GroupPeriodKind,
+    removed: Boolean
+): String =
+    if (removed) {
+        "${periodTargetKindLabel(kind)} target removed"
+    } else {
+        "${periodTargetKindLabel(kind)} target set"
+    }
+
+/** Failure fallback for a target write of [kind]. */
+fun periodTargetFailureMessage(kind: GroupPeriodKind): String =
+    "Could not set " +
+        "${periodTargetKindLabel(kind).lowercase()} target."
+
 /** One finished period (a week or a month that has closed). */
 data class FinishedPeriod(
     /** e.g. "8 Dec – 14 Dec" or "December 2026". */

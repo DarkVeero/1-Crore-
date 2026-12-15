@@ -50,6 +50,8 @@ import com.example.groups.freshOtherMemberHistoryDays
 import com.example.groups.freshPeriodHistories
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
+import com.example.groups.periodTargetFailureMessage
+import com.example.groups.periodTargetStatusMessage
 import com.example.groups.sanitizedSelfGroupDaysMerge
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.notifications.ReminderScheduler
@@ -7896,6 +7898,14 @@ class MainViewModel(
         if (blockedByDelete()) return
         val actorUserId = currentUserId
         if (!groupActorStillCurrent(actorUserId)) return
+        // Round 32 Area B F3: status/failure labels
+        // name the effective period kind — the kind
+        // being set, else the group's current kind
+        // (removal / amount-only), else Weekly.
+        val labelKind = targetPeriodKind
+            ?: GroupRepository.getGroupById(appContext, groupId)
+                ?.targetPeriodKind
+            ?: GroupPeriodKind.WEEK
         launchSafe {
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             val result = GroupRepository.setWeeklyTarget(
@@ -7911,7 +7921,9 @@ class MainViewModel(
             result.fold(
                 onSuccess = {
                     reloadUserGroupsAndCelebrations()
-                    statusMessageFlow.value = if (targetCount == null) "Weekly target removed" else "Weekly target set"
+                    statusMessageFlow.value = periodTargetStatusMessage(
+                        labelKind, removed = targetCount == null
+                    )
                 },
                 onFailure = { err ->
                     // Fix 324 Item 4: a NotOwnerInCloud failure rolls the
@@ -7921,7 +7933,8 @@ class MainViewModel(
                     // the owner-only target control disappears instead
                     // of lingering until the next refresh.
                     reloadUserGroupsAndCelebrations()
-                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not set weekly target."
+                    statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: periodTargetFailureMessage(labelKind)
                 }
             )
         }

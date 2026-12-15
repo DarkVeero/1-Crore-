@@ -330,12 +330,14 @@ class GroupRound31AreaBTest {
         assertFalse(malformed(inviteDelete, "ABC234|grp_r31b|"))
         assertFalse(malformed(inviteDelete, "ABC234|grp_r31b|x"))
 
-        // Invite-publish / join / leave / create etc:
+        // Invite-publish / join / create etc:
         // "groupId" / "groupId|userId".
+        // (Pending-leave moved out in Round 32 Area B
+        // F2: "groupId|" is malformed there — see
+        // GroupRound32AreaBTest.)
         for (key in listOf(
             "pending_invite_publish_ids",
             "pending_join_sync_ids",
-            "pending_leave_sync_ids",
             "pending_create_sync_ids",
             "pending_delete_sync_ids",
             "pending_rename_sync_ids",
@@ -353,6 +355,15 @@ class GroupRound31AreaBTest {
             assertFalse(key, malformed(key, "grp_r31b|"))
             assertFalse(key, malformed(key, "grp_r31b|x"))
         }
+
+        // Pending-leave (Round 32 Area B F2): pure bare
+        // and keyed stay valid; blank-uid separator
+        // forms are malformed (never resolvable).
+        val leave = "pending_leave_sync_ids"
+        assertFalse(malformed(leave, "grp_r31b"))
+        assertFalse(malformed(leave, "grp_r31b|x"))
+        assertTrue(malformed(leave, "grp_r31b|"))
+        assertTrue(malformed(leave, "grp_r31b| "))
 
         // Owner-remove "groupId|targetUid|actorUid".
         val ownerRemove = "pending_owner_remove_sync_ids"

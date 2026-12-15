@@ -111,6 +111,8 @@ import com.example.groups.InviteLink
 import com.example.groups.ShareInviteOutcome
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.memberPeriodCountForDisplay
+import com.example.groups.noPeriodTargetLabel
+import com.example.groups.periodTargetKindLabel
 import com.example.groups.periodTotals
 import com.example.groups.targetPeriodRange
 import com.example.qa.truncateSurrogateSafe
@@ -299,18 +301,10 @@ internal fun groupLimitNoticeText(slotCount: Int): String =
  * amount" even with Monthly or Custom chosen.
  */
 internal fun periodTargetHeading(kind: GroupPeriodKind): String =
-    when (kind) {
-        GroupPeriodKind.WEEK -> "WEEKLY TARGET"
-        GroupPeriodKind.MONTH -> "MONTHLY TARGET"
-        GroupPeriodKind.CUSTOM -> "CUSTOM TARGET"
-    }
+    "${periodTargetKindLabel(kind).uppercase()} TARGET"
 
 internal fun periodTargetAmountLabel(kind: GroupPeriodKind): String =
-    when (kind) {
-        GroupPeriodKind.WEEK -> "Weekly target amount"
-        GroupPeriodKind.MONTH -> "Monthly target amount"
-        GroupPeriodKind.CUSTOM -> "Custom target amount"
-    }
+    "${periodTargetKindLabel(kind)} target amount"
 
 /**
  * Round 30 Area B F2: the clear-removed-members result
@@ -1200,11 +1194,8 @@ fun GroupDetailScreen(
                         // target {amount} ({%})". Tapping it (OWNER ONLY)
                         // opens the target dialog at that spot; non-owners
                         // see plain text and the tap does nothing.
-                        val targetKindLabel = when (group.targetPeriodKind) {
-                            GroupPeriodKind.WEEK -> "Weekly"
-                            GroupPeriodKind.MONTH -> "Monthly"
-                            GroupPeriodKind.CUSTOM -> "Custom"
-                        }
+                        val targetKindLabel =
+                            periodTargetKindLabel(group.targetPeriodKind)
                         val targetRangeSuffix = if (group.targetPeriodKind == GroupPeriodKind.CUSTOM && weeklyTarget != null) {
                             val shortFmt = DateTimeFormatter.ofPattern("d MMM", Locale.US)
                             " · ${periodStart.format(shortFmt)} – ${periodEnd.format(shortFmt)}"
@@ -1217,10 +1208,13 @@ fun GroupDetailScreen(
                             "Target: ${formatNumber(group.targetCount)} (${group.progressPercentFormatted})"
                         } else if (weeklyTarget != null && weeklyTarget > 0L) {
                             "$targetKindLabel target ${formatNumber(weeklyTarget)}$targetRangeSuffix ($targetPercent)"
-                        } else if (isOwner) {
-                            "Set weekly target"
                         } else {
-                            "No weekly target set yet."
+                            // Round 32 Area B F3: no-target
+                            // label follows the period kind
+                            // (was always "weekly").
+                            noPeriodTargetLabel(
+                                group.targetPeriodKind, isOwner
+                            )
                         }
                         Text(
                             text = targetLineText,
