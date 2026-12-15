@@ -2617,31 +2617,18 @@ class MainViewModel(
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
             } else if (localSaved == null && hasFallbackContent) {
-                val fallbackUrl = request.fallbackUrl?.trim()?.takeIf {
-                    it.startsWith("https://", ignoreCase = true) ||
-                        it.startsWith("http://", ignoreCase = true)
-                }
-                val fallbackItem = AnnouncementItem(
-                    id = request.announcementId,
-                    title = request.fallbackTitle.orEmpty(),
-                    body = request.fallbackBody.orEmpty(),
-                    buttonText = if (fallbackUrl != null) "Join" else null,
-                    buttonAction = if (fallbackUrl != null) AnnouncementAction.LINK else AnnouncementAction.NONE,
-                    buttonUrl = fallbackUrl,
-                    imageUrl = request.fallbackImageUrl,
-                    isUrgent = request.fallbackIsUrgent,
-                    // Fix 298: carry the show-once state so the stale-tap
-                    // refusal below can judge it.
-                    showOnce = request.fallbackShowOnce,
-                    startAtMillis = request.fallbackStartAtMillis,
-                    updatedAtMillis = request.fallbackUpdatedAtMillis
-                )
-                // Fix 298: a stale tray tap must not resurrect a show-once
-                // announcement after its start day (PKT).
-                // Fix 322 Step 3: nor one whose version was already shown.
-                if (!AnnouncementFrequencyStore.isShowOnceExpired(fallbackItem) && !AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, fallbackItem)) {
-                    isDirectAnnouncementFlow.value = true
-                    activeAnnouncementFlow.value = fallbackItem
+                // Round 1 Area C (launch-extras spoof): MainActivity is
+                // exported, so ANY app can send these extras with a
+                // fake title/body/Join link. Extras content is never
+                // shown as a popup on its own — only the app-stored
+                // copy above or the fetched announcement below (id
+                // validated against the server doc) may display. A
+                // genuine tray tap already showed title/body in the
+                // tray; offline with no stored copy, nothing pops up
+                // rather than trusting spoofable extras.
+                if (activeAnnouncementFlow.value?.id != request.announcementId) {
+                    isDirectAnnouncementFlow.value = false
+                    activeAnnouncementFlow.value = null
                 }
             } else if (activeAnnouncementFlow.value?.id != request.announcementId) {
                 // Never leave an unrelated cached announcement on screen when tapping a specific notification

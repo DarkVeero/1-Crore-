@@ -35,11 +35,26 @@ internal fun keywordsFromJson(json: String): List<String> {
     if (json.isBlank()) return emptyList()
     return try {
         val array = JSONArray(json)
-        (0 until array.length()).mapNotNull { array.optString(it).takeIf { s -> s.isNotEmpty() } }
+        // Round 1 Area C: a JSON null element optStrings to the text
+        // "null" — never a keyword.
+        (0 until array.length())
+            .filter { !array.isNull(it) }
+            .mapNotNull { array.optString(it).takeIf { s -> s.isNotEmpty() && s != "null" } }
     } catch (_: Exception) {
         emptyList()
     }
 }
+
+// Round 1 Area C: rows imported before the JSON-null fix carry the
+// literal text "null" in nullable fields (year/volume/audience/
+// reference...). They stay until the next data file lands, so the
+// entity -> entry mapping cleans them here: "null" reads as absent,
+// which also restores the darja/audience fallbacks on old rows.
+internal fun cleanNullText(value: String?): String =
+    value?.takeIf { it.isNotBlank() && it != "null" } ?: ""
+
+internal fun cleanNullTextOrNull(value: String?): String? =
+    value?.takeIf { it.isNotBlank() && it != "null" }
 
 // Fix 304 (code 125, launch crash 5 Dec 2026): the darja index MUST
 // be declared here — MIGRATION_7_8 creates it in the database, and
@@ -85,8 +100,8 @@ data class LocalBookEntity(
         return BookEntry(
             id = id,
             title = title,
-            type = type,
-            source = source,
+            type = cleanNullText(type).ifBlank { "book" },
+            source = cleanNullText(source).ifBlank { "drive" },
             driveUrl = driveUrl,
             // Same rule as BookRepository.scoreEntries (Fix 252/277/282):
             // Dawat-e-Islami books keep their stored direct link; a
@@ -103,15 +118,15 @@ data class LocalBookEntity(
                     ?: fileId
                 "https://drive.google.com/uc?export=download&id=$driveFileId"
             },
-            coverUrl = coverUrl,
-            bookName = bookName,
-            topic = topic,
-            darja = darja,
-            volume = volume,
-            year = year,
-            yearUr = yearUr,
-            audience = audience,
-            language = language,
+            coverUrl = cleanNullText(coverUrl),
+            bookName = cleanNullText(bookName),
+            topic = cleanNullText(topic),
+            darja = cleanNullText(darja),
+            volume = cleanNullTextOrNull(volume),
+            year = cleanNullTextOrNull(year),
+            yearUr = cleanNullTextOrNull(yearUr),
+            audience = cleanNullTextOrNull(audience),
+            language = cleanNullText(language).ifBlank { "ur" },
             sizeBytes = sizeBytes,
             sizeMB = sizeMB,
             keywords = keywordsFromJson(keywordsJson),
@@ -196,19 +211,19 @@ data class LocalQaEntity(
             questionEn = questionEn,
             questionAr = questionAr,
             questionUr = questionUr,
-            referenceEn = referenceEn,
-            referenceAr = referenceAr,
+            referenceEn = cleanNullText(referenceEn),
+            referenceAr = cleanNullText(referenceAr),
             title = title,
             titleEn = titleEn,
             titleAr = titleAr,
-            bookName = bookName,
-            reference = reference,
-            category = category,
-            duroodTextAr = duroodTextAr,
-            linkedDuroodId = linkedDuroodId,
-            linkedDuroodLabel = linkedDuroodLabel,
-            bookDownloadUrl = bookDownloadUrl,
-            bookPageUrl = bookPageUrl,
+            bookName = cleanNullText(bookName),
+            reference = cleanNullText(reference),
+            category = cleanNullText(category),
+            duroodTextAr = cleanNullText(duroodTextAr),
+            linkedDuroodId = cleanNullText(linkedDuroodId),
+            linkedDuroodLabel = cleanNullText(linkedDuroodLabel),
+            bookDownloadUrl = cleanNullText(bookDownloadUrl),
+            bookPageUrl = cleanNullText(bookPageUrl),
             keywordsNorm = keywordsFromJson(keywordsNormJson),
             keywords = keywordsFromJson(keywordsJson),
             active = active

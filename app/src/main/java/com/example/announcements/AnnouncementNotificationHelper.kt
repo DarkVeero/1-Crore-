@@ -163,6 +163,26 @@ object AnnouncementNotificationHelper {
         }
     }
 
+    // Round 1 Area C: permission granted is not delivery. With
+    // notifications switched off for the app (or this channel set to
+    // None), notify() silently drops the tray item — the caller used
+    // to mark the announcement dispatched anyway and it was lost.
+    fun canDeliverNotification(context: Context): Boolean {
+        if (!canPostNotifications(context)) return false
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as? android.app.NotificationManager
+            val channel = manager?.getNotificationChannel(CHANNEL_ID)
+            if (channel != null &&
+                channel.importance == android.app.NotificationManager.IMPORTANCE_NONE
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
     fun canPostNotifications(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
@@ -276,11 +296,12 @@ object AnnouncementNotificationHelper {
         if (!fromExtraFlag && !isAnnouncementType && rawId == null) {
             return null
         }
-
-        val effectiveId = rawId ?: when {
-            title != null || body != null -> "push_${("${title.orEmpty()}:${body.orEmpty()}").hashCode()}"
-            else -> return null
-        }
+        // Round 1 Area C (launch-extras spoof): no id, no request.
+        // A title/body-only intent (any app can send one to the
+        // exported MainActivity) must not mint a popup; with an id,
+        // the ViewModel validates it against the stored/fetched
+        // announcement before anything shows.
+        val effectiveId = rawId ?: return null
 
         return AnnouncementLaunchRequest(
             announcementId = effectiveId,
@@ -372,7 +393,7 @@ object AnnouncementNotificationHelper {
         if (cleanBody.isEmpty() && title.isBlank()) return false
 
         ensureNotificationChannel(context)
-        if (!canPostNotifications(context)) return false
+        if (!canDeliverNotification(context)) return false
 
         val pendingIntent = buildLaunchAppPendingIntent(
             context = context,

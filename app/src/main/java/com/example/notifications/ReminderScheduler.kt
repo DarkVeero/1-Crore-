@@ -58,6 +58,10 @@ data class SavedReminderSchedule(
 object ReminderScheduler {
     const val CHANNEL_ID = "one_crore_daily_reminders"
     const val EXTRA_SLOT = "extra_slot"
+    // Round 1 Area C: the intended trigger instant rides with the
+    // alarm/work so a delivery delayed past midnight is recognised
+    // as yesterday's slot, not today's.
+    const val EXTRA_TRIGGER_MILLIS = "extra_trigger_millis"
     private const val REQUEST_CODE_SLOT_1 = 1001
     private const val REQUEST_CODE_SLOT_2 = 1002
     private const val MAX_NOTIFICATIONS_PER_DAY = 2
@@ -122,7 +126,10 @@ object ReminderScheduler {
         }
     }
 
-    fun areNotificationsAllowed(context: Context): Boolean {
+    fun areNotificationsAllowed(
+        context: Context,
+        channelId: String = CHANNEL_ID
+    ): Boolean {
         val nmCompat = NotificationManagerCompat.from(context)
         if (!nmCompat.areNotificationsEnabled()) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -134,7 +141,11 @@ object ReminderScheduler {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val sysManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            val channel = sysManager?.getNotificationChannel(CHANNEL_ID)
+            // Round 1 Area C: check the CALLER's channel — Top 3 was
+            // gated on the reminder channel, so disabling reminders
+            // silenced Top 3 and disabling Top 3 did not stop it
+            // marking itself fired.
+            val channel = sysManager?.getNotificationChannel(channelId)
             if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
                 return false
             }
@@ -292,6 +303,7 @@ object ReminderScheduler {
         if (alarmManager != null) {
             val intent = Intent(context, ReminderReceiver::class.java).apply {
                 putExtra(EXTRA_SLOT, slot)
+                putExtra(EXTRA_TRIGGER_MILLIS, triggerMillis)
             }
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
@@ -339,7 +351,7 @@ object ReminderScheduler {
             val workName = if (slot == 1) WORK_SLOT_1 else WORK_SLOT_2
             val request = OneTimeWorkRequestBuilder<ReminderCheckWorker>()
                 .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
-                .setInputData(workDataOf(EXTRA_SLOT to slot))
+                .setInputData(workDataOf(EXTRA_SLOT to slot, EXTRA_TRIGGER_MILLIS to triggerMillis))
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 workName,
@@ -368,6 +380,8 @@ object ReminderScheduler {
 
     private fun cancelAlarmsOnly(context: Context, alarmManager: AlarmManager) {
         listOf(1 to REQUEST_CODE_SLOT_1, 2 to REQUEST_CODE_SLOT_2).forEach { (slot, code) ->
+            // PendingIntent identity ignores extras, so the trigger
+            // extra is not needed to match/cancel the armed alarm.
             val intent = Intent(context, ReminderReceiver::class.java).apply {
                 putExtra(EXTRA_SLOT, slot)
             }
@@ -465,7 +479,8 @@ object ReminderScheduler {
         slotOverride: Int?,
         allowCatchUp: Boolean = true,
         dbOverride: AppDatabase? = null,
-        now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault())
+        now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault()),
+        expectedTriggerMillis: Long? = null
     ): Boolean = evalMutex.withLock {
         val appContext = context.applicationContext
         val db = dbOverride ?: AppDatabase.getInstance(appContext)
@@ -521,6 +536,28 @@ object ReminderScheduler {
         // via backup restore or cloud sync are covered too.
         if (slot == 2 && r1H == r2H && r1M == r2M) {
             return@withLock false
+        }
+
+        // Round 1 Area C (delayed slot): an alarm/work delivery for
+        // YESTERDAY's slot that only runs after midnight must not
+        // fire as today's reminder (wrong day's count, eats today's
+        // quota). With the trigger instant present, its local date
+        // must be today. Legacy deliveries without it fall back to:
+        // today's slot time must already have arrived (5-min early
+        // tolerance for RTC wakeups) — a yesterday-evening slot
+        // delivered at 00:30 fails that, a same-day late delivery
+        // passes.
+        if (slotOverride != null) {
+            val slotHour = if (slot == 1) r1H else r2H
+            val slotMinute = if (slot == 1) r1M else r2M
+            val slotToday = now.withHour(slotHour.coerceIn(0, 23))
+                .withMinute(slotMinute.coerceIn(0, 59)).withSecond(0).withNano(0)
+            val stale = if (expectedTriggerMillis != null && expectedTriggerMillis > 0L) {
+                !isSameLocalDate(expectedTriggerMillis, now)
+            } else {
+                now.isBefore(slotToday.minusMinutes(5))
+            }
+            if (stale) return@withLock false
         }
 
         val todayKey = now.toLocalDate().toString()
@@ -666,7 +703,10 @@ class ReminderCheckWorker(
         ReminderScheduler.evaluateAndSendReminder(
             context = applicationContext,
             slotOverride = slotOverride,
-            allowCatchUp = true
+            allowCatchUp = true,
+            expectedTriggerMillis = inputData
+                .getLong(ReminderScheduler.EXTRA_TRIGGER_MILLIS, 0L)
+                .takeIf { it > 0L }
         )
         return Result.success()
     }

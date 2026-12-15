@@ -41,6 +41,15 @@ class ScheduledAnnouncementReceiver : BroadcastReceiver() {
                 // (Room read in the audience resolution) crashed the
                 // whole app process when the alarm fired.
                 android.util.Log.w("ScheduledAnnouncementReceiver", "Dispatch failed", e)
+                // Round 1 Area C: a failed dispatch must not be the
+                // end — arm the bounded retry alarm for this id.
+                if (!announcementId.isNullOrBlank()) {
+                    runCatching {
+                        AnnouncementScheduledDispatcher.scheduleRetryAlarm(
+                            context.applicationContext, announcementId
+                        )
+                    }
+                }
             } finally {
                 pendingResult.finish()
             }
@@ -187,6 +196,44 @@ object AnnouncementScheduledDispatcher {
             runCatching { alarmManager.cancel(pendingIntent) }
             runCatching { pendingIntent.cancel() }
         }
+    }
+
+    // Round 1 Area C: bounded retry alarm. An item that was due but
+    // could not post (10-min gap, daily cap, notifications off, a
+    // dispatch exception) used to wait for the next app open — the
+    // one alarm had already fired. Retries at +11 min, +1 h, +6 h
+    // per id+version, then stops (app-open reschedule remains).
+    private const val RETRY_PREFS_NAME = "one_crore_announcement_dispatch_retry"
+    private val RETRY_DELAYS_MILLIS = longArrayOf(
+        11L * 60L * 1000L, 60L * 60L * 1000L, 6L * 60L * 60L * 1000L
+    )
+
+    fun scheduleRetryAlarm(
+        context: Context,
+        announcementId: String,
+        versionMillis: Long = 0L,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        if (announcementId.isBlank()) return
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "retry_${announcementId}_$versionMillis"
+        val attempt = prefs.getInt(key, 0)
+        if (attempt >= RETRY_DELAYS_MILLIS.size) return
+        prefs.edit().putInt(key, attempt + 1).apply()
+        scheduleAlarmManagerTrigger(
+            appContext, announcementId, nowMillis + RETRY_DELAYS_MILLIS[attempt]
+        )
+    }
+
+    private fun clearRetryAttempts(context: Context, announcementId: String) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(RETRY_PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith("retry_${announcementId}_") }
+            .forEach { editor.remove(it) }
+        editor.apply()
     }
 
     private fun scheduleAlarmManagerTrigger(
@@ -342,6 +389,12 @@ object AnnouncementScheduledDispatcher {
                 // the reason is often transient (daily cap, 10-min gap), and
                 // marking here lost the push forever. The item stays due and
                 // is re-evaluated on the next cycle.
+                // Round 1 Area C: that next cycle needs a trigger even
+                // with the app closed — bounded retry alarm. (An
+                // audience-blocked item simply exhausts its retries.)
+                if (item.active && item.targetAudience != AnnouncementAudience.UNKNOWN) {
+                    scheduleRetryAlarm(appContext, item.id, item.updatedAtMillis, nowMillis)
+                }
                 continue
             }
 
@@ -358,7 +411,13 @@ object AnnouncementScheduledDispatcher {
                 startAtMillis = item.effectiveStartAtMillis,
                 updatedAtMillis = item.updatedAtMillis
             )
+            if (!posted) {
+                // Round 1 Area C: post failed (e.g. notifications
+                // off) — not marked dispatched, retry alarm armed.
+                scheduleRetryAlarm(appContext, item.id, item.updatedAtMillis, nowMillis)
+            }
             if (posted) {
+                clearRetryAttempts(appContext, item.id)
                 // R3-P2-38: mark dispatched only once the push was actually
                 // posted — a failed post (e.g. permission denied) must not
                 // consume the announcement. Fix 119 (Round 7 A-P2-1): stamp

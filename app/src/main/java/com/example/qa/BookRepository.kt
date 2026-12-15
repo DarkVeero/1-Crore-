@@ -120,15 +120,38 @@ private val QUESTION_WORDS = setOf(
     "کیا", "کیسے", "کیوں", "کب", "کہاں", "کون", "کس", "کتنا", "کیسا"
 )
 
+// Round 1 Area C: trigger words must match as WORDS, not substrings
+// — "ula" inside "Ghulam" parsed a darja-1 filter, "note" inside
+// "notebook" forced the notes type, "all" inside "Allah"/"small"
+// plus a jild word faked a set request, "how" inside "show" faked a
+// question. Latin triggers get letter/digit boundaries (hyphen and
+// space count as boundaries, so "bahar-e-shariat" still tokenises);
+// allowPlural also accepts a trailing s/es ("guides", "downloads")
+// but never another word glued on ("notebook"). Urdu/Arabic-script
+// triggers keep substring matching: their plurals attach to the stem
+// (کتاب -> کتابیں) and a boundary rule would miss them.
+internal fun containsWordTrigger(
+    text: String,
+    trigger: String,
+    allowPlural: Boolean = false
+): Boolean {
+    val lower = text.lowercase()
+    val needle = trigger.lowercase()
+    if (needle.isEmpty()) return false
+    if (needle.any { it.code > 127 }) return lower.contains(needle)
+    val pattern = needle.split(" ").joinToString("\\s+") { Regex.escape(it) }
+    val plural = if (allowPlural) "(?:s|es)?" else ""
+    return Regex("(?<![a-z0-9])$pattern$plural(?![a-z0-9])").containsMatchIn(lower)
+}
+
 fun isBookRequest(query: String): Boolean {
-    val lower = query.lowercase()
-    return BOOK_WORDS.any { lower.contains(it) }
+    return BOOK_WORDS.any { containsWordTrigger(query, it, allowPlural = true) }
 }
 
 fun isQuestionText(query: String): Boolean {
     val lower = query.lowercase()
     return lower.contains("?") || lower.contains("؟") ||
-        QUESTION_WORDS.any { lower.contains(it) }
+        QUESTION_WORDS.any { containsWordTrigger(query, it) }
 }
 
 class BookRepository(private val context: Context, private val localDb: AppDatabase) {
@@ -419,12 +442,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     }
 
     private fun requestedType(query: String): String? {
-        val lower = query.lowercase()
         return when {
-            lower.contains("شرح") || lower.contains("sharh") || lower.contains("sharah") -> "sharh"
-            lower.contains("نوٹس") || lower.contains("نوتس") || lower.contains("notes") || lower.contains("note") -> "notes"
-            lower.contains("پیپر") || lower.contains("paper") -> "past_paper"
-            lower.contains("گائیڈ") || lower.contains("guide") -> "guide"
+            containsWordTrigger(query, "شرح") ||
+                containsWordTrigger(query, "sharh", allowPlural = true) ||
+                containsWordTrigger(query, "sharah", allowPlural = true) -> "sharh"
+            containsWordTrigger(query, "نوٹس") || containsWordTrigger(query, "نوتس") ||
+                containsWordTrigger(query, "notes") ||
+                containsWordTrigger(query, "note", allowPlural = true) -> "notes"
+            containsWordTrigger(query, "پیپر") ||
+                containsWordTrigger(query, "paper", allowPlural = true) -> "past_paper"
+            containsWordTrigger(query, "گائیڈ") ||
+                containsWordTrigger(query, "guide", allowPlural = true) -> "guide"
             else -> null
         }
     }
@@ -519,13 +547,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             ]
         }
         for ((label, triggers) in DARJA_ALWAYS_TRIGGERS) {
-            if (triggers.any { normalized.contains(it) }) return label
+            if (triggers.any { containsWordTrigger(normalized, it) }) return label
         }
         // Context tier: bare ordinals that are also people's names
         // fire only with an explicit darja word in the query.
-        if (DARJA_CONTEXT_WORDS.any { normalized.contains(it) }) {
+        if (DARJA_CONTEXT_WORDS.any { containsWordTrigger(normalized, it) }) {
             for ((label, triggers) in DARJA_CONTEXT_TRIGGERS) {
-                if (triggers.any { normalized.contains(it) }) return label
+                if (triggers.any { containsWordTrigger(normalized, it) }) return label
             }
         }
         return null
@@ -550,14 +578,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Fix 295: boys / girls from the query, or null. Urdu: لڑکوں /
     // طلبہ / بوائز (boys), لڑکیوں / طالبات / گرلز (girls).
     internal fun parseAudience(query: String): String? {
-        val lower = query.lowercase()
         return when {
-            lower.contains("لڑکوں") || lower.contains("طلبہ") ||
-                lower.contains("بوائز") || lower.contains("boys") ||
-                lower.contains("talaba") || lower.contains("talba") -> "boys"
-            lower.contains("لڑکیوں") || lower.contains("طالبات") ||
-                lower.contains("گرلز") || lower.contains("girls") ||
-                lower.contains("talibat") || lower.contains("talibaat") -> "girls"
+            containsWordTrigger(query, "لڑکوں") || containsWordTrigger(query, "طلبہ") ||
+                containsWordTrigger(query, "بوائز") || containsWordTrigger(query, "boys") ||
+                containsWordTrigger(query, "talaba") ||
+                containsWordTrigger(query, "talba") -> "boys"
+            containsWordTrigger(query, "لڑکیوں") || containsWordTrigger(query, "طالبات") ||
+                containsWordTrigger(query, "گرلز") || containsWordTrigger(query, "girls") ||
+                containsWordTrigger(query, "talibat") ||
+                containsWordTrigger(query, "talibaat") -> "girls"
             else -> null
         }
     }
@@ -584,12 +613,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         darjaLabelForYear(entry.year)?.let { return it == label }
         val haystack = (entry.title + " " + entry.keywords.joinToString(" ")).lowercase()
         val urduWords = label.split(" ")
-        if (urduWords.all { haystack.contains(it) }) return true
+        if (urduWords.all { containsWordTrigger(haystack, it) }) return true
         val roman = DARJA_ROMAN_WORDS[label]
         if (roman != null) {
             val (stage, ordinals) = roman
-            if (haystack.contains(stage) &&
-                (ordinals.isEmpty() || ordinals.any { haystack.contains(it) })
+            if (containsWordTrigger(haystack, stage) &&
+                (ordinals.isEmpty() || ordinals.any { containsWordTrigger(haystack, it) })
             ) return true
         }
         return false
@@ -649,7 +678,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // "لڑکوں" (not "بوائز") used to fail the boys filter
                 // and vanish from the results.
                 val hits = if (aud == "boys") listOf("boys", "بوائز", "لڑکوں", "طلبہ", "talaba", "talba") else listOf("girls", "گرلز", "لڑکیوں", "طالبات", "talibat")
-                if (hits.none { haystack.contains(it) }) return false
+                if (hits.none { containsWordTrigger(haystack, it) }) return false
             }
         }
         if (filters.requestedType != null && filters.bookTokens.isNotEmpty() && !filters.skipBookGate) {
@@ -710,14 +739,19 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // network call is attempted. Defaults to true so existing callers
     // keep working; the dialog passes its own connectivity state.
     suspend fun searchKeyword(query: String, isOnline: Boolean = true): BookSearchOutcome {
-        val key = cacheKey(query)
+        // Round 1 Area C: online state is part of the key, and a miss
+        // is never cached. Before, an offline miss (Gemini path
+        // skipped) or a not-ready miss stuck for the 10-min TTL and
+        // kept answering "Not available yet" after the net/data came
+        // back.
+        val key = cacheKey(query) + if (isOnline) "|online" else "|offline"
         searchCache[key]?.let { cached ->
             if (System.currentTimeMillis() - cached.atMillis < SEARCH_CACHE_TTL_MILLIS) {
                 return cached.outcome
             }
         }
         val outcome = searchKeywordUncached(query, isOnline = isOnline)
-        if (!outcome.searchFailed) {
+        if (!outcome.searchFailed && outcome.entries.isNotEmpty() && !outcome.dataNotReady) {
             searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
         }
         return outcome
@@ -1097,7 +1131,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         }
         // Fix 253: the suggest-titles instruction comes from qa_config
         // when present (owner-editable, no app update needed).
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         // Fix 301 Stage 2a (miss): AI understands the query (Urdu
         // script, Roman Urdu or English) and returns search terms → a
         // SECOND keyword pass through the same scorer + filters (Fix
@@ -1131,7 +1165,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 }
             }
         }
-        val titles = GeminiBookSuggest.suggestTitles(query, config.aiBookInstruction)
+        // Round 1 Area C: aiEnabled=false gates EVERY Gemini path,
+        // including suggestTitles — before, turning AI off still let
+        // this last-resort call run on a miss.
+        val titles = if (config.aiEnabled) {
+            GeminiBookSuggest.suggestTitles(query, config.aiBookInstruction)
+        } else {
+            emptyList()
+        }
         // Fix 288: the title lookups run CONCURRENTLY (async/awaitAll)
         // instead of one after another — up to 3 Firestore reads in
         // parallel. awaitAll keeps title order, so the merge below
@@ -1265,17 +1306,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // volumes" / "pehli N jild" / "first N volumes" — the user wants the
     // whole set (or its first N), not one book.
     internal fun isSetRequest(query: String): Boolean {
-        val lower = query.lowercase()
-        val hasVolumeWord = lower.contains("jild") || lower.contains("جلد") ||
-            lower.contains("volume")
+        // Round 1 Area C: word-boundary triggers — "all" inside
+        // "Allah"/"small" (or "kul" inside "kulliyat") next to a jild
+        // word used to fake a whole-set request.
+        val hasVolumeWord = containsWordTrigger(query, "jild") ||
+            containsWordTrigger(query, "jilden") ||
+            containsWordTrigger(query, "jildain") ||
+            containsWordTrigger(query, "جلد") ||
+            containsWordTrigger(query, "volume", allowPlural = true)
         if (!hasVolumeWord) return false
-        return lower.contains("tamam") || lower.contains("تمام") ||
-            lower.contains("saari") || lower.contains("sari") ||
-            lower.contains("ساری") || lower.contains("kul") ||
-            lower.contains("all") || lower.contains("poori") ||
-            lower.contains("puri") || lower.contains("پوری") ||
-            lower.contains("pehli") || lower.contains("پہلی") ||
-            lower.contains("first")
+        return containsWordTrigger(query, "tamam") || containsWordTrigger(query, "تمام") ||
+            containsWordTrigger(query, "saari") || containsWordTrigger(query, "sari") ||
+            containsWordTrigger(query, "ساری") || containsWordTrigger(query, "kul") ||
+            containsWordTrigger(query, "all") || containsWordTrigger(query, "poori") ||
+            containsWordTrigger(query, "puri") || containsWordTrigger(query, "پوری") ||
+            containsWordTrigger(query, "pehli") || containsWordTrigger(query, "پہلی") ||
+            containsWordTrigger(query, "first")
     }
 
     // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3; no number -> all.
@@ -1344,7 +1390,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // rerank that lands after a newer search is dropped), so this
     // function itself stays a pure reorder of the given entries.
     suspend fun rerankBooks(query: String, entries: List<BookEntry>): List<BookEntry> {
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         // Fix 301 Stage 2a (weak result): the background step the dialog
         // runs when Stage 1 was not decisive (aiFindable). AI understands
         // the query (any of the three scripts) → search terms → a SECOND
@@ -1426,7 +1472,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // when present, so the owner tunes it with no app update — the
     // built-in default in QaConfig applies otherwise.
     suspend fun rerankTopicBooks(topic: String, entries: List<BookEntry>): List<BookEntry> {
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         return rerankWithInstruction(topic, entries, config, config.aiBookTopicInstruction)
     }
 

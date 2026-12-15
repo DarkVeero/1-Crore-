@@ -356,7 +356,13 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             }
         }
         val outcome = searchKeywordUncached(question)
-        if (!outcome.searchFailed) {
+        // Round 1 Area C: never cache a miss. A miss while the data
+        // was still downloading / not ready (or before an AI/config
+        // change) used to stick for the 10-min TTL and keep showing
+        // "Not available yet" after the data landed.
+        if (!outcome.searchFailed && outcome.entries.isNotEmpty() &&
+            !outcome.dataNotReady && !outcome.downloading
+        ) {
             searchCache[key] = CachedSearch(outcome, System.currentTimeMillis())
         }
         return outcome
@@ -530,10 +536,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // question of one book, for the topic button under an answer card.
     // Fix 312: filtered to the asked topic when a query is passed —
     // see the filter below; a blank query keeps every question.
-    // Single-field where, no orderBy (ids are numbered, so doc order is
-    // natural; no composite index needed), limit 300 (largest book is
-    // 230). Light rows only — answers stay out of the list and load on
-    // tap, so opening a topic never carries megabytes of answers.
+    // Single-field where, ORDER BY id in the DAO. Round 1 Area C: no
+    // 300 cap — the largest book has 1,097 questions, and the cap cut
+    // the topic list (and its topic filter) to the first 300.
     // A failed read returns an empty list (the caller shows
     // "Not available yet"); it never throws out of the dialog.
     suspend fun getQuestionsByBook(
@@ -543,11 +548,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     ): List<QaTopicRow> {
         if (bookName.isBlank()) return emptyList()
         // Fix 303 (local search): Room equality fetch on bookName,
-        // limit 300 (largest book is 230). Light rows only — answers
-        // stay out of the list and load on tap, so opening a topic
-        // never carries megabytes of answers.
+        // uncapped (see DAO). The topic filter below runs over the
+        // whole book, not a truncated prefix.
         val rows = runCatching {
-            qaDao.getByBookName(bookName, 300)
+            qaDao.getByBookName(bookName)
         }.getOrNull() ?: return emptyList()
         // Fix 298: Room guarantees no order — sort the rows by their
         // numeric suffix in code, or "More on this topic" shows
@@ -621,7 +625,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // function itself stays a pure reorder of the given entries.
     suspend fun rerankAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
         if (entries.size < 2 || !GeminiBookSuggest.isAvailable()) return entries
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         if (!config.aiEnabled) return entries
         val orderedIds = GeminiBookSuggest.rerankIds(
             question,
@@ -650,7 +654,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     // the given entries unchanged; never throws.
     suspend fun aiFindAnswers(question: String, entries: List<QaEntry>): List<QaEntry> {
         if (!GeminiBookSuggest.isAvailable()) return entries
-        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig())
+        val config = runCatching { QaConfigStore.fetch(context) }.getOrDefault(QaConfig(aiEnabled = false))
         if (!config.aiEnabled) return entries
         return try {
             val found = GeminiBookSuggest.understandQuery(

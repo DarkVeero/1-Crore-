@@ -159,11 +159,14 @@ interface LocalQaDao {
     @Query("SELECT * FROM local_qa WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): LocalQaEntity?
 
-    // Fix 293 ("More on this topic"): every question of one book,
-    // limit 300 (largest book is 230). The caller sorts by the
-    // numeric id suffix in code, exactly as before.
-    @Query("SELECT * FROM local_qa WHERE bookName = :bookName LIMIT :limit")
-    suspend fun getByBookName(bookName: String, limit: Int): List<LocalQaEntity>
+    // Fix 293 ("More on this topic"): every question of one book.
+    // Round 1 Area C: the old LIMIT 300 silently cut the largest
+    // book (1,097 questions in starter v12) to its first 300 rows,
+    // so most of the topic list — and the topic filter over it —
+    // never saw the rest. No limit now; ORDER BY id gives a stable
+    // base order and the caller sorts by numeric id suffix.
+    @Query("SELECT * FROM local_qa WHERE bookName = :bookName ORDER BY id")
+    suspend fun getByBookName(bookName: String): List<LocalQaEntity>
 
     // Durood in Ask (owner order 12 Dec 2026): the durood entries
     // live in this same table under category "Durood", imported from
@@ -182,6 +185,9 @@ interface LocalQaDao {
 
     @Query("SELECT COUNT(*) FROM local_qa")
     suspend fun count(): Int
+
+    @Query("SELECT COUNT(*) FROM local_qa WHERE category = :category")
+    suspend fun countByCategory(category: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<LocalQaEntity>)

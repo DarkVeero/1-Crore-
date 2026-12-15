@@ -239,6 +239,7 @@ private fun ScheduledAnnouncementCard(
         AnnouncementAudience.ALL -> "Everyone"
         AnnouncementAudience.INCOMPLETE_DAILY_TARGET -> "Incomplete today"
         AnnouncementAudience.INACTIVE_DAYS -> "Inactive ${item.inactiveDaysThreshold} days"
+        AnnouncementAudience.UNKNOWN -> "Unknown audience (not shown)"
     }
     val linkifiedBody = remember(item.body, palette.accent) {
         buildLinkifiedAnnouncementBody(item.body, linkColor = palette.accent)

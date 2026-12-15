@@ -116,6 +116,27 @@ object LocalDataSync {
     const val KEY_DUROOD = "durood"
     const val DUROOD_CATEGORY = "Durood"
 
+    // Round 1 Area C: hard bounds for anything the manifest/server
+    // hands us. The owner cap is 5 MB per data file; 16 MB leaves
+    // headroom without letting a bad manifest fill the phone.
+    private const val MAX_DATA_FILE_BYTES = 16 * 1024 * 1024
+    private const val MAX_MANIFEST_BYTES = 256 * 1024
+    private const val MAX_DECOMPRESSED_BYTES = 96 * 1024 * 1024
+    private const val DOWNLOAD_DEADLINE_MILLIS = 3 * 60 * 1000L
+
+    // Round 1 Area C (JSON null): JSONObject.optString turns a JSON
+    // null into the TEXT "null" (yearUr/audience/volume are null on
+    // thousands of starter rows), which then showed as "null \u2022 null"
+    // subtitles and blocked the darja/audience fallbacks (a non-blank
+    // "null" darja/audience never falls through). Every nullable field
+    // is read through here: JSON null / missing -> fallback, a real
+    // string/number -> its text.
+    internal fun JSONObject.strOr(key: String, fallback: String = ""): String =
+        if (isNull(key)) fallback else optString(key, fallback)
+
+    internal fun JSONObject.strOrNull(key: String): String? =
+        strOr(key).takeIf { it.isNotBlank() }
+
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
     // assets at packaging, so the export script writes the raw
     // starter-vN.json into assets (see importBundledStarter). The
@@ -159,14 +180,34 @@ object LocalDataSync {
         val durood: ManifestFile? = null
     )
 
+    // Round 1 Area C: readiness is meta AND non-empty tables. Meta
+    // alone lied after an empty/partial import (meta written, tables
+    // empty) — Ask then said "Not available yet" forever instead of
+    // downloading, and syncFile's version check never re-imported.
     suspend fun isStarterReady(db: AppDatabase): Boolean =
-        runCatching { db.localDataMetaDao().getMeta(KEY_STARTER) != null }.getOrDefault(false)
+        runCatching {
+            db.localDataMetaDao().getMeta(KEY_STARTER) != null &&
+                db.localQaDao().count() > 0 && db.localBookDao().count() > 0
+        }.getOrDefault(false)
 
     suspend fun isBooksReady(db: AppDatabase): Boolean =
-        runCatching { db.localDataMetaDao().getMeta(KEY_BOOKS) != null }.getOrDefault(false)
+        runCatching {
+            db.localDataMetaDao().getMeta(KEY_BOOKS) != null &&
+                db.localBookDao().count() > 0
+        }.getOrDefault(false)
 
     suspend fun isDuroodReady(db: AppDatabase): Boolean =
-        runCatching { db.localDataMetaDao().getMeta(KEY_DUROOD) != null }.getOrDefault(false)
+        runCatching {
+            db.localDataMetaDao().getMeta(KEY_DUROOD) != null &&
+                db.localQaDao().countByCategory(DUROOD_CATEGORY) > 0
+        }.getOrDefault(false)
+
+    private suspend fun isFileReady(db: AppDatabase, key: String): Boolean = when (key) {
+        KEY_STARTER -> isStarterReady(db)
+        KEY_BOOKS -> isBooksReady(db)
+        KEY_DUROOD -> isDuroodReady(db)
+        else -> false
+    }
 
     // Idempotent: safe to call from app start on every launch. The
     // first call starts the background sync; later calls are no-ops
@@ -310,6 +351,7 @@ object LocalDataSync {
     // no network needed, idempotent (no-op once the row exists).
     private suspend fun backfillBooksMeta(db: AppDatabase) {
         val starter = db.localDataMetaDao().getMeta(KEY_STARTER) ?: return
+        if (db.localBookDao().count() == 0) return
         if (db.localDataMetaDao().getMeta(KEY_BOOKS) != null) return
         db.localDataMetaDao().upsert(
             LocalDataMetaEntity(
@@ -393,7 +435,9 @@ object LocalDataSync {
     ): Boolean {
         return try {
             val local = db.localDataMetaDao().getMeta(key)
-            if (local != null && local.version >= file.version) return true
+            // Round 1 Area C: a current version with empty tables is
+            // NOT done — fall through and re-download/re-import.
+            if (local != null && local.version >= file.version && isFileReady(db, key)) return true
             val gzBytes = downloadResumable(context, key, file) ?: return false
             if (gzBytes.size != file.bytes) {
                 Log.w(TAG, "File $key size mismatch: ${gzBytes.size} != ${file.bytes}")
@@ -456,6 +500,21 @@ object LocalDataSync {
             Log.w(TAG, "Starter books count mismatch: ${books.size} != ${file.booksCount}")
             return false
         }
+        // Round 1 Area C: never swap good data for an empty/blank/
+        // duplicate file, even when the manifest carries no counts
+        // (count checks above pass vacuously at 0). Duplicate ids
+        // would silently collapse in Room's REPLACE insert, so the
+        // table would hold fewer rows than the file claims.
+        if (qa.isEmpty() || (notes.isEmpty() && books.isEmpty())) {
+            Log.w(TAG, "Starter import rejected: empty qa=${qa.size} notes=${notes.size} books=${books.size}")
+            return false
+        }
+        if (qa.distinctBy { it.id }.size != qa.size ||
+            (notes + books).distinctBy { it.id }.size != notes.size + books.size
+        ) {
+            Log.w(TAG, "Starter import rejected: duplicate ids")
+            return false
+        }
         // FALLBACK (owner spec 15:23 — corrupt delta): the whole
         // import is ONE transaction — QA replace + notes merge +
         // books merge + meta upsert either all land or none do. A
@@ -504,6 +563,10 @@ object LocalDataSync {
             Log.w(TAG, "Books count mismatch: ${books.size} != ${file.booksCount}")
             return false
         }
+        if (books.isEmpty() || books.distinctBy { it.id }.size != books.size) {
+            Log.w(TAG, "Books import rejected: empty or duplicate ids (${books.size})")
+            return false
+        }
         // FALLBACK (owner spec 15:23 — corrupt delta): one
         // transaction, same as the starter — all or nothing, the
         // previous good catalog survives any failure mid-import.
@@ -537,7 +600,7 @@ object LocalDataSync {
             Log.w(TAG, "Durood count mismatch: ${durood.size} != ${file.duroodCount}")
             return false
         }
-        if (durood.isEmpty()) return false
+        if (durood.isEmpty() || durood.distinctBy { it.id }.size != durood.size) return false
         db.withTransaction {
             db.localQaDao().deleteByCategory(DUROOD_CATEGORY)
             db.localQaDao().insertAll(durood)
@@ -553,32 +616,32 @@ object LocalDataSync {
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
-            val id = obj.optString("id", "")
-            val nameUr = obj.optString("nameUr", "")
+            val id = obj.strOr("id", "")
+            val nameUr = obj.strOr("nameUr", "")
             if (id.isBlank() || nameUr.isBlank()) continue
             // Roman-Urdu name (owner order 12 Dec 2026 — Roman mein
             // likhe to bhi aaye): rides as questionEn/titleEn so a
             // Roman query hits the scorer's question-word signal
             // exactly like an Urdu query hits nameUr, and the card
             // title follows in English mode. Blank on an older file.
-            val nameRoman = obj.optString("nameRoman", "")
+            val nameRoman = obj.strOr("nameRoman", "")
             // arabicText is null on fazilat-only posters (58 of 136) —
             // optString would turn JSON null into the text "null",
             // so read it only when it really is a string. The text
             // itself is stored exactly as extracted, airaab and all.
             val arabicText = if (obj.opt("arabicText") is String) {
-                obj.optString("arabicText", "")
+                obj.strOr("arabicText", "")
             } else {
                 ""
             }
-            val fazilatUr = obj.optString("fazilatUr", "")
-            val riwayatUr = obj.optString("riwayatUr", "")
+            val fazilatUr = obj.strOr("fazilatUr", "")
+            val riwayatUr = obj.strOr("riwayatUr", "")
             // The card already prefixes "Source: " — drop the
             // poster's own "حوالہ:" label so it never reads twice.
             // The hawala itself is shown exactly as on the poster;
             // entries without one keep a blank reference and the
             // card hides the Source line (no invented hawala).
-            val hawalaUr = obj.optString("hawalaUr", "").trim()
+            val hawalaUr = obj.strOr("hawalaUr", "").trim()
                 .removePrefix("حوالہ:")
                 .removePrefix("حوالہ :")
                 .trim()
@@ -638,15 +701,22 @@ object LocalDataSync {
         val files = root.optJSONObject("files") ?: return null
         fun parseFile(key: String): ManifestFile? {
             val obj = files.optJSONObject(key) ?: return null
-            val url = obj.optString("url", "")
+            val url = obj.strOr("url", "")
             // The bundled manifest has no URL (the file is an asset);
             // the remote manifest must have one. The durood file is
             // download-only (never bundled), so it needs one too.
             if ((key == KEY_BOOKS || key == KEY_DUROOD) && !url.startsWith("https://")) return null
             val entries = obj.optJSONObject("entries")
+            // Round 1 Area C: a manifest entry with no/oversized byte
+            // count or a malformed hash is not downloadable — reject
+            // the entry instead of trusting it as a size bound.
+            val declaredBytes = obj.optInt("bytes", 0)
+            val declaredSha = obj.strOr("sha256", "")
+            if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return null
+            if (!declaredSha.matches(Regex("[0-9a-fA-F]{64}"))) return null
             return ManifestFile(
                 url = url,
-                sha256 = obj.optString("sha256", ""),
+                sha256 = obj.strOr("sha256", ""),
                 bytes = obj.optInt("bytes", 0),
                 // Per-file version when the manifest carries one,
                 // otherwise the manifest's own version.
@@ -674,7 +744,19 @@ object LocalDataSync {
         }
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
-            return connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            // Round 1 Area C: the manifest is a few hundred bytes; cap
+            // the read so a wrong/hostile URL cannot stream forever.
+            val bytes = connection.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var read: Int
+                while (input.read(buffer).also { read = it } != -1) {
+                    if (out.size() + read > MAX_MANIFEST_BYTES) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+            return bytes.toString(Charsets.UTF_8)
         } finally {
             connection.disconnect()
         }
@@ -707,8 +789,27 @@ object LocalDataSync {
             partFile.delete()
             downloaded = 0
         }
+        // Round 1 Area C: a COMPLETE part file (app killed after the
+        // last byte, before import) must be verified and used as-is.
+        // Before, it sent Range: bytes=<full>- , got 416, and DELETED
+        // the complete file, restarting the whole download.
+        if (downloaded == file.bytes.toLong() && downloaded > 0L) {
+            val bytes = runCatching { partFile.readBytes() }.getOrNull()
+            if (bytes != null && sha256Hex(bytes) == file.sha256.lowercase()) {
+                partFile.delete()
+                return bytes
+            }
+            partFile.delete()
+            downloaded = 0
+        }
+        // Round 1 Area C: one pass has a deadline, so a trickling
+        // server cannot hold the sync (and its retry chain) forever;
+        // the part file keeps progress for the next trigger.
+        val deadlineMillis = System.currentTimeMillis() + DOWNLOAD_DEADLINE_MILLIS
         var attempt = 0
-        while (attempt < MAX_DOWNLOAD_ATTEMPTS_PER_PASS) {
+        while (attempt < MAX_DOWNLOAD_ATTEMPTS_PER_PASS &&
+            System.currentTimeMillis() < deadlineMillis
+        ) {
             attempt++
             try {
                 val connection = (URL(file.url).openConnection() as HttpURLConnection).apply {
@@ -741,6 +842,20 @@ object LocalDataSync {
                         // the end (the file shrank, or the part is
                         // stale) — restart.
                         416 -> {
+                            // Round 1 Area C: 416 on a complete part
+                            // means "you already have it all" — verify
+                            // and use it instead of deleting it.
+                            if (partFile.exists() &&
+                                partFile.length() == file.bytes.toLong()
+                            ) {
+                                val bytes = runCatching { partFile.readBytes() }.getOrNull()
+                                if (bytes != null &&
+                                    sha256Hex(bytes) == file.sha256.lowercase()
+                                ) {
+                                    partFile.delete()
+                                    return bytes
+                                }
+                            }
                             Log.i(TAG, "File $key: Range not satisfiable, restarting")
                             partFile.delete()
                             downloaded = 0
@@ -748,8 +863,30 @@ object LocalDataSync {
                         }
                         else -> throw IllegalStateException("HTTP $code for ${file.url}")
                     }
+                    // Round 1 Area C: stream with a hard size cap
+                    // (never write past the manifest byte count) and
+                    // the pass deadline — copyTo had neither, so a
+                    // hostile/broken server could fill the cache.
                     FileOutputStream(partFile, /* append = */ downloaded > 0).use { out ->
-                        connection.inputStream.use { input -> input.copyTo(out) }
+                        connection.inputStream.use { input ->
+                            val buffer = ByteArray(8192)
+                            var total = downloaded
+                            var read: Int
+                            while (input.read(buffer).also { read = it } != -1) {
+                                if (total + read > file.bytes) {
+                                    throw IllegalStateException(
+                                        "File $key exceeds manifest size ${file.bytes}"
+                                    )
+                                }
+                                if (System.currentTimeMillis() > deadlineMillis) {
+                                    throw IllegalStateException(
+                                        "File $key download deadline exceeded"
+                                    )
+                                }
+                                out.write(buffer, 0, read)
+                                total += read
+                            }
+                        }
                     }
                     downloaded = partFile.length()
                 } finally {
@@ -810,8 +947,19 @@ object LocalDataSync {
     private const val DOWNLOAD_RETRY_DELAY_MILLIS = 2_000L
 
     private fun gunzipToString(gzBytes: ByteArray): String {
+        // Round 1 Area C: cap the decompressed size (zip-bomb guard);
+        // a real starter is well under this.
         GZIPInputStream(ByteArrayInputStream(gzBytes)).use { gzip ->
-            return gzip.readBytes().toString(Charsets.UTF_8)
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var read: Int
+            while (gzip.read(buffer).also { read = it } != -1) {
+                if (out.size() + read > MAX_DECOMPRESSED_BYTES) {
+                    throw IllegalStateException("Decompressed data file too large")
+                }
+                out.write(buffer, 0, read)
+            }
+            return out.toByteArray().toString(Charsets.UTF_8)
         }
     }
 
@@ -825,29 +973,33 @@ object LocalDataSync {
         val out = ArrayList<LocalQaEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
+            // Round 1 Area C: a blank-id row can never be searched or
+            // opened; dropping it makes the manifest count check
+            // reject the file instead of importing a dead row.
+            if (obj.strOr("id", "").isBlank()) continue
             out.add(
                 LocalQaEntity(
-                    id = obj.optString("id", ""),
-                    question = obj.optString("question", ""),
-                    answer = obj.optString("answer", ""),
-                    answerEn = obj.optString("answerEn", ""),
-                    answerAr = obj.optString("answerAr", ""),
-                    questionEn = obj.optString("questionEn", ""),
-                    questionAr = obj.optString("questionAr", ""),
-                    questionUr = obj.optString("questionUr", ""),
-                    referenceEn = obj.optString("referenceEn", ""),
-                    referenceAr = obj.optString("referenceAr", ""),
-                    title = obj.optString("title", ""),
-                    titleEn = obj.optString("titleEn", ""),
-                    titleAr = obj.optString("titleAr", ""),
-                    bookName = obj.optString("bookName", ""),
-                    reference = obj.optString("reference", ""),
-                    category = obj.optString("category", ""),
-                    duroodTextAr = obj.optString("duroodTextAr", ""),
-                    linkedDuroodId = obj.optString("linkedDuroodId", ""),
-                    linkedDuroodLabel = obj.optString("linkedDuroodLabel", ""),
-                    bookDownloadUrl = obj.optString("bookDownloadUrl", ""),
-                    bookPageUrl = obj.optString("bookPageUrl", ""),
+                    id = obj.strOr("id", ""),
+                    question = obj.strOr("question", ""),
+                    answer = obj.strOr("answer", ""),
+                    answerEn = obj.strOr("answerEn", ""),
+                    answerAr = obj.strOr("answerAr", ""),
+                    questionEn = obj.strOr("questionEn", ""),
+                    questionAr = obj.strOr("questionAr", ""),
+                    questionUr = obj.strOr("questionUr", ""),
+                    referenceEn = obj.strOr("referenceEn", ""),
+                    referenceAr = obj.strOr("referenceAr", ""),
+                    title = obj.strOr("title", ""),
+                    titleEn = obj.strOr("titleEn", ""),
+                    titleAr = obj.strOr("titleAr", ""),
+                    bookName = obj.strOr("bookName", ""),
+                    reference = obj.strOr("reference", ""),
+                    category = obj.strOr("category", ""),
+                    duroodTextAr = obj.strOr("duroodTextAr", ""),
+                    linkedDuroodId = obj.strOr("linkedDuroodId", ""),
+                    linkedDuroodLabel = obj.strOr("linkedDuroodLabel", ""),
+                    bookDownloadUrl = obj.strOr("bookDownloadUrl", ""),
+                    bookPageUrl = obj.strOr("bookPageUrl", ""),
                     keywordsNormJson = stringListJson(obj.optJSONArray("keywordsNorm")),
                     keywordsNormText = com.example.data.local.keywordsToText(
                         stringList(obj.optJSONArray("keywordsNorm"))
@@ -868,32 +1020,33 @@ object LocalDataSync {
         val out = ArrayList<LocalBookEntity>(array.length())
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
+            if (obj.strOr("docId", "").isBlank() && obj.strOr("id", "").isBlank()) continue
             val keywords = stringList(obj.optJSONArray("keywords"))
             out.add(
                 LocalBookEntity(
                     // Firestore mode writes docId; the dumps carry
                     // docId too — fall back to "id" just in case.
-                    id = obj.optString("docId", "").ifBlank { obj.optString("id", "") },
-                    title = obj.optString("title", ""),
-                    type = obj.optString("type", "book"),
-                    source = obj.optString("source", "drive"),
-                    driveUrl = obj.optString("driveUrl", ""),
-                    downloadUrl = obj.optString("downloadUrl", ""),
-                    coverUrl = obj.optString("coverUrl", ""),
-                    bookName = obj.optString("bookName", ""),
-                    topic = obj.optString("topic", ""),
-                    darja = obj.optString("darja", ""),
-                    volume = obj.optString("volume", "").takeIf { it.isNotBlank() },
+                    id = obj.strOr("docId", "").ifBlank { obj.strOr("id", "") },
+                    title = obj.strOr("title", ""),
+                    type = obj.strOr("type", "book").ifBlank { "book" },
+                    source = obj.strOr("source", "drive").ifBlank { "drive" },
+                    driveUrl = obj.strOr("driveUrl", ""),
+                    downloadUrl = obj.strOr("downloadUrl", ""),
+                    coverUrl = obj.strOr("coverUrl", ""),
+                    bookName = obj.strOr("bookName", ""),
+                    topic = obj.strOr("topic", ""),
+                    darja = obj.strOr("darja", ""),
+                    volume = obj.strOrNull("volume"),
                     // Fix 322 Step 12: a bare 4-digit calendar year
                     // ("2022", 157 books in v12) is not a course year —
                     // it used to land in the course-year slot of the
                     // BookCard subtitle ("2022 • Book"). Course years
                     // are words ("Second year", "General"), never bare
                     // digits, so drop pure 4-digit years at import.
-                    year = obj.optString("year", "").takeIf { it.isNotBlank() && !(it.length == 4 && it.all { c -> c.isDigit() }) },
-                    yearUr = obj.optString("yearUr", "").takeIf { it.isNotBlank() },
-                    audience = obj.optString("audience", "").takeIf { it.isNotBlank() },
-                    language = obj.optString("language", "ur"),
+                    year = obj.strOrNull("year")?.takeIf { !(it.length == 4 && it.all { c -> c.isDigit() }) },
+                    yearUr = obj.strOrNull("yearUr"),
+                    audience = obj.strOrNull("audience"),
+                    language = obj.strOr("language", "ur").ifBlank { "ur" },
                     sizeBytes = obj.optLong("sizeBytes", 0L),
                     sizeMB = obj.optDouble("sizeMB", 0.0),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
@@ -924,6 +1077,7 @@ object LocalDataSync {
     private fun stringList(array: JSONArray?): List<String> {
         if (array == null) return emptyList()
         return (0 until array.length())
+            .filter { !array.isNull(it) }
             .mapNotNull { array.optString(it).takeIf { s -> s.isNotEmpty() } }
     }
 

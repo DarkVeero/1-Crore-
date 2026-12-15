@@ -85,7 +85,14 @@ class GroupWeeklyTop3Worker(
 
     override suspend fun doWork(): Result {
         val context = applicationContext
-        if (!ReminderScheduler.areNotificationsAllowed(context)) return Result.success()
+        // Round 1 Area C: gate on Top 3's OWN channel (created
+        // first), not the reminder channel — and return without
+        // marking fired, so re-enabling the channel lets a later
+        // run still post this week's Top 3.
+        ensureNotificationChannel(context)
+        if (!ReminderScheduler.areNotificationsAllowed(context, CHANNEL_ID)) {
+            return Result.success()
+        }
         val currentUser = Firebase.auth.currentUser ?: return Result.success()
         val today = LocalDate.now()
         val closedWeekKey = GroupLogic.currentIsoWeekKey(today.minusDays(7))
@@ -143,11 +150,11 @@ class GroupWeeklyTop3Worker(
         }
         val topThree = rankClosedWeekTopThree(totals)
         if (topThree.isEmpty()) return false
-        postNotification(context, group, formatTopThreeMessage(topThree))
-        return true
+        // Only a notification that actually posted counts as fired.
+        return postNotification(context, group, formatTopThreeMessage(topThree))
     }
 
-    private fun postNotification(context: Context, group: GroupItem, message: String) {
+    private fun postNotification(context: Context, group: GroupItem, message: String): Boolean {
         val appContext = context.applicationContext
         val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -167,10 +174,13 @@ class GroupWeeklyTop3Worker(
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
             .build()
-        try {
+        return try {
             NotificationManagerCompat.from(appContext).notify(notificationIdFor(group), notification)
+            true
         } catch (_: SecurityException) {
-            // Permission revoked between the check and the post — skip silently.
+            // Permission revoked between the check and the post — not
+            // fired; a later run can still post it.
+            false
         }
     }
 

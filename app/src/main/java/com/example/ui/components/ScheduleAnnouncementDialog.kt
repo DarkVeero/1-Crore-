@@ -166,7 +166,7 @@ fun ScheduleAnnouncementDialog(
                 )
                 Text(
                     text = if (isUrgent) {
-                        "URGENT: bypasses 10-min gap, $dailyCap/day and 21/week caps; shows immediately."
+                        "URGENT: bypasses $dailyCap/day and 21/week caps; the 10-min gap still applies."
                     } else {
                         "Respects 10-min gap, max $dailyCap/day and 21/week caps."
                     },
@@ -422,7 +422,7 @@ fun ScheduleAnnouncementDialog(
                                 }
                             }
                             Text(
-                                text = "Bypass 10-min gap, $dailyCap/day & 21/week caps; shows immediately",
+                                text = "Bypasses $dailyCap/day & 21/week caps; 10-min gap still applies",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.onCardSubtext
                             )

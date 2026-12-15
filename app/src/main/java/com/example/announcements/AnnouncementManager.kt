@@ -36,11 +36,20 @@ enum class AnnouncementAction(val wireValue: String) {
 enum class AnnouncementAudience(val wireValue: String) {
     ALL("all"),
     INCOMPLETE_DAILY_TARGET("incomplete_today"),
-    INACTIVE_DAYS("inactive_days");
+    INACTIVE_DAYS("inactive_days"),
+    // Round 1 Area C: an unrecognised audience value (typo, new
+    // server value this build does not know) fails CLOSED — it used
+    // to fall back to ALL, so a targeted announcement went to
+    // everyone. Never created by the owner form; never eligible.
+    UNKNOWN("unknown");
 
     companion object {
         fun fromString(raw: String?): AnnouncementAudience {
             return when (raw?.trim()?.lowercase(Locale.US)) {
+                // Missing/blank keeps the legacy meaning: docs written
+                // before targeting existed are for everyone.
+                null, "", "all", "everyone", "everybody" -> ALL
+
                 "incomplete_today",
                 "incomplete_daily_target",
                 "incomplete_target",
@@ -52,7 +61,7 @@ enum class AnnouncementAudience(val wireValue: String) {
                 "not_opened_in_days",
                 "inactive_for_days" -> INACTIVE_DAYS
 
-                else -> ALL
+                else -> UNKNOWN
             }
         }
     }
@@ -296,23 +305,28 @@ data class AnnouncementItem(
         const val ONE_DAY_MILLIS = 24L * 60L * 60L * 1000L
 
         fun fromJsonObject(obj: JSONObject): AnnouncementItem? {
-            val id = obj.optString("id").trim()
+            // Round 1 Area C: optString turns JSON null into the text
+            // "null" — a stored copy with a null field must reload as
+            // blank/absent, never as the word null.
+            fun str(key: String, fallback: String = ""): String =
+                if (obj.isNull(key)) fallback else obj.optString(key, fallback)
+            val id = str("id").trim()
             if (id.isEmpty()) return null
             val cloudPublished = obj.optBoolean("cloudPublished", true)
             val dataMap = mutableMapOf<String, Any?>(
-                "title" to obj.optString("title", ""),
-                "body" to obj.optString("body", ""),
-                "imageUrl" to obj.optString("imageUrl", "").takeIf { it.isNotBlank() },
-                "buttonText" to obj.optString("buttonText", "").takeIf { it.isNotBlank() },
-                "buttonAction" to obj.optString("buttonAction", "none"),
-                "buttonUrl" to obj.optString("buttonUrl", "").takeIf { it.isNotBlank() },
+                "title" to str("title"),
+                "body" to str("body"),
+                "imageUrl" to str("imageUrl").takeIf { it.isNotBlank() },
+                "buttonText" to str("buttonText").takeIf { it.isNotBlank() },
+                "buttonAction" to str("buttonAction", "none"),
+                "buttonUrl" to str("buttonUrl").takeIf { it.isNotBlank() },
                 "startAtMillis" to obj.optLong("startAtMillis", 0L),
                 "endAtMillis" to obj.optLong("endAtMillis", Long.MAX_VALUE),
                 "maxShowsPerDay" to obj.optInt("maxShowsPerDay", DEFAULT_MAX_SHOWS_PER_DAY),
                 "maxShowsPerWeek" to obj.optInt("maxShowsPerWeek", DEFAULT_MAX_SHOWS_PER_WEEK),
                 "priority" to obj.optInt("priority", 0),
                 "scheduledAtMillis" to obj.optLong("scheduledAtMillis", 0L),
-                "targetAudience" to obj.optString("targetAudience", AnnouncementAudience.ALL.wireValue),
+                "targetAudience" to str("targetAudience", AnnouncementAudience.ALL.wireValue),
                 "inactiveDaysThreshold" to obj.optInt("inactiveDaysThreshold", DEFAULT_INACTIVE_DAYS_THRESHOLD),
                 "isUrgent" to obj.optBoolean("isUrgent", false),
                 // Fix 297: round-trip the "sirf ek martaba" option.
@@ -322,7 +336,7 @@ data class AnnouncementItem(
                 // copy reloads as active with version 0.
                 "active" to obj.optBoolean("active", true),
                 "updatedAtMillis" to obj.optLong("updatedAtMillis", 0L),
-                "authorEmail" to obj.optString("authorEmail", "")
+                "authorEmail" to str("authorEmail")
             )
             val item = AnnouncementParser.parseAnnouncementDocument(
                 id = id,
@@ -1012,10 +1026,19 @@ object AnnouncementFrequencyStore {
     // Used by the notification-tap path, which deliberately does not
     // apply the full eligibility caps (a tap is a fresh show cycle).
     // Unknown start (<= 0, legacy data) never blocks.
+    // Round 1 Area C: the show-once day is the later of the start
+    // day and the last edit day. A typo edit the NEXT day is a new
+    // version that must re-show (owner rule); before, the start-day
+    // check blocked it forever. An edit before a future start does
+    // not move the day earlier (max), and a version already shown
+    // still never repeats (hasShownVersion / shownThisVersion).
+    fun showOnceDayMillis(announcement: AnnouncementItem): Long =
+        maxOf(announcement.effectiveStartAtMillis, announcement.updatedAtMillis)
+
     fun isShowOnceExpired(announcement: AnnouncementItem, nowMillis: Long = System.currentTimeMillis()): Boolean {
         if (!announcement.showOnce) return false
-        if (announcement.effectiveStartAtMillis <= 0L) return false
-        return pktLocalDate(announcement.effectiveStartAtMillis) != pktLocalDate(nowMillis)
+        if (showOnceDayMillis(announcement) <= 0L) return false
+        return pktLocalDate(showOnceDayMillis(announcement)) != pktLocalDate(nowMillis)
     }
 
     // Fix 322 Step 3 (9 Dec 2026, full A–Z audit): the tray-tap path
@@ -1097,13 +1120,17 @@ object AnnouncementFrequencyStore {
     ): Boolean {
         return when (announcement.targetAudience) {
             AnnouncementAudience.ALL -> true
+            // Round 1 Area C: unknown audience and unknown user state
+            // both fail closed — a targeted announcement must not
+            // show to someone we cannot prove is in the audience.
+            AnnouncementAudience.UNKNOWN -> false
             AnnouncementAudience.INCOMPLETE_DAILY_TARGET -> {
-                if (audienceContext == null) return true
+                if (audienceContext == null) return false
                 val target = audienceContext.dailyTarget.coerceAtLeast(1).toLong()
                 audienceContext.todayCount < target
             }
             AnnouncementAudience.INACTIVE_DAYS -> {
-                if (audienceContext == null) return true
+                if (audienceContext == null) return false
                 if (audienceContext.todayCount > 0L) {
                     return false
                 }
@@ -1123,10 +1150,18 @@ object AnnouncementFrequencyStore {
         }
     }
 
+    // Round 1 Area C: the cached audience context carries when it
+    // was written. todayCount is only true for its own local date,
+    // and even same-day it goes stale as the user counts — an
+    // unstamped/yesterday/old cache used to decide eligibility.
+    private const val AUDIENCE_CACHE_MAX_AGE_MILLIS = 2L * 60L * 60L * 1000L
+
     fun cacheAudienceContext(
         context: Context,
         userId: String,
-        audienceContext: AnnouncementAudienceContext
+        audienceContext: AnnouncementAudienceContext,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault()
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val obj = JSONObject().apply {
@@ -1136,23 +1171,44 @@ object AnnouncementFrequencyStore {
             if (!audienceContext.latestActiveDateKey.isNullOrBlank()) {
                 put("latestActiveDateKey", audienceContext.latestActiveDateKey)
             }
+            put("cachedAtMillis", nowMillis)
+            put(
+                "cachedDateKey",
+                Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
+            )
         }
         prefs.edit().putString(audienceContextKey(userId), obj.toString()).apply()
     }
 
     fun readCachedAudienceContext(
         context: Context,
-        userId: String
+        userId: String,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault()
     ): AnnouncementAudienceContext? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(audienceContextKey(userId), null) ?: return null
         return try {
             val obj = JSONObject(raw)
+            val cachedAtMillis = obj.optLong("cachedAtMillis", 0L)
+            val cachedDateKey = if (obj.isNull("cachedDateKey")) "" else obj.optString("cachedDateKey", "")
+            val todayKey = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
+            // Legacy unstamped cache, another date, a future stamp
+            // (clock moved), or too old: not evidence about today.
+            if (cachedAtMillis <= 0L || cachedDateKey != todayKey ||
+                nowMillis - cachedAtMillis !in 0..AUDIENCE_CACHE_MAX_AGE_MILLIS
+            ) {
+                return null
+            }
             AnnouncementAudienceContext(
                 todayCount = obj.optLong("todayCount", 0L),
                 dailyTarget = obj.optInt("dailyTarget", 2600),
                 lastActiveAtMillis = obj.optLong("lastActiveAtMillis", 0L),
-                latestActiveDateKey = obj.optString("latestActiveDateKey", "").takeIf { it.isNotBlank() }
+                latestActiveDateKey = if (obj.isNull("latestActiveDateKey")) {
+                    null
+                } else {
+                    obj.optString("latestActiveDateKey", "").takeIf { it.isNotBlank() }
+                }
             )
         } catch (_: Exception) {
             null
@@ -1224,7 +1280,7 @@ object AnnouncementFrequencyStore {
         // covers both the popup and the push. The start day is the
         // PKT calendar day (Fix 298), not UTC.
         if (announcement.showOnce) {
-            if (pktLocalDate(announcement.effectiveStartAtMillis) != pktLocalDate(nowMillis)) {
+            if (pktLocalDate(showOnceDayMillis(announcement)) != pktLocalDate(nowMillis)) {
                 return false
             }
             val shownThisVersion = if (announcement.updatedAtMillis > 0L) {

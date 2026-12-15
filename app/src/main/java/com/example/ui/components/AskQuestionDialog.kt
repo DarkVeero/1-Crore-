@@ -454,7 +454,14 @@ fun AskQuestionDialog(
     val pageEntries = results.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
     // Fix 249: same paging for book results.
     // Fix 252: filtered by the language chips above (Urdu by default).
-    val filteredBookResults = if (bookLangFilter == "all") bookResults else bookResults.filter { it.language == bookLangFilter }
+    // Round 1 Area C: the default Urdu filter must not hide a book
+    // that exists only in another language (Arabic/English/Pashto) —
+    // that showed "Not available yet" for a book the search HAD
+    // found. When the picked language has nothing but other
+    // languages do, show those (with the notice below) instead.
+    val langFilteredBookResults = if (bookLangFilter == "all") bookResults else bookResults.filter { it.language == bookLangFilter }
+    val bookLangFallback = langFilteredBookResults.isEmpty() && bookResults.isNotEmpty()
+    val filteredBookResults = if (bookLangFallback) bookResults else langFilteredBookResults
     val bookTotalPages = if (filteredBookResults.isEmpty()) 0 else (filteredBookResults.size + QA_PAGE_SIZE - 1) / QA_PAGE_SIZE
     val bookPageEntries = filteredBookResults.drop(page * QA_PAGE_SIZE).take(QA_PAGE_SIZE)
 
@@ -1203,7 +1210,7 @@ fun AskQuestionDialog(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            listOf("all" to "All", "ur" to "اردو", "en" to "English", "ar" to "عربی").forEach { (code, label) ->
+                            listOf("all" to "All", "ur" to "اردو", "en" to "English", "ar" to "عربی", "ps" to "پښتو").forEach { (code, label) ->
                                 TextButton(
                                     onClick = { bookLangFilter = code; page = 0 },
                                     modifier = Modifier.testTag("ask_book_lang_$code")
@@ -1454,7 +1461,7 @@ fun AskQuestionDialog(
                                 val topicCountText = when (answerLang) {
                                     QaAnswerLang.URDU -> "${topicRows.size} سوالات"
                                     QaAnswerLang.ENGLISH -> "${topicRows.size} questions"
-                                    QaAnswerLang.ARABIC -> "${topicRows.size} أسئلة"
+                                    QaAnswerLang.ARABIC -> "${topicRows.size} أَسْئِلَةٌ"
                                 }
                                 Text(
                                     text = topicCountText,
@@ -1521,10 +1528,24 @@ fun AskQuestionDialog(
                                     Text(text = "← Back", color = palette.onCard)
                                 }
                             }
-                            val topicBooks = if (bookLangFilter == "all") {
+                            val langTopicBooks = if (bookLangFilter == "all") {
                                 bookTopicResults
                             } else {
                                 bookTopicResults.filter { it.language == bookLangFilter }
+                            }
+                            // Round 1 Area C: same other-language
+                            // fallback as the main book results.
+                            val topicLangFallback =
+                                langTopicBooks.isEmpty() && bookTopicResults.isNotEmpty()
+                            val topicBooks =
+                                if (topicLangFallback) bookTopicResults else langTopicBooks
+                            if (topicLangFallback && !bookTopicLoading) {
+                                Text(
+                                    text = "No books in the selected language — showing other languages.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.onCardSubtext,
+                                    modifier = Modifier.testTag("book_topic_lang_fallback_notice")
+                                )
                             }
                             if (bookTopicLoading) {
                                 Row(
@@ -1559,7 +1580,7 @@ fun AskQuestionDialog(
                                 val bookTopicCountText = when (answerLang) {
                                     QaAnswerLang.URDU -> "${topicBooks.size} کتابیں"
                                     QaAnswerLang.ENGLISH -> "${topicBooks.size} books"
-                                    QaAnswerLang.ARABIC -> "${topicBooks.size} كتب"
+                                    QaAnswerLang.ARABIC -> "${topicBooks.size} كُتُبٌ"
                                 }
                                 Text(
                                     text = bookTopicCountText,
@@ -1594,6 +1615,16 @@ fun AskQuestionDialog(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("ask_dialog_downloading")
+                                )
+                            }
+                            if (bookLangFallback) {
+                                Text(
+                                    text = "No books in the selected language — showing other languages.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.onCardSubtext,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ask_book_lang_fallback_notice")
                                 )
                             }
                             if (filteredBookResults.isEmpty()) {
@@ -2013,7 +2044,7 @@ private fun QaAnswerCard(
                 val (moreLabel, lessLabel) = when (answerLang) {
                     QaAnswerLang.URDU -> "مزید پڑھیں" to "کم دکھائیں"
                     QaAnswerLang.ENGLISH -> "Read more" to "Read less"
-                    QaAnswerLang.ARABIC -> "اقرأ المزيد" to "اقرأ أقل"
+                    QaAnswerLang.ARABIC -> "اِقْرَأِ الْمَزِيدَ" to "اِقْرَأْ أَقَلَّ"
                 }
                 TextButton(
                     onClick = onToggleExpand,
@@ -2036,7 +2067,7 @@ private fun QaAnswerCard(
                 val readPageLabel = when (answerLang) {
                     QaAnswerLang.URDU -> "اس صفحے پر پڑھیں"
                     QaAnswerLang.ENGLISH -> "Read this page"
-                    QaAnswerLang.ARABIC -> "اقرأ هذه الصفحة"
+                    QaAnswerLang.ARABIC -> "اِقْرَأْ هٰذِهِ الصَّفْحَةَ"
                 }
                 Text(
                     text = readPageLabel,
@@ -2095,7 +2126,7 @@ private fun QaAnswerCard(
                     val downloadBookLabel = when (answerLang) {
                         QaAnswerLang.URDU -> "کتاب ڈاؤن لوڈ کریں"
                         QaAnswerLang.ENGLISH -> "Download Book"
-                        QaAnswerLang.ARABIC -> "تنزيل الكتاب"
+                        QaAnswerLang.ARABIC -> "تَنْزِيلُ الْكِتَابِ"
                     }
                     BlackPillButton(
                         text = downloadBookLabel,
@@ -2114,7 +2145,7 @@ private fun QaAnswerCard(
                     val topicLabel = when (answerLang) {
                         QaAnswerLang.URDU -> "اس موضوع پر مزید"
                         QaAnswerLang.ENGLISH -> "More on this topic"
-                        QaAnswerLang.ARABIC -> "المزيد حول هذا الموضوع"
+                        QaAnswerLang.ARABIC -> "الْمَزِيدُ حَوْلَ هٰذَا الْمَوْضُوعِ"
                     }
                     BlackPillButton(
                         text = topicLabel,
@@ -2272,15 +2303,20 @@ private fun BookCard(
         if (num != null) "Jild $num" else raw
     }
     val subtitle = listOfNotNull(
-        entry.year,
-        volumeLabel,
+        entry.year?.takeIf { it.isNotBlank() && it != "null" },
+        volumeLabel?.takeIf { it.isNotBlank() && it != "null" },
         typeLabel,
         sizeText.ifBlank { null }
     ).joinToString(" • ")
+    // Round 1 Area C: Pashto books exist in the catalog (language
+    // "ps") and were badged اردو; an unknown code shows itself
+    // instead of a wrong Urdu label.
     val langLabel = when (entry.language) {
         "ar" -> "عربی"
         "en" -> "English"
-        else -> "اردو"
+        "ps" -> "پښتو"
+        "ur", "" -> "اردو"
+        else -> entry.language.uppercase()
     }
     Surface(
         color = palette.cardSurface,
@@ -2359,7 +2395,7 @@ private fun BookCard(
                         val topicLabel = when (answerLang) {
                             QaAnswerLang.URDU -> "اس موضوع پر مزید"
                             QaAnswerLang.ENGLISH -> "More on this topic"
-                            QaAnswerLang.ARABIC -> "المزيد حول هذا الموضوع"
+                            QaAnswerLang.ARABIC -> "الْمَزِيدُ حَوْلَ هٰذَا الْمَوْضُوعِ"
                         }
                         BlackPillButton(
                             text = topicLabel,

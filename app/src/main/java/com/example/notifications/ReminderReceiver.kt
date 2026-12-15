@@ -10,13 +10,17 @@ import kotlinx.coroutines.launch
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val slot = intent.getIntExtra(ReminderScheduler.EXTRA_SLOT, 1)
+        val triggerMillis = intent
+            .getLongExtra(ReminderScheduler.EXTRA_TRIGGER_MILLIS, 0L)
+            .takeIf { it > 0L }
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 ReminderScheduler.evaluateAndSendReminder(
                     context = context,
                     slotOverride = slot,
-                    allowCatchUp = false
+                    allowCatchUp = false,
+                    expectedTriggerMillis = triggerMillis
                 )
             } catch (e: Exception) {
                 // Bug-hunt 6 Dec 2026: the receiver coroutine had

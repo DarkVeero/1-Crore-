@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.workDataOf
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.sync.SyncWorker
@@ -199,7 +200,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // after the 10-min gap and re-dispatches any still-due saved
         // item. KEEP dedupes repeat receipts; a handled receipt is a
         // no-op for the worker (dispatched flag set, nothing due).
-        AnnouncementFcmRetryWorker.enqueue(applicationContext)
+        AnnouncementFcmRetryWorker.enqueue(applicationContext, parsedItem.id)
 
         // S-P3-2: the old runBlocking held the FCM messaging thread until
         // the whole handler finished (DB reads + caps + notification), and
@@ -238,7 +239,14 @@ class AnnouncementFcmRetryWorker(
 
     override suspend fun doWork(): Result {
         return runCatching {
-            AnnouncementScheduledDispatcher.dispatchDueAnnouncements(applicationContext)
+            // Round 1 Area C: the retry is per announcement id (see
+            // enqueue) — dispatch that one; a legacy work item with
+            // no id still sweeps everything due.
+            val announcementId = inputData.getString(KEY_ANNOUNCEMENT_ID)
+            AnnouncementScheduledDispatcher.dispatchDueAnnouncements(
+                applicationContext,
+                specificAnnouncementId = announcementId
+            )
             // Fix (Round 11 C-NEW-7): the +10 min retry is one-shot — a
             // daily-cap-suppressed receipt had nothing re-evaluating it at
             // the UTC midnight cap reset while the app stayed closed.
@@ -261,8 +269,10 @@ class AnnouncementFcmRetryWorker(
     private suspend fun scheduleMidnightRetryIfCapBlocked(context: Context) {
         val appContext = context.applicationContext
         val now = System.currentTimeMillis()
+        val retryId = inputData.getString(KEY_ANNOUNCEMENT_ID)
         val stillDue = AnnouncementScheduleStore.getAllAnnouncements(appContext).any { item ->
-            !item.isUrgent &&
+            (retryId == null || item.id == retryId) &&
+                !item.isUrgent &&
                 !AnnouncementScheduleStore.wasPushDispatched(appContext, item.id, item.updatedAtMillis) &&
                 now in item.effectiveStartAtMillis..item.endAtMillis
         }
@@ -285,29 +295,42 @@ class AnnouncementFcmRetryWorker(
         }.getOrNull()
         val userId = audienceContext?.first
         if (userId == null) {
-            enqueueMidnightRetry(appContext, now)
+            enqueueMidnightRetry(appContext, now, retryId)
             return
         }
         if (!AnnouncementFrequencyStore.isDailyPushCapReached(appContext, userId, now)) return
-        enqueueMidnightRetry(appContext, now)
+        enqueueMidnightRetry(appContext, now, retryId)
     }
 
     companion object {
         private const val TAG = "AnnouncementFcmRetryWorker"
         private const val UNIQUE_FCM_RETRY_WORK = "one_crore_fcm_announcement_retry"
         private const val UNIQUE_FCM_MIDNIGHT_RETRY_WORK = "one_crore_fcm_announcement_retry_midnight"
+        const val KEY_ANNOUNCEMENT_ID = "announcement_id"
 
-        fun enqueue(context: Context) {
+        // Round 1 Area C: unique work PER announcement id with
+        // REPLACE. Before, one global KEEP work meant a second
+        // receipt inside the 10-min window got no retry of its own
+        // (the pending run predated it / KEEP dropped the enqueue),
+        // and a re-receipt never reset the timer.
+        fun enqueue(context: Context, announcementId: String? = null) {
             val appContext = context.applicationContext
-            val request = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()
+            val builder = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()
                 .setInitialDelay(10, TimeUnit.MINUTES)
-                .build()
+            if (!announcementId.isNullOrBlank()) {
+                builder.setInputData(workDataOf(KEY_ANNOUNCEMENT_ID to announcementId))
+            }
+            val uniqueName = if (announcementId.isNullOrBlank()) {
+                UNIQUE_FCM_RETRY_WORK
+            } else {
+                "${UNIQUE_FCM_RETRY_WORK}_$announcementId"
+            }
             try {
                 WorkManager.getInstance(appContext)
                     .enqueueUniqueWork(
-                        UNIQUE_FCM_RETRY_WORK,
-                        ExistingWorkPolicy.KEEP,
-                        request
+                        uniqueName,
+                        ExistingWorkPolicy.REPLACE,
+                        builder.build()
                     )
             } catch (_: IllegalStateException) {
                 // Ignored in test environments where WorkManager is intentionally uninitialized
@@ -319,20 +342,31 @@ class AnnouncementFcmRetryWorker(
         // re-dispatches due items, and the cap check there finds the new
         // day empty, so it does not chain another midnight retry. KEEP
         // dedupes: at most one midnight retry is ever pending.
-        fun enqueueMidnightRetry(context: Context, nowMillis: Long = System.currentTimeMillis()) {
+        fun enqueueMidnightRetry(
+            context: Context,
+            nowMillis: Long = System.currentTimeMillis(),
+            announcementId: String? = null
+        ) {
             val appContext = context.applicationContext
             val nextMidnightUtc = LocalDate.now(ZoneOffset.UTC).plusDays(1)
                 .atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
             val delayMillis = (nextMidnightUtc - nowMillis).coerceAtLeast(0L)
-            val request = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()
+            val builder = OneTimeWorkRequestBuilder<AnnouncementFcmRetryWorker>()
                 .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
-                .build()
+            if (!announcementId.isNullOrBlank()) {
+                builder.setInputData(workDataOf(KEY_ANNOUNCEMENT_ID to announcementId))
+            }
+            val uniqueName = if (announcementId.isNullOrBlank()) {
+                UNIQUE_FCM_MIDNIGHT_RETRY_WORK
+            } else {
+                "${UNIQUE_FCM_MIDNIGHT_RETRY_WORK}_$announcementId"
+            }
             try {
                 WorkManager.getInstance(appContext)
                     .enqueueUniqueWork(
-                        UNIQUE_FCM_MIDNIGHT_RETRY_WORK,
-                        ExistingWorkPolicy.KEEP,
-                        request
+                        uniqueName,
+                        ExistingWorkPolicy.REPLACE,
+                        builder.build()
                     )
             } catch (_: IllegalStateException) {
                 // Ignored in test environments where WorkManager is intentionally uninitialized
