@@ -381,8 +381,13 @@ class GroupRound31AreaBTest {
         val reduce = "pending_history_reduce_ids"
         assertTrue(malformed(reduce, "grp_r31b|x"))
         assertTrue(malformed(reduce, "grp_r31b|x|2026-13-01|5"))
-        assertTrue(malformed(reduce, "grp_r31b|x|2026-12-01|-5"))
-        assertTrue(malformed(reduce, "grp_r31b|x|2026-12-01|007"))
+        // Round 38 Area B F2 supersedes: parsed-valid
+        // non-canonical targets are NOT malformed —
+        // the reader/clear accept them, and pruning
+        // them deleted an explicit reduction before
+        // the mirror. They canonicalize instead.
+        assertFalse(malformed(reduce, "grp_r31b|x|2026-12-01|-5"))
+        assertFalse(malformed(reduce, "grp_r31b|x|2026-12-01|007"))
         assertFalse(malformed(reduce, "grp_r31b|x|2026-12-01|7"))
     }
 

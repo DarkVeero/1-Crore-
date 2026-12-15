@@ -946,6 +946,17 @@ fun GroupDetailScreen(
         val todayKey = currentDate.toString()
         val isOwner = group.isOwner(currentUserId)
         val rankedMembers = remember(group, todayKey) { group.rankedMembers(todayKey) }
+        // Round 38 Area B F5: capped compose — the
+        // detail column eagerly composed every ranked
+        // member row (rules allow 10,000). Compose the
+        // first page, grow on "Show more"; normal
+        // groups under the page size render exactly
+        // as before.
+        var visibleMemberCount by remember(group.id) {
+            mutableStateOf(GROUP_DETAIL_MEMBER_PAGE_SIZE)
+        }
+        val visibleRankedMembers =
+            rankedMembers.take(visibleMemberCount)
         val ownerIds = remember(group) { group.effectiveOwnerUserIds() }
         // Fix 154 (Round 10 L2-P2-2): Fix 142's banner shows the failure
         // once, but the screen then kept showing the optimistic owner
@@ -1603,7 +1614,7 @@ fun GroupDetailScreen(
                         .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        rankedMembers.forEachIndexed { index, member ->
+                        visibleRankedMembers.forEachIndexed { index, member ->
                             val memberIsOwner = member.userId in ownerIds
                             GroupMemberLeaderboardRow(
                                 rank = index + 1,
@@ -1694,11 +1705,24 @@ fun GroupDetailScreen(
                                     }
                                 }
                             }
-                            if (index < rankedMembers.lastIndex) {
+                            if (index < visibleRankedMembers.lastIndex) {
                                 HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                             }
                         }
                     }
+                }
+                if (visibleRankedMembers.size < rankedMembers.size) {
+                    WhiteBorderPillButton(
+                        text = "Show more members " +
+                            "(${rankedMembers.size - visibleRankedMembers.size} more)",
+                        onClick = {
+                            visibleMemberCount +=
+                                GROUP_DETAIL_MEMBER_PAGE_SIZE
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("group_show_more_members_button")
+                    )
                 }
             }
 
@@ -3188,6 +3212,9 @@ internal fun extractCopyableInviteLink(inviteCode: String): String? =
     inviteCode
         .takeIf { InviteLink.isExactInviteCode(it) }
         ?.let { InviteLink.buildInviteLink(it) }
+
+/** Round 38 Area B F5: group-detail member page size. */
+internal const val GROUP_DETAIL_MEMBER_PAGE_SIZE = 50
 
 internal fun copyInviteLinkToClipboard(context: Context, inviteCode: String): Boolean {
     val link = extractCopyableInviteLink(inviteCode) ?: return false

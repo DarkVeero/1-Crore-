@@ -76,16 +76,47 @@ object GroupCelebrationStore {
     // week snapshot has advanced).
     internal const val MAX_SEEN_CELEBRATION_IDS = 500
 
-    internal fun pruneSeenIds(ids: Set<String>, keepId: String): Set<String> {
+    internal fun pruneSeenIds(
+        ids: Set<String>,
+        keepId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Set<String> {
         if (ids.size <= MAX_SEEN_CELEBRATION_IDS) return ids
         // Round 7 Area B P2: prune the OLDEST by seen stamp —
         // the old arbitrary set-order take could drop last
         // week's id (re-firing its notice) and keep ancient
         // ones. Legacy unstamped entries are oldest.
-        val keepEntry = ids.firstOrNull { seenIdOf(it) == keepId } ?: keepId
-        val kept = ids.filter { seenIdOf(it) != keepId }
-            .sortedByDescending { seenStampOf(it) }
-            .take(MAX_SEEN_CELEBRATION_IDS - 1).toMutableSet()
+        // Round 38 Area B F4: a FUTURE stamp (clock skew /
+        // tampered prefs) sorted newest forever, crowding
+        // the cap and evicting genuinely recent ids (their
+        // notices re-fired). Future stamps clamp to now —
+        // in the ordering AND in the entry written back,
+        // so the next prune judges the clamped stamp.
+        // Duplicate ids collapse to their newest entry.
+        fun clampedEntry(entry: String): Pair<String, Long> {
+            val id = seenIdOf(entry)
+            val stamp = seenStampOf(entry)
+            return if (stamp > nowMillis) {
+                "$id|$nowMillis" to nowMillis
+            } else {
+                entry to stamp
+            }
+        }
+        val newestById = LinkedHashMap<String, Pair<String, Long>>()
+        for (entry in ids) {
+            val id = seenIdOf(entry)
+            val clamped = clampedEntry(entry)
+            val existing = newestById[id]
+            if (existing == null || clamped.second > existing.second) {
+                newestById[id] = clamped
+            }
+        }
+        val keepEntry = newestById[keepId]?.first ?: keepId
+        val kept = newestById.entries
+            .filter { it.key != keepId }
+            .sortedByDescending { it.value.second }
+            .take(MAX_SEEN_CELEBRATION_IDS - 1)
+            .mapTo(mutableSetOf()) { it.value.first }
         kept.add(keepEntry)
         return kept
     }
@@ -192,14 +223,42 @@ object GroupCelebrationStore {
     // millis). Old 2-part snapshots ("week|total", pre-142) still parse
     // with lastSeen 0, i.e. stale: their week can still yield a COMPLETE
     // (a snapshot at/above target proves completion) but never a MISSED.
+    // Round 38 Area B F4: the largest week total a real
+    // group can hold — the rules' member cap (10,000)
+    // times the per-member weekly cap (100,000,000).
+    internal const val MAX_WEEK_SNAPSHOT_TOTAL = 1_000_000_000_000L
+
     internal fun readWeekSnapshot(context: Context, userId: String, groupId: String): Triple<String, Long, Long>? {
         val raw = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .safeGetStringPreserving(weekSnapshotKey(userId, groupId), null) ?: return null
+        // Round 38 Area B F4: strict shape. The old read
+        // accepted any week string ("2020-W99" judged as a
+        // closed week), extra parts, non-canonical numbers
+        // ("05" / "+5" / "-5") and an unbounded total — a
+        // corrupt snapshot fired a false COMPLETE. Only
+        // the exact shapes writeWeekSnapshot writes (and
+        // the legacy 2-part form) parse; anything else is
+        // no snapshot, never an invented one.
+        if (raw.length > 64) return null
         val parts = raw.split("|")
-        if (parts.size < 2) return null
+        if (parts.size !in 2..3) return null
+        if (!GroupRepository.isValidIsoWeekKey(parts[0])) return null
         val total = parts[1].toLongOrNull() ?: return null
-        val lastSeenMillis = if (parts.size >= 3) parts[2].toLongOrNull() ?: 0L else 0L
+        if (parts[1] != total.toString() ||
+            total !in 0L..MAX_WEEK_SNAPSHOT_TOTAL
+        ) {
+            return null
+        }
+        val lastSeenMillis = if (parts.size == 3) {
+            val parsed = parts[2].toLongOrNull() ?: return null
+            if (parts[2] != parsed.toString() || parsed < 0L) {
+                return null
+            }
+            parsed
+        } else {
+            0L
+        }
         return Triple(parts[0], total, lastSeenMillis)
     }
 
@@ -876,14 +935,25 @@ object GroupRepository {
                     !uidSegmentOk(parts.getOrNull(2))
             // "groupId|userId|dateKey|target", exactly
             // as its reader/clear reconstruct it.
+            // Round 38 Area B F2: parsed-valid is VALID,
+            // canonical or not. The reader accepts
+            // "05" / "+5" / "-5" (coerced >= 0) and the
+            // clear matches by parsed value, but this
+            // prune judged the same marker malformed and
+            // DELETED it before the mirror ran — the
+            // cloud day then max-merged back up,
+            // resurrecting the explicit reduction. A
+            // non-canonical marker is canonicalized by
+            // the prune (see
+            // canonicalizePendingHistoryReduceEntries),
+            // never deleted.
             KEY_PENDING_HISTORY_REDUCE_IDS -> {
                 val target = parts.getOrNull(3)?.toLongOrNull()
                 parts.size != 4 ||
                     !isValidFirestoreId(parts[0]) ||
                     !isValidFirestoreId(parts[1]) ||
                     !isValidGroupDateKey(parts[2]) ||
-                    target == null || target < 0L ||
-                    parts[3] != target.toString()
+                    target == null
             }
             // Round 32 Area B F2: pending LEAVE is the
             // exception — "groupId|" / "groupId| "
@@ -940,12 +1010,71 @@ object GroupRepository {
             KEY_DIRTY_GROUP_SYNC_IDS
         )
         for (key in keys) {
-            updateStringSet(context, key) { set ->
-                set.removeAll { entry ->
-                    isMalformedPendingEntry(key, entry)
+            if (key == KEY_PENDING_HISTORY_REDUCE_IDS) {
+                // Round 38 Area B F2: reduce markers are
+                // canonicalized + deduped, not just
+                // pruned — an explicit reduction must
+                // survive this pass in exactly one
+                // canonical entry per (group, user, day).
+                updateStringSet(context, key) { set ->
+                    val canonical =
+                        canonicalizePendingHistoryReduceEntries(set)
+                    if (canonical == set) {
+                        false
+                    } else {
+                        set.clear()
+                        set.addAll(canonical)
+                        true
+                    }
+                }
+            } else {
+                updateStringSet(context, key) { set ->
+                    set.removeAll { entry ->
+                        isMalformedPendingEntry(key, entry)
+                    }
                 }
             }
         }
+    }
+
+    /**
+     * Round 38 Area B F2: one canonical reduce marker
+     * per (groupId, userId, dateKey). Parsed-valid
+     * non-canonical targets ("05" / "+5" / "-5")
+     * rewrite to the coerced canonical form instead
+     * of being deleted. Duplicates for the same day
+     * (only corruption writes them — a legit re-adjust
+     * replaces the marker) resolve to the MINIMUM
+     * target: a reduction is a deliberate lowering,
+     * and the minimum is the one resolution that can
+     * never resurrect the day above either explicit
+     * target. Truly malformed entries drop, as in
+     * [isMalformedPendingEntry]. Pure for tests.
+     */
+    internal fun canonicalizePendingHistoryReduceEntries(
+        entries: Set<String>
+    ): Set<String> {
+        val targetByPrefix = LinkedHashMap<String, Long>()
+        for (entry in entries) {
+            if (isMalformedPendingEntry(
+                    KEY_PENDING_HISTORY_REDUCE_IDS, entry
+                )
+            ) {
+                continue
+            }
+            val parts = entry.split("|")
+            val target = parts[3].toLongOrNull()
+                ?.coerceAtLeast(0L) ?: continue
+            val prefix = "${parts[0]}|${parts[1]}|${parts[2]}"
+            val existing = targetByPrefix[prefix]
+            if (existing == null || target < existing) {
+                targetByPrefix[prefix] = target
+            }
+        }
+        return targetByPrefix.entries
+            .mapTo(mutableSetOf()) { (prefix, target) ->
+                "$prefix|$target"
+            }
     }
 
     /**
@@ -1677,18 +1806,30 @@ object GroupRepository {
         userId: String
     ): Map<String, Long> {
         val prefix = "$groupId|$userId|"
-        return readStringSet(context, KEY_PENDING_HISTORY_REDUCE_IDS)
-            .mapNotNull { entry ->
-                if (!entry.startsWith(prefix)) return@mapNotNull null
-                val rest = entry.removePrefix(prefix).split("|")
-                if (rest.size != 2) return@mapNotNull null
-                val target = rest[1].toLongOrNull()
-                    ?: return@mapNotNull null
-                if (!isValidGroupDateKey(rest[0])) {
-                    return@mapNotNull null
-                }
-                rest[0] to target.coerceAtLeast(0L)
-            }.toMap()
+        // Round 38 Area B F2: duplicate markers for one
+        // day resolve deterministically to the MINIMUM
+        // target (see
+        // canonicalizePendingHistoryReduceEntries) —
+        // the old toMap() left whichever duplicate set
+        // iteration happened to visit last, so the same
+        // stored markers could reduce to different
+        // targets on different runs.
+        val targetByDate = LinkedHashMap<String, Long>()
+        for (entry in readStringSet(
+            context, KEY_PENDING_HISTORY_REDUCE_IDS
+        )) {
+            if (!entry.startsWith(prefix)) continue
+            val rest = entry.removePrefix(prefix).split("|")
+            if (rest.size != 2) continue
+            val target = rest[1].toLongOrNull()
+                ?.coerceAtLeast(0L) ?: continue
+            if (!isValidGroupDateKey(rest[0])) continue
+            val existing = targetByDate[rest[0]]
+            if (existing == null || target < existing) {
+                targetByDate[rest[0]] = target
+            }
+        }
+        return targetByDate
     }
 
     /**
@@ -2575,6 +2716,42 @@ object GroupRepository {
         )
     }
 
+    /**
+     * Round 38 Area B F5: bounded owner-intent parse.
+     * The stored form is two CSV uid lists of at most
+     * [MAX_GROUP_OWNERS] ids each; the old parse split
+     * an unbounded raw value into unbounded entries
+     * (duplicates, impossible id shapes) and fed them
+     * to the merge. Raw/entry caps and id-shape checks
+     * run BEFORE the split/merge; duplicates collapse.
+     * A value that cannot be a stored intent reads as
+     * no intent (the legacy absolute-list path), never
+     * a partially-invented one. Pure for tests.
+     */
+    internal fun parsePendingOwnerIntent(
+        raw: String
+    ): Pair<List<String>, List<String>>? {
+        // 2 lists x 5 uids x 128 chars + separators,
+        // with generous headroom for legacy forms.
+        if (raw.length > 4_096) return null
+        val parts = raw.split(">", limit = 2)
+        if (parts.size != 2) return null
+        fun parse(csv: String): List<String>? {
+            if (csv.isBlank()) return emptyList()
+            val entries = csv.split(",")
+            if (entries.size > MAX_GROUP_OWNERS * 4) return null
+            val ids = entries.map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (ids.any { !isValidFirestoreId(it) }) return null
+            val distinct = ids.distinct()
+            if (distinct.size > MAX_GROUP_OWNERS * 2) return null
+            return distinct
+        }
+        val base = parse(parts[0]) ?: return null
+        val proposed = parse(parts[1]) ?: return null
+        return base to proposed
+    }
+
     /** (intentBase, intentProposed) for a pending owner change. */
     private fun readPendingOwnerIntent(
         context: Context,
@@ -2586,10 +2763,7 @@ object GroupRepository {
             context, KEY_PENDING_OWNER_VALUE_PREFIX, groupId, userId,
             allowLegacy
         ) ?: return null
-        val parts = raw.split(">", limit = 2)
-        if (parts.size != 2) return null
-        fun parse(csv: String) = csv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        return parse(parts[0]) to parse(parts[1])
+        return parsePendingOwnerIntent(raw)
     }
 
     /**
@@ -3947,8 +4121,12 @@ object GroupRepository {
     /** Group id inside a preserved raw entry, or null. */
     internal fun preservedEntryGroupId(rawEntry: String): String? =
         runCatching {
-            JSONObject(rawEntry).optString("id", "").trim()
-                .takeIf { it.isNotEmpty() && it.length <= 128 }
+            // Round 38 Area B F1: string-only id — a
+            // numeric id coerced to "123" could dedupe
+            // this preserved entry away against a live
+            // group it never named.
+            (JSONObject(rawEntry).opt("id") as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 128 }
         }.getOrNull()
 
     /**
@@ -4291,6 +4469,32 @@ object GroupRepository {
     ): Boolean =
         rawValue is Number && isValidGroupDateKey(childKey)
 
+    /**
+     * Round 38 Area B F5: bounded repr of a corrupt
+     * ledger value for the preserved-aside copy. A
+     * huge string / nested object was stringified
+     * verbatim into up to 1,000 preserved entries and
+     * joined per read. Scalars keep a truncated form
+     * with their true length; containers keep only
+     * their shape — the preserved copy is a bounded
+     * record, never a second mega-ledger. Pure.
+     */
+    internal fun boundedLedgerCorruptRepr(raw: Any?): String =
+        when (raw) {
+            null -> "null"
+            is String ->
+                if (raw.length <= 256) {
+                    raw
+                } else {
+                    raw.truncateSurrogateSafe(256) +
+                        "<truncated len=${raw.length}>"
+                }
+            is Number, is Boolean -> raw.toString()
+            is JSONObject -> "<object keys=${raw.length()}>"
+            is JSONArray -> "<array length=${raw.length()}>"
+            else -> raw.toString().truncateSurrogateSafe(256)
+        }
+
     // Shape: userId -> groupId -> dateKey -> count.
     private fun readGroupDailyLedger(context: Context): MutableMap<String, MutableMap<String, MutableMap<String, Long>>> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -4307,20 +4511,38 @@ object GroupRepository {
         // rewrites the whole JSON, so dropping them
         // here erased them silently on the next tap.
         val unrecoverableDays = mutableListOf<String>()
+        var unrecoverableChars = 0
         fun noteUnrecoverableDay(entry: () -> String) {
             // Bounded: a corrupt mega-ledger must not
             // build an unbounded preserved copy per read
             // (the entry string is built only under cap).
-            if (unrecoverableDays.size < 1_000) {
-                unrecoverableDays += entry()
+            // Round 38 Area B F5: per-entry AND total
+            // size caps, not just a count cap — 1,000
+            // huge-string entries joined to megabytes.
+            if (unrecoverableDays.size < 1_000 &&
+                unrecoverableChars < 65_536
+            ) {
+                val bounded = entry()
+                    .truncateSurrogateSafe(512)
+                unrecoverableDays += bounded
+                unrecoverableChars += bounded.length + 1
             }
         }
         runCatching {
             val root = JSONObject(raw)
             val topKeys = root.keys()
             var userBuckets = 0
-            while (topKeys.hasNext() && userBuckets < 100) {
+            // Round 38 Area B F5: the scan cap counts
+            // EVERY bucket examined — the old loop only
+            // counted non-empty object buckets, so an
+            // unbounded run of non-object / empty
+            // buckets was scanned on every read.
+            var topScanned = 0
+            while (topKeys.hasNext() && userBuckets < 100 &&
+                topScanned < 1_000
+            ) {
                 val topKey = topKeys.next()
+                topScanned++
                 val topObj = root.optJSONObject(topKey)
                 if (topObj == null) {
                     // Round 37 Area B F5: a non-object user
@@ -4331,7 +4553,8 @@ object GroupRepository {
                     // are objects), so preserve it aside
                     // like an unrecoverable day.
                     noteUnrecoverableDay {
-                        "$topKey=" + root.opt(topKey)
+                        "$topKey=" +
+                            boundedLedgerCorruptRepr(root.opt(topKey))
                     }
                     continue
                 }
@@ -4349,8 +4572,14 @@ object GroupRepository {
                 val groups = linkedMapOf<String, MutableMap<String, Long>>()
                 val groupIds = topObj.keys()
                 var groupCount = 0
-                while (groupIds.hasNext() && groupCount < 1_000) {
+                // Round 38 F5: scan cap counts non-object
+                // and empty group buckets too.
+                var groupScanned = 0
+                while (groupIds.hasNext() && groupCount < 1_000 &&
+                    groupScanned < 5_000
+                ) {
                     val gid = groupIds.next()
+                    groupScanned++
                     val daysObj = topObj.optJSONObject(gid)
                     if (daysObj == null) {
                         // Round 37 Area B F5: a non-object
@@ -4368,7 +4597,8 @@ object GroupRepository {
                             )
                         ) {
                             noteUnrecoverableDay {
-                                "$topKey|$gid=$rawChild"
+                                "$topKey|$gid=" +
+                                    boundedLedgerCorruptRepr(rawChild)
                             }
                         }
                         continue
@@ -4389,7 +4619,9 @@ object GroupRepository {
                         if (!isValidGroupDateKey(dateKey)) {
                             noteUnrecoverableDay {
                                 "$topKey|$gid|$dateKey=" +
-                                    daysObj.opt(dateKey)
+                                    boundedLedgerCorruptRepr(
+                                        daysObj.opt(dateKey)
+                                    )
                             }
                             continue
                         }
@@ -4421,13 +4653,15 @@ object GroupRepository {
                         when {
                             count == null ->
                                 noteUnrecoverableDay {
-                                    "$topKey|$gid|$dateKey=$rawCount"
+                                    "$topKey|$gid|$dateKey=" +
+                                        boundedLedgerCorruptRepr(rawCount)
                                 }
                             count in 1L..100_000_000L ->
                                 days[dateKey] = count
                             count != 0L ->
                                 noteUnrecoverableDay {
-                                    "$topKey|$gid|$dateKey=$rawCount"
+                                    "$topKey|$gid|$dateKey=" +
+                                        boundedLedgerCorruptRepr(rawCount)
                                 }
                         }
                     }
@@ -7984,33 +8218,163 @@ object GroupRepository {
      * computed + preserved never exceeds the rules'
      * 4,000-entry map bound. Pure for tests.
      */
-    internal fun preservedCorruptHistoryDays(
+    // Round 38 Area B F3: preserved-corrupt size
+    // bounds. The count cap alone let one huge string /
+    // nested value ride verbatim into the full-set
+    // write and exceed the Firestore 1 MiB doc limit,
+    // bricking every mirror retry. A value over the
+    // per-value bound, or past the total bound, is NOT
+    // carried to the cloud; the caller preserves it
+    // aside locally instead (see
+    // corruptHistoryDaysNotCarried).
+    internal const val MAX_PRESERVED_CORRUPT_VALUE_BYTES = 4_096
+    internal const val MAX_PRESERVED_CORRUPT_TOTAL_BYTES = 65_536
+
+    /**
+     * Estimated Firestore size of an untrusted value,
+     * bounded traversal: returns > [limit] as soon as
+     * the estimate passes it, and treats excessive
+     * depth / node count as oversized. Never walks an
+     * unbounded nested structure to completion.
+     */
+    internal fun corruptValueSizeEstimate(
+        value: Any?,
+        limit: Int = MAX_PRESERVED_CORRUPT_VALUE_BYTES
+    ): Int {
+        var total = 0
+        var nodes = 0
+        // (value, depth) stack — iterative, depth-capped.
+        val stack = ArrayDeque<Pair<Any?, Int>>()
+        stack.addLast(value to 0)
+        while (stack.isNotEmpty()) {
+            val (current, depth) = stack.removeLast()
+            nodes++
+            if (nodes > 4_096 || depth > 20) return limit + 1
+            total += when (current) {
+                null -> 1
+                is Boolean -> 1
+                is Number -> 8
+                // UTF-8 worst case per char is 3 bytes
+                // for BMP text; length alone already
+                // bounds the common huge-string case.
+                is String -> current.length + 1
+                is Map<*, *> -> {
+                    for ((k, v) in current) {
+                        stack.addLast(k to depth + 1)
+                        stack.addLast(v to depth + 1)
+                    }
+                    1
+                }
+                is Collection<*> -> {
+                    for (item in current) {
+                        stack.addLast(item to depth + 1)
+                    }
+                    1
+                }
+                is Array<*> -> {
+                    for (item in current) {
+                        stack.addLast(item to depth + 1)
+                    }
+                    1
+                }
+                else -> current.toString().length + 1
+            }
+            if (total > limit) return total
+        }
+        return total
+    }
+
+    /**
+     * Corrupt existing days split into (carried into
+     * the merge write, not carried). A day is corrupt
+     * when its value is not an integral count in the
+     * valid range — Round 38 F3: an out-of-range
+     * integral (-5, 200,000,000) is corrupt too; the
+     * old integral check excluded it from preservation
+     * while boundedHistoryDays dropped/coerced it, so
+     * the full-set write erased or rewrote it silently.
+     * Future corrupt days are excluded like future
+     * integral days (never carried; they are not this
+     * membership's arrived history). Oversized values
+     * and values past the total size bound are not
+     * carried — [notCarried] names them so the caller
+     * preserves them aside locally; the write itself
+     * can never brick on doc size. Newest first, so
+     * the bounds keep the most recent corrupt days.
+     */
+    internal fun corruptHistoryDaysSplit(
         existingRawDays: Map<*, *>?,
         computedDateKeys: Set<String>,
         excludedDateKeys: Set<String>,
-        maxPreserved: Int
-    ): Map<String, Any> {
-        if (existingRawDays == null || maxPreserved <= 0) {
-            return emptyMap()
+        maxPreserved: Int,
+        today: LocalDate = LocalDate.now()
+    ): Pair<Map<String, Any>, Map<String, Any>> {
+        if (existingRawDays == null) {
+            return emptyMap<String, Any>() to emptyMap()
         }
-        return existingRawDays.entries
+        val todayKey = today.toString()
+        val corrupt = existingRawDays.entries
             .mapNotNull { (key, value) ->
                 val dateKey = key as? String
                     ?: return@mapNotNull null
                 if (!isValidGroupDateKey(dateKey) ||
+                    dateKey > todayKey ||
                     dateKey in computedDateKeys ||
                     dateKey in excludedDateKeys ||
-                    value == null ||
-                    integralLongOrNull(value) != null
+                    value == null
+                ) {
+                    return@mapNotNull null
+                }
+                val integral = integralLongOrNull(value)
+                if (integral != null &&
+                    integral in 0L..MAX_GROUP_DAY_COUNT
                 ) {
                     return@mapNotNull null
                 }
                 dateKey to value
             }
             .sortedByDescending { it.first }
-            .take(maxPreserved)
-            .toMap()
+        val carried = LinkedHashMap<String, Any>()
+        val notCarried = LinkedHashMap<String, Any>()
+        var carriedBytes = 0
+        for ((dateKey, value) in corrupt) {
+            val size = corruptValueSizeEstimate(value)
+            if (carried.size < maxPreserved &&
+                size <= MAX_PRESERVED_CORRUPT_VALUE_BYTES &&
+                carriedBytes + size <=
+                MAX_PRESERVED_CORRUPT_TOTAL_BYTES
+            ) {
+                carried[dateKey] = value
+                carriedBytes += size
+            } else {
+                notCarried[dateKey] = value
+            }
+        }
+        return carried to notCarried
     }
+
+    internal fun preservedCorruptHistoryDays(
+        existingRawDays: Map<*, *>?,
+        computedDateKeys: Set<String>,
+        excludedDateKeys: Set<String>,
+        maxPreserved: Int,
+        today: LocalDate = LocalDate.now()
+    ): Map<String, Any> = corruptHistoryDaysSplit(
+        existingRawDays, computedDateKeys, excludedDateKeys,
+        maxPreserved, today
+    ).first
+
+    /** Corrupt days the size/count bounds keep out of the write. */
+    internal fun corruptHistoryDaysNotCarried(
+        existingRawDays: Map<*, *>?,
+        computedDateKeys: Set<String>,
+        excludedDateKeys: Set<String>,
+        maxPreserved: Int,
+        today: LocalDate = LocalDate.now()
+    ): Map<String, Any> = corruptHistoryDaysSplit(
+        existingRawDays, computedDateKeys, excludedDateKeys,
+        maxPreserved, today
+    ).second
 
     /**
      * Round 12 Area B P2-2: mirror push as a TRANSACTION
@@ -8048,7 +8412,13 @@ object GroupRepository {
         val db = firestoreOrNull(context) ?: return null
         val docRef = db.collection("groups").document(groupId)
             .collection("member_history").document(userId)
-        return try {
+        // Round 38 Area B F3: corrupt days the size
+        // bounds keep out of the write, captured from
+        // the transaction's final attempt and preserved
+        // aside locally after it lands (never inside the
+        // transaction lambda, which may retry).
+        var notCarriedCorruptDays: Map<String, Any> = emptyMap()
+        val result = try {
             withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
@@ -8075,20 +8445,44 @@ object GroupRepository {
                         keepZeroDays = true
                     )
                     val daysMap = boundedHistoryDays(computeDays(existingDays))
-                    if (daysMap.isEmpty() && existingDays.isEmpty()) {
-                        return@runTransaction daysMap
-                    }
                     // Round 37 Area B F2: carry unrecoverable
                     // existing days verbatim (bounded so the
                     // written map stays inside the rules'
                     // 4,000-entry cap) instead of erasing
                     // them with this full-set write.
-                    val preservedDays = preservedCorruptHistoryDays(
-                        existingRawDays = existingRawDays,
-                        computedDateKeys = daysMap.keys,
-                        excludedDateKeys = preserveExcludedDateKeys,
-                        maxPreserved = 4_000 - daysMap.size
-                    )
+                    // Round 38 Area B F3: size-bounded too;
+                    // oversized corrupt days are not carried
+                    // (preserved aside locally below) so the
+                    // write can never brick on doc size.
+                    val (preservedDays, notCarried) =
+                        corruptHistoryDaysSplit(
+                            existingRawDays = existingRawDays,
+                            computedDateKeys = daysMap.keys,
+                            excludedDateKeys = preserveExcludedDateKeys,
+                            maxPreserved = 4_000 - daysMap.size
+                        )
+                    notCarriedCorruptDays = notCarried
+                    if (daysMap.isEmpty() && existingDays.isEmpty()) {
+                        // Round 38 Area B F3: no write only
+                        // when the doc needs none. An
+                        // excluded (explicitly reduced)
+                        // corrupt day still sitting in the
+                        // doc must be WRITTEN out — the old
+                        // early return let the caller clear
+                        // the reduce marker, and a later
+                        // push preserved the reduced corrupt
+                        // day back with the marker gone.
+                        val excludedStillInDoc =
+                            existingRawDays?.keys?.any { key ->
+                                key is String &&
+                                    key in preserveExcludedDateKeys
+                            } == true
+                        if (!excludedStillInDoc &&
+                            notCarried.isEmpty()
+                        ) {
+                            return@runTransaction daysMap
+                        }
+                    }
                     tx.set(
                         docRef,
                         mapOf(
@@ -8112,6 +8506,25 @@ object GroupRepository {
         } catch (_: Exception) {
             null
         }
+        if (result != null && notCarriedCorruptDays.isNotEmpty()) {
+            // Oversized / over-budget corrupt days were
+            // dropped from the cloud doc by this write;
+            // keep a bounded local copy aside instead of
+            // erasing them without a trace.
+            val repr = notCarriedCorruptDays.entries
+                .joinToString("\n") { (dateKey, value) ->
+                    "$groupId|$userId|$dateKey=" +
+                        boundedLedgerCorruptRepr(value)
+                }
+            context.applicationContext
+                .getSharedPreferences(
+                    PREFS_NAME, Context.MODE_PRIVATE
+                )
+                .preserveCorruptRaw(
+                    KEY_GROUP_DAILY_LEDGER_JSON, repr
+                )
+        }
+        return result
     }
 
     // Fix 313: reads one member's history doc (one doc read). The caller
@@ -8428,12 +8841,22 @@ object GroupRepository {
             explicitReduceDays = arrivedReduceDays,
             aggregatesConfirmed = aggregatesConfirmed
         )
-        if (cleanDaysToPush.isEmpty() && existingDoc.days.isEmpty()) {
-            // Nothing on either side: an arrived reduction
-            // to an already-empty doc is applied by absence.
-            clearPendingHistoryReduceDays(
-                context, groupId, userId, arrivedReduceDays
-            )
+        if (cleanDaysToPush.isEmpty() && existingDoc.days.isEmpty() &&
+            arrivedReduceDays.isEmpty()
+        ) {
+            // Nothing on either side and no reduction
+            // owed. Round 38 Area B F3: with an arrived
+            // reduction owed this early return cleared
+            // the marker WITHOUT writing the exclusion —
+            // existingDoc.days is integral-only, so a
+            // corrupt raw day on the reduced date was
+            // invisible here, stayed in the doc, and a
+            // later push preserved it back with the
+            // marker gone. A reduction owed falls
+            // through to the transaction push, which
+            // writes the exclusion (or proves the doc
+            // holds no such day) before the marker
+            // clears below.
             // P3-4: future days alone keep the mirror owed
             // until their date arrives (future-only, P3).
             if (hasFutureLedgerDays(context, groupId, userId)) {
@@ -14338,6 +14761,9 @@ object GroupRepository {
     /** Round 20 Area B P1: removedUserIds bound (rules mirror). */
     internal const val MAX_REMOVED_USER_IDS = 1000
 
+    /** Round 38 Area B F1: decode scan bound for removedUserIds. */
+    internal const val MAX_REMOVED_SCAN = 10_000
+
     /**
      * Round 31 Area B F2: cap the revocation list
      * keeping the NEWEST entries. The old
@@ -16501,10 +16927,31 @@ object GroupRepository {
         }
     }
 
+    // Round 38 Area B F1: type-exact JSON field reads
+    // for the local/backup group decode, matching the
+    // cloud parse. JSONObject optString/optLong/
+    // optBoolean COERCE: 1.9 truncated to a count of 1,
+    // "5" became a target, a numeric inviteCode 123456
+    // became a valid-looking code, "true" became the
+    // synthesized-row flag. Encode writes exact JSON
+    // types, so anything else is corruption: it reads
+    // as absent and the field takes its canonical
+    // default/heal below — never an invented value.
+    private fun JSONObject.strictString(key: String): String? =
+        opt(key) as? String
+
+    private fun JSONObject.strictLong(key: String): Long? =
+        integralLongOrNull(opt(key))
+
+    private fun JSONArray.strictStringAt(index: Int): String? =
+        opt(index) as? String
+
     private fun decodeGroupJson(obj: JSONObject): GroupItem? {
-        val id = obj.optString("id", "").trim()
-        val name = canonicalGroupName(obj.optString("name", ""), "")
-        val inviteCode = GroupLogic.normalizeInviteCode(obj.optString("inviteCode", ""))
+        val id = obj.strictString("id")?.trim().orEmpty()
+        val name = canonicalGroupName(obj.strictString("name"), "")
+        val inviteCode = GroupLogic.normalizeInviteCode(
+            obj.strictString("inviteCode").orEmpty()
+        )
         // Round 15 Area B P3-2: ID SHAPE, not just length.
         // A backup/local id carrying '|' / '/' / whitespace
         // corrupted every keyed store it entered (pending
@@ -16522,39 +16969,51 @@ object GroupRepository {
         val members = buildList {
             for (i in 0 until minOf(membersArr.length(), 10_000)) {
                 val m = membersArr.optJSONObject(i) ?: continue
-                val uid = m.optString("userId", "").trim()
+                val uid = m.strictString("userId")?.trim().orEmpty()
                 // Round 15 P3-2: member ids same shape check.
                 if (!isValidFirestoreId(uid)) continue
                 add(
                     GroupMemberProgress(
                         userId = uid,
                         displayName = canonicalGroupName(
-                            m.optString("displayName", "Friend"),
+                            m.strictString("displayName"),
                             "Friend"
                         ),
                         // Round 5 Area B P1 + Round 6 P2: clamp
                         // local/backup rows the same way as
                         // cloud rows (bounds, date keys, future
-                        // timestamps).
-                        todayCount = m.optLong("todayCount", 0L)
+                        // timestamps). Round 38 F1: integral
+                        // numbers only — a fractional/string
+                        // count reads absent (0), never
+                        // truncated/coerced into existence.
+                        todayCount = (m.strictLong("todayCount") ?: 0L)
                             .coerceIn(0L, 100_000_000L),
-                        todayDateKey = boundedDateKey(m.optString("todayDateKey", "")),
-                        lifetimeTotalCount = m.optLong("lifetimeTotalCount", 0L)
-                            .coerceIn(0L, 1_000_000_000_000L),
-                        weeklyCount = m.optLong("weeklyCount", 0L)
+                        todayDateKey = boundedDateKey(
+                            m.strictString("todayDateKey")
+                        ),
+                        lifetimeTotalCount = (
+                            m.strictLong("lifetimeTotalCount") ?: 0L
+                            ).coerceIn(0L, 1_000_000_000_000L),
+                        weeklyCount = (m.strictLong("weeklyCount") ?: 0L)
                             .coerceIn(0L, 100_000_000L),
-                        weeklyDateKey = boundedWeeklyKey(m.optString("weeklyDateKey", "")),
+                        weeklyDateKey = boundedWeeklyKey(
+                            m.strictString("weeklyDateKey")
+                        ),
                         updatedAtMillis = boundedTimestamp(
-                            m.optLong("updatedAtMillis", 0L)
+                            m.strictLong("updatedAtMillis") ?: 0L
                         ),
                         joinedAtMillis = boundedTimestamp(
-                            m.optLong("joinedAtMillis", 0L)
+                            m.strictLong("joinedAtMillis") ?: 0L
                         ),
-                        statsRowSynthesized = m.optBoolean("statsRowSynthesized", false),
+                        // Boolean-only: "true" / 1 never
+                        // synthesize the flag.
+                        statsRowSynthesized =
+                            m.opt("statsRowSynthesized") as? Boolean
+                                ?: false,
                         statsPushStamps = boundedStatsPushStamps(
                             m.optJSONArray("statsPushStamps")?.let { arr ->
                                 (0 until minOf(arr.length(), 64)).map {
-                                    arr.optString(it, "")
+                                    arr.opt(it)
                                 }
                             }
                         )
@@ -16562,13 +17021,16 @@ object GroupRepository {
                 )
             }
         }
-        val zikrRaw = canonicalGroupName(obj.optString("zikrName", ""), "")
+        val memberIdSet = members.mapTo(mutableSetOf()) { it.userId }
+        val zikrRaw = canonicalGroupName(obj.strictString("zikrName"), "")
             .takeIf { it.isNotEmpty() }
-        val serverTotal = if (obj.has("serverTotalCount")) obj.optLong("serverTotalCount", 0L) else null
+        // A corrupt-typed server total reads ABSENT, not
+        // an invented 0 the owner write would then carry.
+        val serverTotal = obj.strictLong("serverTotalCount")
         val ownersArr = obj.optJSONArray("ownerUserIds") ?: JSONArray()
         val ownerUserIds = buildList {
             for (i in 0 until minOf(ownersArr.length(), 1_000)) {
-                val uid = ownersArr.optString(i, "").trim()
+                val uid = ownersArr.strictStringAt(i)?.trim().orEmpty()
                 if (isValidFirestoreId(uid)) add(uid)
             }
         }
@@ -16576,21 +17038,25 @@ object GroupRepository {
             id = id,
             name = name,
             inviteCode = inviteCode,
-            type = GroupType.fromWire(obj.optString("type", "")),
+            type = GroupType.fromWire(obj.strictString("type")),
             zikrName = zikrRaw,
-            targetCount = obj.optLong("targetCount", DuroodRepository.ONE_CRORE)
+            // A fractional/string target takes the
+            // canonical default (cloud-parse heal), never
+            // a truncated value an owner write persists.
+            targetCount = (obj.strictLong("targetCount")
+                ?: DuroodRepository.ONE_CRORE)
                 .coerceIn(1L, 100_000_000L),
             // Round 15 P3-2: never TRUNCATE a creator id
             // into a different (aliasing) one — an invalid
             // shape blanks it and healedCreatorUserId
             // installs the earliest member instead.
-            creatorUserId = obj.optString("creatorUserId", "").trim()
-                .takeIf { isValidFirestoreId(it) }.orEmpty(),
+            creatorUserId = obj.strictString("creatorUserId")?.trim()
+                ?.takeIf { isValidFirestoreId(it) }.orEmpty(),
             // Round 6 P2: owners filtered to decoded members
             // BEFORE distinct/cap (ghost owners cannot crowd
             // out the real owner).
             ownerUserIds = ownerUserIds
-                .filter { owner -> members.any { it.userId == owner } }
+                .filter { owner -> owner in memberIdSet }
                 .distinct()
                 .take(MAX_GROUP_OWNERS),
             // Round 4 P1: local copies dedupe rows too (no local
@@ -16598,22 +17064,25 @@ object GroupRepository {
             members = reconcileMemberRows(emptyList(), members),
             serverTotalCount = serverTotal
                 ?.coerceIn(0L, 9_000_000_000_000_000L),
-            createdAtMillis = boundedTimestamp(obj.optLong("createdAtMillis", 0L)),
-            updatedAtMillis = boundedTimestamp(obj.optLong("updatedAtMillis", 0L)),
-            // Fix 314: 0 / missing = no weekly target.
-            weeklyTargetCount = if (obj.has("weeklyTargetCount")) {
-                obj.optLong("weeklyTargetCount", 0L)
-                    .coerceIn(0L, 100_000_000L).takeIf { it > 0L }
-            } else {
-                null
-            },
+            createdAtMillis = boundedTimestamp(
+                obj.strictLong("createdAtMillis") ?: 0L
+            ),
+            updatedAtMillis = boundedTimestamp(
+                obj.strictLong("updatedAtMillis") ?: 0L
+            ),
+            // Fix 314: 0 / missing / corrupt = no weekly target.
+            weeklyTargetCount = obj.strictLong("weeklyTargetCount")
+                ?.coerceIn(0L, 100_000_000L)?.takeIf { it > 0L },
             // Fix 324 Item 5: missing = WEEK (old local copies).
-            targetPeriodKind = GroupPeriodKind.fromWire(obj.optString("targetPeriodKind", "").takeIf { it.isNotBlank() }),
+            targetPeriodKind = GroupPeriodKind.fromWire(
+                obj.strictString("targetPeriodKind")
+                    ?.takeIf { it.isNotBlank() }
+            ),
             targetPeriodStartDateKey = boundedDateKey(
-                obj.optString("targetPeriodStartDateKey", "")
+                obj.strictString("targetPeriodStartDateKey")
             ),
             targetPeriodEndDateKey = boundedDateKey(
-                obj.optString("targetPeriodEndDateKey", "")
+                obj.strictString("targetPeriodEndDateKey")
             ),
             // Round 14 P3-6: bounded local field stamps —
             // known keys only, sane timestamps only.
@@ -16621,26 +17090,41 @@ object GroupRepository {
                 ?.let { stampsObj ->
                     GroupFieldStamps.ALL.mapNotNull { field ->
                         val stamp = boundedTimestamp(
-                            stampsObj.optLong(field, 0L)
+                            stampsObj.strictLong(field) ?: 0L
                         )
                         if (stamp > 0L) field to stamp else null
                     }.toMap()
                 } ?: emptyMap(),
             // Round 20 Area B P1: revocation list (see
             // encodeGroupJson); members are never removed.
+            // Round 38 F1: bounded scan from the NEWEST
+            // end (append order) — the old scan walked
+            // the whole array with a members.none per
+            // entry; now a set lookup, at most
+            // MAX_REMOVED_SCAN entries examined, keeping
+            // the newest MAX_REMOVED_USER_IDS valid
+            // revocations.
             removedUserIds = obj.optJSONArray("removedUserIds")
                 ?.let { arr ->
-                    (0 until arr.length())
-                        .mapNotNull {
-                            arr.optString(it, "").trim()
-                                .takeIf { uid ->
-                                    isValidFirestoreId(uid) &&
-                                        members.none { m ->
-                                            m.userId == uid
-                                        }
-                                }
+                    val keptNewestFirst = mutableListOf<String>()
+                    var scanned = 0
+                    var i = arr.length() - 1
+                    while (i >= 0 && scanned < MAX_REMOVED_SCAN &&
+                        keptNewestFirst.size < MAX_REMOVED_USER_IDS
+                    ) {
+                        scanned++
+                        val uid = arr.strictStringAt(i)?.trim()
+                        if (uid != null &&
+                            isValidFirestoreId(uid) &&
+                            uid !in memberIdSet
+                        ) {
+                            keptNewestFirst += uid
                         }
-                        .let { cappedRemovedUserIds(it) }
+                        i--
+                    }
+                    cappedRemovedUserIds(
+                        keptNewestFirst.asReversed()
+                    )
                 } ?: emptyList()
         )
     }

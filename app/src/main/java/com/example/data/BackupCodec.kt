@@ -556,7 +556,9 @@ object BackupCodec {
         }
         val seenGroupIdsEncode = mutableSetOf<String>()
         for (group in groups) {
-            val gid = group.optString("id", "").trim()
+            // Round 38 Area B F1: string-only id (optString
+            // coerced a numeric id into a valid-looking one).
+            val gid = (group.opt("id") as? String)?.trim().orEmpty()
             require(isValidId(gid)) { "Cannot export backup: a group has an invalid id." }
             require(seenGroupIdsEncode.add(gid)) { "Cannot export backup: duplicate group." }
         }
@@ -805,7 +807,7 @@ object BackupCodec {
         for (i in 0 until minOf(arr.length(), MAX_BACKUP_DAYS)) {
             val item = arr.optJSONObject(i)
             if (item == null) { invalidDays++; continue }
-            val dateKey = item.optString("dateKey", "").trim()
+            val dateKey = (item.opt("dateKey") as? String)?.trim().orEmpty()
             val count = boundedLong(item, "count", 0L..MAX_COUNT)
             if (isValidDateKey(dateKey) && count != null &&
                 !hasFractionalLongField(item, "updatedAtMillis") &&
@@ -863,8 +865,11 @@ object BackupCodec {
         for (i in 0 until minOf(countersArr.length(), MAX_BACKUP_COUNTERS)) {
             val item = countersArr.optJSONObject(i)
             if (item == null) { invalidCounters++; continue }
-            val id = item.optString("id", "").trim()
-            val name = item.optString("name", "").trim()
+            // Round 38 Area B F1: string-only id/name —
+            // a numeric id/name coerced through optString
+            // restored a counter the backup never held.
+            val id = (item.opt("id") as? String)?.trim().orEmpty()
+            val name = (item.opt("name") as? String)?.trim().orEmpty()
             val target = boundedLong(item, "targetCount", 1L..MAX_COUNT)
             val current = boundedLong(item, "currentCount", 0L..MAX_COUNT)
             // Round 13 Area A P3-9: an over-long counter name
@@ -914,7 +919,7 @@ object BackupCodec {
         val groupsById = linkedMapOf<String, JSONObject>()
         for (i in 0 until minOf(groupsArr.length(), MAX_BACKUP_GROUPS)) {
             val item = groupsArr.optJSONObject(i)
-            val gid = item?.optString("id", "")?.trim().orEmpty()
+            val gid = (item?.opt("id") as? String)?.trim().orEmpty()
             if (item != null && isValidId(gid) &&
                 !hasFractionalLongField(item, "updatedAtMillis")
             ) {

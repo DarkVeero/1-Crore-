@@ -191,9 +191,24 @@ fun top3FreshRanking(
         return null
     }
     val totals = mutableListOf<Triple<String, String, Long>>()
+    // Round 38 Area B F5: members whose history was
+    // never fetched (bounded fetch in a huge group)
+    // are not automatically unprovable — sanitize
+    // caps any closed-week total at the member's
+    // lifetime aggregate, so an unfetched member
+    // whose fresh lifetime bound cannot reach the
+    // ranked list cannot change it. Anything else
+    // stays null (retry with a fresh fetch).
+    val unfetchedBounds = mutableListOf<Long>()
     for (member in freshMembers.distinctBy { it.userId }) {
-        val (fetchedJoinedAt, rawDays) = fetchedDays[member.userId]
-            ?: return null
+        val fetched = fetchedDays[member.userId]
+        if (fetched == null) {
+            unfetchedBounds += top3MemberWeekUpperBound(
+                member, weekEnd
+            )
+            continue
+        }
+        val (fetchedJoinedAt, rawDays) = fetched
         if (fetchedJoinedAt != member.joinedAtMillis) return null
         val days = sanitizeGroupMemberDays(
             filterDaysFromGroupAndJoin(
@@ -207,7 +222,90 @@ fun top3FreshRanking(
             sumDaysInRange(days, weekStart, weekEnd)
         )
     }
-    return rankClosedWeekTopThreeByMember(totals)
+    val ranked = rankClosedWeekTopThreeByMember(totals)
+    val proven = unfetchedBounds.all { bound ->
+        bound <= 0L ||
+            (ranked.size == 3 && bound < ranked[2].third)
+    }
+    return if (proven) ranked else null
+}
+
+/**
+ * Round 38 Area B F5: a member's closed-week total
+ * can never exceed their lifetime aggregate
+ * (sanitizeGroupMemberDays trims to it), and is 0
+ * when they joined after the week ended. That bound
+ * is what makes a bounded Top 3 fetch provable.
+ */
+fun top3MemberWeekUpperBound(
+    member: com.example.groups.GroupMemberProgress,
+    weekEnd: LocalDate
+): Long {
+    val joinedDate = member.joinedAtMillis.takeIf { it > 0L }
+        ?.let {
+            java.time.Instant.ofEpochMilli(it)
+                .atZone(java.time.ZoneId.systemDefault())
+                .toLocalDate()
+        }
+    if (joinedDate != null && joinedDate.isAfter(weekEnd)) {
+        return 0L
+    }
+    return member.lifetimeTotalCount.coerceAtLeast(0L)
+}
+
+/** Round 38 Area B F5: hard bound on Top 3 history fetches. */
+const val MAX_TOP3_MEMBER_FETCHES = 512
+const val TOP3_FETCH_BATCH_SIZE = 64
+
+/**
+ * Round 38 Area B F5: fetch order for a bounded Top
+ * 3 — self first (own ledger/doc merge), then the
+ * highest lifetime bounds. Members with a zero
+ * bound are proven zero for the week and never
+ * fetched. The worker fetches in batches and stops
+ * as soon as every unfired week is proven (see
+ * [top3WeekRankingProven]); past
+ * [MAX_TOP3_MEMBER_FETCHES] without proof it defers
+ * unmarked instead of fetching a 10,000-member
+ * roster or posting an unproven ranking.
+ */
+fun top3FetchOrder(
+    members: List<com.example.groups.GroupMemberProgress>,
+    currentUserId: String,
+    latestWeekEnd: LocalDate
+): List<com.example.groups.GroupMemberProgress> =
+    members.distinctBy { it.userId }
+        .filter { member ->
+            member.userId == currentUserId ||
+                top3MemberWeekUpperBound(member, latestWeekEnd) > 0L
+        }
+        .sortedWith(
+            compareByDescending<com.example.groups.GroupMemberProgress> {
+                it.userId == currentUserId
+            }.thenByDescending {
+                top3MemberWeekUpperBound(it, latestWeekEnd)
+            }.thenBy { it.displayName.lowercase(Locale.US) }
+                .thenBy { it.userId }
+        )
+
+/**
+ * Round 38 Area B F5: is one week's ranking proven
+ * from the fetched totals alone? Every unfetched
+ * candidate's week total is at most
+ * [nextUnfetchedBound]; proof needs that bound to
+ * be zero, or strictly below the fetched third
+ * place (an equal bound could tie-break in).
+ */
+fun top3WeekRankingProven(
+    fetchedWeekTotals: List<Long>,
+    nextUnfetchedBound: Long
+): Boolean {
+    if (nextUnfetchedBound <= 0L) return true
+    val positives = fetchedWeekTotals
+        .filter { it > 0L }
+        .sortedDescending()
+    return positives.size >= 3 &&
+        positives[2] > nextUnfetchedBound
 }
 
 /**
@@ -495,74 +593,149 @@ class GroupWeeklyTop3Worker(
             java.util.concurrent.atomic.AtomicReference<
                 Pair<Map<String, Long>, Map<String, Long>>?
             >(null)
-        val memberDays = coroutineScope {
-            group.members.distinctBy { it.userId }.map { member ->
-                async {
-                    fetchGate.withPermit {
-                        val days = if (member.userId == currentUserId) {
-                            // P3 doc fallback: after sign-out / on a
-                            // second device the local ledger is empty
-                            // and the member's own days live only in
-                            // their member_history doc — merge both
-                            // (max per day) like the group screens do.
-                            // P2-16: a failed self-doc fetch RETRIES
-                            // the whole run (getOrThrow, like other
-                            // members) — ranking on the ledger alone
-                            // posts a partial Top 3 and marks the
-                            // week fired.
-                            val ledgerDays = GroupRepository
-                                .readGroupDailyLedgerForGroup(
-                                    context, group.id, currentUserId
-                                )
-                            val reduceDays = GroupRepository
-                                .readPendingHistoryReduceDays(
-                                    context, group.id, currentUserId
-                                )
-                            selfSnapshot.set(ledgerDays to reduceDays)
-                            // Round 5 Area B P2: server-confirmed
-                            // only — a cache hit ranked stale days
-                            // and marked the week fired.
-                            val docDays = GroupRepository
-                                .fetchMemberHistory(
-                                    context, group.id, currentUserId,
-                                    requireServerConfirmed = true
-                                )
-                                .getOrThrow().days
-                            filterDaysFromGroupAndJoin(
-                                // Round 15 P2-4: max per day
-                                // (stale ledger undercounted
-                                // the ranking); explicit-reduce
-                                // markers excepted.
-                                mergeSelfGroupDays(
-                                    ledgerDays, docDays, reduceDays
+        // Round 38 Area B F5: bounded fetch. The old
+        // loop fetched one history doc per member with
+        // no member-count bound (rules allow 10,000).
+        // Candidates fetch in lifetime-bound order in
+        // batches; fetching stops once every unfired
+        // week's ranking is PROVEN from the fetched
+        // totals (unfetched bounds cannot reach third
+        // place), and never exceeds
+        // MAX_TOP3_MEMBER_FETCHES. Unproven at the cap
+        // defers unmarked — the periodic run retries
+        // inside the window — instead of posting an
+        // unproven ranking. Normal groups fetch every
+        // candidate exactly as before.
+        val latestWeekEnd = unfiredWeeks.maxOf { it.second.second }
+        val candidates = top3FetchOrder(
+            group.members, currentUserId, latestWeekEnd
+        )
+        val memberById = group.members.distinctBy { it.userId }
+            .associateBy { it.userId }
+        val fetchedDays =
+            LinkedHashMap<String, Pair<Long, Map<String, Long>>>()
+        suspend fun fetchOne(
+            member: com.example.groups.GroupMemberProgress
+        ): Pair<String, Pair<Long, Map<String, Long>>> =
+            fetchGate.withPermit {
+                val days = if (member.userId == currentUserId) {
+                    // P3 doc fallback: after sign-out / on a
+                    // second device the local ledger is empty
+                    // and the member's own days live only in
+                    // their member_history doc — merge both
+                    // (max per day) like the group screens do.
+                    // P2-16: a failed self-doc fetch RETRIES
+                    // the whole run (getOrThrow, like other
+                    // members) — ranking on the ledger alone
+                    // posts a partial Top 3 and marks the
+                    // week fired.
+                    val ledgerDays = GroupRepository
+                        .readGroupDailyLedgerForGroup(
+                            context, group.id, currentUserId
+                        )
+                    val reduceDays = GroupRepository
+                        .readPendingHistoryReduceDays(
+                            context, group.id, currentUserId
+                        )
+                    selfSnapshot.set(ledgerDays to reduceDays)
+                    // Round 5 Area B P2: server-confirmed
+                    // only — a cache hit ranked stale days
+                    // and marked the week fired.
+                    val docDays = GroupRepository
+                        .fetchMemberHistory(
+                            context, group.id, currentUserId,
+                            requireServerConfirmed = true
+                        )
+                        .getOrThrow().days
+                    filterDaysFromGroupAndJoin(
+                        // Round 15 P2-4: max per day
+                        // (stale ledger undercounted
+                        // the ranking); explicit-reduce
+                        // markers excepted.
+                        mergeSelfGroupDays(
+                            ledgerDays, docDays, reduceDays
+                        ),
+                        group.createdAtMillis,
+                        member.joinedAtMillis
+                    )
+                } else {
+                    // A missing doc is SUCCESS with empty
+                    // days (the empty-success contract), so
+                    // that member is 0. A real failure
+                    // throws (getOrThrow) and the caller
+                    // retries.
+                    val doc = GroupRepository.fetchMemberHistory(
+                        context, group.id, member.userId,
+                        requireServerConfirmed = true
+                    ).getOrThrow()
+                    filterDaysFromGroupAndJoin(
+                        doc.days, group.createdAtMillis,
+                        member.joinedAtMillis
+                    )
+                }
+                // Round 15 P3-4: RAW days + the join
+                // date they were filtered by; the
+                // ranking re-sanitizes against the
+                // fresh rows at post time.
+                member.userId to (member.joinedAtMillis to days)
+            }
+        var candidateIndex = 0
+        var proven = candidates.isEmpty()
+        while (!proven && candidateIndex < candidates.size &&
+            fetchedDays.size < MAX_TOP3_MEMBER_FETCHES
+        ) {
+            val batchEnd = minOf(
+                candidateIndex + TOP3_FETCH_BATCH_SIZE,
+                candidates.size,
+                candidateIndex +
+                    (MAX_TOP3_MEMBER_FETCHES - fetchedDays.size)
+            )
+            val batch = candidates.subList(candidateIndex, batchEnd)
+            val results = coroutineScope {
+                batch.map { member -> async { fetchOne(member) } }
+                    .awaitAll()
+            }
+            for ((uid, fetched) in results) {
+                fetchedDays[uid] = fetched
+            }
+            candidateIndex = batchEnd
+            val nextBound = candidates
+                .getOrNull(candidateIndex)
+                ?.let {
+                    top3MemberWeekUpperBound(it, latestWeekEnd)
+                } ?: 0L
+            proven = unfiredWeeks.all { (_, weekRange) ->
+                val totals = fetchedDays.entries.map { (uid, fetched) ->
+                    val member = memberById[uid]
+                    if (member == null) {
+                        0L
+                    } else {
+                        sumDaysInRange(
+                            sanitizeGroupMemberDays(
+                                filterDaysFromGroupAndJoin(
+                                    fetched.second,
+                                    group.createdAtMillis,
+                                    member.joinedAtMillis
                                 ),
-                                group.createdAtMillis,
-                                member.joinedAtMillis
-                            )
-                        } else {
-                            // A missing doc is SUCCESS with empty
-                            // days (the empty-success contract), so
-                            // that member is 0. A real failure
-                            // throws (getOrThrow) and the caller
-                            // retries.
-                            val doc = GroupRepository.fetchMemberHistory(
-                                context, group.id, member.userId,
-                                requireServerConfirmed = true
-                            ).getOrThrow()
-                            filterDaysFromGroupAndJoin(
-                                doc.days, group.createdAtMillis,
-                                member.joinedAtMillis
-                            )
-                        }
-                        // Round 15 P3-4: RAW days + the join
-                        // date they were filtered by; the
-                        // ranking re-sanitizes against the
-                        // fresh rows at post time.
-                        member.userId to (member.joinedAtMillis to days)
+                                member
+                            ),
+                            weekRange.first, weekRange.second
+                        )
                     }
                 }
-            }.awaitAll()
+                top3WeekRankingProven(totals, nextBound)
+            }
         }
+        if (!proven) {
+            Log.w(
+                TAG,
+                "Group ${group.id} Top 3 deferred: ranking " +
+                    "unproven within $MAX_TOP3_MEMBER_FETCHES fetches"
+            )
+            return
+        }
+        val memberDays = fetchedDays.entries
+            .map { it.key to it.value }
         for ((closedWeekKey, weekRange) in unfiredWeeks) {
             val (weekStart, weekEnd) = weekRange
             // P3: fired key is PER USER — two accounts on one phone

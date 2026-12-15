@@ -132,8 +132,20 @@ object InviteLink {
      * 6-char code counts — random clipboard text never matches, and the
      * caller still asks the user to confirm before joining.
      */
+    // Round 38 Area B F5: exact invite shapes are
+    // short (full link ~61 chars, bare code 6). A
+    // clipboard longer than this cannot be exactly an
+    // invite, so it is rejected on length BEFORE any
+    // trim/scan of the whole text on cold start.
+    internal const val MAX_CLIPBOARD_INVITE_CHARS = 512
+
     fun extractCodeFromClipboardText(text: String?): String? {
-        val trimmed = text?.trim().orEmpty()
+        if (text == null ||
+            text.length > MAX_CLIPBOARD_INVITE_CHARS
+        ) {
+            return null
+        }
+        val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
         extractCodeFromUri(trimmed)?.let { return it }
         // Bare code only when the whole clipboard is the code.
@@ -364,6 +376,13 @@ object PendingInviteStore {
     // legacy slot migrates into the set on first touch.
     private const val KEY_KEPT_NOTICE_ENTRIES = "kept_notice_entries"
 
+    // Round 38 Area B F5: kept-notice bounds (see
+    // readKeptNotices / boundedKeptNotices).
+    private const val MAX_KEPT_NOTICE_SCAN = 512
+    private const val MAX_KEPT_NOTICE_ENTRY_CHARS = 256
+    private const val MAX_KEPT_NOTICES_PER_OWNER = 4
+    private const val MAX_KEPT_NOTICES_TOTAL = 64
+
     private data class KeptNotice(
         val code: String,
         val owner: String,
@@ -390,23 +409,33 @@ object PendingInviteStore {
         // next writeKeptNotices persists that stamp,
         // so the TTL runs from the first readable
         // touch instead of the notice dying unseen.
-        prefs.safeGetStringSetPreserving(KEY_KEPT_NOTICE_ENTRIES)
-            .forEach { entry ->
-                val parts = entry.split("|")
-                if (parts.size != 3) return@forEach
-                if (!InviteLink.isValidInviteCode(parts[0])) {
-                    return@forEach
-                }
-                val parsedAt = parts[2].toLongOrNull()
-                val at = if (parsedAt == null ||
-                    parsedAt <= 0L || parsedAt > nowMillis
-                ) {
-                    nowMillis
-                } else {
-                    parsedAt
-                }
-                notices += KeptNotice(parts[0], parts[1].trim(), at)
+        // Round 38 Area B F5: bounded scan — the whole
+        // set was walked with no cap, no dedupe, and
+        // unbounded entry/owner shapes. Entries are
+        // "CODE|owner|stamp" (owner <= 128), so an
+        // over-long entry cannot be a stored notice.
+        var scanned = 0
+        for (entry in prefs
+            .safeGetStringSetPreserving(KEY_KEPT_NOTICE_ENTRIES)
+        ) {
+            if (++scanned > MAX_KEPT_NOTICE_SCAN) break
+            if (entry.length > MAX_KEPT_NOTICE_ENTRY_CHARS) continue
+            val parts = entry.split("|")
+            if (parts.size != 3) continue
+            if (!InviteLink.isValidInviteCode(parts[0])) {
+                continue
             }
+            if (parts[1].trim().length > 128) continue
+            val parsedAt = parts[2].toLongOrNull()
+            val at = if (parsedAt == null ||
+                parsedAt <= 0L || parsedAt > nowMillis
+            ) {
+                nowMillis
+            } else {
+                parsedAt
+            }
+            notices += KeptNotice(parts[0], parts[1].trim(), at)
+        }
         // Legacy single slot migrates in.
         val legacyCode = prefs.safeGetStringPreserving(KEY_KEPT_NOTICE_CODE, null)
         if (legacyCode != null &&
@@ -427,35 +456,74 @@ object PendingInviteStore {
             } else {
                 recoveredOwner
             }
-            if (notices.none { it.owner == legacyOwner }) {
-                val recoveredAt = prefs
-                    .safeGetLongPreserving(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
-                val at = if (recoveredAt <= 0L ||
-                    recoveredAt > nowMillis
-                ) {
-                    nowMillis
-                } else {
-                    recoveredAt
-                }
-                notices += KeptNotice(legacyCode, legacyOwner, at)
+            // Round 38 Area B F5: the legacy notice is
+            // superseded only by the SAME owner+code —
+            // the old any-notice-for-this-owner check
+            // dropped a legacy notice whenever a
+            // different code's notice existed. Dedupe
+            // below keeps the newest of the pair.
+            val recoveredAt = prefs
+                .safeGetLongPreserving(KEY_KEPT_NOTICE_AT_MILLIS, 0L)
+            val at = if (recoveredAt <= 0L ||
+                recoveredAt > nowMillis
+            ) {
+                nowMillis
+            } else {
+                recoveredAt
+            }
+            notices += KeptNotice(legacyCode, legacyOwner, at)
+        }
+        return boundedKeptNotices(notices).toMutableList()
+    }
+
+    /**
+     * Round 38 Area B F5: dedupe per (owner, code)
+     * keeping the newest, cap per owner and in total
+     * (newest survive). A real store holds at most
+     * one notice per account; the caps only bound a
+     * corrupt set so it cannot crowd out or bury a
+     * live notice.
+     */
+    private fun boundedKeptNotices(
+        notices: List<KeptNotice>
+    ): List<KeptNotice> {
+        val newestByOwnerCode =
+            LinkedHashMap<Pair<String, String>, KeptNotice>()
+        for (notice in notices) {
+            val key = notice.owner to notice.code
+            val existing = newestByOwnerCode[key]
+            if (existing == null ||
+                notice.atMillis > existing.atMillis
+            ) {
+                newestByOwnerCode[key] = notice
             }
         }
-        return notices
+        val perOwner = newestByOwnerCode.values
+            .groupBy { it.owner }
+            .values
+            .flatMap { owned ->
+                owned.sortedByDescending { it.atMillis }
+                    .take(MAX_KEPT_NOTICES_PER_OWNER)
+            }
+        return perOwner
+            .sortedByDescending { it.atMillis }
+            .take(MAX_KEPT_NOTICES_TOTAL)
     }
 
     private fun writeKeptNotices(
         editor: android.content.SharedPreferences.Editor,
         notices: List<KeptNotice>
     ): android.content.SharedPreferences.Editor {
+        val bounded = boundedKeptNotices(notices)
         editor.remove(KEY_KEPT_NOTICE_CODE)
             .remove(KEY_KEPT_NOTICE_USER_ID)
             .remove(KEY_KEPT_NOTICE_AT_MILLIS)
-        if (notices.isEmpty()) {
+        if (bounded.isEmpty()) {
             editor.remove(KEY_KEPT_NOTICE_ENTRIES)
         } else {
             editor.putStringSet(
                 KEY_KEPT_NOTICE_ENTRIES,
-                notices.map { it.encode() }.toSet()
+                bounded.map { it.encode() }.toSet()
             )
         }
         return editor

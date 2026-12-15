@@ -1050,8 +1050,17 @@ internal fun MainTabScaffold(
         val clipText = runCatching {
             val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                 as? android.content.ClipboardManager
+            // Round 38 Area B F5: bound before coercing
+            // the whole clipboard to text — an exact
+            // invite link/code is short; a mega-clip
+            // is never scanned on cold start.
             clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)?.coerceToText(context)?.toString()
+                ?.getItemAt(0)
+                ?.takeIf { item ->
+                    (item.text?.length ?: 0) <=
+                        InviteLink.MAX_CLIPBOARD_INVITE_CHARS
+                }
+                ?.coerceToText(context)?.toString()
         }.getOrNull()
         val code = InviteLink.extractCodeFromClipboardText(clipText)
         // Round 6 P3: dismissal is per account with expiry.
