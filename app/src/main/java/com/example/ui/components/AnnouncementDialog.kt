@@ -63,7 +63,22 @@ import com.example.ui.theme.PureBlack
 // pass the strict rule (real host, no userinfo) before it
 // becomes a tappable link — http and
 // https://trusted@evil body links stay plain text.
-private val URL_REGEX = Regex("""https://[^\s<>()]+""", RegexOption.IGNORE_CASE)
+// Round 26 Area C (P3): a link wrapped in quotes/backticks or
+// followed by Urdu punctuation (، ؟ ۔ ؛) swallowed that
+// trailing character into the match — a quote/backtick made
+// the strict validator reject the whole link (dead plain
+// text), Urdu punctuation and a trailing colon stayed in
+// the opened URL. Quote/backtick
+// and Urdu punctuation are never valid unencoded in a URL,
+// so the regex stops before them (even with no space after);
+// colon and apostrophe CAN occur inside a URL (port, path),
+// so those are only trimmed when trailing (below). This
+// builder is shared by the dialog, Messages history and
+// Scheduled announcements, so all three surfaces agree.
+private val URL_REGEX = Regex(
+    """https://[^\s<>()"`\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB]+""",
+    RegexOption.IGNORE_CASE
+)
 
 internal fun buildLinkifiedAnnouncementBody(
     body: String,
@@ -73,7 +88,10 @@ internal fun buildLinkifiedAnnouncementBody(
         append(body)
         URL_REGEX.findAll(body).forEach { match ->
             val rawUrl = match.value
-            val trimmedUrl = rawUrl.trimEnd('.', ',', ';', '!', '?', ')', ']', '}')
+            val trimmedUrl = rawUrl.trimEnd(
+                '.', ',', ';', '!', '?', ')', ']', '}', ':', '\'', '"', '`',
+                '،', '؟', '۔', '؛', '“', '”', '‘', '’', '«', '»'
+            )
             if (trimmedUrl.isNotEmpty() && isValidHttpUrlWithHost(trimmedUrl)) {
                 val start = match.range.first
                 val end = start + trimmedUrl.length

@@ -158,6 +158,30 @@ internal fun clampConfiguredAnswerLang(
     return if (detected in configured) detected else configured.first()
 }
 
+// Fix 293: the topic row's title follows the picked language like
+// the card title does; the Urdu title is the fallback, and a blank
+// title shows the question.
+// Round 26 Area C (P3): that question fallback ignored
+// questionEn/questionAr and fell through to the Roman-Urdu
+// `question` — English/Arabic rows leaked Roman Urdu even when
+// their own language's question was seeded. Same pattern as
+// questionText: EN questionEn -> questionUr, AR questionAr ->
+// questionUr, UR questionUr; the Roman `question` never shows
+// (a row with nothing seeded in any script language is blank).
+internal fun topicRowTitle(row: QaTopicRow, answerLang: QaAnswerLang): String {
+    val title = when (answerLang) {
+        QaAnswerLang.ENGLISH -> row.titleEn.ifBlank { row.title }
+        QaAnswerLang.ARABIC -> row.titleAr.ifBlank { row.title }
+        QaAnswerLang.URDU -> row.title
+    }
+    if (title.isNotBlank()) return title
+    return when (answerLang) {
+        QaAnswerLang.ENGLISH -> row.questionEn.ifBlank { row.questionUr }
+        QaAnswerLang.ARABIC -> row.questionAr.ifBlank { row.questionUr }
+        QaAnswerLang.URDU -> row.questionUr
+    }
+}
+
 // Fix 251: the popup opens with a mode chooser — Question (answers) or
 // Book (PDFs). The mode decides which cloud collection is searched.
 internal enum class AskMode {
@@ -992,18 +1016,6 @@ fun AskQuestionDialog(
         }
     }
 
-    // Fix 293: the topic row's title follows the picked language like
-    // the card title does; the Urdu title is the fallback, and a blank
-    // title shows the Urdu question.
-    fun topicRowTitle(row: QaTopicRow): String {
-        val t = when (answerLang) {
-            QaAnswerLang.ENGLISH -> row.titleEn.ifBlank { row.title }
-            QaAnswerLang.ARABIC -> row.titleAr.ifBlank { row.title }
-            QaAnswerLang.URDU -> row.title
-        }
-        return t.ifBlank { row.questionUr.ifBlank { row.question } }
-    }
-
     // Fix 251: search in the picked mode only — Question searches answers,
     // Book searches PDFs. The old auto-routing (book words in the question)
     // is gone; the mode chooser decides. Every search is saved to the
@@ -1836,7 +1848,7 @@ fun AskQuestionDialog(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = topicRowTitle(row),
+                                                text = topicRowTitle(row, answerLang),
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 color = palette.onCard,
                                                 maxLines = 2,
