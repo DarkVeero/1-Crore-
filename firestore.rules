@@ -34,6 +34,30 @@ service cloud.firestore {
       return resource.data;
     }
 
+    // Round 39 Area B N2 (DEPLOY PENDING): extra-key
+    // poison. A legacy/admin extra key on a doc made
+    // every client full-set update carry that key in
+    // affectedKeys (dropping it), so every arm denied
+    // — including leave; only delete escaped. The
+    // whitelist now judges: every affected key is
+    // either a KNOWN key, or an unknown key being
+    // DROPPED (in existing, absent from incoming).
+    // Adding or modifying an unknown key still
+    // denies; a partial update that preserves the
+    // unknown key untouched still lands exactly as
+    // before (affectedKeys never contained it), and
+    // a full-set write heals the doc by dropping it.
+    // Arm-specific field restrictions (heal-only
+    // pins, membership formulas, row guards) are
+    // unchanged in every arm using this.
+    function affectedKeysKnownOrDropped(knownKeys) {
+      return incoming().diff(existing()).affectedKeys()
+               .difference(knownKeys.toSet())
+               .difference(
+                 existing().keys().difference(incoming().keys())
+               ).size() == 0;
+    }
+
     function isValidUserProfile(data, userId) {
       return data.userId is string && data.userId == userId &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -271,7 +295,7 @@ service cloud.firestore {
                        isValidUserProfile(incoming(), userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly([
+                       affectedKeysKnownOrDropped([
                          'displayName', 'dailyTarget', 'setupCompleted',
                          'reminder1Hour', 'reminder1Minute', 'reminder2Hour', 'reminder2Minute',
                          'remindersEnabled', 'themeMode', 'startedAtMillis', 'updatedAt',
@@ -313,7 +337,7 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().dateKey == existing().dateKey &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
+                         affectedKeysKnownOrDropped([
                            'count', 'clientUpdatedAt', 'dailyTarget', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
                            'manualEditAtMillis',
@@ -351,7 +375,7 @@ service cloud.firestore {
                          isValidCustomCounter(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
+                         affectedKeysKnownOrDropped([
                            'name', 'targetCount', 'currentCount', 'clientUpdatedAt', 'updatedAt',
                            // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
                            'manualEditAtMillis',
@@ -1425,7 +1449,7 @@ service cloud.firestore {
       return request.auth.uid in existing().memberIds &&
              (groupMemberIdsSameOrder() ||
               groupMemberIdsDedupeHeal(existing().memberIds)) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
+             affectedKeysKnownOrDropped(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
              groupTargetFieldsHealOnly() &&
              groupTypeTargetHealOnly() &&
              groupRemovedListUnchanged() &&
@@ -1450,7 +1474,7 @@ service cloud.firestore {
       // this doc, readable by any signed-in get).
       return !(request.auth.uid in existing().memberIds) &&
              !authUidRevokedTrimmed(existingRemovedIds()) &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
+             affectedKeysKnownOrDropped(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
              groupTargetFieldsHealOnly() &&
              groupTypeTargetHealOnly() &&
              groupRemovedListUnchanged() &&
@@ -1473,7 +1497,7 @@ service cloud.firestore {
       // heal formulas exactly.
       return request.auth.uid in existing().memberIds &&
              incoming().memberIds.size() >= 1 &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
+             affectedKeysKnownOrDropped(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
              groupTargetFieldsHealOnly() &&
              groupTypeTargetHealOnly() &&
              // Round 20 P1: leave never adds self (or
@@ -1503,7 +1527,7 @@ service cloud.firestore {
       // member can be reordered into the earliest slot).
       return isEffectiveGroupOwner() &&
              incoming().memberIds.size() >= 1 &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
+             affectedKeysKnownOrDropped(['members', 'memberIds', 'serverTotalCount', 'updatedAtMillis', 'ownerUserIds', 'creatorUserId', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'name', 'zikrName', 'createdAtMillis', 'inviteCode', 'removedUserIds', 'type', 'targetCount', 'id']) &&
              groupTargetFieldsHealOnly() &&
              groupTypeTargetHealOnly() &&
              existing().memberIds.removeAll(incoming().memberIds).toSet().size() == 1 &&
@@ -1590,7 +1614,7 @@ service cloud.firestore {
              // owner cannot revoke a current member without
              // actually removing them. Type stays heal-only
              // even for owners (no type flip).
-             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds', 'createdAtMillis', 'removedUserIds', 'type', 'id']) &&
+             affectedKeysKnownOrDropped(['name', 'inviteCode', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'serverTotalCount', 'updatedAtMillis', 'members', 'memberIds', 'createdAtMillis', 'removedUserIds', 'type', 'id']) &&
              incoming().type ==
                (existing().get('type', '') is string &&
                 (existing().get('type', '').trim().lower() ==

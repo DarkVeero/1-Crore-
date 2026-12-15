@@ -1067,17 +1067,20 @@ internal fun MainTabScaffold(
         val clipText = runCatching {
             val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                 as? android.content.ClipboardManager
-            // Round 38 Area B F5: bound before coercing
-            // the whole clipboard to text — an exact
-            // invite link/code is short; a mega-clip
-            // is never scanned on cold start.
+            // Round 38 Area B F5: bound before scanning
+            // the clipboard — an exact invite link/code
+            // is short; a mega-clip is never scanned on
+            // cold start.
+            // Round 39 Area B N6: text-backed items ONLY,
+            // never coerceToText — a null-text URI/HTML/
+            // intent item coerced unbounded before the
+            // length bound ever saw it. The landing
+            // page copies plain text.
             clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)
-                ?.takeIf { item ->
-                    (item.text?.length ?: 0) <=
-                        InviteLink.MAX_CLIPBOARD_INVITE_CHARS
+                ?.let { item ->
+                    InviteLink.boundedClipboardInviteText(item.text)
                 }
-                ?.coerceToText(context)?.toString()
         }.getOrNull()
         val code = InviteLink.extractCodeFromClipboardText(clipText)
         // Round 6 P3: dismissal is per account with expiry.
@@ -1646,6 +1649,7 @@ internal fun MainTabScaffold(
                             periodHistories = visiblePeriodHistories.orEmpty(),
                             periodHistoriesLoading = periodHistoriesState.groupId != groupId || periodHistoriesState.isLoading,
                             periodHistoriesError = if (visiblePeriodHistories != null) periodHistoriesState.errorMessage else null,
+                            periodHistoriesDeferredCount = if (visiblePeriodHistories != null) periodHistoriesState.deferredMemberCount else 0,
                             onRetryPeriodHistories = { viewModel.retryGroupPeriodHistories(groupId) },
                             onSetWeeklyTarget = viewModel::onSetWeeklyTarget
                         )

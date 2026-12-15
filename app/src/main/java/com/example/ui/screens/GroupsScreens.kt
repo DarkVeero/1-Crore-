@@ -811,6 +811,8 @@ fun GroupDetailScreen(
     periodHistories: Map<String, MemberHistoryDoc> = emptyMap(),
     periodHistoriesLoading: Boolean = false,
     periodHistoriesError: String? = null,
+    // Round 39 Area B N3: honest partial period load.
+    periodHistoriesDeferredCount: Int = 0,
     onRetryPeriodHistories: () -> Unit = {},
     onSetWeeklyTarget: (groupId: String, target: Long?, targetPeriodKind: GroupPeriodKind?, targetPeriodStartDateKey: String, targetPeriodEndDateKey: String) -> Unit = { _, _, _, _, _ -> }
 ) {
@@ -1445,6 +1447,19 @@ fun GroupDetailScreen(
                         text = "Retry",
                         onClick = onRetryPeriodHistories,
                         modifier = Modifier.testTag("group_period_retry_button")
+                    )
+                }
+                if (periodHistoriesDeferredCount > 0) {
+                    Text(
+                        text = "Period counts are shown for the " +
+                            "top members; " +
+                            "$periodHistoriesDeferredCount more " +
+                            "members are not loaded yet.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext,
+                        modifier = Modifier.testTag(
+                            "group_period_deferred_note"
+                        )
                     )
                 }
             }

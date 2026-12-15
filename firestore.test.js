@@ -1834,3 +1834,66 @@ test("Groups R22 P2: manufactured duplicate fill cannot drop a member's only row
     })
   );
 });
+
+// Round 39 Area B N2: extra-key poison must not brick
+// updates. Dropping an unknown existing key heals;
+// adding/modifying one still denies; a partial update
+// preserving it untouched still lands.
+test("Round39 N2: extra key drop heals, add/modify denies, partial preserve lands", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const groupRef = aliceDb.collection("groups").doc(GROUP_ID);
+  const bobGroupRef = bobDb.collection("groups").doc(GROUP_ID);
+
+  // Partial stats update preserving the extra key.
+  await seedGroup(twoMemberGroup({ legacyNote: "x" }));
+  await assertSucceeds(
+    bobGroupRef.update({
+      members: [memberRow(ALICE_UID), memberRow(BOB_UID, 10)],
+      serverTotalCount: 10,
+      updatedAtMillis: 2000,
+    })
+  );
+
+  // Full-set leave dropping the extra key (was bricked).
+  await seedGroup(twoMemberGroup({ legacyNote: "x" }));
+  await assertSucceeds(
+    bobGroupRef.set(
+      validGroup({ updatedAtMillis: 2000 })
+    )
+  );
+
+  // Owner full-set update dropping the extra key.
+  await seedGroup(twoMemberGroup({ legacyNote: "x" }));
+  await assertSucceeds(
+    groupRef.set(twoMemberGroup({ name: "Renamed", updatedAtMillis: 2000 }))
+  );
+
+  // Adding a NEW unknown key still denies.
+  await seedGroup(twoMemberGroup());
+  await assertFails(
+    groupRef.set(twoMemberGroup({ isAdmin: true, updatedAtMillis: 2000 }))
+  );
+
+  // Modifying the existing unknown key still denies.
+  await seedGroup(twoMemberGroup({ legacyNote: "x" }));
+  await assertFails(
+    groupRef.set(twoMemberGroup({ legacyNote: "y", updatedAtMillis: 2000 }))
+  );
+
+  // Sibling arm (profile): full-set drop heals, add denies.
+  const seededProfile = { ...validProfile(ALICE_UID), legacyNote: "x" };
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(ALICE_UID).set(seededProfile);
+  });
+  const { legacyNote, ...cleanProfile } = seededProfile;
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(cleanProfile)
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      ...cleanProfile,
+      isAdmin: true,
+    })
+  );
+});

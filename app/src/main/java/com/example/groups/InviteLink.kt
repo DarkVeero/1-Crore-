@@ -1,6 +1,7 @@
 package com.example.groups
 
 import android.content.Context
+import com.example.preserveCorruptRaw
 import com.example.rawPrefValue
 import com.example.removeCorruptRaw
 import com.example.safeGetLongPreserving
@@ -138,6 +139,21 @@ object InviteLink {
     // invite, so it is rejected on length BEFORE any
     // trim/scan of the whole text on cold start.
     internal const val MAX_CLIPBOARD_INVITE_CHARS = 512
+
+    /**
+     * Round 39 Area B N6: only a text-backed clip item
+     * within the invite bound may be materialized. The
+     * caller passes ClipData.Item.text (never
+     * coerceToText): a null-text URI/HTML/intent item
+     * coerced unbounded before the 512-char extract
+     * ever saw it, so a mega-clip was built in memory
+     * on cold start. The landing page copies plain
+     * text, so refusing non-text items loses no real
+     * invite. Pure for tests.
+     */
+    fun boundedClipboardInviteText(text: CharSequence?): String? =
+        text?.takeIf { it.length <= MAX_CLIPBOARD_INVITE_CHARS }
+            ?.toString()
 
     fun extractCodeFromClipboardText(text: String?): String? {
         if (text == null ||
@@ -321,6 +337,7 @@ fun isClipboardDismissalActive(
     val normalized = GroupLogic.normalizeInviteCode(code)
     val uid = userId.trim()
     return entries.any { entry ->
+        if (entry.length > 256) return@any false
         val parts = entry.split("|")
         if (parts.size != 3) return@any false
         val dismissedAt = parts[2].toLongOrNull() ?: return@any false
@@ -378,7 +395,16 @@ object PendingInviteStore {
 
     // Round 38 Area B F5: kept-notice bounds (see
     // readKeptNotices / boundedKeptNotices).
-    private const val MAX_KEPT_NOTICE_SCAN = 512
+    // Round 39 Area B N1: the scan bound is far above
+    // the keep bound (64) and counts DISTINCT valid
+    // notices — 512 invalid/duplicate/expired entries
+    // in arbitrary set order used to crowd a live
+    // notice past the scan, and the next whole-set
+    // write erased it silently. Entries past the
+    // examined bound are preserved aside (bounded)
+    // before any write can erase them.
+    private const val MAX_KEPT_NOTICE_SCAN = 65_536
+    private const val MAX_KEPT_NOTICE_EXAMINED = 262_144
     private const val MAX_KEPT_NOTICE_ENTRY_CHARS = 256
     private const val MAX_KEPT_NOTICES_PER_OWNER = 4
     private const val MAX_KEPT_NOTICES_TOTAL = 64
@@ -414,11 +440,31 @@ object PendingInviteStore {
         // unbounded entry/owner shapes. Entries are
         // "CODE|owner|stamp" (owner <= 128), so an
         // over-long entry cannot be a stored notice.
-        var scanned = 0
+        var examined = 0
+        val newestByOwnerCode =
+            LinkedHashMap<Pair<String, String>, KeptNotice>()
+        val beyondScan = mutableListOf<String>()
+        var beyondChars = 0
+        var beyondExamined = 0
         for (entry in prefs
             .safeGetStringSetPreserving(KEY_KEPT_NOTICE_ENTRIES)
         ) {
-            if (++scanned > MAX_KEPT_NOTICE_SCAN) break
+            if (++examined > MAX_KEPT_NOTICE_EXAMINED ||
+                newestByOwnerCode.size >= MAX_KEPT_NOTICE_SCAN
+            ) {
+                // Beyond-scan entries: preserve a bounded
+                // verbatim copy aside so the next
+                // whole-set write cannot silently erase
+                // a live notice this read never reached.
+                if (entry.length <= MAX_KEPT_NOTICE_ENTRY_CHARS &&
+                    beyondChars < 65_536
+                ) {
+                    beyondScan += entry
+                    beyondChars += entry.length + 1
+                }
+                if (++beyondExamined >= 1_024) break
+                continue
+            }
             if (entry.length > MAX_KEPT_NOTICE_ENTRY_CHARS) continue
             val parts = entry.split("|")
             if (parts.size != 3) continue
@@ -434,8 +480,23 @@ object PendingInviteStore {
             } else {
                 parsedAt
             }
-            notices += KeptNotice(parts[0], parts[1].trim(), at)
+            // Dedupe during the scan, newest per
+            // (owner, code) — duplicates never crowd
+            // distinct live notices out of the bound.
+            val notice = KeptNotice(parts[0], parts[1].trim(), at)
+            val key = notice.owner to notice.code
+            val existing = newestByOwnerCode[key]
+            if (existing == null || at > existing.atMillis) {
+                newestByOwnerCode[key] = notice
+            }
         }
+        if (beyondScan.isNotEmpty()) {
+            prefs.preserveCorruptRaw(
+                KEY_KEPT_NOTICE_ENTRIES,
+                beyondScan.joinToString("\n")
+            )
+        }
+        notices += newestByOwnerCode.values
         // Legacy single slot migrates in.
         val legacyCode = prefs.safeGetStringPreserving(KEY_KEPT_NOTICE_CODE, null)
         if (legacyCode != null &&
@@ -876,6 +937,46 @@ object PendingInviteStore {
         }
     }
 
+    // Round 39 Area B N5: dismissal set bound. The
+    // old mark pruned only expired entries — a corrupt
+    // set of live-shaped entries grew without cap and
+    // was scanned whole on every cold start.
+    internal const val MAX_CLIPBOARD_DISMISSALS = 256
+
+    /**
+     * Live, well-shaped dismissals only, deduped per
+     * (code, uid) keeping the newest, capped newest-
+     * first. Pure for tests.
+     */
+    internal fun prunedClipboardDismissals(
+        entries: Set<String>,
+        nowMillis: Long
+    ): Set<String> {
+        val newestByKey = LinkedHashMap<Pair<String, String>, Pair<String, Long>>()
+        for (entry in entries) {
+            if (entry.length > MAX_KEPT_NOTICE_ENTRY_CHARS) continue
+            val parts = entry.split("|")
+            if (parts.size != 3) continue
+            if (!InviteLink.isValidInviteCode(parts[0])) continue
+            if (parts[1].length > 128) continue
+            val at = parts[2].toLongOrNull() ?: continue
+            if (at <= 0L || at > nowMillis ||
+                nowMillis - at > PENDING_INVITE_TTL_MILLIS
+            ) {
+                continue
+            }
+            val key = parts[0] to parts[1]
+            val existing = newestByKey[key]
+            if (existing == null || at > existing.second) {
+                newestByKey[key] = entry to at
+            }
+        }
+        return newestByKey.values
+            .sortedByDescending { it.second }
+            .take(MAX_CLIPBOARD_DISMISSALS)
+            .mapTo(mutableSetOf()) { it.first }
+    }
+
     fun markClipboardDismissed(
         context: Context,
         code: String,
@@ -886,19 +987,24 @@ object PendingInviteStore {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val normalized = GroupLogic.normalizeInviteCode(code)
         val uid = userId.trim()
-        // Prune expired entries on write so the set stays small.
-        val kept = prefs
-            .safeGetStringSetPreserving(KEY_DISMISSED_CLIPBOARD_ENTRIES)
-            .filter { entry ->
+        // Prune expired/corrupt entries and cap on
+        // write so the set stays bounded (N5).
+        val kept = prunedClipboardDismissals(
+            prefs.safeGetStringSetPreserving(
+                KEY_DISMISSED_CLIPBOARD_ENTRIES
+            ),
+            nowMillis
+        ).filterNot { entry ->
             val parts = entry.split("|")
-            val at = parts.getOrNull(2)?.toLongOrNull() ?: 0L
-            parts.size == 3 && at > 0L && at <= nowMillis &&
-                nowMillis - at <= PENDING_INVITE_TTL_MILLIS &&
-                !(parts[0] == normalized && parts[1] == uid)
+            parts.size == 3 && parts[0] == normalized &&
+                parts[1] == uid
         }.toMutableSet()
         kept.add("$normalized|$uid|$nowMillis")
         prefs.edit()
-            .putStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, kept)
+            .putStringSet(
+                KEY_DISMISSED_CLIPBOARD_ENTRIES,
+                prunedClipboardDismissals(kept, nowMillis)
+            )
             .remove(KEY_DISMISSED_CLIPBOARD_CODE)
             .commit()
     }
@@ -913,6 +1019,19 @@ object PendingInviteStore {
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val entries = prefs
             .safeGetStringSetPreserving(KEY_DISMISSED_CLIPBOARD_ENTRIES)
-        return isClipboardDismissalActive(entries, code, userId, nowMillis)
+        // Round 39 Area B N5: an oversized corrupt set
+        // is pruned back to the cap on read, not just
+        // on the next mark — the cold-start check must
+        // not scan it whole forever.
+        val bounded = if (entries.size > MAX_CLIPBOARD_DISMISSALS) {
+            prunedClipboardDismissals(entries, nowMillis).also { pruned ->
+                prefs.edit()
+                    .putStringSet(KEY_DISMISSED_CLIPBOARD_ENTRIES, pruned)
+                    .apply()
+            }
+        } else {
+            entries
+        }
+        return isClipboardDismissalActive(bounded, code, userId, nowMillis)
     }
 }

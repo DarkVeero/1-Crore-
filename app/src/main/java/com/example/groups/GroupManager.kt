@@ -58,9 +58,30 @@ object GroupCelebrationStore {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 7 Area B P2: entries are "id|seenAtMillis"
         // (legacy plain ids parse as themselves, stamp 0).
-        return prefs.safeGetStringSetPreserving(seenKey(userId))
+        // Round 39 Area B N5: prune on READ too — a
+        // corrupt oversized set was mapped whole on
+        // every evaluation (and markSeen early-returned
+        // without pruning when the id was already in
+        // it), so it never shrank. Oversized reads
+        // prune to the cap and write back once.
+        val stored = prefs.safeGetStringSetPreserving(seenKey(userId))
+        val bounded = if (stored.size > MAX_SEEN_CELEBRATION_IDS) {
+            pruneSeenIds(stored, keepId = "").also { pruned ->
+                prefs.edit()
+                    .putStringSet(seenKey(userId), pruned)
+                    .commit()
+            }
+        } else {
+            stored
+        }
+        return bounded
+            .filter { it.length <= MAX_SEEN_ENTRY_CHARS }
             .mapTo(mutableSetOf()) { seenIdOf(it) }
     }
+
+    // Round 39 Area B N5: a real celebration id is
+    // short; a mega entry is corrupt bulk.
+    internal const val MAX_SEEN_ENTRY_CHARS = 512
 
     internal fun seenIdOf(entry: String): String =
         entry.substringBeforeLast('|').ifBlank { entry }
@@ -81,7 +102,14 @@ object GroupCelebrationStore {
         keepId: String,
         nowMillis: Long = System.currentTimeMillis()
     ): Set<String> {
-        if (ids.size <= MAX_SEEN_CELEBRATION_IDS) return ids
+        // Round 39 Area B N5: mega/corrupt entries drop
+        // in the prune; a blank/absent keepId (read-path
+        // prune) keeps nothing extra.
+        val sane = ids.filterTo(mutableSetOf()) {
+            it.length <= MAX_SEEN_ENTRY_CHARS &&
+                seenIdOf(it).isNotBlank()
+        }
+        if (sane.size <= MAX_SEEN_CELEBRATION_IDS) return sane
         // Round 7 Area B P2: prune the OLDEST by seen stamp —
         // the old arbitrary set-order take could drop last
         // week's id (re-firing its notice) and keep ancient
@@ -103,7 +131,7 @@ object GroupCelebrationStore {
             }
         }
         val newestById = LinkedHashMap<String, Pair<String, Long>>()
-        for (entry in ids) {
+        for (entry in sane) {
             val id = seenIdOf(entry)
             val clamped = clampedEntry(entry)
             val existing = newestById[id]
@@ -111,23 +139,48 @@ object GroupCelebrationStore {
                 newestById[id] = clamped
             }
         }
-        val keepEntry = newestById[keepId]?.first ?: keepId
+        val keepEntry = newestById[keepId]?.first
         val kept = newestById.entries
             .filter { it.key != keepId }
             .sortedByDescending { it.value.second }
-            .take(MAX_SEEN_CELEBRATION_IDS - 1)
+            .take(
+                if (keepEntry != null) {
+                    MAX_SEEN_CELEBRATION_IDS - 1
+                } else {
+                    MAX_SEEN_CELEBRATION_IDS
+                }
+            )
             .mapTo(mutableSetOf()) { it.value.first }
-        kept.add(keepEntry)
+        if (keepEntry != null) kept.add(keepEntry)
         return kept
     }
 
     fun markSeen(context: Context, userId: String, celebrationId: String) {
-        if (celebrationId.isBlank()) return
+        if (celebrationId.isBlank() ||
+            celebrationId.length > MAX_SEEN_ENTRY_CHARS
+        ) {
+            return
+        }
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.safeGetStringSetPreserving(seenKey(userId))
         // Round 20 Area B P3: already seen — no commit. The
         // old path re-stamped and commit()ed on every call.
-        if (existing.any { seenIdOf(it) == celebrationId }) return
+        // Round 39 Area B N5: unless the set is oversized
+        // — the early return left a corrupt mega-set
+        // unpruned forever; prune it on this touch.
+        if (existing.any {
+                it.length <= MAX_SEEN_ENTRY_CHARS &&
+                    seenIdOf(it) == celebrationId
+            }
+        ) {
+            if (existing.size > MAX_SEEN_CELEBRATION_IDS) {
+                prefs.edit().putStringSet(
+                    seenKey(userId),
+                    pruneSeenIds(existing, celebrationId)
+                ).commit()
+            }
+            return
+        }
         val updated = existing
             .filterNot { seenIdOf(it) == celebrationId }.toMutableSet()
         updated.add("$celebrationId|${System.currentTimeMillis()}")
@@ -294,14 +347,27 @@ object GroupCelebrationStore {
     // added after the last look could have flipped the outcome. A
     // missing timestamp (pre-142 snapshot) or an unparseable week key
     // is stale.
-    private fun isWeekSnapshotFresh(lastSeenMillis: Long, closedWeekKey: String): Boolean {
+    internal fun isWeekSnapshotFresh(lastSeenMillis: Long, closedWeekKey: String): Boolean {
         if (lastSeenMillis <= 0L) return false
         val weekEnd = isoWeekRangeForKey(closedWeekKey)?.second ?: return false
+        val zone = java.time.ZoneId.systemDefault()
         val freshFromMillis = weekEnd.minusDays(1)
-            .atStartOfDay(java.time.ZoneId.systemDefault())
+            .atStartOfDay(zone)
             .toInstant()
             .toEpochMilli()
-        return lastSeenMillis >= freshFromMillis
+        // Round 39 Area B N7: upper bound too — a stamp
+        // in the FOLLOWING week (corrupt / skewed prefs)
+        // read as weekend-fresh forever and fired a
+        // false MISSED on a below-target snapshot. The
+        // stamp must sit inside the closed week's last
+        // weekend, with the same 5-minute clock-skew
+        // grace other stamps get.
+        val freshUntilMillis = weekEnd.plusDays(1)
+            .atStartOfDay(zone)
+            .toInstant()
+            .toEpochMilli() + 5 * 60_000L
+        return lastSeenMillis >= freshFromMillis &&
+            lastSeenMillis < freshUntilMillis
     }
 
     private fun evaluateWeeklyTargetRollover(
@@ -2752,19 +2818,96 @@ object GroupRepository {
         return base to proposed
     }
 
+    /**
+     * Round 39 Area B N4: pending owner intent state.
+     * [Absent] is the legacy flag with no stored value
+     * (absolute-list replay, old behavior). [Corrupt]
+     * is a PRESENT value that does not parse — the old
+     * read collapsed it to absent, so the retry
+     * replayed the stale absolute local list and
+     * clobbered a concurrent owner's change. Corrupt
+     * intent is cleared/no-op, never replayed.
+     */
+    internal sealed interface PendingOwnerIntentState {
+        data object Absent : PendingOwnerIntentState
+        data object Corrupt : PendingOwnerIntentState
+        data class Valid(
+            val intent: Pair<List<String>, List<String>>
+        ) : PendingOwnerIntentState
+    }
+
+    /** Pure classification for tests. */
+    internal fun classifyPendingOwnerIntent(
+        raw: String?,
+        present: Boolean
+    ): PendingOwnerIntentState {
+        if (!present) return PendingOwnerIntentState.Absent
+        val parsed = raw?.let { parsePendingOwnerIntent(it) }
+        return if (parsed != null) {
+            PendingOwnerIntentState.Valid(parsed)
+        } else {
+            PendingOwnerIntentState.Corrupt
+        }
+    }
+
+    private fun readPendingOwnerIntentState(
+        context: Context,
+        groupId: String,
+        userId: String,
+        allowLegacy: Boolean = false
+    ): PendingOwnerIntentState {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val keyedKey = pendingValueKey(
+            KEY_PENDING_OWNER_VALUE_PREFIX, groupId, userId
+        )
+        val keyedRaw = prefs.rawPrefValue(keyedKey)
+        val present: Boolean
+        val valueKey: String
+        when {
+            keyedRaw != null -> {
+                present = true
+                valueKey = keyedKey
+            }
+            allowLegacy && userId.isNotBlank() -> {
+                valueKey =
+                    KEY_PENDING_OWNER_VALUE_PREFIX + groupId
+                present = prefs.rawPrefValue(valueKey) != null
+            }
+            else -> {
+                present = false
+                valueKey = keyedKey
+            }
+        }
+        val raw = if (present) {
+            // Corrupt-typed raw preserves aside inside.
+            prefs.safeGetStringPreserving(valueKey, null)
+        } else {
+            null
+        }
+        val state = classifyPendingOwnerIntent(raw, present)
+        if (state == PendingOwnerIntentState.Corrupt &&
+            raw != null
+        ) {
+            // Present-but-invalid string: keep a bounded
+            // copy aside before the caller clears it.
+            prefs.preserveCorruptRaw(
+                valueKey, raw.truncateSurrogateSafe(4_096)
+            )
+        }
+        return state
+    }
+
     /** (intentBase, intentProposed) for a pending owner change. */
     private fun readPendingOwnerIntent(
         context: Context,
         groupId: String,
         userId: String,
         allowLegacy: Boolean = false
-    ): Pair<List<String>, List<String>>? {
-        val raw = readPendingValue(
-            context, KEY_PENDING_OWNER_VALUE_PREFIX, groupId, userId,
-            allowLegacy
-        ) ?: return null
-        return parsePendingOwnerIntent(raw)
-    }
+    ): Pair<List<String>, List<String>>? =
+        (readPendingOwnerIntentState(
+            context, groupId, userId, allowLegacy
+        ) as? PendingOwnerIntentState.Valid)?.intent
 
     /**
      * Round 4 Area B P3: merge an owner-change intent onto the
@@ -2994,6 +3137,27 @@ object GroupRepository {
     // re-read its members. Persisted with the flag, cleared when the
     // retry lands. Groups deleted before 142 persisted no list, so
     // their retry reads empty and deletes the group doc only.
+    // Round 39 Area B N5: pending-delete member bound.
+    // A real group holds at most 10,000 members; the
+    // persisted cleanup list is capped well above
+    // that, distinct valid ids only — a corrupt
+    // mega-set previously exhausted the delete
+    // chunk rounds and the group doc never died.
+    internal const val MAX_PENDING_DELETE_MEMBERS = 100_000
+
+    /** Distinct valid ids, capped. Pure for tests. */
+    internal fun boundedPendingDeleteMembers(
+        memberUserIds: Collection<String>
+    ): List<String> {
+        val seen = LinkedHashSet<String>()
+        for (uid in memberUserIds) {
+            if (seen.size >= MAX_PENDING_DELETE_MEMBERS) break
+            val trimmed = uid.trim()
+            if (isValidFirestoreId(trimmed)) seen += trimmed
+        }
+        return seen.toList()
+    }
+
     internal fun markPendingDeleteMembers(
         context: Context, groupId: String, memberUserIds: List<String>,
         userId: String = "", clearLegacy: Boolean = false
@@ -3001,11 +3165,12 @@ object GroupRepository {
         if (groupId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
-        if (memberUserIds.isEmpty()) {
+        val bounded = boundedPendingDeleteMembers(memberUserIds)
+        if (bounded.isEmpty()) {
             editor.remove(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId))
             if (clearLegacy) editor.remove(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId)
         } else {
-            editor.putStringSet(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId), memberUserIds.toSet())
+            editor.putStringSet(pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId), bounded.toSet())
         }
         editor.commit()
     }
@@ -3022,10 +3187,16 @@ object GroupRepository {
         // back to another account's legacy member list.
         val keyedKey = pendingValueKey(KEY_PENDING_DELETE_MEMBERS_PREFIX, groupId, userId)
         if (prefs.rawPrefValue(keyedKey) != null) {
-            return prefs.safeGetStringSetPreserving(keyedKey).toList()
+            return boundedPendingDeleteMembers(
+                prefs.safeGetStringSetPreserving(keyedKey)
+            )
         }
         return if (allowLegacy) {
-            prefs.safeGetStringSetPreserving(KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId).toList()
+            boundedPendingDeleteMembers(
+                prefs.safeGetStringSetPreserving(
+                    KEY_PENDING_DELETE_MEMBERS_PREFIX + groupId
+                )
+            )
         } else {
             emptyList()
         }
@@ -3996,7 +4167,22 @@ object GroupRepository {
         }
     }
 
-    private fun readAllGroups(context: Context): MutableMap<String, GroupItem> {
+    // Round 39 Area B N5: parsed-registry cache. The
+    // registry JSON + preserved store were re-parsed
+    // (and preserved entries re-deduped, each entry
+    // JSONObject-parsed twice) on EVERY read — every
+    // tap, every refresh arm. The cache keys on the
+    // exact raw registry value, raw preserved value
+    // and bare deleted set, so any write (ours or a
+    // restore) misses and re-parses once; callers get
+    // a copy, never the cached map itself.
+    private var registryCacheKey: Triple<Any?, Any?, Set<String>>? = null
+    private var registryCacheValue: Map<String, GroupItem>? = null
+
+    private fun readAllGroups(context: Context): MutableMap<String, GroupItem> =
+        synchronized(registryLock) { readAllGroupsLocked(context) }
+
+    private fun readAllGroupsLocked(context: Context): MutableMap<String, GroupItem> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 34 Area B F1: a corrupt-TYPED registry
         // (not a String) used to crash here; reading it
@@ -4008,6 +4194,21 @@ object GroupRepository {
         // string form — so no write can drop it, and a
         // later decodable entry reconciles live-wins.
         val rawValue = prefs.rawPrefValue(KEY_GROUPS_JSON)
+        // Round 6 P2: only a BARE (legacy/global) deleted
+        // marker hides the registry copy from every reader;
+        // a per-user marker hides it in getGroupsForUser for
+        // that user only — internal readers (merges, pending
+        // retries, another account) still see the copy.
+        val deleted = readStringSet(context, KEY_DELETED_GROUP_IDS)
+            .filterTo(mutableSetOf()) { "|" !in it }
+        val cacheKey = Triple(
+            rawValue,
+            prefs.rawPrefValue(KEY_GROUPS_JSON_PRESERVED_RAW),
+            deleted.toSet()
+        )
+        if (registryCacheKey == cacheKey) {
+            registryCacheValue?.let { return LinkedHashMap(it) }
+        }
         val corruptTypedEntries: List<String> = when (rawValue) {
             null, is String -> emptyList()
             is Set<*> -> rawValue.map { it.toString() }
@@ -4024,15 +4225,10 @@ object GroupRepository {
         if (raw.isBlank() && corruptTypedEntries.isEmpty() &&
             existingPreserved.isEmpty()
         ) {
+            registryCacheKey = cacheKey
+            registryCacheValue = emptyMap()
             return linkedMapOf()
         }
-        // Round 6 P2: only a BARE (legacy/global) deleted
-        // marker hides the registry copy from every reader;
-        // a per-user marker hides it in getGroupsForUser for
-        // that user only — internal readers (merges, pending
-        // retries, another account) still see the copy.
-        val deleted = readStringSet(context, KEY_DELETED_GROUP_IDS)
-            .filterTo(mutableSetOf()) { "|" !in it }
         val result = linkedMapOf<String, GroupItem>()
         // R3-P2-20: entries that fail to decode are preserved verbatim (see
         // KEY_GROUPS_JSON_PRESERVED_RAW) instead of being silently dropped —
@@ -4041,15 +4237,42 @@ object GroupRepository {
         val unparseable = corruptTypedEntries.toMutableList()
         runCatching {
             val array = JSONArray(raw)
-            for (i in 0 until array.length()) {
+            // Round 39 Area B N5: examined/live/
+            // unparseable bounds — a corrupt mega-
+            // registry was decoded entry by entry on
+            // every read. Duplicate/deleted ids skip
+            // the decode; distinct live groups cap at
+            // MAX_REGISTRY_GROUPS and further decodable
+            // entries ride the preserved store instead
+            // of being dropped; entries past the
+            // examined bound preserve a bounded sample
+            // aside before any write can erase them.
+            val examinedCap = MAX_REGISTRY_GROUPS * 16
+            for (i in 0 until minOf(array.length(), examinedCap)) {
                 val obj = array.optJSONObject(i)
                 if (obj == null) {
-                    array.optString(i)?.takeIf { it.isNotBlank() }?.let { unparseable.add(it) }
+                    if (unparseable.size <
+                        MAX_PRESERVED_REGISTRY_ENTRIES
+                    ) {
+                        array.optString(i)
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { unparseable.add(it) }
+                    }
+                    continue
+                }
+                val rawId = (obj.opt("id") as? String)?.trim()
+                if (rawId != null &&
+                    (rawId in result || rawId in deleted)
+                ) {
                     continue
                 }
                 val group = decodeGroupJson(obj)
                 if (group == null) {
-                    unparseable.add(obj.toString())
+                    if (unparseable.size <
+                        MAX_PRESERVED_REGISTRY_ENTRIES
+                    ) {
+                        unparseable.add(obj.toString())
+                    }
                     continue
                 }
                 if (group.id !in deleted && group.id !in result) {
@@ -4058,8 +4281,21 @@ object GroupRepository {
                     // and preserved entries after, so a
                     // preserved duplicate that decodes again
                     // must never overwrite the live copy.
-                    result[group.id] = group
+                    if (result.size < MAX_REGISTRY_GROUPS) {
+                        result[group.id] = group
+                    } else if (unparseable.size <
+                        MAX_PRESERVED_REGISTRY_ENTRIES
+                    ) {
+                        unparseable.add(obj.toString())
+                    }
                 }
+            }
+            if (array.length() > examinedCap) {
+                prefs.preserveCorruptRaw(
+                    KEY_GROUPS_JSON,
+                    "beyond-scan registry entries=" +
+                        array.length()
+                )
             }
         }.onFailure { err ->
             // The whole array is corrupt: preserve the entire raw string.
@@ -4080,6 +4316,7 @@ object GroupRepository {
             existingPreserved, result.keys
         )
         for (entry in expandedPreserved) {
+            if (result.size >= MAX_REGISTRY_GROUPS) break
             val obj = runCatching { JSONObject(entry) }
                 .getOrNull() ?: continue
             val group = decodeGroupJson(obj) ?: continue
@@ -4115,6 +4352,15 @@ object GroupRepository {
                 Log.w(LOG_TAG, "Groups registry has ${unparseable.size} unparseable entries; preserved verbatim, not deleted.")
             }
         }
+        // Round 39 N5: cache under the CURRENT raw
+        // values (the reconcile above may have just
+        // rewritten the preserved store).
+        registryCacheKey = Triple(
+            prefs.rawPrefValue(KEY_GROUPS_JSON),
+            prefs.rawPrefValue(KEY_GROUPS_JSON_PRESERVED_RAW),
+            deleted.toSet()
+        )
+        registryCacheValue = LinkedHashMap(result)
         return result
     }
 
@@ -4137,17 +4383,39 @@ object GroupRepository {
      * overwrite/resurrect); duplicate ids keep the LAST
      * observation; id-less entries keep verbatim.
      */
+    // Round 39 Area B N5: registry bounds. A user
+    // holds at most 5 groups; even many accounts on
+    // one phone stay far below these caps. They bound
+    // a corrupt mega-registry/preserved store that
+    // was re-parsed whole on every read/write.
+    internal const val MAX_REGISTRY_GROUPS = 512
+    internal const val MAX_PRESERVED_REGISTRY_ENTRIES = 512
+    internal const val MAX_PRESERVED_REGISTRY_CHARS = 2_000_000
+
     internal fun dedupePreservedRegistryEntries(
         entries: List<String>,
         liveGroupIds: Set<String>
     ): List<String> {
-        val expanded = entries.flatMap { entry ->
+        // Round 39 N5: expansion is scan-bounded and
+        // each entry's id is parsed ONCE (the old code
+        // JSONObject-parsed every entry twice per
+        // dedupe, and readAllGroups deduped twice).
+        val expanded = mutableListOf<String>()
+        for (entry in entries) {
+            if (expanded.size >=
+                MAX_PRESERVED_REGISTRY_ENTRIES * 4
+            ) {
+                break
+            }
             val trimmed = entry.trim()
             if (trimmed.startsWith("[")) {
-                runCatching {
+                val elements = runCatching {
                     val array = JSONArray(trimmed)
                     buildList {
-                        for (i in 0 until array.length()) {
+                        for (i in 0 until minOf(
+                            array.length(),
+                            MAX_PRESERVED_REGISTRY_ENTRIES * 4
+                        )) {
                             val obj = array.optJSONObject(i)
                             if (obj != null) {
                                 add(obj.toString())
@@ -4159,23 +4427,45 @@ object GroupRepository {
                         }
                     }
                 }.getOrDefault(listOf(entry))
+                expanded += elements
             } else {
-                listOf(entry)
+                expanded += entry
             }
         }
+        val idsByIndex = expanded.map { preservedEntryGroupId(it) }
         val lastIndexById = HashMap<String, Int>()
-        expanded.forEachIndexed { index, entry ->
-            preservedEntryGroupId(entry)?.let { lastIndexById[it] = index }
+        idsByIndex.forEachIndexed { index, id ->
+            if (id != null) lastIndexById[id] = index
         }
         val seenExact = HashSet<String>()
-        return expanded.filterIndexed { index, entry ->
-            val id = preservedEntryGroupId(entry)
+        val deduped = expanded.filterIndexed { index, entry ->
+            val id = idsByIndex[index]
             when {
                 id != null && id in liveGroupIds -> false
                 id != null && lastIndexById[id] != index -> false
                 else -> seenExact.add(entry)
             }
         }
+        // Cap keeping the LAST observations (newest
+        // preserved state), total chars bounded too.
+        val keptReversed = mutableListOf<String>()
+        var keptChars = 0
+        for (entry in deduped.asReversed()) {
+            if (keptReversed.size >=
+                MAX_PRESERVED_REGISTRY_ENTRIES
+            ) {
+                break
+            }
+            if (keptChars + entry.length >
+                MAX_PRESERVED_REGISTRY_CHARS &&
+                keptReversed.isNotEmpty()
+            ) {
+                continue
+            }
+            keptReversed += entry
+            keptChars += entry.length
+        }
+        return keptReversed.asReversed()
     }
 
     private fun readPreservedRawEntries(context: Context): List<String> {
@@ -4210,8 +4500,22 @@ object GroupRepository {
         // under the preserved key, never silently drops.
         return runCatching {
             val arr = JSONArray(raw)
+            // Round 39 N5: bounded preserved scan; the
+            // dedupe keep bound is far below this.
+            if (arr.length() >
+                MAX_PRESERVED_REGISTRY_ENTRIES * 4
+            ) {
+                prefs.preserveCorruptRaw(
+                    KEY_GROUPS_JSON_PRESERVED_RAW,
+                    "beyond-scan preserved entries=" +
+                        arr.length()
+                )
+            }
             buildList {
-                for (i in 0 until arr.length()) {
+                for (i in 0 until minOf(
+                    arr.length(),
+                    MAX_PRESERVED_REGISTRY_ENTRIES * 4
+                )) {
                     arr.optString(i)?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
             }
@@ -4220,11 +4524,14 @@ object GroupRepository {
 
     private fun writeAllGroups(context: Context, groups: Map<String, GroupItem>) {
         val array = JSONArray()
-        groups.values
+        // Round 39 N5: live registry cap, newest first
+        // (read cap mirrors this).
+        val writtenGroups = groups.values
             .sortedByDescending { it.updatedAtMillis }
-            .forEach { group ->
-                array.put(encodeGroupJson(group))
-            }
+            .take(MAX_REGISTRY_GROUPS)
+        writtenGroups.forEach { group ->
+            array.put(encodeGroupJson(group))
+        }
         // R3-P2-20: re-emit preserved unparseable entries so a write never
         // deletes groups the reader could not decode.
         // Round 14 P2-5: deduped against the LIVE ids (live
@@ -4234,7 +4541,8 @@ object GroupRepository {
         // JSONObject() parse. Registry + pruned preserved
         // store land in ONE editor batch.
         val preserved = dedupePreservedRegistryEntries(
-            readPreservedRawEntries(context), groups.keys
+            readPreservedRawEntries(context),
+            writtenGroups.mapTo(mutableSetOf()) { it.id }
         )
         preserved.forEach { rawEntry ->
             val obj = runCatching { JSONObject(rawEntry) }.getOrNull()
@@ -4512,6 +4820,18 @@ object GroupRepository {
         // here erased them silently on the next tap.
         val unrecoverableDays = mutableListOf<String>()
         var unrecoverableChars = 0
+        // Round 39 Area B N1: beyond-scan valid buckets
+        // get a priority preserved note — corrupt-entry
+        // notes must not crowd it out of the bounded
+        // preserved copy.
+        var beyondScanNote: String? = null
+        fun noteBeyondScan(where: String, sampleKey: String) {
+            if (beyondScanNote == null) {
+                beyondScanNote =
+                    "beyond-scan $where sample=" +
+                    sampleKey.truncateSurrogateSafe(256)
+            }
+        }
         fun noteUnrecoverableDay(entry: () -> String) {
             // Bounded: a corrupt mega-ledger must not
             // build an unbounded preserved copy per read
@@ -4537,9 +4857,18 @@ object GroupRepository {
             // counted non-empty object buckets, so an
             // unbounded run of non-object / empty
             // buckets was scanned on every read.
+            // Round 39 Area B N1: but the scan bound is
+            // far above the keep bound (100 distinct
+            // valid user buckets) — 1,000 empty/non-object
+            // buckets used to crowd the real user's
+            // bucket past the scan, invisible and then
+            // erased by the next whole-ledger write.
+            // Empty/non-object buckets never count
+            // toward the keep bound; beyond-scan buckets
+            // are preserved aside (noteBeyondScan).
             var topScanned = 0
             while (topKeys.hasNext() && userBuckets < 100 &&
-                topScanned < 1_000
+                topScanned < 262_144
             ) {
                 val topKey = topKeys.next()
                 topScanned++
@@ -4574,9 +4903,13 @@ object GroupRepository {
                 var groupCount = 0
                 // Round 38 F5: scan cap counts non-object
                 // and empty group buckets too.
+                // Round 39 N1: scan far above the keep
+                // bound; only groups with real days count
+                // toward it (empty buckets crowded the
+                // real group out before).
                 var groupScanned = 0
                 while (groupIds.hasNext() && groupCount < 1_000 &&
-                    groupScanned < 5_000
+                    groupScanned < 262_144
                 ) {
                     val gid = groupIds.next()
                     groupScanned++
@@ -4603,7 +4936,6 @@ object GroupRepository {
                         }
                         continue
                     }
-                    groupCount++
                     val days = linkedMapOf<String, Long>()
                     val dateKeys = daysObj.keys()
                     // Round 12 Area B P3-4: collect, then cap
@@ -4613,7 +4945,11 @@ object GroupRepository {
                     // The generous scan bound only stops a
                     // corrupt mega-JSON from looping forever.
                     var dayCount = 0
-                    while (dateKeys.hasNext() && dayCount < 50_000) {
+                    // Round 39 N1: invalid date keys must
+                    // not crowd valid days past the scan
+                    // (keep bound is capLedgerDays' 4,000
+                    // past + 4,000 future).
+                    while (dateKeys.hasNext() && dayCount < 262_144) {
                         val dateKey = dateKeys.next()
                         dayCount++
                         if (!isValidGroupDateKey(dateKey)) {
@@ -4665,15 +5001,30 @@ object GroupRepository {
                                 }
                         }
                     }
+                    if (dateKeys.hasNext()) {
+                        noteBeyondScan(
+                            "ledger-days $topKey|$gid",
+                            dateKeys.next()
+                        )
+                    }
                     if (days.isNotEmpty()) {
                         groups[gid] = capLedgerDays(days)
                             .toMutableMap()
+                        groupCount++
                     }
+                }
+                if (groupIds.hasNext()) {
+                    noteBeyondScan(
+                        "ledger-groups $topKey", groupIds.next()
+                    )
                 }
                 if (groups.isNotEmpty()) {
                     result[topKey] = groups
                     userBuckets++
                 }
+            }
+            if (topKeys.hasNext()) {
+                noteBeyondScan("ledger-users", topKeys.next())
             }
         }.onFailure { err ->
             // Round 34 Area B F1: preserve the corrupt
@@ -4683,13 +5034,16 @@ object GroupRepository {
             prefs.preserveCorruptRaw(KEY_GROUP_DAILY_LEDGER_JSON, raw)
             Log.w(LOG_TAG, "Group daily ledger JSON is corrupt; preserving it aside (groups registry untouched).", err)
         }
-        if (unrecoverableDays.isNotEmpty()) {
+        if (unrecoverableDays.isNotEmpty() ||
+            beyondScanNote != null
+        ) {
             // Deduped inside preserveCorruptRaw, so a
             // repeat read of the same corrupt days does
             // not grow the preserved copy.
             prefs.preserveCorruptRaw(
                 KEY_GROUP_DAILY_LEDGER_JSON,
-                unrecoverableDays.joinToString("\n")
+                (listOfNotNull(beyondScanNote) +
+                    unrecoverableDays).joinToString("\n")
             )
         }
         return result
@@ -10855,7 +11209,30 @@ object GroupRepository {
             // change is preserved, not clobbered by the stale
             // absolute local list. Legacy flags without intent
             // keep the absolute-list behavior.
-            val ownerIntent = readPendingOwnerIntent(context, pendingId, userId, entryOwner == null)
+            // Round 39 Area B N4: present-but-corrupt
+            // intent clears as a no-op — it must never
+            // fall through to the legacy absolute-list
+            // replay below, which clobbered a concurrent
+            // owner's change with the stale local list.
+            val ownerIntentState = readPendingOwnerIntentState(
+                context, pendingId, userId, entryOwner == null
+            )
+            if (ownerIntentState ==
+                PendingOwnerIntentState.Corrupt
+            ) {
+                markPendingOwnerSync(
+                    context, pendingId, pending = false,
+                    userId = userId,
+                    clearLegacy = entryOwner == null
+                )
+                clearPendingOpBackoff(
+                    context, "owner|$pendingId|$userId"
+                )
+                continue
+            }
+            val ownerIntent =
+                (ownerIntentState as?
+                    PendingOwnerIntentState.Valid)?.intent
             val pendingOwners = ownerIntent?.second
                 ?: pendingGroup.effectiveOwnerUserIds()
             // Round 7 P1: a proposed owner whose join is
@@ -10902,8 +11279,23 @@ object GroupRepository {
                     // carry a concurrent owner's addition) is
                     // adopted either way, preserving other intent
                     // and dirty rows.
-                    val newerIntent = readPendingOwnerIntent(context, pendingId, userId, entryOwner == null)
-                        ?.takeIf { it != ownerIntent }
+                    // Round 39 N4: a newer CORRUPT intent
+                    // also counts as newer — preserve the
+                    // entry so the next retry clears it as
+                    // a no-op instead of this clear
+                    // silently destroying it.
+                    val newerState = readPendingOwnerIntentState(
+                        context, pendingId, userId, entryOwner == null
+                    )
+                    val newerIntent = when (newerState) {
+                        is PendingOwnerIntentState.Valid ->
+                            newerState.intent
+                                .takeIf { it != ownerIntent }
+                        PendingOwnerIntentState.Corrupt ->
+                            ownerIntent ?: (emptyList<String>() to
+                                emptyList<String>())
+                        PendingOwnerIntentState.Absent -> null
+                    }
                     mergeOutcomePreservingLocalIntent(
                         context, outcome.group, userId,
                         preserveOwners = newerIntent != null
@@ -14464,6 +14856,28 @@ object GroupRepository {
         allIds.filterNot { it in alreadyDeleted }
             .take(DELETE_HISTORY_CHUNK_SIZE)
 
+    /**
+     * Round 39 Area B N5: delete chunk rounds scale
+     * with the persisted member count. The fixed
+     * 100 rounds x 400 chunked at most 40,000 history
+     * docs; a larger persisted list exhausted the
+     * rounds, the group doc never died, and every
+     * retry re-ran the same first chunks (progress
+     * was in-memory only). Rounds now cover the
+     * persisted list plus a full cloud roster
+     * (10,000), bounded total. Pure for tests.
+     */
+    internal fun deleteHistoryMaxRounds(
+        persistedMemberCount: Int
+    ): Int {
+        val ids = persistedMemberCount.coerceIn(
+            0, MAX_PENDING_DELETE_MEMBERS
+        ) + 10_000
+        val needed = (ids + DELETE_HISTORY_CHUNK_SIZE - 1) /
+            DELETE_HISTORY_CHUNK_SIZE + 2
+        return needed.coerceIn(100, 1_000)
+    }
+
     private suspend fun deleteGroupInFirestoreBestEffort(
         context: Context,
         groupId: String,
@@ -14510,7 +14924,11 @@ object GroupRepository {
         val historyDeleted = mutableSetOf<String>()
         var rounds = 0
         var actorSwitched = false
-        while (!deleted && rounds < 100) {
+        // Round 39 N5: adaptive round bound (see
+        // deleteHistoryMaxRounds) — chunk progress
+        // beyond 40,000 members in one call.
+        val maxRounds = deleteHistoryMaxRounds(historyUserIds.size)
+        while (!deleted && rounds < maxRounds) {
             // Round 13 P2: never start another chunk under a
             // switched account.
             if (!actorStillSignedIn(actorUserId)) {
@@ -14761,8 +15179,72 @@ object GroupRepository {
     /** Round 20 Area B P1: removedUserIds bound (rules mirror). */
     internal const val MAX_REMOVED_USER_IDS = 1000
 
-    /** Round 38 Area B F1: decode scan bound for removedUserIds. */
-    internal const val MAX_REMOVED_SCAN = 10_000
+    /**
+     * Round 38 Area B F1: decode scan bound for
+     * removedUserIds. Round 39 Area B N1: far above
+     * the 1,000 keep bound, and the scan dedupes —
+     * duplicates/invalid entries no longer crowd
+     * distinct revocations out.
+     */
+    internal const val MAX_REMOVED_SCAN = 262_144
+
+    /** Round 39 Area B N1: generic corrupt-list scan bound. */
+    internal const val MAX_ID_LIST_SCAN = 262_144
+
+    /**
+     * Distinct valid ids from an untrusted list,
+     * first-occurrence order, stopping at [cap]
+     * DISTINCT kept ids. Invalid/duplicate/excluded
+     * entries are filtered during the scan and never
+     * count toward the cap. Pure for tests.
+     */
+    internal fun distinctValidIdsFromRaw(
+        raw: List<*>?,
+        cap: Int,
+        includeOnly: Set<String>? = null,
+        exclude: Set<String> = emptySet()
+    ): List<String> {
+        if (raw == null || cap <= 0) return emptyList()
+        val seen = LinkedHashSet<String>()
+        var scanned = 0
+        for (entry in raw) {
+            if (seen.size >= cap || scanned >= MAX_ID_LIST_SCAN) break
+            scanned++
+            val uid = (entry as? String)?.trim() ?: continue
+            if (!isValidFirestoreId(uid)) continue
+            if (includeOnly != null && uid !in includeOnly) continue
+            if (uid in exclude) continue
+            seen += uid
+        }
+        return seen.toList()
+    }
+
+    /**
+     * Newest distinct valid ids (append order),
+     * scanning from the tail and deduping during the
+     * scan. Pure for tests.
+     */
+    internal fun newestDistinctValidIdsFromRaw(
+        raw: List<*>?,
+        cap: Int,
+        exclude: Set<String> = emptySet()
+    ): List<String> {
+        if (raw == null || cap <= 0) return emptyList()
+        val seenNewestFirst = LinkedHashSet<String>()
+        var scanned = 0
+        for (i in raw.size - 1 downTo 0) {
+            if (seenNewestFirst.size >= cap ||
+                scanned >= MAX_ID_LIST_SCAN
+            ) {
+                break
+            }
+            scanned++
+            val uid = (raw[i] as? String)?.trim() ?: continue
+            if (!isValidFirestoreId(uid) || uid in exclude) continue
+            seenNewestFirst += uid
+        }
+        return seenNewestFirst.reversed()
+    }
 
     /**
      * Round 31 Area B F2: cap the revocation list
@@ -14796,13 +15278,22 @@ object GroupRepository {
     )
 
     /** Stamps from an untrusted source: bounded strings, capped. */
-    internal fun boundedStatsPushStamps(raw: List<*>?): List<String> =
-        raw.orEmpty()
-            .mapNotNull { (it as? String)?.trim()?.takeIf { s ->
-                s.isNotEmpty() && s.length <= 64
-            } }
-            .distinct()
-            .takeLast(MAX_STATS_PUSH_STAMPS)
+    internal fun boundedStatsPushStamps(raw: List<*>?): List<String> {
+        // Round 39 N1 sibling: scan-bounded, invalid/
+        // duplicate entries filtered during the scan —
+        // they never crowd valid stamps out of the cap.
+        val distinct = LinkedHashSet<String>()
+        var scanned = 0
+        for (entry in raw.orEmpty()) {
+            if (scanned >= MAX_ID_LIST_SCAN) break
+            scanned++
+            val stamp = (entry as? String)?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 64 }
+                ?: continue
+            distinct += stamp
+        }
+        return distinct.toList().takeLast(MAX_STATS_PUSH_STAMPS)
+    }
 
     /**
      * Round 19 Area B P2-1 (client self-heal): the cloud
@@ -16738,12 +17229,12 @@ object GroupRepository {
         // memberIds drop.
         val creatorUserId = (data["creatorUserId"] as? String)?.trim()
             ?.takeIf { isValidFirestoreId(it) }.orEmpty()
-        val rawOwnerUserIds = (data["ownerUserIds"] as? List<*>)
-            ?.take(1_000)
-            ?.mapNotNull {
-                (it as? String)?.trim()?.takeIf { s -> isValidFirestoreId(s) }
-            }
-            .orEmpty()
+        // Round 39 Area B N1: keep the raw owner list;
+        // it is scanned AFTER membership is known, with
+        // ghost/invalid/duplicate entries filtered
+        // during the scan — the old take(1,000) let
+        // 1,000 ghosts crowd the real owner out.
+        val rawOwnerUserIds = data["ownerUserIds"] as? List<*>
         val serverTotalCount = integralLongOrNull(
             data["serverTotalCount"]
         )
@@ -16754,12 +17245,64 @@ object GroupRepository {
         val updatedAt = boundedTimestamp(
             integralLongOrNull(data["updatedAtMillis"]) ?: 0L
         )
-        val rawMembers = (data["members"] as? List<*>)?.take(10_000)
+        // Round 39 Area B N1 sibling: memberIds first
+        // (distinct-valid scan, cap counts distinct
+        // kept ids — duplicates/invalid no longer
+        // crowd real members past take(10,000)), then
+        // members[] scanned far past the keep bound
+        // keeping only the reconcile winner per uid;
+        // ghost/garbage/duplicate-loser rows ride as
+        // verbatim extras, capped.
+        val memberIds = distinctValidIdsFromRaw(
+            data["memberIds"] as? List<*>, cap = 10_000
+        )
+        val memberIdLookup = memberIds.toSet()
+        val rawMembers = (data["members"] as? List<*>)
             ?: emptyList<Any?>()
-        val parsedWithIndex = rawMembers.mapIndexedNotNull { index, rawRow ->
-            parseMemberRow(rawRow)?.let { index to it }
+        val bestRowByUid =
+            LinkedHashMap<String, GroupMemberProgress>()
+        val rawExtraMemberRows = mutableListOf<Any?>()
+        fun noteExtraRow(row: Any?) {
+            if (rawExtraMemberRows.size < 10_000) {
+                rawExtraMemberRows += row
+            }
         }
-        val parsedMembers = parsedWithIndex.map { it.second }
+        var membersScanned = 0
+        for (rawRow in rawMembers) {
+            if (membersScanned >= MAX_ID_LIST_SCAN) break
+            membersScanned++
+            val parsed = parseMemberRow(rawRow)
+            if (parsed == null ||
+                (memberIds.isNotEmpty() &&
+                    parsed.userId !in memberIdLookup)
+            ) {
+                noteExtraRow(rawRow)
+                continue
+            }
+            val existing = bestRowByUid[parsed.userId]
+            when {
+                existing == null -> {
+                    if (memberIds.isNotEmpty() ||
+                        bestRowByUid.size < 10_000
+                    ) {
+                        bestRowByUid[parsed.userId] = parsed
+                    } else {
+                        noteExtraRow(rawRow)
+                    }
+                }
+                parsed.updatedAtMillis >
+                    existing.updatedAtMillis ||
+                    (parsed.updatedAtMillis ==
+                        existing.updatedAtMillis &&
+                        parsed.lifetimeTotalCount >
+                        existing.lifetimeTotalCount) -> {
+                    noteExtraRow(existing.rawFirestoreRow ?: rawRow)
+                    bestRowByUid[parsed.userId] = parsed
+                }
+                else -> noteExtraRow(rawRow)
+            }
+        }
+        val parsedMembers = bestRowByUid.values.toList()
         // Round 4 Area B P1: memberIds is the AUTHORITATIVE
         // membership (rules, list query, join/leave arms); members[]
         // is only stats rows. The old parse ignored memberIds, so a
@@ -16774,47 +17317,27 @@ object GroupRepository {
         // drop rows for non-members, synthesize a zero row for a
         // member whose row is missing. No memberIds (legacy doc):
         // deduped rows in stored order stand.
-        val memberIds = (data["memberIds"] as? List<*>)
-            ?.take(10_000)
-            ?.mapNotNull {
-                (it as? String)?.trim()?.takeIf { s -> isValidFirestoreId(s) }
-            }
-            ?.distinct()
-            .orEmpty()
         val members = reconcileMemberRows(memberIds, parsedMembers)
         // Round 20 Area B P2: verbatim extras — every raw
         // entry that is not a reconcile winner (ghost rows,
-        // duplicate losers, non-map garbage, invalid uids).
-        // Winner = first row attaining the max
-        // (updatedAtMillis, lifetimeTotalCount) per member
-        // uid, matching reconcileMemberRows exactly.
-        val winnerIndices = parsedWithIndex
-            .filter { (_, row) ->
-                memberIds.isEmpty() || row.userId in memberIds
-            }
-            .groupBy { it.second.userId }
-            .values
-            .map { candidates ->
-                candidates.maxWithOrNull(
-                    compareBy<Pair<Int, GroupMemberProgress>> {
-                        it.second.updatedAtMillis
-                    }.thenBy { it.second.lifetimeTotalCount }
-                        .thenBy { -it.first }
-                )!!.first
-            }
-            .toSet()
-        val rawExtraMemberRows = rawMembers.filterIndexed { index, _ ->
-            index !in winnerIndices
-        }
+        // duplicate losers, non-map garbage, invalid uids),
+        // collected during the scan above. Winner = first
+        // row attaining the max (updatedAtMillis,
+        // lifetimeTotalCount) per member uid, matching
+        // reconcileMemberRows exactly.
         // Round 6 P2 (owners filter first): filter to actual
         // members BEFORE distinct/cap — five ghost owners at
         // the head of the list used to crowd out the real
         // owner and leave the group ownerless.
         val memberIdSet = members.mapTo(mutableSetOf()) { it.userId }
-        val ownerUserIds = rawOwnerUserIds
-            .filter { it in memberIdSet }
-            .distinct()
-            .take(MAX_GROUP_OWNERS)
+        // Round 39 N1: distinct-valid scan filtered to
+        // members — ghost owners never count toward
+        // the 5-owner keep bound.
+        val ownerUserIds = distinctValidIdsFromRaw(
+            rawOwnerUserIds,
+            cap = MAX_GROUP_OWNERS,
+            includeOnly = memberIdSet
+        )
         // Round 20 Area B P1: removed-member revocation
         // list. Legacy docs without it parse empty; corrupt
         // entries drop; a uid that is (again) a member is
@@ -16823,14 +17346,14 @@ object GroupRepository {
         // cap — poison entries (" bob ", 42, duplicates,
         // members) at the head used to crowd valid
         // revocations past take(1000) out of the parse.
-        val removedUserIds = (data["removedUserIds"] as? List<*>)
-            ?.mapNotNull {
-                (it as? String)?.trim()
-                    ?.takeIf { uid -> isValidFirestoreId(uid) }
-            }
-            ?.filter { it !in memberIdSet }
-            ?.let { cappedRemovedUserIds(it) }
-            .orEmpty()
+        // Round 39 N1: newest-distinct scan dedupes
+        // during the scan — duplicates never crowd
+        // distinct revocations out of the 1,000 cap.
+        val removedUserIds = newestDistinctValidIdsFromRaw(
+            data["removedUserIds"] as? List<*>,
+            cap = MAX_REMOVED_USER_IDS,
+            exclude = memberIdSet
+        )
         return GroupItem(
             id = docId,
             name = name,
@@ -16966,12 +17489,25 @@ object GroupRepository {
             return null
         }
         val membersArr = obj.optJSONArray("members") ?: JSONArray()
+        // Round 39 Area B N1 sibling: scan far past the
+        // 10,000 distinct-member keep bound; garbage/
+        // duplicate rows never count toward it (per-uid
+        // duplicate rows capped, reconcile merges them).
         val members = buildList {
-            for (i in 0 until minOf(membersArr.length(), 10_000)) {
+            val rowsPerUid = HashMap<String, Int>()
+            for (i in 0 until minOf(
+                membersArr.length(), MAX_ID_LIST_SCAN
+            )) {
                 val m = membersArr.optJSONObject(i) ?: continue
                 val uid = m.strictString("userId")?.trim().orEmpty()
                 // Round 15 P3-2: member ids same shape check.
                 if (!isValidFirestoreId(uid)) continue
+                val uidRows = rowsPerUid[uid] ?: 0
+                if (uidRows >= 4) continue
+                if (uidRows == 0 && rowsPerUid.size >= 10_000) {
+                    continue
+                }
+                rowsPerUid[uid] = uidRows + 1
                 add(
                     GroupMemberProgress(
                         userId = uid,
@@ -17012,7 +17548,12 @@ object GroupRepository {
                                 ?: false,
                         statsPushStamps = boundedStatsPushStamps(
                             m.optJSONArray("statsPushStamps")?.let { arr ->
-                                (0 until minOf(arr.length(), 64)).map {
+                                // Round 39 N1: garbage stamps
+                                // must not crowd valid ones
+                                // past a 64-entry pre-cap.
+                                (0 until minOf(
+                                    arr.length(), MAX_ID_LIST_SCAN
+                                )).map {
                                     arr.opt(it)
                                 }
                             }
@@ -17028,10 +17569,21 @@ object GroupRepository {
         // an invented 0 the owner write would then carry.
         val serverTotal = obj.strictLong("serverTotalCount")
         val ownersArr = obj.optJSONArray("ownerUserIds") ?: JSONArray()
+        // Round 39 N1: ghost/invalid/duplicate owners
+        // filtered during the scan; only distinct
+        // member-owners count toward the keep bound.
         val ownerUserIds = buildList {
-            for (i in 0 until minOf(ownersArr.length(), 1_000)) {
+            val seenOwners = HashSet<String>()
+            for (i in 0 until minOf(
+                ownersArr.length(), MAX_ID_LIST_SCAN
+            )) {
+                if (size >= MAX_GROUP_OWNERS) break
                 val uid = ownersArr.strictStringAt(i)?.trim().orEmpty()
-                if (isValidFirestoreId(uid)) add(uid)
+                if (isValidFirestoreId(uid) &&
+                    uid in memberIdSet && seenOwners.add(uid)
+                ) {
+                    add(uid)
+                }
             }
         }
         return GroupItem(
@@ -17106,7 +17658,10 @@ object GroupRepository {
             // revocations.
             removedUserIds = obj.optJSONArray("removedUserIds")
                 ?.let { arr ->
-                    val keptNewestFirst = mutableListOf<String>()
+                    // Round 39 N1: dedupe DURING the scan —
+                    // 1,000 copies of one revocation used
+                    // to crowd distinct revocations out.
+                    val keptNewestFirst = LinkedHashSet<String>()
                     var scanned = 0
                     var i = arr.length() - 1
                     while (i >= 0 && scanned < MAX_REMOVED_SCAN &&
@@ -17122,9 +17677,7 @@ object GroupRepository {
                         }
                         i--
                     }
-                    cappedRemovedUserIds(
-                        keptNewestFirst.asReversed()
-                    )
+                    keptNewestFirst.reversed()
                 } ?: emptyList()
         )
     }

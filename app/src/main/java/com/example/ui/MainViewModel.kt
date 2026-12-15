@@ -57,7 +57,10 @@ import com.example.groups.freshOtherMemberHistoryDays
 import com.example.groups.freshPeriodHistories
 import com.example.groups.targetPeriodRange
 import com.example.groups.mergeSelfGroupDays
+import com.example.groups.PeriodTargetProof
+import com.example.groups.periodHistoryFetchPlan
 import com.example.groups.periodTargetFailureMessage
+import com.example.groups.periodTargetProof
 import com.example.groups.periodTargetStatusMessage
 import com.example.groups.sanitizedSelfGroupDaysMerge
 import com.example.groups.sanitizeGroupMemberDays
@@ -712,7 +715,11 @@ data class GroupPeriodHistoriesUiState(
     val groupId: String = "",
     val histories: Map<String, MemberHistoryDoc> = emptyMap(),
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    // Round 39 Area B N3: members deferred past the
+    // bounded fetch cap — honest partial state, not
+    // an error and not a guessed zero.
+    val deferredMemberCount: Int = 0
 )
 
 /**
@@ -7327,10 +7334,29 @@ class MainViewModel(
                 // bound fetch parallelism — a large group
                 // fired one unbounded history read per member
                 // (duplicates included) on every detail open.
+                // Round 39 Area B N3: bound the fetch COUNT
+                // too (Top 3 proof/cap pattern) — ranking
+                // order, proven-zero members never fetched,
+                // the rest deferred past the cap as honest
+                // partial instead of 10,000 reads (x3 on
+                // signature-change retries).
+                val (_, fetchPeriodEnd, _) = targetPeriodRange(group)
+                val fetchPlan = periodHistoryFetchPlan(
+                    group.members, actorUserId, fetchPeriodEnd
+                )
+                for (member in fetchPlan.provenZeroMembers) {
+                    histories[member.userId] = MemberHistoryDoc(
+                        userId = member.userId,
+                        displayName = member.displayName,
+                        dailyTarget = 0,
+                        days = emptyMap(),
+                        updatedAtMillis = member.updatedAtMillis
+                    )
+                }
+                val deferredIds = fetchPlan.deferredMembers
+                    .mapTo(mutableSetOf()) { it.userId }
                 val fetchGate = Semaphore(8)
-                val fetched = group.members
-                    .filter { it.userId != actorUserId }
-                    .distinctBy { it.userId }
+                val fetched = fetchPlan.fetchMembers
                     .map { member ->
                         async {
                             fetchGate.withPermit {
@@ -7408,8 +7434,18 @@ class MainViewModel(
                     if (stillCurrent()) clearHistories()
                     return@launch
                 }
-                failures += freshGroup.members
-                    .distinctBy { it.userId }.size - freshHistories.size
+                // Round 39 N3: deferred members are not
+                // failures — only genuinely missing
+                // (failed fetch / fresh joiner) count.
+                val freshDeferredIds = deferredIds.intersect(
+                    freshGroup.members.mapTo(mutableSetOf()) {
+                        it.userId
+                    }
+                )
+                failures += (freshGroup.members
+                    .distinctBy { it.userId }.size -
+                    freshHistories.size -
+                    freshDeferredIds.size).coerceAtLeast(0)
                 histories.clear()
                 histories.putAll(freshHistories)
                 // Fix 324 Item 3: invariant — docs sum must not exceed
@@ -7424,14 +7460,20 @@ class MainViewModel(
                     groupId = groupId,
                     histories = histories,
                     isLoading = false,
-                    errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null
+                    errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null,
+                    deferredMemberCount = freshDeferredIds.size
                 )
                 // P2-15: MONTH/CUSTOM target completion is judged HERE,
                 // from the authoritative period histories on detail
                 // open — never guessed from weekly totals at app open.
-                // Clean load only; deterministic id + seen store show
-                // it once.
-                if (failures == 0 && groupActorStillCurrent(actorUserId) &&
+                // Deterministic id + seen store show it
+                // once. Round 39 N3: proof-based — a
+                // fetched sum at/above target proves
+                // completion even with deferred/failed
+                // members; below that with deferred
+                // bounds able to reach it, judgement
+                // defers instead of guessing.
+                if (groupActorStillCurrent(actorUserId) &&
                     freshGroup.targetPeriodKind != GroupPeriodKind.WEEK) {
                     val (periodStart, periodEnd, _) = targetPeriodRange(freshGroup)
                     val periodTotal = histories.values.sumOf { doc ->
@@ -7444,7 +7486,28 @@ class MainViewModel(
                             }
                         }
                     }
-                    val notice = GroupLogic.periodTargetCompleteNotice(freshGroup, periodTotal)
+                    val deferredBound = fetchPlan
+                        .deferredMembers
+                        .filter { it.userId in freshDeferredIds }
+                        .sumOf {
+                            com.example.groups
+                                .memberPeriodUpperBound(it, periodEnd)
+                        }
+                    val proof = periodTargetProof(
+                        periodTotal, deferredBound,
+                        freshGroup.weeklyTargetCount ?: 0L
+                    )
+                    // Fetched sum alone proves COMPLETE;
+                    // deferred/failed members only add.
+                    val notice = if (
+                        proof == PeriodTargetProof.COMPLETE
+                    ) {
+                        GroupLogic.periodTargetCompleteNotice(
+                            freshGroup, periodTotal
+                        )
+                    } else {
+                        null
+                    }
                     if (notice != null &&
                         notice.id !in GroupCelebrationStore.getSeenIds(appContext, actorUserId) &&
                         pendingGroupCelebrationFlow.value == null

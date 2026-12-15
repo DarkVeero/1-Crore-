@@ -719,6 +719,115 @@ fun periodTotals(
     return groupTotal to perMember
 }
 
+/**
+ * Round 39 Area B N3: bounded group-detail period
+ * history fetch. The detail load fetched one
+ * member_history doc per member with no count bound
+ * (rules allow 10,000 members; a signature change
+ * retried the whole roster up to 3x). Fetch order is
+ * the ranking order (lifetime desc — the visible
+ * rows first), self excluded (local ledger), members
+ * whose lifetime bound proves a zero period total
+ * never fetched. Past [MAX_PERIOD_HISTORY_FETCHES]
+ * the rest are DEFERRED: their rows show the honest
+ * partial state (WEEK instant count / MONTH-CUSTOM
+ * no line), never a guessed zero, and the period
+ * target judgement defers unless proven (see
+ * [periodTargetProof]).
+ */
+const val MAX_PERIOD_HISTORY_FETCHES = 512
+
+/** Upper bound on a member's period total (sanitize caps days at lifetime). */
+fun memberPeriodUpperBound(
+    member: GroupMemberProgress,
+    periodEnd: LocalDate
+): Long {
+    val joinedDate = member.joinedAtMillis.takeIf { it > 0L }
+        ?.let {
+            Instant.ofEpochMilli(it)
+                .atZone(ZoneId.systemDefault())
+                .toLocalDate()
+        }
+    if (joinedDate != null && joinedDate.isAfter(periodEnd)) {
+        return 0L
+    }
+    return member.lifetimeTotalCount.coerceAtLeast(0L)
+}
+
+data class PeriodHistoryFetchPlan(
+    /** Members to fetch, ranking order, at most the cap. */
+    val fetchMembers: List<GroupMemberProgress>,
+    /** Members proven zero for the period — no fetch owed. */
+    val provenZeroMembers: List<GroupMemberProgress>,
+    /** Members deferred past the cap (honest partial). */
+    val deferredMembers: List<GroupMemberProgress>
+) {
+    /** Sum of deferred members' period upper bounds. */
+    fun deferredUpperBound(periodEnd: LocalDate): Long =
+        deferredMembers.sumOf {
+            memberPeriodUpperBound(it, periodEnd)
+        }
+}
+
+fun periodHistoryFetchPlan(
+    members: List<GroupMemberProgress>,
+    currentUserId: String,
+    periodEnd: LocalDate,
+    cap: Int = MAX_PERIOD_HISTORY_FETCHES
+): PeriodHistoryFetchPlan {
+    val ranked = members.distinctBy { it.userId }
+        .filter { it.userId != currentUserId }
+        .sortedWith(
+            compareByDescending<GroupMemberProgress> {
+                it.lifetimeTotalCount.coerceAtLeast(0L)
+            }.thenBy { it.displayName.lowercase(Locale.US) }
+                .thenBy { it.userId }
+        )
+    // Proven zero = lifetime zero only. A member who
+    // joined after a past CUSTOM period end also has
+    // a zero period bound, but their history doc may
+    // hold real days outside the period — they defer
+    // (bound 0 in the proof) instead of being
+    // synthesized empty in the group history.
+    val provenZero = ranked.filter {
+        it.lifetimeTotalCount.coerceAtLeast(0L) <= 0L
+    }
+    val candidates = ranked.filter {
+        memberPeriodUpperBound(it, periodEnd) > 0L
+    }
+    val boundZeroDeferred = ranked.filter {
+        it.lifetimeTotalCount.coerceAtLeast(0L) > 0L &&
+            memberPeriodUpperBound(it, periodEnd) <= 0L
+    }
+    return PeriodHistoryFetchPlan(
+        fetchMembers = candidates.take(cap.coerceAtLeast(0)),
+        provenZeroMembers = provenZero,
+        deferredMembers = candidates.drop(cap.coerceAtLeast(0)) +
+            boundZeroDeferred
+    )
+}
+
+enum class PeriodTargetProof { COMPLETE, NOT_COMPLETE, DEFERRED }
+
+/**
+ * Is the period target proven from fetched totals?
+ * Fetched sum at/above target proves COMPLETE;
+ * fetched sum plus every deferred member's upper
+ * bound below target proves NOT_COMPLETE; anything
+ * between defers — never a guessed judgement.
+ */
+fun periodTargetProof(
+    fetchedPeriodTotal: Long,
+    deferredUpperBound: Long,
+    target: Long
+): PeriodTargetProof = when {
+    target <= 0L -> PeriodTargetProof.NOT_COMPLETE
+    fetchedPeriodTotal >= target -> PeriodTargetProof.COMPLETE
+    fetchedPeriodTotal + deferredUpperBound.coerceAtLeast(0L) <
+        target -> PeriodTargetProof.NOT_COMPLETE
+    else -> PeriodTargetProof.DEFERRED
+}
+
 /** Merged per-day totals across all members (dateKey -> group total). */
 fun mergedDays(histories: Map<String, MemberHistoryDoc>): Map<String, Long> {
     val merged = LinkedHashMap<String, Long>()
