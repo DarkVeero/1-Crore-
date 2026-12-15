@@ -2037,6 +2037,22 @@ fun GroupDetailScreen(
                     OutlinedTextField(
                         value = mainCustomAmountText,
                         onValueChange = { input ->
+                            // Round 37 Area B (Area A F2
+                            // residual): judge the RAW paste
+                            // against the growth cap BEFORE
+                            // normalizing — normalize copied/
+                            // scanned a mega-paste whole even
+                            // though only 7 digits can land.
+                            // In-cap semantics unchanged
+                            // (normalize is length-preserving,
+                            // so raw > 7 was already refused).
+                            if (!acceptCappedInput(
+                                    input, mainCustomAmountText,
+                                    MAX_NUMERIC_INPUT_RAW_CHARS
+                                )
+                            ) {
+                                return@OutlinedTextField
+                            }
                             // Round 17 P3-9: Arabic/Urdu digits
                             // normalize to ASCII on entry.
                             val normalized =
@@ -2634,6 +2650,16 @@ private fun TargetPeriodForm(
         OutlinedTextField(
             value = amountInput,
             onValueChange = { input ->
+                // Round 37 Area B (Area A F2 residual):
+                // raw growth cap before normalize (see
+                // the main-custom amount field).
+                if (!acceptCappedInput(
+                        input, amountInput,
+                        MAX_NUMERIC_INPUT_RAW_CHARS
+                    )
+                ) {
+                    return@OutlinedTextField
+                }
                 val normalized = GroupLogic.normalizeDigitInput(input)
                 if (normalized.all { it.isDigit() } &&
                     normalized.length <= 9
@@ -2818,6 +2844,17 @@ fun CreateGroupDialog(
                 OutlinedTextField(
                     value = targetInput,
                     onValueChange = { input ->
+                        // Round 37 Area B (Area A F2
+                        // residual): raw growth cap before
+                        // normalize (see the main-custom
+                        // amount field).
+                        if (!acceptCappedInput(
+                                input, targetInput,
+                                MAX_NUMERIC_INPUT_RAW_CHARS
+                            )
+                        ) {
+                            return@OutlinedTextField
+                        }
                         val normalized =
                             GroupLogic.normalizeDigitInput(input)
                         if (normalized.all { it.isDigit() } &&

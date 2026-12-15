@@ -924,6 +924,22 @@ class GroupWeeklyTop3Worker(
             id > TOP3_ID_BASE && id !in otherIds
 
         /**
+         * Round 37 Area B F3: may a recovered mapping id
+         * be cancelled? Allocated ids always live above
+         * TOP3_ID_BASE, so anything at or below it is a
+         * corrupt mapping — cancelling it retracted
+         * OTHER notifications (2001/2002 reminders, the
+         * 7001 update item) on sign-out / leave. A
+         * hash-fallback post is still covered: the
+         * sign-out sweep cancels by Top 3 channel
+         * (API 26+) and the per-group cancel derives the
+         * exact hash ids. Pure for tests.
+         */
+        internal fun isCancellableTop3MappingId(
+            id: Int?
+        ): Boolean = id != null && id > TOP3_ID_BASE
+
+        /**
          * Round 35 Area B F5: next offset, bounded.
          * Normally max(counter, highest live) + 1; a
          * corrupt counter at/over the ceiling wraps to
@@ -1091,7 +1107,12 @@ class GroupWeeklyTop3Worker(
                         continue
                     }
                     val id = recoveredTop3MappingId(value)
-                    if (id != null && id != 0) nm.cancel(id)
+                    // Round 37 Area B F3: allocated range
+                    // only — a corrupt out-of-range mapping
+                    // must never cancel another tray item.
+                    if (isCancellableTop3MappingId(id)) {
+                        nm.cancel(id!!)
+                    }
                 }
             }
         }
@@ -1135,7 +1156,11 @@ class GroupWeeklyTop3Worker(
                         continue
                     }
                     val id = recoveredTop3MappingId(value)
-                    if (id != null && id != 0) nm.cancel(id)
+                    // Round 37 Area B F3: allocated range
+                    // only (see cancelAllTrayNotifications).
+                    if (isCancellableTop3MappingId(id)) {
+                        nm.cancel(id!!)
+                    }
                 }
                 // Round 32 Area A F9: derive hash ids
                 // for a full year of weeks, not just the

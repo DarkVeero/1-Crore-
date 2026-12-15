@@ -587,7 +587,17 @@ object GroupRepository {
         firstSeenMillis: Long,
         nowMillis: Long
     ): Boolean = firstSeenMillis > 0L &&
-        nowMillis - firstSeenMillis > TOP3_OTHER_PENDING_EXPIRY_MS
+        // Round 37 Area B F4: a FUTURE first-seen stamp
+        // (written while the clock ran ahead, or corrupt)
+        // never expired — now - firstSeen stayed negative
+        // for years and the group was excluded from Top 3
+        // indefinitely. A future stamp is expired here;
+        // the caller re-stamps it to now on sight (see
+        // top3ExcludedPendingGroupIds) so the exclusion still
+        // runs its bounded 7 days from the correction.
+        (firstSeenMillis > nowMillis ||
+            nowMillis - firstSeenMillis >
+            TOP3_OTHER_PENDING_EXPIRY_MS)
     private const val PREFS_NAME = "one_crore_groups_store_prefs"
     private const val KEY_GROUPS_JSON = "groups_registry_json"
     // Fix 320 (9 Dec 2026): the per-group daily ledger — the ONLY source
@@ -1407,7 +1417,11 @@ object GroupRepository {
             otherEntries.forEach { (groupId, stampId) ->
                 val key = KEY_TOP3_OTHER_PENDING_SEEN_PREFIX + stampId
                 val firstSeen = prefs.safeGetLongPreserving(key, 0L)
-                if (firstSeen <= 0L) {
+                // Round 37 Area B F4: a future first-seen
+                // stamp re-stamps to now (and excludes this
+                // run) instead of excluding forever — see
+                // top3OtherPendingExpired.
+                if (firstSeen <= 0L || firstSeen > nowMillis) {
                     editor.putLong(key, nowMillis)
                     editorChanged = true
                     excluded += groupId
@@ -1677,7 +1691,35 @@ object GroupRepository {
             }.toMap()
     }
 
-    /** Clear reduce markers that still match [applied] exactly. */
+    /**
+     * Round 37 Area B F1 (sibling of the weekly-target
+     * non-canonical loop): does a stored reduce marker
+     * name the reduction that just landed? Parsed-value
+     * compare, never raw-string — a non-canonical
+     * "…|05" / "…|+5" / "…|-5" marker parses (and
+     * coerces) to the applied target in
+     * readPendingHistoryReduceDays, but the old exact
+     * raw remove never matched it, so the marker
+     * re-applied its reduction on every mirror forever,
+     * fighting later taps on that day. A marker
+     * retargeted mid-push parses to a different target
+     * and stays owed. Pure for tests.
+     */
+    internal fun pendingHistoryReduceEntryMatches(
+        entry: String,
+        groupId: String,
+        userId: String,
+        dateKey: String,
+        target: Long
+    ): Boolean {
+        val prefix = "$groupId|$userId|$dateKey|"
+        if (!entry.startsWith(prefix)) return false
+        val stored = entry.removePrefix(prefix)
+            .toLongOrNull() ?: return false
+        return stored.coerceAtLeast(0L) == target
+    }
+
+    /** Clear reduce markers that still match [applied]. */
     private fun clearPendingHistoryReduceDays(
         context: Context,
         groupId: String,
@@ -1686,8 +1728,12 @@ object GroupRepository {
     ) {
         if (applied.isEmpty()) return
         updateStringSet(context, KEY_PENDING_HISTORY_REDUCE_IDS) { set ->
-            applied.forEach { (dateKey, target) ->
-                set.remove("$groupId|$userId|$dateKey|$target")
+            set.removeAll { entry ->
+                applied.any { (dateKey, target) ->
+                    pendingHistoryReduceEntryMatches(
+                        entry, groupId, userId, dateKey, target
+                    )
+                }
             }
         }
     }
@@ -1776,12 +1822,35 @@ object GroupRepository {
     internal fun pendingOpBackoffMillis(denied: Boolean): Long =
         if (denied) PENDING_OP_DENIED_BACKOFF_MILLIS else 0L
 
+    /**
+     * Round 37 Area B F4: a next-attempt stamp further
+     * out than one denied-backoff window can never be a
+     * stamp this code wrote (stampPendingOpBackoff adds
+     * at most PENDING_OP_DENIED_BACKOFF_MILLIS) — it was
+     * written while the clock ran ahead or is corrupt,
+     * and honouring it kept rename/target/period/owner/
+     * create/leave/delete/invite retries not-due for
+     * years. Such a stamp is DUE now; the retry itself
+     * re-stamps a sane backoff if it is denied again.
+     * A stamp inside the window still backs off exactly
+     * as before. Pure for tests.
+     */
+    internal fun pendingOpDueAt(
+        nextAttemptMillis: Long,
+        nowMillis: Long
+    ): Boolean =
+        nextAttemptMillis <= nowMillis ||
+            nextAttemptMillis - nowMillis >
+            PENDING_OP_DENIED_BACKOFF_MILLIS
+
     // Internal for the Round 32 Area B F4 due-gate test.
     internal fun isPendingOpDue(context: Context, opKey: String): Boolean {
         val nextAttempt = context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .safeGetLongPreserving(KEY_PENDING_OP_NEXT_ATTEMPT_PREFIX + opKey, 0L)
-        return System.currentTimeMillis() >= nextAttempt
+        return pendingOpDueAt(
+            nextAttempt, System.currentTimeMillis()
+        )
     }
 
     private fun recordPendingOpDenied(context: Context, opKey: String) {
@@ -3098,6 +3167,19 @@ object GroupRepository {
         return if (value == null || value !in 0L..100_000_000L) {
             localTarget?.takeIf { it > 0L }
                 ?.coerceAtMost(100_000_000L) to true
+        } else if (raw != value.toString()) {
+            // Round 37 Area B F1: a NON-CANONICAL stored
+            // value ("05" / "+5" / "000") parses in-shape,
+            // so missing stayed false and nothing
+            // re-marked it — but the value-checked clear
+            // raw-compared against "5" / "0", never
+            // matched, and the target re-landed on every
+            // refresh forever (updatedAt bumping, fighting
+            // another owner's newer target indefinitely).
+            // The parsed value IS the owed intent; report
+            // it missing so the caller re-marks it in
+            // canonical form, after which the clear fires.
+            value.takeIf { it > 0L } to true
         } else {
             value.takeIf { it > 0L } to false
         }
@@ -3121,7 +3203,23 @@ object GroupRepository {
         return value.takeIf { it in 1L..100_000_000L }
     }
 
-    // P1-2: value-checked clear (raw compare, so remove=0 is exact).
+    /**
+     * Round 37 Area B F1: does the stored pending target
+     * name the target that just landed? Parsed-value
+     * compare (remove = 0), never raw-string — a
+     * non-canonical "05" / "+5" / "000" queued while the
+     * write was in flight is the SAME intent that
+     * landed and must clear, while a different value
+     * (a newer intent) stays owed. Pure for tests.
+     */
+    internal fun pendingWeeklyTargetClearMatches(
+        raw: String?,
+        landedTarget: Long?
+    ): Boolean =
+        raw?.toLongOrNull() == (landedTarget ?: 0L)
+
+    // P1-2: value-checked clear (parsed compare, so
+    // remove=0 is exact and non-canonical forms clear).
     private fun clearPendingWeeklyTargetIfUnchanged(
         context: Context,
         groupId: String,
@@ -3133,7 +3231,7 @@ object GroupRepository {
             context, KEY_PENDING_WEEKLY_TARGET_VALUE_PREFIX, groupId,
             userId, allowLegacy
         )
-        if (raw != null && raw == (landedTarget ?: 0L).toString()) {
+        if (pendingWeeklyTargetClearMatches(raw, landedTarget)) {
             markPendingWeeklyTargetSync(
                 context, groupId, null, pending = false, userId = userId,
                 clearLegacy = allowLegacy
@@ -4177,6 +4275,22 @@ object GroupRepository {
         }
     }
 
+    /**
+     * Round 37 Area B F5: the legacy (pre-scoping) ledger
+     * child shape — {groupId: {dateKey: count}}, a numeric
+     * value under a date key. Those days are intentionally
+     * unattributable to any user and stay dropped (Fix 324
+     * Item 1); every OTHER non-object bucket entry is
+     * corrupt scoped data and is preserved aside instead
+     * of being silently erased by the next whole-ledger
+     * write. Pure for tests.
+     */
+    internal fun isLegacyLedgerNumericDayChild(
+        childKey: String,
+        rawValue: Any?
+    ): Boolean =
+        rawValue is Number && isValidGroupDateKey(childKey)
+
     // Shape: userId -> groupId -> dateKey -> count.
     private fun readGroupDailyLedger(context: Context): MutableMap<String, MutableMap<String, MutableMap<String, Long>>> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -4193,11 +4307,12 @@ object GroupRepository {
         // rewrites the whole JSON, so dropping them
         // here erased them silently on the next tap.
         val unrecoverableDays = mutableListOf<String>()
-        fun noteUnrecoverableDay(entry: String) {
+        fun noteUnrecoverableDay(entry: () -> String) {
             // Bounded: a corrupt mega-ledger must not
-            // build an unbounded preserved copy per read.
+            // build an unbounded preserved copy per read
+            // (the entry string is built only under cap).
             if (unrecoverableDays.size < 1_000) {
-                unrecoverableDays += entry
+                unrecoverableDays += entry()
             }
         }
         runCatching {
@@ -4206,7 +4321,20 @@ object GroupRepository {
             var userBuckets = 0
             while (topKeys.hasNext() && userBuckets < 100) {
                 val topKey = topKeys.next()
-                val topObj = root.optJSONObject(topKey) ?: continue
+                val topObj = root.optJSONObject(topKey)
+                if (topObj == null) {
+                    // Round 37 Area B F5: a non-object user
+                    // bucket ({"uid":5}) was continue-dropped
+                    // with no preserve — the next whole-
+                    // ledger write erased it silently. It
+                    // is never a legacy shape (legacy tops
+                    // are objects), so preserve it aside
+                    // like an unrecoverable day.
+                    noteUnrecoverableDay {
+                        "$topKey=" + root.opt(topKey)
+                    }
+                    continue
+                }
                 // Round 6 Area B P3 (ledger mixed decode):
                 // decide PER CHILD, not by the first child.
                 // Scoped shape {userId:{groupId:{date:count}}}
@@ -4223,7 +4351,28 @@ object GroupRepository {
                 var groupCount = 0
                 while (groupIds.hasNext() && groupCount < 1_000) {
                     val gid = groupIds.next()
-                    val daysObj = topObj.optJSONObject(gid) ?: continue
+                    val daysObj = topObj.optJSONObject(gid)
+                    if (daysObj == null) {
+                        // Round 37 Area B F5: a non-object
+                        // group bucket ({"uid":{"gid":
+                        // "corrupt"}}) was continue-dropped
+                        // and erased by the next write.
+                        // Preserve it aside — EXCLUDING the
+                        // legacy numeric-day child
+                        // ({groupId:{dateKey:count}}), whose
+                        // days are intentionally
+                        // unattributable and stay dropped.
+                        val rawChild = topObj.opt(gid)
+                        if (!isLegacyLedgerNumericDayChild(
+                                gid, rawChild
+                            )
+                        ) {
+                            noteUnrecoverableDay {
+                                "$topKey|$gid=$rawChild"
+                            }
+                        }
+                        continue
+                    }
                     groupCount++
                     val days = linkedMapOf<String, Long>()
                     val dateKeys = daysObj.keys()
@@ -4238,10 +4387,10 @@ object GroupRepository {
                         val dateKey = dateKeys.next()
                         dayCount++
                         if (!isValidGroupDateKey(dateKey)) {
-                            noteUnrecoverableDay(
+                            noteUnrecoverableDay {
                                 "$topKey|$gid|$dateKey=" +
                                     daysObj.opt(dateKey)
-                            )
+                            }
                             continue
                         }
                         // Round 11 Area B P3-7 (supersedes the
@@ -4271,15 +4420,15 @@ object GroupRepository {
                         val count = integralLongOrNull(rawCount)
                         when {
                             count == null ->
-                                noteUnrecoverableDay(
+                                noteUnrecoverableDay {
                                     "$topKey|$gid|$dateKey=$rawCount"
-                                )
+                                }
                             count in 1L..100_000_000L ->
                                 days[dateKey] = count
                             count != 0L ->
-                                noteUnrecoverableDay(
+                                noteUnrecoverableDay {
                                     "$topKey|$gid|$dateKey=$rawCount"
-                                )
+                                }
                         }
                     }
                     if (days.isNotEmpty()) {
@@ -7816,6 +7965,54 @@ object GroupRepository {
     }
 
     /**
+     * Round 37 Area B F2: existing member_history day
+     * entries whose value cannot be recovered as an
+     * integral count (1.9, "5", true, a nested map — the
+     * rules validate only that days is a map of at most
+     * 4,000 entries, never the values). The fetch used to
+     * truncate 1.9 into an invented 1 for display, and
+     * the push merge truncated-and-rewrote it permanently
+     * while a String day was dropped and erased by the
+     * full-set write. Unrecoverable days are now carried
+     * verbatim into the merge write — never invented,
+     * never silently erased — unless the computed days
+     * already carry that date (a real local count
+     * supersedes the corrupt value) or the date is
+     * explicitly excluded (an arrived history reduction
+     * landing on that day). Only valid date keys count
+     * as days; the result is newest-first and capped so
+     * computed + preserved never exceeds the rules'
+     * 4,000-entry map bound. Pure for tests.
+     */
+    internal fun preservedCorruptHistoryDays(
+        existingRawDays: Map<*, *>?,
+        computedDateKeys: Set<String>,
+        excludedDateKeys: Set<String>,
+        maxPreserved: Int
+    ): Map<String, Any> {
+        if (existingRawDays == null || maxPreserved <= 0) {
+            return emptyMap()
+        }
+        return existingRawDays.entries
+            .mapNotNull { (key, value) ->
+                val dateKey = key as? String
+                    ?: return@mapNotNull null
+                if (!isValidGroupDateKey(dateKey) ||
+                    dateKey in computedDateKeys ||
+                    dateKey in excludedDateKeys ||
+                    value == null ||
+                    integralLongOrNull(value) != null
+                ) {
+                    return@mapNotNull null
+                }
+                dateKey to value
+            }
+            .sortedByDescending { it.first }
+            .take(maxPreserved)
+            .toMap()
+    }
+
+    /**
      * Round 12 Area B P2-2: mirror push as a TRANSACTION
      * merge. The old fetch-merge-full-set ran under only the
      * local mirrorMutex: another device's mirror landing
@@ -7835,6 +8032,10 @@ object GroupRepository {
         displayName: String,
         groupId: String,
         dailyTarget: Int,
+        // Round 37 Area B F2: dates whose corrupt doc
+        // value must NOT be preserved (arrived explicit
+        // reductions landing on them).
+        preserveExcludedDateKeys: Set<String> = emptySet(),
         computeDays: (existingDocDays: Map<String, Long>) -> Map<String, Long>
     ): Map<String, Long>? {
         if (!GROUPS_CLOUD_SYNC_ENABLED) return null
@@ -7851,25 +8052,43 @@ object GroupRepository {
             withTimeout(FIRESTORE_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val snap = tx.get(docRef)
-                    val existingDays = if (snap.exists()) {
-                        boundedHistoryDays(
-                            (snap.data?.get("days") as? Map<*, *>)
-                                ?.entries?.mapNotNull { (key, value) ->
-                                    val dateKey = key as? String
-                                        ?: return@mapNotNull null
-                                    val count = (value as? Number)
-                                        ?.toLong() ?: return@mapNotNull null
-                                    dateKey to count
-                                }?.toMap().orEmpty(),
-                            keepZeroDays = true
-                        )
+                    val existingRawDays = if (snap.exists()) {
+                        snap.data?.get("days") as? Map<*, *>
                     } else {
-                        emptyMap()
+                        null
                     }
+                    val existingDays = boundedHistoryDays(
+                        existingRawDays
+                            ?.entries?.mapNotNull { (key, value) ->
+                                val dateKey = key as? String
+                                    ?: return@mapNotNull null
+                                // Round 37 Area B F2:
+                                // integral only — 1.9 never
+                                // truncates into an invented
+                                // 1 the merge then rewrites
+                                // permanently (see
+                                // preservedCorruptHistoryDays).
+                                val count = integralLongOrNull(value)
+                                    ?: return@mapNotNull null
+                                dateKey to count
+                            }?.toMap().orEmpty(),
+                        keepZeroDays = true
+                    )
                     val daysMap = boundedHistoryDays(computeDays(existingDays))
                     if (daysMap.isEmpty() && existingDays.isEmpty()) {
                         return@runTransaction daysMap
                     }
+                    // Round 37 Area B F2: carry unrecoverable
+                    // existing days verbatim (bounded so the
+                    // written map stays inside the rules'
+                    // 4,000-entry cap) instead of erasing
+                    // them with this full-set write.
+                    val preservedDays = preservedCorruptHistoryDays(
+                        existingRawDays = existingRawDays,
+                        computedDateKeys = daysMap.keys,
+                        excludedDateKeys = preserveExcludedDateKeys,
+                        maxPreserved = 4_000 - daysMap.size
+                    )
                     tx.set(
                         docRef,
                         mapOf(
@@ -7879,7 +8098,7 @@ object GroupRepository {
                                 .truncateSurrogateSafe(80),
                             "dailyTarget" to
                                 dailyTarget.coerceIn(1, 10_000_000),
-                            "days" to daysMap,
+                            "days" to (daysMap + preservedDays),
                             "updatedAtMillis" to System.currentTimeMillis()
                         )
                     )
@@ -7955,7 +8174,11 @@ object GroupRepository {
             val days = boundedHistoryDays(
                 (data["days"] as? Map<*, *>)?.entries?.mapNotNull { (key, value) ->
                     val dateKey = key as? String ?: return@mapNotNull null
-                    val count = (value as? Number)?.toLong() ?: return@mapNotNull null
+                    // Round 37 Area B F2: integral only —
+                    // a corrupt 1.9 / "5" day displays as
+                    // absent, never as an invented 1 / 5.
+                    val count = integralLongOrNull(value)
+                        ?: return@mapNotNull null
                     dateKey to count
                 }?.toMap().orEmpty(),
                 keepZeroDays = true
@@ -7967,11 +8190,19 @@ object GroupRepository {
                         ?.trim()
                         ?.let { it.truncateSurrogateSafe(80) }
                         .orEmpty(),
-                    dailyTarget = ((data["dailyTarget"] as? Number)?.toLong() ?: 0L)
+                    // Round 37 Area B F2: integral only,
+                    // as the days above — a float/string
+                    // target or stamp reads absent (0),
+                    // never truncated into an invented one.
+                    dailyTarget = (integralLongOrNull(
+                        data["dailyTarget"]
+                    ) ?: 0L)
                         .coerceIn(0L, 10_000_000L).toInt(),
                     days = days,
                     updatedAtMillis = boundedTimestamp(
-                        (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+                        integralLongOrNull(
+                            data["updatedAtMillis"]
+                        ) ?: 0L
                     )
                 )
             )
@@ -8228,7 +8459,12 @@ object GroupRepository {
             groupId = groupId,
             dailyTarget = profile?.dailyTarget?.takeIf { it > 0 }
                 ?: existingDoc.dailyTarget.takeIf { it > 0 }
-                ?: 1
+                ?: 1,
+            // Round 37 Area B F2: an arrived reduction
+            // landing on a day supersedes any corrupt doc
+            // value there — never preserve it back over
+            // the reduction.
+            preserveExcludedDateKeys = arrivedReduceDays.keys
         ) { freshDocDays ->
             mergeMemberHistoryDaysForPush(
                 existingDocDays = freshDocDays,
