@@ -2614,6 +2614,66 @@ class MainViewModel(
             isCurrentAnnouncementShownRecorded = false
             isDirectAnnouncementLiveConfirmed = false
 
+            // Round 2 Area C: resolve the audience BEFORE any popup —
+            // the tap path never checked targeting, so a targeted
+            // announcement popped up for anyone who tapped its tray
+            // notification (or a stale one after they left the
+            // audience). Resolution failure leaves the context null:
+            // ALL still shows, targeted fails closed.
+            val directAudienceContext = runCatching {
+                AnnouncementScheduledDispatcher.resolveAudienceContextFromDatabase(
+                    context = appContext,
+                    userIdOverride = currentUserId
+                ).second
+            }.getOrNull()
+            fun refusalFor(item: AnnouncementItem) =
+                AnnouncementFrequencyStore.directTapRefusal(
+                    announcement = item,
+                    hasShownVersion = AnnouncementFrequencyStore.hasShownVersion(
+                        appContext, currentUserId, item
+                    ),
+                    audienceContext = directAudienceContext
+                )
+            // Round 2 Area C: a refused tap only tombstones a
+            // genuinely expired item. Paused / future / already-shown
+            // / wrong-audience keep their stored copy (refreshed from
+            // the cloud copy) and their history entry — all four can
+            // become showable again, and already-shown belongs in
+            // Messages History.
+            fun handleDirectTapRefusal(
+                item: AnnouncementItem,
+                refusal: AnnouncementFrequencyStore.DirectTapRefusal
+            ) {
+                if (activeAnnouncementFlow.value?.id == request.announcementId) {
+                    isDirectAnnouncementFlow.value = false
+                    activeAnnouncementFlow.value = null
+                }
+                if (AnnouncementFrequencyStore.directTapShouldTombstone(refusal)) {
+                    if (AnnouncementFrequencyStore.isShowOnceExpired(item)) {
+                        runCatching {
+                            NotificationManagerCompat.from(appContext)
+                                .cancel(item.id.hashCode() + 4000)
+                        }
+                    }
+                    AnnouncementScheduleStore.removeAnnouncement(
+                        appContext, request.announcementId, item.updatedAtMillis
+                    )
+                    AnnouncementHistoryStore.removeAnnouncementById(
+                        context = appContext,
+                        userId = currentUserId,
+                        announcementId = request.announcementId
+                    )
+                } else {
+                    // Keep the freshest copy so an unpause / the start
+                    // time / rejoining the audience shows current
+                    // content; preservePendingLocalEdit protects an
+                    // owner's unpublished edit from being clobbered.
+                    AnnouncementScheduleStore.saveAnnouncement(
+                        appContext, item, preservePendingLocalEdit = true
+                    )
+                }
+            }
+
             val localSaved = AnnouncementScheduleStore.getAnnouncementById(appContext, request.announcementId)
             val hasFallbackContent = !request.fallbackTitle.isNullOrBlank() || !request.fallbackBody.isNullOrBlank()
             // Fix 119 (Round 7 A-P2-2): a paused local copy must not flash
@@ -2631,7 +2691,10 @@ class MainViewModel(
             // expired announcement as shown. The popup still displays
             // offline; the history write waits for confirmation (see
             // onAnnouncementShown).
-            if (localSaved != null && localSaved.active && System.currentTimeMillis() >= localSaved.effectiveStartAtMillis && System.currentTimeMillis() <= localSaved.endAtMillis && !AnnouncementFrequencyStore.isShowOnceExpired(localSaved) && !AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, localSaved)) {
+            if (localSaved != null &&
+                refusalFor(localSaved) ==
+                AnnouncementFrequencyStore.DirectTapRefusal.NONE
+            ) {
                 isDirectAnnouncementFlow.value = true
                 activeAnnouncementFlow.value = localSaved
             } else if (localSaved == null && hasFallbackContent) {
@@ -2676,29 +2739,9 @@ class MainViewModel(
                 // must not resurrect from a tray tap — the retract may have
                 // been missed, so the cloud copy is the authority. Clear
                 // the stale local copy like the delete rescue below.
-                if (!fetched.active || System.currentTimeMillis() < fetched.effectiveStartAtMillis || System.currentTimeMillis() > fetched.endAtMillis || AnnouncementFrequencyStore.isShowOnceExpired(fetched) || AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, fetched)) {
-                    // Fix 298: cancel the stale tray notification for an
-                    // expired show-once item, so a next-day tap has
-                    // nothing to open. (Notification id formula, same as
-                    // the post path: id hash + 4000.)
-                    if (AnnouncementFrequencyStore.isShowOnceExpired(fetched)) {
-                        runCatching {
-                            NotificationManagerCompat.from(appContext).cancel(fetched.id.hashCode() + 4000)
-                        }
-                    }
-                    if (activeAnnouncementFlow.value?.id == request.announcementId) {
-                        isDirectAnnouncementFlow.value = false
-                        activeAnnouncementFlow.value = null
-                    }
-                    AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId, fetched.updatedAtMillis)
-                    // Fix 128 (Round 8 A-P3-4): the expired local copy was
-                    // already put on screen and recorded SHOWN above — purge
-                    // the history entry too, like the delete rescue below.
-                    AnnouncementHistoryStore.removeAnnouncementById(
-                        context = appContext,
-                        userId = currentUserId,
-                        announcementId = request.announcementId
-                    )
+                val fetchedRefusal = refusalFor(fetched)
+                if (fetchedRefusal != AnnouncementFrequencyStore.DirectTapRefusal.NONE) {
+                    handleDirectTapRefusal(fetched, fetchedRefusal)
                 } else {
                     isDirectAnnouncementFlow.value = true
                     activeAnnouncementFlow.value = fetched
@@ -2759,20 +2802,9 @@ class MainViewModel(
                     // active/expiry guard — a paused/expired announcement
                     // resurrected from a tray tap when the first fetch failed
                     // transiently. Same refusal as the main path above.
-                    if (!retryFetched.active || System.currentTimeMillis() < retryFetched.effectiveStartAtMillis || System.currentTimeMillis() > retryFetched.endAtMillis || AnnouncementFrequencyStore.isShowOnceExpired(retryFetched) || AnnouncementFrequencyStore.hasShownVersion(appContext, currentUserId, retryFetched)) {
-                        if (activeAnnouncementFlow.value?.id == request.announcementId) {
-                            isDirectAnnouncementFlow.value = false
-                            activeAnnouncementFlow.value = null
-                        }
-                        AnnouncementScheduleStore.removeAnnouncement(appContext, request.announcementId, retryFetched.updatedAtMillis)
-                        // Fix 128 (Round 8 A-P3-4): same as the main path —
-                        // the expired local copy was already recorded SHOWN,
-                        // so purge the history entry too.
-                        AnnouncementHistoryStore.removeAnnouncementById(
-                            context = appContext,
-                            userId = currentUserId,
-                            announcementId = request.announcementId
-                        )
+                    val retryRefusal = refusalFor(retryFetched)
+                    if (retryRefusal != AnnouncementFrequencyStore.DirectTapRefusal.NONE) {
+                        handleDirectTapRefusal(retryFetched, retryRefusal)
                     } else {
                         isDirectAnnouncementFlow.value = true
                         activeAnnouncementFlow.value = retryFetched

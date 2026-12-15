@@ -215,7 +215,15 @@ object ReminderScheduler {
 
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         if (!enabled) {
-            cancelAll(appContext, alarmManager)
+            // Round 2 Area C: disabling reminders cancels alarms/work
+            // ONLY. cancelAll also wiped the saved config (times,
+            // enabled flag just saved above) and the sent-quota, so
+            // re-enabling the same day reset the 2-per-day quota and
+            // lost the chosen times. cancelAll stays for logout /
+            // delete-account, where the wipe is the point. Due
+            // markers clear so no catch-up fires while disabled.
+            if (alarmManager != null) cancelAlarmsOnly(appContext, alarmManager)
+            cancelReminderWork(appContext)
             appContext.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .remove(KEY_DUE_SLOT_1_MILLIS)
@@ -259,8 +267,14 @@ object ReminderScheduler {
         val nowMillis = now.toInstant().toEpochMilli()
         val prevDue1 = schedPrefs.getLong(KEY_DUE_SLOT_1_MILLIS, 0L)
         val prevDue2 = schedPrefs.getLong(KEY_DUE_SLOT_2_MILLIS, 0L)
-        val keepPrev1 = prevDue1 in 1L..nowMillis && isSameLocalDate(prevDue1, now)
-        val keepPrev2 = prevDue2 in 1L..nowMillis && isSameLocalDate(prevDue2, now)
+        // Round 2 Area C: keep a past due marker only when it still
+        // matches the slot's configured time AND the next trigger is
+        // tomorrow (today's slot already passed). If the user moved
+        // the slot LATER today, the new trigger is still today and
+        // the stale earlier marker made catch-up fire at once for a
+        // time the user had just moved away from.
+        val keepPrev1 = shouldKeepDueMarker(prevDue1, trigger1Millis, r1Hour, r1Minute, now)
+        val keepPrev2 = shouldKeepDueMarker(prevDue2, trigger2Millis, r2Hour, r2Minute, now)
 
         schedPrefs.edit()
             .putLong(KEY_DUE_SLOT_1_MILLIS, if (keepPrev1 && minAdvanceSecondsSlot1 == 0L) prevDue1 else trigger1Millis)
@@ -273,6 +287,42 @@ object ReminderScheduler {
         }
         ensurePeriodicSafeguardWork(appContext)
     }
+
+    // Round 2 Area C: a past due marker survives a reschedule only
+    // if it is today's occurrence of the CURRENT slot time and the
+    // next trigger is not later today (slot moved later / not yet
+    // due today both mean the new trigger owns the marker).
+    internal fun shouldKeepDueMarker(
+        prevDueMillis: Long,
+        nextTriggerMillis: Long,
+        slotHour: Int,
+        slotMinute: Int,
+        now: ZonedDateTime
+    ): Boolean {
+        val nowMillis = now.toInstant().toEpochMilli()
+        if (prevDueMillis !in 1L..nowMillis) return false
+        if (!isSameLocalDate(prevDueMillis, now)) return false
+        // Next trigger still today -> the slot was moved later (or
+        // re-armed for later today); the stale marker must not fire.
+        if (nextTriggerMillis > nowMillis && isSameLocalDate(nextTriggerMillis, now)) {
+            return false
+        }
+        val prev = java.time.Instant.ofEpochMilli(prevDueMillis).atZone(now.zone)
+        return prev.hour == slotHour.coerceIn(0, 23) &&
+            prev.minute == slotMinute.coerceIn(0, 59)
+    }
+
+    // Round 2 Area C: early-fire / clock-back guard. An alarm whose
+    // intended trigger is still in the future (clock moved back, or
+    // a delivery hours early) must not fire now; a small tolerance
+    // covers RTC wakeups just before the slot.
+    internal const val EARLY_FIRE_TOLERANCE_MILLIS = 5L * 60L * 1000L
+
+    internal fun isTriggerDue(
+        nowMillis: Long,
+        expectedTriggerMillis: Long,
+        toleranceMillis: Long = EARLY_FIRE_TOLERANCE_MILLIS
+    ): Boolean = nowMillis >= expectedTriggerMillis - toleranceMillis
 
     private fun isSameLocalDate(epochMillis: Long, reference: ZonedDateTime): Boolean {
         val date = java.time.Instant.ofEpochMilli(epochMillis)
@@ -419,6 +469,10 @@ object ReminderScheduler {
         if (am != null) {
             cancelAlarmsOnly(context, am)
         }
+        cancelReminderWork(context)
+    }
+
+    private fun cancelReminderWork(context: Context) {
         try {
             val wm = WorkManager.getInstance(context.applicationContext)
             wm.cancelUniqueWork(WORK_SLOT_1)
@@ -553,7 +607,12 @@ object ReminderScheduler {
             val slotToday = now.withHour(slotHour.coerceIn(0, 23))
                 .withMinute(slotMinute.coerceIn(0, 59)).withSecond(0).withNano(0)
             val stale = if (expectedTriggerMillis != null && expectedTriggerMillis > 0L) {
-                !isSameLocalDate(expectedTriggerMillis, now)
+                // Round 2 Area C: same-date is not enough — a clock
+                // moved back (or an hours-early delivery) fired the
+                // reminder long before its slot. Require
+                // now >= expected - tolerance as well.
+                !isSameLocalDate(expectedTriggerMillis, now) ||
+                    !isTriggerDue(now.toInstant().toEpochMilli(), expectedTriggerMillis)
             } else {
                 now.isBefore(slotToday.minusMinutes(5))
             }

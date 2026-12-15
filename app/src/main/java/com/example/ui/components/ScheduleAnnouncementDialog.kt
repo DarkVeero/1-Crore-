@@ -809,6 +809,12 @@ fun ScheduleAnnouncementDialog(
                                 existingEndAtMillis = existingItem?.endAtMillis ?: 0L,
                                 existingScheduledAtMillis = existingItem?.scheduledAtMillis ?: 0L,
                                 existingMaxShowsPerDay = existingItem?.maxShowsPerDay,
+                                // Round 2 Area C: an edit must not reset
+                                // the weekly cap / priority, nor drop a
+                                // non-LINK action (UPDATE/SHARE) to NONE.
+                                existingMaxShowsPerWeek = existingItem?.maxShowsPerWeek,
+                                existingPriority = existingItem?.priority,
+                                existingButtonAction = existingItem?.buttonAction,
                                 // Fix R5-S-P3-3 (Round 5): the pause toggle.
                                 isActive = isActive,
                                 existingAuthorEmail = existingItem?.authorEmail
@@ -999,6 +1005,14 @@ internal fun buildAnnouncementItemFromForm(
     // global cap on every edit silently rewrote it when the owner had
     // changed the global cap since creation.
     existingMaxShowsPerDay: Int? = null,
+    // Round 2 Area C: same preservation for the weekly cap and the
+    // priority (the form derives priority from urgency alone, so an
+    // edit of a custom-priority item silently rewrote it), and for a
+    // non-LINK button action (UPDATE/SHARE edits became NONE with no
+    // button at all — the form only models LINK vs message).
+    existingMaxShowsPerWeek: Int? = null,
+    existingPriority: Int? = null,
+    existingButtonAction: AnnouncementAction? = null,
     // Fix R5-S-P3-3 (Round 5): pause a live announcement without deleting
     // it. Defaults to active; the dialog passes the toggle's value on edit.
     isActive: Boolean = true,
@@ -1026,19 +1040,34 @@ internal fun buildAnnouncementItemFromForm(
         effectiveStart + durationDays.toLong().coerceAtLeast(1) * AnnouncementItem.ONE_DAY_MILLIS
     }
 
+    // Round 2 Area C: on an edit, the existing action wins — the
+    // dialog passes the stored action/text/url through, and a
+    // UPDATE/SHARE button must survive a title/body edit. A fresh
+    // create keeps the form's LINK-or-none behaviour.
+    val resolvedAction = when {
+        existingId != null && existingButtonAction != null -> existingButtonAction
+        isLinkType && isValidHttpUrl(cleanLink) -> AnnouncementAction.LINK
+        else -> AnnouncementAction.NONE
+    }
     return AnnouncementItem(
         id = id,
         title = cleanTitle,
         body = cleanBody,
         imageUrl = cleanImage,
-        buttonText = if (isLinkType && isValidHttpUrl(cleanLink)) cleanButtonText else null,
-        buttonAction = if (isLinkType && isValidHttpUrl(cleanLink)) AnnouncementAction.LINK else AnnouncementAction.NONE,
-        buttonUrl = if (isLinkType && isValidHttpUrl(cleanLink)) cleanLink else null,
+        buttonText = if (resolvedAction != AnnouncementAction.NONE &&
+            (resolvedAction != AnnouncementAction.LINK || isValidHttpUrl(cleanLink))
+        ) cleanButtonText else null,
+        buttonAction = if (resolvedAction == AnnouncementAction.LINK &&
+            !isValidHttpUrl(cleanLink)
+        ) AnnouncementAction.NONE else resolvedAction,
+        buttonUrl = if (resolvedAction == AnnouncementAction.LINK &&
+            isValidHttpUrl(cleanLink)
+        ) cleanLink else null,
         startAtMillis = effectiveStart,
         endAtMillis = effectiveEnd,
         maxShowsPerDay = existingMaxShowsPerDay ?: AnnouncementFrequencyStore.configuredMaxShowsPerDay,
-        maxShowsPerWeek = AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK,
-        priority = if (isUrgent) 100 else 10,
+        maxShowsPerWeek = existingMaxShowsPerWeek ?: AnnouncementItem.DEFAULT_MAX_SHOWS_PER_WEEK,
+        priority = existingPriority ?: (if (isUrgent) 100 else 10),
         scheduledAtMillis = if (existingId != null) existingScheduledAtMillis else scheduledAtMillis,
         targetAudience = targetAudience,
         inactiveDaysThreshold = inactiveDaysThreshold.coerceAtLeast(1),

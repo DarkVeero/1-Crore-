@@ -162,7 +162,7 @@ object LocalDataSync {
     private val syncInFlight = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private data class ManifestFile(
+    internal data class ManifestFile(
         val url: String,
         val sha256: String,
         val bytes: Int,
@@ -173,7 +173,7 @@ object LocalDataSync {
         val duroodCount: Int = 0
     )
 
-    private data class Manifest(
+    internal data class Manifest(
         val version: Int,
         val starter: ManifestFile?,
         val books: ManifestFile?,
@@ -184,16 +184,23 @@ object LocalDataSync {
     // alone lied after an empty/partial import (meta written, tables
     // empty) — Ask then said "Not available yet" forever instead of
     // downloading, and syncFile's version check never re-imported.
+    // Round 2 Area C: per-category counts. The old totals lied two
+    // ways: durood rows alone made the starter look ready with zero
+    // Q&As, and notes alone (or books alone) made the catalog look
+    // complete with the other half wiped. Each category the starter
+    // carries must actually be present.
     suspend fun isStarterReady(db: AppDatabase): Boolean =
         runCatching {
             db.localDataMetaDao().getMeta(KEY_STARTER) != null &&
-                db.localQaDao().count() > 0 && db.localBookDao().count() > 0
+                db.localQaDao().countExcludingCategory(DUROOD_CATEGORY) > 0 &&
+                db.localBookDao().countByType("notes") > 0 &&
+                db.localBookDao().countNonNotes() > 0
         }.getOrDefault(false)
 
     suspend fun isBooksReady(db: AppDatabase): Boolean =
         runCatching {
             db.localDataMetaDao().getMeta(KEY_BOOKS) != null &&
-                db.localBookDao().count() > 0
+                db.localBookDao().countNonNotes() > 0
         }.getOrDefault(false)
 
     suspend fun isDuroodReady(db: AppDatabase): Boolean =
@@ -271,6 +278,18 @@ object LocalDataSync {
                 scheduleRetryIfIncomplete(appContext, db)
                 return
             }
+            // Round 2 Area C: a manifest whose starter entry was
+            // rejected (e.g. a non-https URL — see parseManifest)
+            // must still queue the retry chain. Before, an already-
+            // ready phone saw "complete" and never retried, so the
+            // update silently never arrived until the next open.
+            if (manifest.starter == null) {
+                Log.w(TAG, "Manifest has no usable starter entry; queueing retry")
+                finishStatus(db, booksRequired = manifest.books != null)
+                runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
+                    .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+                // Books/durood entries may still be usable below.
+            }
             // FALLBACK (owner spec 15:23): drop part files that belong
             // to no current manifest entry (old version / old sha) —
             // but NEVER the parts of the two files this pass is about
@@ -299,10 +318,15 @@ object LocalDataSync {
             manifest.durood?.let { file -> syncFile(appContext, db, KEY_DUROOD, file) }
             val booksRequired = manifest.books != null
             finishStatus(db, booksRequired)
-            scheduleRetryIfIncomplete(
-                appContext, db, booksRequired,
-                duroodRequired = manifest.durood != null
-            )
+            if (manifest.starter == null) {
+                runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
+                    .onFailure { Log.w(TAG, "Retry schedule failed", it) }
+            } else {
+                scheduleRetryIfIncomplete(
+                    appContext, db, booksRequired,
+                    duroodRequired = manifest.durood != null
+                )
+            }
         } finally {
             syncInFlight.set(false)
         }
@@ -479,7 +503,7 @@ object LocalDataSync {
     // starter import must NEVER wipe either side. The books array is
     // optional: older starters (v7 and before) carry no "books" and
     // their manifest has booksCount 0, so they still import.
-    private suspend fun importStarterData(
+    internal suspend fun importStarterData(
         db: AppDatabase,
         jsonText: String,
         file: ManifestFile
@@ -521,6 +545,15 @@ object LocalDataSync {
         // crash or a DB error mid-import leaves the PREVIOUS good
         // data exactly as it was (the meta version stays old, so the
         // next trigger re-downloads and retries the import).
+        // Round 2 Area C: cross-file id collision guard. Starter Q&A
+        // and durood rows share local_qa and its REPLACE insert — a
+        // starter id equal to a durood id would silently overwrite
+        // one with the other. Reject the file; old data stays.
+        val existingDuroodRows = db.localQaDao().getByCategory(DUROOD_CATEGORY)
+        if (hasIdCollision(qa.map { it.id }, existingDuroodRows.map { it.id })) {
+            Log.w(TAG, "Starter import rejected: QA id collides with a durood id")
+            return false
+        }
         db.withTransaction {
             // Durood in Ask (owner order 12 Dec 2026): the durood
             // rows live in this same table (category "Durood") but
@@ -529,7 +562,10 @@ object LocalDataSync {
             // with the fresh Q&As, exactly like the notes/books merge.
             val duroodRows = db.localQaDao().getByCategory(DUROOD_CATEGORY)
             db.localQaDao().replaceAll(qa + duroodRows)
-            mergeNotes(db, notes)
+            // Round 2 Area C: empty-notes guard, like books below —
+            // mergeNotes with an empty list wiped every note on the
+            // phone when a starter carried books but no notes array.
+            if (notes.isNotEmpty()) mergeNotes(db, notes)
             if (books.isNotEmpty()) mergeBooks(db, books)
             db.localDataMetaDao().upsert(
                 LocalDataMetaEntity(KEY_STARTER, file.version, System.currentTimeMillis(), qa.size + notes.size + books.size)
@@ -589,7 +625,7 @@ object LocalDataSync {
     // card show them with no new section and no UI change. Only the
     // durood category is swapped; the starter Q&As are never touched.
     // One transaction, same as the starter — all or nothing.
-    private suspend fun importDuroodData(
+    internal suspend fun importDuroodData(
         db: AppDatabase,
         jsonText: String,
         file: ManifestFile
@@ -601,6 +637,21 @@ object LocalDataSync {
             return false
         }
         if (durood.isEmpty() || durood.distinctBy { it.id }.size != durood.size) return false
+        // Round 2 Area C: cross-file id collision guard (twin of the
+        // starter side) — a durood id equal to a starter Q&A id
+        // would REPLACE-overwrite that Q&A, and the next durood
+        // delete-by-category would take it with it. Reject the file.
+        val existingQaIds = db.localQaDao().getByCategory(DUROOD_CATEGORY)
+            .map { it.id }.toSet()
+        val nonDuroodIds = db.localQaDao().countExcludingCategory(DUROOD_CATEGORY)
+        if (nonDuroodIds > 0) {
+            // Only ids that are not already durood rows can collide.
+            val candidateIds = durood.map { it.id }.filter { it !in existingQaIds }
+            if (candidateIds.any { db.localQaDao().getById(it) != null }) {
+                Log.w(TAG, "Durood import rejected: id collides with a starter QA id")
+                return false
+            }
+        }
         db.withTransaction {
             db.localQaDao().deleteByCategory(DUROOD_CATEGORY)
             db.localQaDao().insertAll(durood)
@@ -689,12 +740,25 @@ object LocalDataSync {
         dao.replaceAll(nonNotes + newNotes)
     }
 
-    private fun fetchManifest(): Manifest? {
-        val text = httpGetText(MANIFEST_URL) ?: return null
-        return parseManifest(text)
+    // Round 2 Area C: true when the two files claim a shared id.
+    internal fun hasIdCollision(first: Collection<String>, second: Collection<String>): Boolean {
+        if (first.isEmpty() || second.isEmpty()) return false
+        val secondIds = second.toSet()
+        return first.any { it in secondIds }
     }
 
-    private fun parseManifest(text: String): Manifest? {
+    private fun fetchManifest(): Manifest? {
+        val text = httpGetText(MANIFEST_URL) ?: return null
+        // Round 2 Area C: the REMOTE manifest must carry https URLs
+        // for every file, starter included. The bundled manifest is
+        // exempt (its starter is an APK asset with no URL).
+        return parseManifest(text, requireHttpsUrls = true)
+    }
+
+    internal fun parseManifest(
+        text: String,
+        requireHttpsUrls: Boolean = false
+    ): Manifest? {
         val root = JSONObject(text)
         val version = root.optInt("version", 0)
         if (version <= 0) return null
@@ -705,7 +769,13 @@ object LocalDataSync {
             // The bundled manifest has no URL (the file is an asset);
             // the remote manifest must have one. The durood file is
             // download-only (never bundled), so it needs one too.
-            if ((key == KEY_BOOKS || key == KEY_DUROOD) && !url.startsWith("https://")) return null
+            // Round 2 Area C: https required for the starter too on
+            // the remote manifest — it was the one file whose URL
+            // was never checked, so a downgraded http starter URL
+            // would have been downloaded as-is.
+            if ((requireHttpsUrls || key == KEY_BOOKS || key == KEY_DUROOD) &&
+                !url.startsWith("https://")
+            ) return null
             val entries = obj.optJSONObject("entries")
             // Round 1 Area C: a manifest entry with no/oversized byte
             // count or a malformed hash is not downloadable — reject

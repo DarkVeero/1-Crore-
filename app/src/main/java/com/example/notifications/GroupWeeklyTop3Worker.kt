@@ -171,6 +171,12 @@ class GroupWeeklyTop3Worker(
 
     private fun postNotification(context: Context, group: GroupItem, message: String): Boolean {
         val appContext = context.applicationContext
+        // Round 2 Area C: recheck the channel AT POST TIME. The
+        // doWork gate ran before the (slow) member-history fetches;
+        // disabling the channel / revoking permission in between
+        // still posted — and marked the week fired. Returning false
+        // leaves it unfired for a later run.
+        if (!canPostTop3(appContext)) return false
         val openAppIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -217,6 +223,14 @@ class GroupWeeklyTop3Worker(
         // One notification per group (a new week's Top 3 replaces the old one).
         private fun notificationIdFor(group: GroupItem): Int =
             "group_top3_${group.id}".hashCode()
+
+        // Round 2 Area C: the post-time channel check (see
+        // postNotification) — own channel, rechecked right before
+        // posting, not only at the start of the run.
+        internal fun canPostTop3(context: Context): Boolean {
+            ensureNotificationChannel(context)
+            return ReminderScheduler.areNotificationsAllowed(context, CHANNEL_ID)
+        }
 
         fun ensureNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

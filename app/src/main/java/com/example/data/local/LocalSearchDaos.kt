@@ -137,6 +137,14 @@ interface LocalBookDao {
     @Query("SELECT COUNT(*) FROM local_books")
     suspend fun count(): Int
 
+    // Round 2 Area C: per-category readiness counts — a table with
+    // only notes (or only books) is not a complete catalog.
+    @Query("SELECT COUNT(*) FROM local_books WHERE type = :type")
+    suspend fun countByType(type: String): Int
+
+    @Query("SELECT COUNT(*) FROM local_books WHERE type != 'notes'")
+    suspend fun countNonNotes(): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<LocalBookEntity>)
 
@@ -188,6 +196,11 @@ interface LocalQaDao {
 
     @Query("SELECT COUNT(*) FROM local_qa WHERE category = :category")
     suspend fun countByCategory(category: String): Int
+
+    // Round 2 Area C: starter Q&As excluding the durood rows that
+    // share this table — durood alone must not read as starter-ready.
+    @Query("SELECT COUNT(*) FROM local_qa WHERE category != :category")
+    suspend fun countExcludingCategory(category: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<LocalQaEntity>)

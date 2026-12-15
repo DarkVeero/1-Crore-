@@ -749,7 +749,7 @@ object AnnouncementScheduleStore {
                 return
             }
         }
-        val updated = (getAllAnnouncements(context).filterNot { it.id == item.id }
+        val candidates = (getAllAnnouncements(context).filterNot { it.id == item.id }
             // Drop items whose window already ended — they can never show again.
             // Fix 183 (Lane D audit): EXCEPT items that still owe the cloud
             // a write (!cloudPublished, or an offline edit awaiting re-push).
@@ -761,10 +761,31 @@ object AnnouncementScheduleStore {
             // locally: the dispatcher filters on the window, and no alarm
             // is armed for it.
             .filter { it.endAtMillis >= nowMillis || !it.cloudPublished || it.needsRepush } + item)
-            .sortedByDescending { it.effectiveStartAtMillis }
-            .take(MAX_STORED_ANNOUNCEMENTS)
+        // Round 2 Area C: cap eviction must never drop a pending item
+        // (!cloudPublished / needsRepush — it still owes the cloud a
+        // write). The plain take(50) by start date evicted the oldest
+        // pending edit when 50 newer items arrived, silently losing it.
+        val updated = capStoredAnnouncements(candidates, MAX_STORED_ANNOUNCEMENTS)
         writeItems(prefs, updated)
         pruneDispatchedIds(prefs, updated.map { it.id }.toSet())
+    }
+
+    // Round 2 Area C: pending items are exempt from cap eviction —
+    // they still owe the cloud a write, so dropping one loses an
+    // unpublished announcement / offline edit for good. All pending
+    // items stay (even past the cap); the remaining slots fill with
+    // the newest non-pending items.
+    internal fun capStoredAnnouncements(
+        items: List<AnnouncementItem>,
+        maxItems: Int
+    ): List<AnnouncementItem> {
+        val sorted = items.sortedByDescending { it.effectiveStartAtMillis }
+        if (sorted.size <= maxItems) return sorted
+        val pending = sorted.filter { !it.cloudPublished || it.needsRepush }
+        val slotsForRest = (maxItems - pending.size).coerceAtLeast(0)
+        val rest = sorted.filter { it.cloudPublished && !it.needsRepush }
+            .take(slotsForRest)
+        return (pending + rest).sortedByDescending { it.effectiveStartAtMillis }
     }
 
     /** Deletes announcements whose window already ended — except items
@@ -1062,6 +1083,41 @@ object AnnouncementFrequencyStore {
             record.impressionTimestamps.isNotEmpty()
         }
     }
+
+    // Round 2 Area C: why a direct tray tap must not pop up. Only a
+    // genuinely EXPIRED item (window ended / show-once day passed)
+    // may be purged + tombstoned; PAUSED / FUTURE / ALREADY_SHOWN /
+    // WRONG_AUDIENCE are all reversible states — the old refusal
+    // branch tombstoned every one of them, so unpausing, the start
+    // time arriving, or joining the audience could never bring the
+    // announcement back, and an already-shown entry vanished from
+    // Messages History. Audience is checked here too: the tap path
+    // used to pop up targeted announcements for anyone who tapped.
+    enum class DirectTapRefusal {
+        NONE, PAUSED, FUTURE, EXPIRED, ALREADY_SHOWN, WRONG_AUDIENCE
+    }
+
+    fun directTapRefusal(
+        announcement: AnnouncementItem,
+        nowMillis: Long = System.currentTimeMillis(),
+        hasShownVersion: Boolean = false,
+        audienceContext: AnnouncementAudienceContext? = null,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): DirectTapRefusal = when {
+        nowMillis > announcement.endAtMillis ->
+            DirectTapRefusal.EXPIRED
+        nowMillis < announcement.effectiveStartAtMillis ->
+            DirectTapRefusal.FUTURE
+        !announcement.active -> DirectTapRefusal.PAUSED
+        isShowOnceExpired(announcement, nowMillis) -> DirectTapRefusal.EXPIRED
+        hasShownVersion -> DirectTapRefusal.ALREADY_SHOWN
+        !isAudienceEligible(announcement, audienceContext, nowMillis, zoneId) ->
+            DirectTapRefusal.WRONG_AUDIENCE
+        else -> DirectTapRefusal.NONE
+    }
+
+    fun directTapShouldTombstone(refusal: DirectTapRefusal): Boolean =
+        refusal == DirectTapRefusal.EXPIRED
 
     fun recordVersionSeen(
         context: Context,

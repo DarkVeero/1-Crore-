@@ -218,7 +218,14 @@ class AreaCRound1Test {
         assertFalse(LocalDataSync.isStarterReady(db))
         assertFalse(LocalDataSync.isBooksReady(db))
         db.localQaDao().insertAll(listOf(LocalQaEntity(id = "q1", question = "Q", answer = "A")))
-        db.localBookDao().insertAll(listOf(LocalBookEntity(id = "b1", title = "Kitab")))
+        // Round 2 Area C: readiness is per-category — notes AND
+        // non-notes books must both be present.
+        db.localBookDao().insertAll(
+            listOf(
+                LocalBookEntity(id = "b1", title = "Kitab"),
+                LocalBookEntity(id = "n1", title = "Notes", type = "notes")
+            )
+        )
         assertTrue(LocalDataSync.isStarterReady(db))
         assertTrue(LocalDataSync.isBooksReady(db))
     }
