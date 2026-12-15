@@ -1,6 +1,6 @@
 package com.example.announcements
 
-import com.example.safeGetStringSet
+import com.example.preserveCorruptRaw
 
 import android.content.Context
 import com.example.data.GlobalCounterStats
@@ -142,22 +142,48 @@ object MilestoneAnnouncementManager {
     fun getCompletedMilestoneIds(context: Context, userId: String): Set<String> =
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = completedKey(userId)
         // Round 32 Area C (P3-5): a corrupt-typed value
         // reads as no completions, never a throw.
-        val stored = prefs.safeGetStringSet(completedKey(userId))
+        // Round 37 Area C (F11b): present-but-corrupt
+        // is preserved aside before the next mark
+        // overwrites the slot (it read as empty and
+        // the completion record was destroyed, so the
+        // milestone re-showed), and the read is
+        // bounded — only THRESHOLDS.size canonical ids
+        // can ever match, so the scan stops once all
+        // are found and never parses a mega entry
+        // (a huge stored set read whole before).
+        val rawValue = runCatching { prefs.all[key] }
+            .getOrNull()
+        if (rawValue != null && rawValue !is Set<*>) {
+            prefs.preserveCorruptRaw(key, rawValue)
+            return@withLock emptySet()
+        }
+        val stored = rawValue as? Set<*> ?: emptySet<Any?>()
         // Round 5 Area C (P3): normalise legacy non-canonical entries
         // ("milestone_0100000" stored by an older build) to the
         // canonical id, or that completion would be orphaned by the
         // canonical-only parse and the milestone would re-show.
-        val normalized = stored.mapNotNull { canonicalMilestoneId(it) }.toSet()
+        val normalized = mutableSetOf<String>()
+        for (entry in stored) {
+            val id = entry as? String ?: continue
+            // Canonical/legacy ids are short; a mega
+            // entry is never one — do not parse it.
+            if (id.length > 64) continue
+            canonicalMilestoneId(id)?.let { normalized.add(it) }
+            if (normalized.size == THRESHOLDS.size) break
+        }
         // Round 6 Area C (P3): write the normalised set BACK. The
         // read-only normalisation left the legacy identity in
         // storage forever (markMilestoneCompletedForUser only
         // writes when a NEW id is added, and the canonical id is
         // already present via the legacy entry) — every other
         // reader of the raw set kept seeing the second identity.
+        // (Also shrinks a huge/corrupt-entry set to the
+        // at-most-3 real completions.)
         if (normalized != stored) {
-            prefs.edit().putStringSet(completedKey(userId), normalized).apply()
+            prefs.edit().putStringSet(key, normalized).apply()
         }
         normalized
         }

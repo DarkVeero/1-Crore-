@@ -25,6 +25,8 @@ import com.example.data.local.normalizeBookVolume
 import com.example.data.local.mergeKeywordsNorm
 import com.example.announcements.isValidHttpUrlWithHost
 import com.example.data.local.normalizeKeywords
+import com.example.data.local.MAX_KEYWORDS
+import com.example.data.local.MAX_KEYWORDS_NORM
 import com.example.safeGetString
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -1122,7 +1124,8 @@ object LocalDataSync {
                         )
                     ).toString(),
                     keywordsNormText = com.example.data.local.keywordsToText(
-                        derivedNormFor(obj, listOf(nameUr, nameRoman, fazilatUr))
+                        derivedNormFor(obj, listOf(nameUr, nameRoman, fazilatUr)),
+                        MAX_KEYWORDS_NORM
                     ),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(
@@ -1735,7 +1738,9 @@ object LocalDataSync {
                     ),
                     // Round 17 Area C (P3): see parseDuroodArray.
                     keywordsNormJson = org.json.JSONArray(qaNorm).toString(),
-                    keywordsNormText = com.example.data.local.keywordsToText(qaNorm),
+                    keywordsNormText = com.example.data.local.keywordsToText(
+                        qaNorm, MAX_KEYWORDS_NORM
+                    ),
                     keywordsJson = stringListJson(obj.optJSONArray("keywords")),
                     keywordsText = com.example.data.local.keywordsToText(
                         stringList(obj.optJSONArray("keywords"))
@@ -1885,12 +1890,21 @@ object LocalDataSync {
     // notes, Q&A and durood all import through here — trim +
     // lowercase + distinct (see normalizeKeywords), so the
     // stored JSON, the fetch text and the scorer all agree.
-    private fun stringList(array: JSONArray?): List<String> {
+    private fun stringList(
+        array: JSONArray?,
+        maxCount: Int = MAX_KEYWORDS
+    ): List<String> {
         if (array == null) return emptyList()
+        // Round 37 Area C (F10): lazy — a mega array
+        // stops being scanned once the keyword cap
+        // fills (see normalizeKeywords).
         return normalizeKeywords(
-            (0 until array.length())
-                .filter { !array.isNull(it) }
-                .map { array.optString(it) }
+            sequence {
+                for (i in 0 until array.length()) {
+                    if (!array.isNull(i)) yield(array.optString(i))
+                }
+            }.asIterable(),
+            maxCount
         )
     }
 
@@ -1904,7 +1918,9 @@ object LocalDataSync {
         obj: JSONObject,
         fallbackTexts: List<String>
     ): List<String> = mergeKeywordsNorm(
-        stringList(obj.optJSONArray("keywordsNorm")),
+        stringList(
+            obj.optJSONArray("keywordsNorm"), MAX_KEYWORDS_NORM
+        ),
         stringList(obj.optJSONArray("keywords")),
         fallbackTexts
     )

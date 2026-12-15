@@ -1,6 +1,6 @@
 package com.example.announcements
 
-import com.example.safeGetInt
+import com.example.safeGetIntPreserving
 
 import android.app.AlarmManager
 import android.app.PendingIntent
@@ -743,7 +743,10 @@ object AnnouncementScheduledDispatcher {
         nowMillis: Long = System.currentTimeMillis()
     ) {
         AnnouncementStoreLock.withLock {
-        if (announcementId.isBlank()) return
+        if (announcementId.isBlank() ||
+            announcementId.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         val appContext = context.applicationContext
         // Round 7 Area C (P2): no retry alarm signed out — the
         // receiver's failure path and the dispatch loop both land
@@ -758,10 +761,21 @@ object AnnouncementScheduledDispatcher {
         // Round 32 Area C (P3-5): each retry count reads
         // guarded on its own — a corrupt-typed value is
         // 0 for that key, the legacy twin still counts.
+        // Round 37 Area C (F11c): a corrupt-typed count
+        // is preserved aside before the write below
+        // overwrites it (safeGetIntPreserving recovers
+        // a numeric string/Long losslessly), and the
+        // attempt clamps into [0, size] — both keys
+        // negative read as attempt -5, passed the spent
+        // check, and crashed on RETRY_DELAYS_MILLIS[-5].
         val attempt = maxOf(
-            prefs.safeGetInt(key, 0),
-            if (legacyKey != key) prefs.safeGetInt(legacyKey, 0) else 0
-        )
+            prefs.safeGetIntPreserving(key, 0),
+            if (legacyKey != key) {
+                prefs.safeGetIntPreserving(legacyKey, 0)
+            } else {
+                0
+            }
+        ).coerceIn(0, RETRY_DELAYS_MILLIS.size)
         if (attempt >= RETRY_DELAYS_MILLIS.size) return
         val editor = prefs.edit().putInt(key, attempt + 1)
         if (legacyKey != key) editor.remove(legacyKey)

@@ -32,8 +32,28 @@ import org.json.JSONArray
 // so a mixed-case keyword never scored, while duplicates
 // inflated the matched count. Trim + lowercase + distinct,
 // blanks and the JSON-null literal dropped.
-internal fun normalizeKeywords(keywords: List<String>): List<String> =
-    keywords.mapNotNull { raw ->
+// Round 37 Area C (F10): keywords are bounded at
+// import AND on read. The starter carries at most 35
+// keywords of at most 79 chars, but nothing capped a
+// hostile/broken file (or a row stored before any
+// cap): a mega keyword list bloated keywordsJson /
+// keywordsText whole and every LIKE fetch scanned
+// it. At most MAX_KEYWORDS distinct keywords of at
+// most MAX_KEYWORD_CHARS each survive; an overlong
+// keyword drops WHOLE, never truncated into a
+// different word (the URL/volume never-truncate
+// rule). The keywordsNorm paths pass their own
+// larger count cap (MAX_KEYWORDS_NORM) — the char
+// cap is uniform. Lazy sequence + take, so a mega
+// input stops being scanned once the cap fills.
+internal const val MAX_KEYWORDS = 128
+internal const val MAX_KEYWORD_CHARS = 128
+
+internal fun normalizeKeywords(
+    keywords: Iterable<String>,
+    maxCount: Int = MAX_KEYWORDS
+): List<String> =
+    keywords.asSequence().mapNotNull { raw ->
         // Round 17 Area C (P3): fold Urdu/Arabic-Indic digits
         // to ASCII on the STORED side too — query tokens fold
         // (Round 16), so a stored keyword "۵" never met the
@@ -46,8 +66,11 @@ internal fun normalizeKeywords(keywords: List<String>): List<String> =
         // Round 29 Area C (P3): trim again after the fold —
         // ornate parentheses / stop marks at a keyword's
         // edges fold to spaces.
-        ).trim().takeIf { it.isNotEmpty() && it != "null" }
-    }.distinct()
+        ).trim().takeIf {
+            it.isNotEmpty() && it != "null" &&
+                it.length <= MAX_KEYWORD_CHARS
+        }
+    }.distinct().take(maxCount.coerceAtLeast(0)).toList()
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -417,7 +440,9 @@ private fun normSingles(texts: List<String>): List<String> =
  * by any one word of the phrase.
  */
 internal fun expandKeywordsNorm(keywordsNorm: List<String>): List<String> =
-    normSingles(normalizeKeywords(keywordsNorm)).distinct()
+    normSingles(
+        normalizeKeywords(keywordsNorm, MAX_KEYWORDS_NORM)
+    ).distinct()
 
 /**
  * Round 17 Area C (P3): derive keywordsNorm when the data
@@ -495,7 +520,10 @@ internal fun mergeKeywordsNorm(
         deriveKeywordsNorm(keywords, fallbackTexts)
     )
 
-internal fun keywordsToText(keywords: List<String>): String =
+internal fun keywordsToText(
+    keywords: List<String>,
+    maxCount: Int = MAX_KEYWORDS
+): String =
     // Round 20 Area C (P3-4): expand glued Urdu-year parts
     // at import/write. The fetch is a whole-word LIKE over
     // this padded text, so a stored keyword "پیپر2023" sat
@@ -521,7 +549,7 @@ internal fun keywordsToText(keywords: List<String>): String =
     // its text stays exactly as before; only a keyword
     // whose parts are not already space-separated gains
     // them beside the whole.
-    normalizeKeywords(keywords)
+    normalizeKeywords(keywords, maxCount)
         .flatMap { keyword ->
             val parts = calendarYearKeywordParts(keyword)
             if (parts == null ||
@@ -536,10 +564,16 @@ internal fun keywordsToText(keywords: List<String>): String =
         .joinToString(" ")
         .let { if (it.isBlank()) "" else " $it " }
 
-internal fun keywordsToJson(keywords: List<String>): String =
-    JSONArray(normalizeKeywords(keywords)).toString()
+internal fun keywordsToJson(
+    keywords: List<String>,
+    maxCount: Int = MAX_KEYWORDS
+): String =
+    JSONArray(normalizeKeywords(keywords, maxCount)).toString()
 
-internal fun keywordsFromJson(json: String): List<String> {
+internal fun keywordsFromJson(
+    json: String,
+    maxCount: Int = MAX_KEYWORDS
+): List<String> {
     if (json.isBlank()) return emptyList()
     return try {
         val array = JSONArray(json)
@@ -549,9 +583,12 @@ internal fun keywordsFromJson(json: String): List<String> {
         // already on the phone keep their mixed-case/padded
         // keywords until the next data file lands.
         normalizeKeywords(
-            (0 until array.length())
-                .filter { !array.isNull(it) }
-                .map { array.optString(it) }
+            sequence {
+                for (i in 0 until array.length()) {
+                    if (!array.isNull(i)) yield(array.optString(i))
+                }
+            }.asIterable(),
+            maxCount
         )
     } catch (_: Exception) {
         emptyList()
@@ -690,6 +727,14 @@ private val DARJA_STAGE_WORDS = setOf(
     "aama", "khasa", "aaliya", "aalmiya"
 ).map { stripArabicDiacritics(it.lowercase()) }.toSet()
 
+// Round 37 Area C (F8): the folded ordinal words as
+// a set, for nameWordCount — bare ثاني/ثالث, the
+// Urdu چہارم..دہم and Roman soum/chaharam counted
+// as name words while only the definite Arabic
+// forms were excluded.
+internal val BOOK_VOLUME_ORDINAL_WORD_SET: Set<String> =
+    BOOK_VOLUME_ORDINAL_WORDS.keys
+
 // Round 33 Area C (P4-1): the folded ordinal words as
 // one alternation, for the dedup-key strip — "جلد اول"
 // and "جلد 1" are one volume and must share a key.
@@ -791,16 +836,28 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 // = exactly those; one hyphen/تا range = every
 // volume between). Anything else (mixed separators,
 // decimals, out-of-range) is an unnumbered label.
-private fun combinedVolumeBody(clean: String): String =
-    clean.replace(
+private fun combinedVolumeBody(clean: String): String {
+    var body = clean.replace(
         Regex("(?i)^(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*"),
         ""
     ).trim()
-        // Round 36 Area C (C4): real titles/fields wrap
-        // the combined numbers in parentheses —
-        // "جلد-(3/4)" (فتاویٰ امجدیہ), "(3/4)". The
-        // parens are wrapping, not part of the label.
-        .removeSurrounding("(", ")").trim()
+    // Round 36 Area C (C4): real titles/fields wrap
+    // the combined numbers in parentheses —
+    // "جلد-(3/4)" (فتاویٰ امجدیہ), "(3/4)".
+    // The parens are wrapping, not part of the label.
+    body = body.removeSurrounding("(", ")").trim()
+    // Round 37 Area C (F5): the volume word may also
+    // TRAIL the numbers in the field ("3/4 جلد") —
+    // that read as no combined volume at all, while
+    // the word-first twin parsed. Strip a trailing
+    // volume word, then any parens it was hiding
+    // ("(3/4) جلد" / "(3/4 جلد)").
+    body = body.replace(
+        Regex("(?i)[\\s\\-:_]*(?:$BOOK_VOLUME_WORD_PATTERN)$"),
+        ""
+    ).trim().removeSurrounding("(", ")").trim()
+    return body
+}
 
 internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return emptySet()
@@ -888,49 +945,62 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
         .takeIf { it.isNotEmpty() }
 }
 
+// Round 37 Area C (F5): ONE combined-phrase
+// extractor, both orders, for query / title / field
+// / dedup. Detection (titleHasCombinedLikeBookVolume)
+// already knew the reversed order ("3/3 جلد"), but
+// every EXTRACTION was word-first only: "jild 3/3"
+// was volume 3 while "3/3 jild" / "3-3 جلد" read
+// null, "pehli 3/3 jild" had no first-count, a
+// reversed title deduped on its stranded digits
+// ("33" / "357" in the base, no twin), and a
+// reversed field was not combined at all. Returns
+// the phrase BODY ("3/4", "(3-5/7)") of the first
+// volume-word combined phrase, word-first winning
+// over reversed (the old extraction precedence), or
+// null. The volume word must name it, so an ordinary
+// number range ("2020-2024") never counts.
+internal fun combinedLikePhraseBody(text: String?): String? {
+    val clean = cleanNullTextOrNull(text)?.trim() ?: return null
+    val normalized = normalizeUrduDigits(clean)
+    val body = "-?\\d+(?:\\.\\d+)?" +
+        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
+    Regex(
+        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
+            "(\\(?\\s*(?:$body)\\s*\\)?)"
+    ).find(normalized)?.let {
+        return it.groupValues.getOrNull(1)?.trim()
+    }
+    // The trailing volume word must END there — جز
+    // inside جزیرہ (island) is no volume word (the
+    // generic-جز guard, as in firstVolumesCount).
+    return Regex(
+        "(?i)(\\(?\\s*(?:$body)\\s*\\)?)[\\s\\-_]+" +
+            "(?:$BOOK_VOLUME_WORD_PATTERN)(?![\\u0600-\\u06FF])"
+    ).find(normalized)?.groupValues?.getOrNull(1)?.trim()
+}
+
 // Round 35 Area C (F4): the combined phrase inside a
 // TITLE ("… جلد 3/4" with no volume field) — same
 // numbers, same guard (a volume word must name it).
 // Round 36 Area C (C4): optional parentheses around
 // the numbers — "فتاویٰ امجدیہ جلد-(3/4)" with a blank
 // field read no combined volume at all.
+// Round 37 Area C (F5): reversed too ("… 3/4 جلد"),
+// via the shared extractor.
 internal fun titleCombinedBookVolumeNumbers(
     title: String?
-): Set<Int> {
-    val clean = cleanNullTextOrNull(title)?.trim()
-        ?: return emptySet()
-    val match = Regex(
-        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
-            "\\(?\\s*(\\d+(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+)\\s*\\)?"
-    ).find(normalizeUrduDigits(clean)) ?: return emptySet()
-    return combinedBookVolumeNumbers(
-        match.groupValues.getOrNull(1)
-    )
-}
+): Set<Int> = combinedBookVolumeNumbers(
+    combinedLikePhraseBody(title)
+)
 
 // Round 36 Area C (C2): a combined-looking phrase
 // beside a volume word inside a title/query, either
 // order ("… جلد 3-5/7", "3/4 جلد", "جلد-(3/4)") —
 // the title/query twin of isCombinedLikeBookVolume.
-// The volume word must name it, so an ordinary number
-// range in a title ("2020-2024") never counts.
 internal fun titleHasCombinedLikeBookVolume(
     title: String?
-): Boolean {
-    val clean = cleanNullTextOrNull(title)?.trim()
-        ?: return false
-    val normalized = normalizeUrduDigits(clean)
-    val body = "-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
-    return Regex(
-        "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
-            "\\(?\\s*(?:$body)\\s*\\)?"
-    ).containsMatchIn(normalized) ||
-        Regex(
-            "(?i)\\(?\\s*(?:$body)\\s*\\)?[\\s\\-_]+" +
-                "(?:$BOOK_VOLUME_WORD_PATTERN)"
-        ).containsMatchIn(normalized)
-}
+): Boolean = combinedLikePhraseBody(title) != null
 
 // Round 35 Area C (F4): "Jild 3/4" — the original
 // combined text behind one label, never "Jild 3".
@@ -1232,7 +1302,9 @@ data class LocalQaEntity(
             // gains the Arabic words on the next data-file
             // import refresh.
             keywordsNorm = mergeKeywordsNorm(
-                keywordsFromJson(keywordsNormJson),
+                keywordsFromJson(
+                    keywordsNormJson, MAX_KEYWORDS_NORM
+                ),
                 keywordsFromJson(keywordsJson),
                 // A Durood row's answer IS its fazilat text —
                 // its words (khwab / shifa / rizq) must be
@@ -1302,8 +1374,12 @@ data class LocalQaEntity(
                 linkedDuroodLabel = entry.linkedDuroodLabel,
                 bookDownloadUrl = entry.bookDownloadUrl,
                 bookPageUrl = entry.bookPageUrl,
-                keywordsNormJson = keywordsToJson(keywordsNorm),
-                keywordsNormText = keywordsToText(keywordsNorm),
+                keywordsNormJson = keywordsToJson(
+                    keywordsNorm, MAX_KEYWORDS_NORM
+                ),
+                keywordsNormText = keywordsToText(
+                    keywordsNorm, MAX_KEYWORDS_NORM
+                ),
                 keywordsJson = keywordsToJson(keywords),
                 keywordsText = keywordsToText(keywords),
                 active = entry.active

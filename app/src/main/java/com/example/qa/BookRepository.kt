@@ -3,6 +3,8 @@ package com.example.qa
 import android.content.Context
 import com.example.data.local.AppDatabase
 import com.example.data.local.BOOK_VOLUME_ORDINAL_PATTERN
+import com.example.data.local.BOOK_VOLUME_ORDINAL_WORD_SET
+import com.example.data.local.combinedLikePhraseBody
 import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
 import com.example.data.local.combinedBookVolumeNumbers
 import com.example.data.local.isCombinedLikeBookVolume
@@ -1567,6 +1569,19 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         "(?:\\.\\d+)?)+\\)?"
                 ),
                 ""
+            ).replace(
+                // Round 37 Area C (F5): the reversed
+                // phrase strips whole too — "کتاب
+                // 3-5/7 جلد" kept 357 in the base and
+                // never met its word-first twin.
+                Regex(
+                    "(?i)\\(?\\s*-?\\d+(?:\\.\\d+)?" +
+                        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+" +
+                        "(?:\\.\\d+)?)+\\)?[\\s\\-_]+" +
+                        "(?:$BOOK_VOLUME_WORD_PATTERN)" +
+                        "(?![\\u0600-\\u06FF])"
+                ),
+                ""
             )
         }
         // Round 36 Area C (C4): the bare combined forms
@@ -1657,18 +1672,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // a title phrase ("… جلد 3-5/7"), or null when the
     // title carries no volume-word combined phrase, a
     // safe combined one, or the all-equal single.
-    private fun titleUnsafeCombinedKey(title: String): String? {
-        val normalized = normalizeUrduDigits(title)
-        val match = Regex(
-            "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)[\\s\\-:_]*" +
-                "(\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-                "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+" +
-                "(?:\\.\\d+)?)+\\)?)"
-        ).find(normalized) ?: return null
-        return unsafeCombinedBookVolumeKey(
-            match.groupValues.getOrNull(1)
+    private fun titleUnsafeCombinedKey(title: String): String? =
+        // Round 37 Area C (F5): shared extractor, both
+        // orders — a reversed unsafe phrase keys on
+        // its whole body like the word-first twin.
+        unsafeCombinedBookVolumeKey(
+            combinedLikePhraseBody(title)
         )
-    }
 
     // Round 36 Area C (C4): strip bare combined phrases
     // (parenthesized anywhere, تا/slash/hyphen forms)
@@ -1704,16 +1714,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     private fun hasUnsafeCombinedLikeQuery(
         query: String
     ): Boolean {
-        if (!titleHasCombinedLikeBookVolume(query)) {
-            return false
-        }
-        val body = Regex(
-            "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)" +
-                "[\\s\\-:_]*(\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-                "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+" +
-                "(?:\\.\\d+)?)+\\)?)"
-        ).find(normalizeUrduDigits(query))
-            ?.groupValues?.getOrNull(1)
+        // Round 37 Area C (F5): shared extractor, both
+        // orders — detection knew "3/3 جلد" but the
+        // word-first extraction read no body, judged
+        // it unsafe, and requestedVolume /
+        // firstVolumesCount refused the all-equal
+        // single volume the word-first form allows.
+        val body = combinedLikePhraseBody(query)
+            ?: return false
         return boundedBookVolumeNumber(body) == null
     }
 
@@ -2116,6 +2124,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // above still wins ("جلد-1 (حصہ دوم)" is 1).
         return number
             ?.takeIf { it in 1L..MAX_BOOK_VOLUME.toLong() }?.toInt()
+            // Round 37 Area C (F5): an all-equal
+            // combined title phrase is that single
+            // volume in either order — "کتاب 3/3 جلد"
+            // read null (the prefix capture needs the
+            // word first) while "کتاب جلد 3/3" read 3.
+            // Safe/unsafe combined bodies bound to
+            // null here, exactly as above; a real
+            // prefix number still wins first.
+            ?: boundedBookVolumeNumber(
+                combinedLikePhraseBody(entry.title)
+            )
             ?: ordinalBookVolumeNumber(entry.title)
     }
 
@@ -2308,7 +2327,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.isNotEmpty() && it !in TYPE_WORDS &&
                 it !in AUDIENCE_WORDS && it !in DARJA_TOKEN_WORDS &&
-                it !in STOPWORDS && it !in setOf(
+                it !in STOPWORDS &&
+                // Round 37 Area C (F8): every folded
+                // ordinal word (bare ثاني/ثالث, Urdu
+                // چہارم..دہم, Roman soum/chaharam) is a
+                // volume word, not a name word — only
+                // the definite Arabic forms below were
+                // excluded before.
+                it !in BOOK_VOLUME_ORDINAL_WORD_SET &&
+                it !in setOf(
                     "jild", "جلد", "vol", "volume",
                     // Round 33 Area C (P3-3): hissa/part
                     // are volume words, not name words.

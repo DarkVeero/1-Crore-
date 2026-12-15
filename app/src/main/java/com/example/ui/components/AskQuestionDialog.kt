@@ -87,7 +87,8 @@ import com.example.qa.QaRepository
 import com.example.qa.QaTopicRow
 import com.example.qa.runCatchingCancellable
 import com.example.qa.truncateSurrogateSafe
-import com.example.safeGetString
+import com.example.preserveCorruptRaw
+import com.example.removeCorruptRaw
 import com.example.ui.theme.AppThemeColors
 import com.example.update.UpdateConfig
 import kotlinx.coroutines.launch
@@ -240,6 +241,26 @@ internal object AskHistoryStore {
         return out.toString()
     }
 
+    // Round 37 Area C (F11a): a present-but-corrupt
+    // (non-String) history slot is preserved aside
+    // before the next persist overwrites it — it read
+    // as empty and the only copy was destroyed. A
+    // blank v2 is absent too (it shadowed a real v1,
+    // which the next persist then removed).
+    private fun readHistoryRaw(
+        prefs: android.content.SharedPreferences,
+        key: String
+    ): String? {
+        val rawValue = runCatching { prefs.all[key] }
+            .getOrNull() ?: return null
+        val raw = rawValue as? String
+        if (raw == null) {
+            prefs.preserveCorruptRaw(key, rawValue)
+            return null
+        }
+        return raw.takeIf { it.isNotBlank() }
+    }
+
     fun load(context: Context): List<AskHistoryItem> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // v2 (escaped) wins; v1 (raw) migrates on first persist.
@@ -247,26 +268,57 @@ internal object AskHistoryStore {
         // its own — a corrupt-typed v2 value reads as
         // absent (v1 still migrates) and a corrupt v1
         // as empty, never a ClassCastException.
-        val v2 = runCatching {
-            prefs.safeGetString(KEY_HISTORY, null)
-        }.getOrNull()
-        val raw = v2 ?: runCatching {
-            prefs.safeGetString(KEY_HISTORY_V1, "")
-        }.getOrNull() ?: ""
-        if (raw.isBlank()) return emptyList()
-        return raw.split("\n").mapNotNull { line ->
+        val v2 = readHistoryRaw(prefs, KEY_HISTORY)
+        val raw = v2 ?: readHistoryRaw(prefs, KEY_HISTORY_V1)
+            ?: return emptyList()
+        // Round 37 Area C (F11a): bounded read — scan
+        // line by line and stop at MAX_HISTORY valid
+        // items (and a bounded number of lines / line
+        // length) instead of splitting a mega raw
+        // whole before take(20). A persisted line is
+        // at most ~3k chars (500-char query, escaped);
+        // the line cap is generous headroom, and an
+        // overlong line still yields its bounded head
+        // exactly as the old trim+truncate judged it.
+        val items = mutableListOf<AskHistoryItem>()
+        var start = 0
+        var linesScanned = 0
+        while (start <= raw.length &&
+            items.size < MAX_HISTORY &&
+            linesScanned < MAX_HISTORY * 5
+        ) {
+            val newline = raw.indexOf('\n', start)
+            val lineEnd = if (newline < 0) raw.length else newline
+            val line = raw.substring(
+                start, minOf(lineEnd, start + MAX_LINE_CHARS)
+            )
+            linesScanned++
             val parts = line.split("\u0001", limit = 2)
-            if (parts.size != 2) return@mapNotNull null
-            val mode = when (parts[0]) {
-                "Q" -> AskMode.QUESTION
-                "B" -> AskMode.BOOK
-                else -> return@mapNotNull null
+            if (parts.size == 2) {
+                val mode = when (parts[0]) {
+                    "Q" -> AskMode.QUESTION
+                    "B" -> AskMode.BOOK
+                    else -> null
+                }
+                if (mode != null) {
+                    val query = (if (v2 != null) {
+                        decodeQuery(parts[1])
+                    } else {
+                        parts[1]
+                    }).trim()
+                        .truncateSurrogateSafe(MAX_QUERY_CHARS)
+                    if (query.isNotEmpty()) {
+                        items.add(AskHistoryItem(mode, query))
+                    }
+                }
             }
-            val query = (if (v2 != null) decodeQuery(parts[1]) else parts[1])
-                .trim().truncateSurrogateSafe(MAX_QUERY_CHARS)
-            if (query.isEmpty()) null else AskHistoryItem(mode, query)
-        }.take(MAX_HISTORY)
+            if (newline < 0) break
+            start = newline + 1
+        }
+        return items
     }
+
+    private const val MAX_LINE_CHARS = 4_096
 
     private fun persist(context: Context, items: List<AskHistoryItem>) {
         val raw = items.take(MAX_HISTORY).joinToString("\n") { item ->
@@ -294,8 +346,15 @@ internal object AskHistoryStore {
     }
 
     fun clear(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().remove(KEY_HISTORY).remove(KEY_HISTORY_V1).apply()
+        // An explicit user clear clears the preserved
+        // corrupt copies too — history the user wiped
+        // must not linger aside in prefs.
+        val editor = context.getSharedPreferences(
+            PREFS_NAME, Context.MODE_PRIVATE
+        ).edit().remove(KEY_HISTORY).remove(KEY_HISTORY_V1)
+        editor.removeCorruptRaw(KEY_HISTORY)
+        editor.removeCorruptRaw(KEY_HISTORY_V1)
+        editor.apply()
     }
 
     // Fix 277 (B-NEW-24): clear only one mode's history — the "Clear

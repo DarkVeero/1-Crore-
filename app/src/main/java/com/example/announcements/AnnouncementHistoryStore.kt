@@ -3,6 +3,7 @@ package com.example.announcements
 import android.content.Context
 import com.example.safeGetString
 import com.example.preserveCorruptRaw
+import com.example.CORRUPT_RAW_SUFFIX
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -227,6 +228,17 @@ object AnnouncementHistoryStore {
         // only; every other key still derives its ids.
         val keys = runCatching { prefs.all.keys }.getOrDefault(emptySet())
         for (key in keys) {
+            // Round 37 Area C (F3): a preserved corrupt
+            // copy is never a source. The prefix scan
+            // matched history_items_<uid>#corrupt_raw
+            // (and its #2..#8 chunks): a non-array raw
+            // failed the parse and was preserved AGAIN
+            // under the preserved key, nesting one
+            // #corrupt_raw deeper on every sweep forever,
+            // and a preserved valid array read back as an
+            // extra history/tombstone source. Only exact
+            // user slots scan.
+            if (CORRUPT_RAW_SUFFIX in key) continue
             when {
                 key.startsWith("history_items_") -> {
                     val raw = runCatching {
@@ -300,6 +312,13 @@ object AnnouncementHistoryStore {
         isExpiryPurge: Boolean = false
     ) {
         AnnouncementStoreLock.withLock {
+        // Round 37 Area C (F4): an id past the uniform
+        // bound was never shown/stored (parser rejects
+        // it), so no tombstone is owed for it.
+        if (announcementId.isBlank() ||
+            announcementId.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — past the cap the
         // OLDEST tombstone drops. The unordered StringSet evicted
@@ -332,7 +351,10 @@ object AnnouncementHistoryStore {
         recordedAtMillis: Long = System.currentTimeMillis()
     ) {
         AnnouncementStoreLock.withLock {
-        if (announcement.id.isBlank()) return
+        if (announcement.id.isBlank() ||
+            announcement.id.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         // Fix 147 (Round 9 L4-P1-4): never re-record a tombstoned id —
         // a late FCM/scheduled delivery of a deleted announcement must
         // not resurrect it in history. Round 5 Area C (P2): version-

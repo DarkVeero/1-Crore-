@@ -7,6 +7,7 @@ import com.example.safeGetInt
 import com.example.safeGetString
 import com.example.safeGetStringSet
 import com.example.preserveCorruptRaw
+import com.example.CORRUPT_RAW_SUFFIX
 import android.os.SystemClock
 import com.example.BuildConfig
 import com.example.qa.truncateSurrogateSafe
@@ -58,7 +59,22 @@ internal object OrderedIdListStore {
     // duplicate keeps its NEWEST position, and an
     // entry past the id length bound drops.
     internal const val DEFAULT_MAX_IDS = 1_000
-    internal const val MAX_ID_CHARS = 512
+    // Round 37 Area C (F4): ONE id bound everywhere an
+    // announcement id is judged. A Firestore doc id is
+    // at most 1500 BYTES, so no real announcement id
+    // exceeds 1500 chars; the parser/retract/store
+    // entries reject longer ids whole (never show what
+    // cannot be tombstoned). The ENTRY bound below is
+    // larger: a stored entry is the ESCAPED id (\\ and
+    // \: / \_ double) plus ":version" — a 1500-char id
+    // of pure separators escapes to 3000 chars, and the
+    // retry key adds its prefix + version. The old 512
+    // entry cap silently dropped the tombstone /
+    // pending-delete / dispatched / retry entry of any
+    // id past ~512 chars, so it showed and stored but
+    // could never be retracted — it resurrected.
+    internal const val MAX_ANNOUNCEMENT_ID_CHARS = 1_500
+    internal const val MAX_ID_CHARS = 4_096
 
     fun read(
         prefs: SharedPreferences,
@@ -1108,7 +1124,15 @@ object AnnouncementParser {
         data: Map<String, Any?>?,
         allowInactiveOrExpired: Boolean = false
     ): AnnouncementItem? {
-        if (id.isBlank() || data == null || data.isEmpty()) return null
+        // Round 37 Area C (F4): an id past the uniform
+        // bound (see OrderedIdListStore) is rejected
+        // whole at parse — stored, Firestore and FCM
+        // copies all land here, so nothing longer than
+        // a tombstone can hold ever shows or stores.
+        if (id.isBlank() ||
+            id.length > OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS ||
+            data == null || data.isEmpty()
+        ) return null
 
         // Fix 71: a tombstoned announcement (owner deleted) is never a live
         // announcement, whatever the caller asked for — not even for the
@@ -1772,7 +1796,8 @@ object AnnouncementScheduleStore {
                 obj.keys().forEach { id ->
                     val uid = obj.opt(id) as? String
                     if (id.isNotEmpty() &&
-                        id.length <= OrderedIdListStore.MAX_ID_CHARS &&
+                        id.length <=
+                        OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS &&
                         !uid.isNullOrBlank() && uid.length <= 512
                     ) {
                         add(id to uid)
@@ -1822,7 +1847,7 @@ object AnnouncementScheduleStore {
             .filter {
                 it.key.isNotEmpty() &&
                     it.key.length <=
-                    OrderedIdListStore.MAX_ID_CHARS &&
+                    OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS &&
                     it.value.isNotBlank() &&
                     it.value.length <= 512
             }
@@ -1849,6 +1874,13 @@ object AnnouncementScheduleStore {
         ownerUserId: String? = null
     ) {
         AnnouncementStoreLock.withLock {
+        // Round 37 Area C (F4): an id past the uniform
+        // bound names no real doc — queueing its delete
+        // would replay an invalid Firestore id forever.
+        if (announcementId.isBlank() ||
+            announcementId.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 4 Area C (P3): ordered storage — eviction drops
         // the oldest pending delete, never an arbitrary one.
@@ -1932,6 +1964,13 @@ object AnnouncementScheduleStore {
         preservePendingLocalEdit: Boolean = false
     ) {
         AnnouncementStoreLock.withLock {
+        // Round 37 Area C (F4): never store what the
+        // parser would reject on reload / a tombstone
+        // cannot hold (see OrderedIdListStore bounds).
+        if (item.id.isBlank() ||
+            item.id.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val nowMillis = System.currentTimeMillis()
         if (preservePendingLocalEdit) {
@@ -2135,10 +2174,17 @@ object AnnouncementScheduleStore {
         // write — an oversized/duplicated stored list
         // returned whole and re-serialized on every
         // read-modify-write. Newest copy of a duplicated
-        // id wins; the cap is the write cap, with the
-        // pending exemption itself bounded by it on
-        // read (a corrupt list of thousands of pending
-        // items cannot pin the store open).
+        // id wins.
+        // Round 37 Area C (F1): the read cap is the
+        // WRITE cap exactly, pending exemption included
+        // — capStoredAnnouncements already returns every
+        // pending item plus the capped rest. The extra
+        // take(50) here silently dropped pending items
+        // past 50 on READ, and the next read-modify-
+        // write persisted that capped list, losing the
+        // unpublished work forever. (The parse above
+        // already materialises the whole stored list,
+        // so returning all pending adds no new cost.)
         val rawValue = runCatching { prefs.all[KEY_ITEMS] }
             .getOrNull() ?: return emptyList()
         val raw = rawValue as? String
@@ -2175,7 +2221,7 @@ object AnnouncementScheduleStore {
         }
         return capStoredAnnouncements(
             deduped, MAX_STORED_ANNOUNCEMENTS
-        ).take(MAX_STORED_ANNOUNCEMENTS)
+        )
     }
 
     fun getAnnouncementById(context: Context, announcementId: String): AnnouncementItem? {
@@ -2303,7 +2349,14 @@ object AnnouncementScheduleStore {
 
     fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
         AnnouncementStoreLock.withLock {
-        if (announcementId.isBlank()) return
+        // Round 37 Area C (F4): the dispatched set had
+        // no length bound at all — an over-bound id
+        // (never shown/stored, see the parser) must not
+        // land a mega entry here either.
+        if (announcementId.isBlank() ||
+            announcementId.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guardId = canonicalGuardId(announcementId)
         val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS).toMutableSet()
@@ -3029,7 +3082,13 @@ object AnnouncementFrequencyStore {
         zoneId: ZoneId = ZoneId.systemDefault()
     ): AnnouncementAudienceContext? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.safeGetString(audienceContextKey(userId), null) ?: return null
+        // Round 37 Area C (F2): present-but-corrupt is
+        // preserved aside before the next cache write
+        // overwrites the slot, like every other slot
+        // in this store (a stale-but-valid cache is
+        // not corrupt and overwrites as before).
+        val raw = readFrequencyRaw(prefs, audienceContextKey(userId))
+            ?: return null
         return try {
             val obj = JSONObject(raw)
             val cachedAtMillis = obj.optLong("cachedAtMillis", 0L)
@@ -3053,6 +3112,9 @@ object AnnouncementFrequencyStore {
                 }
             )
         } catch (_: Exception) {
+            prefs.preserveCorruptRaw(
+                audienceContextKey(userId), raw
+            )
             null
         }
     }
@@ -3076,6 +3138,16 @@ object AnnouncementFrequencyStore {
         minIntervalMillis: Long = MIN_SHOW_INTERVAL_MILLIS,
         audienceContext: AnnouncementAudienceContext? = null
     ): Boolean {
+        // Round 37 Area C (F4): never show what cannot
+        // be tombstoned — a directly-constructed item
+        // past the uniform id bound (the parser already
+        // rejects it) is eligible for nothing.
+        if (announcement.id.isBlank() ||
+            announcement.id.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) {
+            return false
+        }
         if (nowMillis < announcement.effectiveStartAtMillis || nowMillis > announcement.endAtMillis) {
             return false
         }
@@ -3671,7 +3743,12 @@ object AnnouncementFrequencyStore {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (prefs.safeGetBoolean("ann_audience_ctx_migrated_vc7", false)) return
         val editor = prefs.edit()
-        prefs.all.keys.filter { it.startsWith("ann_audience_ctx_") }.forEach { editor.remove(it) }
+        // Round 37 Area C (F2/F3): never reap a
+        // preserved corrupt copy with its slot.
+        prefs.all.keys.filter {
+            it.startsWith("ann_audience_ctx_") &&
+                CORRUPT_RAW_SUFFIX !in it
+        }.forEach { editor.remove(it) }
         editor.putBoolean("ann_audience_ctx_migrated_vc7", true)
         editor.apply()
         }
@@ -3726,33 +3803,161 @@ object AnnouncementFrequencyStore {
         val lastShownAtElapsedRealtime: Long = 0L
     )
 
-    private fun readRecord(context: Context, userId: String, announcementId: String): StoredRecord {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.safeGetString(stateKey(userId, announcementId), null) ?: return StoredRecord()
-        return try {
-            val obj = JSONObject(raw)
-            val arr = obj.optJSONArray("timestamps") ?: JSONArray()
-            val timestamps = buildList {
-                for (i in 0 until arr.length()) {
-                    val ts = arr.optLong(i, -1L)
-                    if (ts > 0L) add(ts)
-                }
-            }
-            val savedLastShown = obj.optLong("lastShownAtMillis", 0L)
-            val effectiveLastShown = maxOf(savedLastShown, timestamps.maxOrNull() ?: 0L)
-            StoredRecord(
-                impressionTimestamps = timestamps,
-                actedOn = obj.optBoolean("actedOn", false),
-                lastShownAtMillis = effectiveLastShown,
-                dismissedAtMillis = obj.optLong("dismissedAtMillis", 0L),
-                lastSeenVersionMillis = obj.optLong("lastSeenVersionMillis", 0L),
-                actedOnVersionMillis = obj.optLong("actedOnVersionMillis", 0L),
-                lastShownAtElapsedRealtime = obj.optLong("lastShownElapsedRealtime", 0L),
-                dismissedAtElapsedRealtime = obj.optLong("dismissedAtElapsedRealtime", 0L)
-            )
-        } catch (_: Exception) {
-            StoredRecord()
+    // Round 37 Area C (F2): present-but-corrupt is not
+    // absent in the frequency store either. The three
+    // record slots (per-announcement, global, push
+    // global) read through safeGetString, so a corrupt
+    // value read as an empty record and the next write
+    // overwrote the only copy — acted-on / show-once /
+    // dismissed / caps all reset and the announcement
+    // re-showed. Like the C6 slots, the corrupt raw is
+    // preserved aside on read, before any overwrite.
+    private fun readFrequencyRaw(
+        prefs: SharedPreferences,
+        key: String
+    ): String? {
+        val rawValue = runCatching { prefs.all[key] }
+            .getOrNull() ?: return null
+        val raw = rawValue as? String
+        if (raw == null) {
+            prefs.preserveCorruptRaw(key, rawValue)
+            return null
         }
+        return raw
+    }
+
+    private fun readFrequencyObject(
+        prefs: SharedPreferences,
+        key: String
+    ): JSONObject? {
+        val raw = readFrequencyRaw(prefs, key) ?: return null
+        if (raw.isBlank()) return null
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            prefs.preserveCorruptRaw(key, raw)
+            null
+        }
+    }
+
+    // Round 37 Area C (F2): impression timestamps are
+    // bounded on READ like the write (50), distinct,
+    // and future stamps clamp to now. Before, a stored
+    // list of any length returned whole, duplicates
+    // each counted against the caps, and future stamps
+    // counted in the rolling week forever (it >=
+    // weekStart) while takeLast(50) on write retained
+    // exactly those future stamps — eligibility stayed
+    // blocked long after the real shows aged out.
+    // Clamping (not dropping) collapses a future flood
+    // to one stamp at now, like the history recordedAt
+    // clamp; a legit stamp left future by a backwards
+    // clock move still counts once, today.
+    private fun boundedTimestamps(
+        arr: JSONArray?,
+        nowMillis: Long
+    ): List<Long> {
+        if (arr == null) return emptyList()
+        val kept = sortedSetOf<Long>()
+        for (i in 0 until arr.length()) {
+            val ts = arr.optLong(i, -1L)
+            if (ts <= 0L) continue
+            kept.add(minOf(ts, nowMillis))
+            if (kept.size > MAX_IMPRESSION_TIMESTAMPS) {
+                kept.remove(kept.first())
+            }
+        }
+        return kept.toList()
+    }
+
+    // Round 37 Area C (F2): arrival stamps (last shown /
+    // dismissed) clamp to [0, now] — a future dismissed
+    // stamp sat inside the 10-min gap check forever.
+    private fun boundedArrivalStamp(
+        value: Long,
+        nowMillis: Long
+    ): Long = value.coerceIn(0L, nowMillis)
+
+    // Round 37 Area C (F2): version stamps (last seen /
+    // acted on) are server stamps, so a small future
+    // skew against the device clock is legit and must
+    // keep suppressing that version (clamping it to
+    // device-now would re-show the correction on every
+    // refresh until the clock caught up). Past the
+    // skew allowance the stamp is corrupt — a far-
+    // future lastSeen suppressed every correction and
+    // broke show-once permanently — and reads as
+    // never-seen (0): one bounded re-show, then the
+    // real stamp lands.
+    private const val MAX_VERSION_SKEW_MILLIS =
+        7L * 24L * 60L * 60L * 1000L
+
+    private fun boundedVersionStamp(
+        value: Long,
+        nowMillis: Long
+    ): Long = if (value in 1L..nowMillis + MAX_VERSION_SKEW_MILLIS) {
+        value
+    } else {
+        0L
+    }
+
+    // Round 37 Area C (F2): monotonic stamps cannot
+    // exceed the current elapsedRealtime in this boot;
+    // a larger value is pre-reboot or corrupt and
+    // clamps to now-elapsed (the wall delta then
+    // carries the gap, as after any reboot).
+    private fun boundedElapsedStamp(value: Long): Long =
+        value.coerceIn(0L, SystemClock.elapsedRealtime())
+
+    private fun readRecord(context: Context, userId: String, announcementId: String): StoredRecord {
+        // Round 37 Area C (F4): no frequency slot for
+        // an id past the uniform bound (mega prefs key).
+        if (announcementId.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return StoredRecord()
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val obj = readFrequencyObject(
+            prefs, stateKey(userId, announcementId)
+        ) ?: return StoredRecord()
+        val nowMillis = System.currentTimeMillis()
+        val timestamps = boundedTimestamps(
+            obj.optJSONArray("timestamps"), nowMillis
+        )
+        val savedLastShown = boundedArrivalStamp(
+            obj.optLong("lastShownAtMillis", 0L), nowMillis
+        )
+        val effectiveLastShown = maxOf(
+            savedLastShown, timestamps.maxOrNull() ?: 0L
+        )
+        return StoredRecord(
+            impressionTimestamps = timestamps,
+            // A malformed actedOn (1 / "yes") read as
+            // false and re-showed an acted announcement;
+            // judge the flag forms like the parser does.
+            actedOn = when (val flag = obj.opt("actedOn")) {
+                is Boolean -> flag
+                is Number -> flag.toDouble() != 0.0
+                is String -> flag.trim().lowercase(Locale.US) in
+                    setOf("true", "1", "yes", "on")
+                else -> false
+            },
+            lastShownAtMillis = effectiveLastShown,
+            dismissedAtMillis = boundedArrivalStamp(
+                obj.optLong("dismissedAtMillis", 0L), nowMillis
+            ),
+            lastSeenVersionMillis = boundedVersionStamp(
+                obj.optLong("lastSeenVersionMillis", 0L), nowMillis
+            ),
+            actedOnVersionMillis = boundedVersionStamp(
+                obj.optLong("actedOnVersionMillis", 0L), nowMillis
+            ),
+            lastShownAtElapsedRealtime = boundedElapsedStamp(
+                obj.optLong("lastShownElapsedRealtime", 0L)
+            ),
+            dismissedAtElapsedRealtime = boundedElapsedStamp(
+                obj.optLong("dismissedAtElapsedRealtime", 0L)
+            )
+        )
     }
 
     private fun writeRecord(
@@ -3761,11 +3966,17 @@ object AnnouncementFrequencyStore {
         announcementId: String,
         record: StoredRecord
     ) {
+        if (announcementId.length >
+            OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+        ) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
         // Round 3 Area C: bound the stored list (the newest
         // stamps are the ones caps/gaps read).
-        record.impressionTimestamps.sorted().takeLast(MAX_IMPRESSION_TIMESTAMPS)
+        // Round 37 Area C (F2): distinct too, like the
+        // read — duplicates counted twice against caps.
+        record.impressionTimestamps.sorted().distinct()
+            .takeLast(MAX_IMPRESSION_TIMESTAMPS)
             .forEach { arr.put(it) }
         val obj = JSONObject().apply {
             put("timestamps", arr)
@@ -3780,63 +3991,127 @@ object AnnouncementFrequencyStore {
         prefs.edit()
             .putString(stateKey(userId, announcementId), obj.toString())
             .apply()
-        pruneFrequencyRecords(context)
+        pruneFrequencyRecords(context, userId)
     }
 
     // Round 3 Area C: see MAX_FREQUENCY_RECORDS. Runs under the
     // store lock via every writeRecord caller.
-    internal fun pruneFrequencyRecords(context: Context) {
+    // Round 37 Area C (F2): the cap is PER ACCOUNT —
+    // one account's records evicted another account's
+    // show-once/acted records past a single global 200.
+    // A generous global backstop still bounds the whole
+    // store. Preserved corrupt copies (#corrupt_raw)
+    // are never counted or reaped here, a corrupt
+    // record evicted by the cap is preserved aside
+    // first (it used to sort stalest and drop whole),
+    // and staleness clamps future stamps to now (a
+    // corrupt future stamp pinned its record forever
+    // while legit records evicted around it).
+    private const val MAX_GLOBAL_FREQUENCY_RECORDS = 1_000
+
+    internal fun pruneFrequencyRecords(
+        context: Context,
+        userId: String
+    ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val stateKeys = prefs.all.keys.filter { it.startsWith("ann_state_") }
-        if (stateKeys.size <= MAX_FREQUENCY_RECORDS) return
-        fun staleness(key: String): Long = try {
-            val obj = JSONObject(prefs.safeGetString(key, null) ?: "")
+        val allStateKeys = prefs.all.keys.filter {
+            it.startsWith("ann_state_") &&
+                CORRUPT_RAW_SUFFIX !in it
+        }
+        val ownPrefix = "ann_state_" +
+            userId.trim().ifBlank { "default" } + "_"
+        val ownKeys = allStateKeys.filter {
+            it.startsWith(ownPrefix)
+        }
+        if (ownKeys.size <= MAX_FREQUENCY_RECORDS &&
+            allStateKeys.size <= MAX_GLOBAL_FREQUENCY_RECORDS
+        ) return
+        val nowMillis = System.currentTimeMillis()
+        fun staleness(key: String): Long {
+            val raw = runCatching { prefs.all[key] }
+                .getOrNull() as? String ?: return 0L
+            val obj = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                return 0L
+            }
             // Round 4 Area C (P3): a show-once/acted-on record
             // written before the show stamp existed may carry
             // only its version stamps — count those as activity
             // too, or the records that must never be forgotten
             // (show-once shown, acted-on) evict first.
-            maxOf(
+            val stamps = listOf(
                 obj.optLong("lastShownAtMillis", 0L),
                 obj.optLong("dismissedAtMillis", 0L),
                 obj.optLong("lastSeenVersionMillis", 0L),
-                obj.optLong("actedOnVersionMillis", 0L),
-                obj.optJSONArray("timestamps")?.let { arr ->
-                    (0 until arr.length()).maxOfOrNull { arr.optLong(it, 0L) } ?: 0L
-                } ?: 0L
-            )
-        } catch (_: Exception) {
-            0L
+                obj.optLong("actedOnVersionMillis", 0L)
+            ) + (obj.optJSONArray("timestamps")?.let { arr ->
+                // Stored sorted (write cap 50); scan the
+                // tail only, never a corrupt mega-array.
+                (maxOf(0, arr.length() - MAX_IMPRESSION_TIMESTAMPS)
+                    until arr.length())
+                    .map { arr.optLong(it, 0L) }
+            } ?: emptyList())
+            return stamps.maxOfOrNull {
+                it.coerceIn(0L, nowMillis)
+            } ?: 0L
+        }
+        fun preserveIfCorrupt(key: String) {
+            val rawValue = runCatching { prefs.all[key] }
+                .getOrNull() ?: return
+            val corrupt = when (rawValue) {
+                is String -> rawValue.isNotBlank() && try {
+                    JSONObject(rawValue)
+                    false
+                } catch (_: Exception) {
+                    true
+                }
+                else -> true
+            }
+            if (corrupt) prefs.preserveCorruptRaw(key, rawValue)
         }
         val editor = prefs.edit()
-        stateKeys.sortedBy { staleness(it) }
-            .take(stateKeys.size - MAX_FREQUENCY_RECORDS)
-            .forEach { editor.remove(it) }
+        val evicted = mutableSetOf<String>()
+        fun evictPastCap(keys: List<String>, cap: Int) {
+            if (keys.size <= cap) return
+            keys.sortedBy { staleness(it) }
+                .take(keys.size - cap)
+                .forEach { key ->
+                    preserveIfCorrupt(key)
+                    editor.remove(key)
+                    evicted.add(key)
+                }
+        }
+        evictPastCap(ownKeys, MAX_FREQUENCY_RECORDS)
+        evictPastCap(
+            allStateKeys.filter { it !in evicted },
+            MAX_GLOBAL_FREQUENCY_RECORDS
+        )
         editor.apply()
     }
 
     private fun readGlobalRecord(context: Context, userId: String): GlobalStoredRecord {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.safeGetString(globalStateKey(userId), null) ?: return GlobalStoredRecord()
-        return try {
-            val obj = JSONObject(raw)
-            val arr = obj.optJSONArray("timestamps") ?: JSONArray()
-            val timestamps = buildList {
-                for (i in 0 until arr.length()) {
-                    val ts = arr.optLong(i, -1L)
-                    if (ts > 0L) add(ts)
-                }
-            }
-            val savedLastShown = obj.optLong("lastShownAtMillis", 0L)
-            val effectiveLastShown = maxOf(savedLastShown, timestamps.maxOrNull() ?: 0L)
-            GlobalStoredRecord(
-                impressionTimestamps = timestamps,
-                lastShownAtMillis = effectiveLastShown,
-                lastShownAtElapsedRealtime = obj.optLong("lastShownElapsedRealtime", 0L)
+        val obj = readFrequencyObject(
+            prefs, globalStateKey(userId)
+        ) ?: return GlobalStoredRecord()
+        val nowMillis = System.currentTimeMillis()
+        val timestamps = boundedTimestamps(
+            obj.optJSONArray("timestamps"), nowMillis
+        )
+        val savedLastShown = boundedArrivalStamp(
+            obj.optLong("lastShownAtMillis", 0L), nowMillis
+        )
+        val effectiveLastShown = maxOf(
+            savedLastShown, timestamps.maxOrNull() ?: 0L
+        )
+        return GlobalStoredRecord(
+            impressionTimestamps = timestamps,
+            lastShownAtMillis = effectiveLastShown,
+            lastShownAtElapsedRealtime = boundedElapsedStamp(
+                obj.optLong("lastShownElapsedRealtime", 0L)
             )
-        } catch (_: Exception) {
-            GlobalStoredRecord()
-        }
+        )
     }
 
     private fun writeGlobalRecord(
@@ -3846,7 +4121,8 @@ object AnnouncementFrequencyStore {
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        record.impressionTimestamps.sorted().takeLast(MAX_IMPRESSION_TIMESTAMPS)
+        record.impressionTimestamps.sorted().distinct()
+            .takeLast(MAX_IMPRESSION_TIMESTAMPS)
             .forEach { arr.put(it) }
         val obj = JSONObject().apply {
             put("timestamps", arr)
@@ -3860,26 +4136,26 @@ object AnnouncementFrequencyStore {
 
     private fun readPushGlobalRecord(context: Context, userId: String): GlobalStoredRecord {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.safeGetString(pushGlobalStateKey(userId), null) ?: return GlobalStoredRecord()
-        return try {
-            val obj = JSONObject(raw)
-            val arr = obj.optJSONArray("timestamps") ?: JSONArray()
-            val timestamps = buildList {
-                for (i in 0 until arr.length()) {
-                    val ts = arr.optLong(i, -1L)
-                    if (ts > 0L) add(ts)
-                }
-            }
-            val savedLastShown = obj.optLong("lastShownAtMillis", 0L)
-            val effectiveLastShown = maxOf(savedLastShown, timestamps.maxOrNull() ?: 0L)
-            GlobalStoredRecord(
-                impressionTimestamps = timestamps,
-                lastShownAtMillis = effectiveLastShown,
-                lastShownAtElapsedRealtime = obj.optLong("lastShownElapsedRealtime", 0L)
+        val obj = readFrequencyObject(
+            prefs, pushGlobalStateKey(userId)
+        ) ?: return GlobalStoredRecord()
+        val nowMillis = System.currentTimeMillis()
+        val timestamps = boundedTimestamps(
+            obj.optJSONArray("timestamps"), nowMillis
+        )
+        val savedLastShown = boundedArrivalStamp(
+            obj.optLong("lastShownAtMillis", 0L), nowMillis
+        )
+        val effectiveLastShown = maxOf(
+            savedLastShown, timestamps.maxOrNull() ?: 0L
+        )
+        return GlobalStoredRecord(
+            impressionTimestamps = timestamps,
+            lastShownAtMillis = effectiveLastShown,
+            lastShownAtElapsedRealtime = boundedElapsedStamp(
+                obj.optLong("lastShownElapsedRealtime", 0L)
             )
-        } catch (_: Exception) {
-            GlobalStoredRecord()
-        }
+        )
     }
 
     private fun writePushGlobalRecord(
@@ -3889,7 +4165,8 @@ object AnnouncementFrequencyStore {
     ) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        record.impressionTimestamps.sorted().takeLast(MAX_IMPRESSION_TIMESTAMPS)
+        record.impressionTimestamps.sorted().distinct()
+            .takeLast(MAX_IMPRESSION_TIMESTAMPS)
             .forEach { arr.put(it) }
         val obj = JSONObject().apply {
             put("timestamps", arr)

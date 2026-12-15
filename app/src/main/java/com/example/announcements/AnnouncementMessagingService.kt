@@ -30,9 +30,16 @@ import java.time.ZoneOffset
  * delete/pause retract was silently dropped.
  */
 internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
+    // Round 37 Area C (F4): an id past the uniform
+    // bound names nothing this phone ever showed or
+    // stored (the parser rejects it), so there is
+    // nothing to retract — and no mega tombstone /
+    // tray-cancel identity to mint from it.
     firstNonBlankString(
         data["announcementId"], data["id"], data["announcement_id"]
-    ).orEmpty()
+    )?.takeIf {
+        it.length <= OrderedIdListStore.MAX_ANNOUNCEMENT_ID_CHARS
+    }.orEmpty()
 
 /**
  * Round 32 Area C (P4-3): the sync piggyback flag, judged

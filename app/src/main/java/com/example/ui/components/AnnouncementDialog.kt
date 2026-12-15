@@ -123,10 +123,51 @@ import com.example.ui.theme.PureBlack
 // unlinked). Because the stops are excluded from the
 // match itself, no trailing-trim entries are needed
 // for them below.
+// Round 37 Area C (F7): parentheses are IN the match
+// now, judged balanced at trim time
+// (trimLinkifiedUrl). Excluding them truncated a
+// Wikipedia-style URL at its first '('
+// (…/X_(disambiguation) linked as …/X_ — a wrong
+// path), and the trimEnd(')') entry was dead code.
 private val URL_REGEX = Regex(
-    """https://[^\s<>()"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044]+""",
+    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044]+""",
     RegexOption.IGNORE_CASE
 )
+
+// Round 37 Area C (F7): trailing sentence
+// punctuation trims as before; a trailing paren
+// trims only when UNBALANCED in the match —
+// "…/X_(disambiguation)" keeps its pair, a wrapped
+// "(https://…/X_(disambiguation))" loses only the
+// outer closer, "(see https://example.com/a)" loses
+// its wrapper closer, and a stray trailing '('
+// (opened, never closed) is not part of the URL.
+internal fun trimLinkifiedUrl(rawUrl: String): String {
+    var end = rawUrl.length
+    var opens = rawUrl.count { it == '(' }
+    var closes = rawUrl.count { it == ')' }
+    while (end > 0) {
+        when (rawUrl[end - 1]) {
+            '.', ',', ';', '!', '?', ':', '\'', '"', '`',
+            '،', '؟', '۔', '؛', '“', '”', '‘', '’', '«', '»' ->
+                end--
+            ')' -> if (closes > opens) {
+                closes--
+                end--
+            } else {
+                return rawUrl.substring(0, end)
+            }
+            '(' -> if (opens > closes) {
+                opens--
+                end--
+            } else {
+                return rawUrl.substring(0, end)
+            }
+            else -> return rawUrl.substring(0, end)
+        }
+    }
+    return rawUrl.substring(0, end)
+}
 
 internal fun buildLinkifiedAnnouncementBody(
     body: String,
@@ -135,11 +176,7 @@ internal fun buildLinkifiedAnnouncementBody(
     return buildAnnotatedString {
         append(body)
         URL_REGEX.findAll(body).forEach { match ->
-            val rawUrl = match.value
-            val trimmedUrl = rawUrl.trimEnd(
-                '.', ',', ';', '!', '?', ')', ']', '}', ':', '\'', '"', '`',
-                '،', '؟', '۔', '؛', '“', '”', '‘', '’', '«', '»'
-            )
+            val trimmedUrl = trimLinkifiedUrl(match.value)
             if (trimmedUrl.isNotEmpty() && isValidHttpUrlWithHost(trimmedUrl)) {
                 val start = match.range.first
                 val end = start + trimmedUrl.length

@@ -256,6 +256,15 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // floor refused "durood fazilaat" against
         // "Durood Pak ki fazilat" (genericity mismatch
         // on fzlt). fazeelat was already in.
+        // Round 37 Area C (F9): duroode/daroode (the
+        // izafat spelling, "duroode pak") were the same
+        // hole yet again — skeleton drd generic, raw
+        // form missing, exact-title floor refused.
+        // Judged by ROOT + trailing -e below
+        // (isGenericRawToken) instead of listing every
+        // spelling: duroode/daroode/dorode/fazilate/
+        // shareefe all land on their generic root,
+        // while dard (no generic root) stays real.
         private val GENERIC_MATCH_RAW_TOKENS = listOf(
             "durood", "darood", "dorood", "durud", "darud",
             "dorud", "drood", "durod", "fazilat", "fazeelat",
@@ -270,6 +279,14 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         private val GENERIC_MATCH_TOKENS =
             GENERIC_MATCH_RAW_TOKENS
                 .map { normalizeSearchToken(it) }.toSet()
+
+        // Round 37 Area C (F9): see above. [raw] is a
+        // folded raw token (lowercase + diacritic fold,
+        // as every caller passes).
+        internal fun isGenericRawToken(raw: String): Boolean =
+            raw in GENERIC_MATCH_RAW_TOKENS ||
+                (raw.length > 1 && raw.endsWith('e') &&
+                    raw.dropLast(1) in GENERIC_MATCH_RAW_TOKENS)
 
         // array-contains-any accepts at most 10 values.
         private const val MAX_QUERY_TOKENS = 10
@@ -404,7 +421,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         // for nobody, exactly as Round 19.
         val nonGenericRawSkeletons = rawTokens
             .map { stripArabicDiacritics(it.lowercase()) }
-            .filter { it !in GENERIC_MATCH_RAW_TOKENS }
+            .filter { !isGenericRawToken(it) }
             .map { normalizeToken(it) }
             .toSet()
         fun signalCounts(
@@ -414,7 +431,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             if (skeleton !in GENERIC_MATCH_TOKENS) return true
             if (skeleton !in nonGenericRawSkeletons) return false
             return storedRawWords.any { raw ->
-                raw !in GENERIC_MATCH_RAW_TOKENS &&
+                !isGenericRawToken(raw) &&
                     normalizeToken(raw) == skeleton
             }
         }
@@ -590,18 +607,18 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                                     rawWords.any { raw ->
                                         normalizeToken(raw) == token &&
                                             queryRaws.any { queryRaw ->
-                                                (queryRaw in GENERIC_MATCH_RAW_TOKENS) ==
-                                                    (raw in GENERIC_MATCH_RAW_TOKENS)
+                                                isGenericRawToken(queryRaw) ==
+                                                    isGenericRawToken(raw)
                                             }
                                     }
                                 } ?: true)
                         } &&
                         rawWords.all { raw ->
-                            raw in GENERIC_MATCH_RAW_TOKENS ||
+                            isGenericRawToken(raw) ||
                                 (normalizeToken(raw) in tokens &&
                                     rawQueryBySkeleton[normalizeToken(raw)]
                                         ?.any {
-                                            it !in GENERIC_MATCH_RAW_TOKENS
+                                            !isGenericRawToken(it)
                                         } != false)
                         }
                 }
