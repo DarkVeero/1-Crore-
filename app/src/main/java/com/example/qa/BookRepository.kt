@@ -1484,8 +1484,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 29 Area C (P3): strip a decimal volume
             // whole — "Jild 2.5" left ".5" behind and the 5
             // rode into the base key ("bahar5|").
+            // Round 32 Area C (P3-1): حصہ/hissa/part strip
+            // too (Latin word-boundaried), so "حصہ-18" and
+            // "حصہ 18" share one dedup key.
             .replace(
-                Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
+                Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*\\d+(?:\\.\\d+)?"),
                 ""
             )
         // A trailing bare number ("Bahar-e-Shariat 1", "بہار شریعت ۲"
@@ -1527,9 +1530,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // may be an ordinal ("2nd jild" / "dusri jild" /
         // "دوسری جلد") — all parsed no volume before, so
         // every volume came back.
-        val match = Regex("(?i)(jild|جلد|vol\\.?|volume|hissa|حصہ|part)\\s*[-:]?\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume|hissa|حصہ|part)").find(normalized)
-            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)\\s*(jild|جلد|volume|hissa|حصہ|part)").find(normalized)
+        // Round 32 Area C (P4-2): Latin volume words are
+        // word-boundaried — "counterpart 2" matched the
+        // "part" inside it and filtered to volume 2. The
+        // reversed/ordinal forms also refuse a plural
+        // suffix ("2 parts" / "2 جلدیں" is a count, not
+        // volume 2).
+        val match = Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*[-:]?\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)\\s*(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -1673,8 +1682,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
             ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(jild|جلد|volume)").find(normalized)
         if (match == null) {
+            // Round 32 Area C (P4-1): the suffix block is
+            // not Latin-only — پہلی جلدیں / پہلی جلدوں
+            // (plural, all volumes) matched پہلی جلد and
+            // returned first-only, while "pehli jilden"
+            // correctly read null. Urdu plural suffixes
+            // (ے / یں / وں) block the singular too.
             val singularFirst = Regex(
-                "(?i)(pehli|first|پہلی)\\s+(jild|جلد|volume|hissa|حصہ|part)(?![a-z])"
+                "(?i)(pehli|first|پہلی)\\s+(jild|جلد|volume|hissa|حصہ|part)(?![a-zےیوں])"
             ).containsMatchIn(normalized)
             if (singularFirst) return 1
         }
@@ -1737,8 +1752,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 normalizeUrduDigits(entry.volume.trim())
             val invalidNumeric =
                 normalizedVolume.matches(Regex("-?\\d+(\\.\\d+)?")) ||
+                    // Round 32 Area C (P3-1): حصہ/hissa/part
+                    // guard like jild — "حصہ ۹۹۹۹" is an
+                    // invalid numeric volume, never a label
+                    // that falls through to a title number.
                     Regex(
-                        "(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*-?\\d"
+                        "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*-?\\d"
                     ).containsMatchIn(normalizedVolume)
             if (invalidNumeric) return null
         }
@@ -1757,8 +1776,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // sort as Jild 2 either — capture the decimal whole
         // and accept only an integral volume, exactly like
         // boundedBookVolumeNumber judges the volume field.
+        // Round 32 Area C (P3-1): a title "… حصہ 18" /
+        // "… Part 2" carries its volume like "… Jild 2".
         val match = Regex(
-            "(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)"
+            "(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)"
         ).find(normalized)
         val prefixed = match?.groupValues?.getOrNull(2)
         val number = prefixed?.toLongOrNull() ?: prefixed?.toDoubleOrNull()

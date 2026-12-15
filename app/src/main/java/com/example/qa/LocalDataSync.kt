@@ -841,6 +841,24 @@ object LocalDataSync {
             Log.w(TAG, "Starter import rejected: QA id collides with a durood id")
             return false
         }
+        // Round 32 Area C (P3-4): books/notes cross-side
+        // collision guard, both directions. The merges
+        // replaceAll(existingOtherSide + incoming) on one
+        // table with REPLACE inserts, so an incoming
+        // notes id equal to a stored BOOK id (or an
+        // incoming books id equal to a stored NOTES id)
+        // silently destroyed the stored row of the other
+        // side — the side this file does not replace.
+        // Reject the file like the durood/QA guard above;
+        // the previous good catalog stays whole.
+        val existingNotes = db.localBookDao().getByType("notes")
+        val existingNonNotes = db.localBookDao().getNonNotes()
+        if (hasIdCollision(notes.map { it.id }, existingNonNotes.map { it.id }) ||
+            hasIdCollision(books.map { it.id }, existingNotes.map { it.id })
+        ) {
+            Log.w(TAG, "Starter import rejected: books/notes id collides with the other side")
+            return false
+        }
         db.withTransaction {
             // Durood in Ask (owner order 12 Dec 2026): the durood
             // rows live in this same table (category "Durood") but
@@ -903,6 +921,16 @@ object LocalDataSync {
         // catalog counts — reject like the starter side.
         if (books.any { it.type == "notes" }) {
             Log.w(TAG, "Books import rejected: notes-typed row")
+            return false
+        }
+        // Round 32 Area C (P3-4): an incoming book id
+        // equal to a stored NOTES id would REPLACE-
+        // destroy that note in mergeBooks (the notes are
+        // the side this file preserves). Reject the
+        // file, exactly like the starter guard.
+        val existingNotes = db.localBookDao().getByType("notes")
+        if (hasIdCollision(books.map { it.id }, existingNotes.map { it.id })) {
+            Log.w(TAG, "Books import rejected: book id collides with a notes id")
             return false
         }
         // FALLBACK (owner spec 15:23 — corrupt delta): one

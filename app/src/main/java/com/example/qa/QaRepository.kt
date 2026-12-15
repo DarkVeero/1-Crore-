@@ -532,10 +532,35 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             val qSignalHits = tokens.count {
                 it in qWords && signalCounts(it, qRawWords)
             }
+            // Round 32 Area C (P3-2): the exact-title
+            // phrase the Round 19 comment promised. A
+            // title/question field whose content words are
+            // ONLY the query tokens plus generic words
+            // ("Durood Pak ki fazilat" for "durood
+            // fazilat", "Quran Pak" for "quran pak") is
+            // the general entry the user named. A field
+            // carrying a distinctive extra word ("Durood
+            // e Taj ki fazilat", "Quran Pak ki tilawat")
+            // is a specific entry a generic query must
+            // not flood in.
+            val exactTitlePhrase = tokens.size >= 2 &&
+                listOf(
+                    entry.title, entry.titleEn, entry.titleAr,
+                    entry.question, entry.questionUr,
+                    entry.questionEn, entry.questionAr
+                ).any { field ->
+                    val words = storedScorerWords(field)
+                    words.isNotEmpty() &&
+                        tokens.all { it in words } &&
+                        words.all {
+                            it in tokens || it in GENERIC_MATCH_TOKENS
+                        }
+                }
             Quad(
                 entry, matched, qHits, bHits, coverage,
                 keywordSignal = keywordSignal,
                 qSignalHits = qSignalHits,
+                exactTitlePhrase = exactTitlePhrase,
                 isDurood = entry.category.equals(
                     LocalDataSync.DUROOD_CATEGORY, ignoreCase = true
                 )
@@ -565,8 +590,18 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             // the title is exactly that phrase) no longer
             // floods every Durood entry, while one distinctive
             // fazilat keyword still returns its entry.
+            // Round 32 Area C (P3-2): the all-tokens-in-
+            // title clause bypassed that promise — it had
+            // no exact-title or coverage condition, so
+            // "durood fazilat" passed every entry whose
+            // question/title merely contained both generic
+            // words and "quran pak" passed all 37 such
+            // entries. The clause now IS the exact-title
+            // phrase check above; a generic-only (or one-
+            // distinctive-plus-generic) query reaches only
+            // the general entry it names, never the flood.
             quad.qSignalHits >= minOf(2, tokens.size) ||
-                (quad.qHits >= 2 && quad.qHits == tokens.size) ||
+                quad.exactTitlePhrase ||
                 quad.qSignalHits + quad.keywordSignal >= 2 ||
                 (quad.isDurood && quad.keywordSignal >= 1)
         }.sortedWith(
@@ -587,6 +622,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         val coverage: Double,
         val keywordSignal: Int = 0,
         val qSignalHits: Int = 0,
+        val exactTitlePhrase: Boolean = false,
         val isDurood: Boolean = false
     )
 
@@ -806,7 +842,14 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
     /**
      * Reads one stored entry by id — for the "View Durood" button, which
      * opens the linked Durood entry's own Arabic text. Null when the id
-     * does not exist or the entry carries no Durood text.
+     * does not exist or the entry carries no text at all.
+     * Round 32 Area C (P4-4): 58 of the 136 Durood entries
+     * are fazilat-only (no Arabic text on the poster) —
+     * the old duroodTextAr gate returned null for every
+     * one, so tapping their name only toasted "not added
+     * yet" although the fazilat text is stored in the
+     * answer. An entry with either text opens; the dialog
+     * shows the fazilat when there is no Arabic.
      */
     suspend fun getById(id: String): QaEntry? {
         if (id.isBlank()) return null
@@ -814,7 +857,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         val entry = runCatchingCancellable {
             qaDao.getById(id)?.toQaEntry()
         }.getOrNull() ?: return null
-        if (!entry.active || entry.duroodTextAr.isBlank()) return null
+        if (!entry.active ||
+            (entry.duroodTextAr.isBlank() && entry.answer.isBlank())
+        ) return null
         return entry
     }
 

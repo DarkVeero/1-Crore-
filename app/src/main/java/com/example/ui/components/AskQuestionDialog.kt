@@ -240,8 +240,16 @@ internal object AskHistoryStore {
     fun load(context: Context): List<AskHistoryItem> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // v2 (escaped) wins; v1 (raw) migrates on first persist.
-        val v2 = prefs.getString(KEY_HISTORY, null)
-        val raw = v2 ?: prefs.getString(KEY_HISTORY_V1, "") ?: ""
+        // Round 32 Area C (P3-5): each read guarded on
+        // its own — a corrupt-typed v2 value reads as
+        // absent (v1 still migrates) and a corrupt v1
+        // as empty, never a ClassCastException.
+        val v2 = runCatching {
+            prefs.getString(KEY_HISTORY, null)
+        }.getOrNull()
+        val raw = v2 ?: runCatching {
+            prefs.getString(KEY_HISTORY_V1, "")
+        }.getOrNull() ?: ""
         if (raw.isBlank()) return emptyList()
         return raw.split("\n").mapNotNull { line ->
             val parts = line.split("\u0001", limit = 2)
@@ -344,6 +352,17 @@ internal fun isAllowedAskLink(url: String): Boolean {
 // Never invent a hawala; omit the line.
 internal fun sourceLineOrNull(reference: String): String? =
     reference.trim().takeIf { it.isNotBlank() }?.let { "Source: $it" }
+
+// Round 32 Area C (P4-4): the Durood dialog's body. A
+// fazilat-only entry (58 of 136, no Arabic text on the
+// poster) carries its fazilat/riwayat in the answer —
+// that is what the user tapped the Durood name for, so
+// it shows (bold markers stripped, like copy text)
+// instead of an empty body / "not added yet" toast.
+// An entry WITH Arabic text keeps showing exactly that
+// text, airaab and all, as before.
+internal fun duroodDialogBodyText(entry: QaEntry): String =
+    entry.duroodTextAr.ifBlank { stripBoldMarkers(entry.answer) }
 
 // Fix 251: **bold** markers in an answer render bold; share/copy text
 // strips the markers so the sent text stays plain.
@@ -725,7 +744,7 @@ fun AskQuestionDialog(
             ?.let { "\n\n$it" }.orEmpty()
         // Round 18 Area C (P3-8): honest result (see above).
         copyToClipboard(
-            "Durood", "${entry.duroodTextAr}$sourceLine"
+            "Durood", "${duroodDialogBodyText(entry)}$sourceLine"
         )
     }
 
@@ -804,8 +823,10 @@ fun AskQuestionDialog(
 
     // Fix 270: the answer card's "View Durood-e-Taj" button — loads the
     // linked Durood entry (its own Arabic text) and opens the Durood
-    // dialog. Nothing opens when the entry has no text: the button only
-    // exists when the link was seeded, and the fetch guards it anyway.
+    // dialog. Nothing opens when the entry has no text at all: the
+    // button only exists when the link was seeded, and the fetch
+    // guards it anyway. Round 32 Area C (P4-4): a fazilat-only
+    // entry opens on its fazilat text (duroodDialogBodyText).
     // Fix 277 (B-NEW-14): a linked-but-missing entry no longer dies
     // silently — the user is told the Durood text is not added yet.
     fun openDurood(entry: QaEntry) {
@@ -821,7 +842,9 @@ fun AskQuestionDialog(
             try {
                 val linked = qaRepository.getById(entry.linkedDuroodId)
                 if (token == searchToken) {
-                    if (linked != null) {
+                    if (linked != null &&
+                        duroodDialogBodyText(linked).isNotBlank()
+                    ) {
                         duroodDialogEntry = linked
                     } else {
                         Toast.makeText(context, "Durood text not added yet", Toast.LENGTH_SHORT).show()
@@ -2604,7 +2627,7 @@ private fun DuroodTextDialog(
                     }
                 }
                 Text(
-                    text = entry.duroodTextAr,
+                    text = duroodDialogBodyText(entry),
                     style = MaterialTheme.typography.bodyLarge,
                     color = palette.onCard,
                     modifier = Modifier.testTag("durood_dialog_text")

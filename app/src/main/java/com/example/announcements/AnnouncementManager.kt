@@ -32,6 +32,30 @@ internal object AnnouncementStoreLock {
     inline fun <T> withLock(block: () -> T): T = synchronized(lock) { block() }
 }
 
+// Round 32 Area C (P3-5): corrupt-typed prefs values read
+// as the default for THAT read only. A typed getter
+// (getStringSet/getInt/getBoolean) throws
+// ClassCastException when the stored value is another
+// type; the Round 31 guards covered the sweep sources,
+// but the dispatched-guard prune/was/mark/clear/version
+// reads, the daily-cap load, the audience migration flag,
+// the retry counts and the milestone set still threw —
+// one corrupt value crashed dispatch/history paths. The
+// next write of the same key overwrites the corrupt value
+// with a good one.
+internal fun SharedPreferences.safeGetStringSet(key: String): Set<String> =
+    runCatching { getStringSet(key, emptySet()) }.getOrNull() ?: emptySet()
+
+internal fun SharedPreferences.safeGetInt(key: String, default: Int): Int =
+    runCatching { getInt(key, default) }.getOrDefault(default)
+
+internal fun SharedPreferences.safeGetBoolean(
+    key: String,
+    default: Boolean
+): Boolean =
+    runCatching { getBoolean(key, default) }.getOrDefault(default)
+
+
 // Round 4 Area C (P3): bounded id sets must evict the OLDEST
 // entry. SharedPreferences StringSets are unordered, so the old
 // "convert to list, removeAt(0), save back as a set" evicted an
@@ -1586,7 +1610,7 @@ object AnnouncementScheduleStore {
     }
 
     private fun pruneDispatchedIds(prefs: SharedPreferences, liveIds: Set<String>) {
-        val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
         // Fix 119 (Round 7 A-P2-1): entries are versioned "id:version" —
         // compare the id part, not the whole entry.
         val kept = current.filter {
@@ -2018,7 +2042,7 @@ object AnnouncementScheduleStore {
     fun wasPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L): Boolean {
         if (announcementId.isBlank()) return true
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        val set = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
         return set.any { entry -> dispatchedEntryMatches(entry, announcementId, versionMillis) }
     }
 
@@ -2034,9 +2058,7 @@ object AnnouncementScheduleStore {
         // ClassCastException when the guard was stored
         // as another type — corrupt reads as empty for
         // this source only, never aborting the sweep.
-        val set = runCatching {
-            prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet())
-        }.getOrNull() ?: emptySet()
+        val set = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
         return set.map { dispatchedEntryId(it) }
             .filter { it.isNotBlank() }
             .toSet()
@@ -2056,7 +2078,7 @@ object AnnouncementScheduleStore {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guardId = canonicalGuardId(announcementId)
-        val current = (prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()).toMutableSet()
+        val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS).toMutableSet()
         val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toMutableSet()
         // Round 21 Area C (P3-1): marking never DOWNGRADES
         // the guard. The old replace wrote whatever version
@@ -2091,7 +2113,7 @@ object AnnouncementScheduleStore {
         if (announcementId.isBlank()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guardId = canonicalGuardId(announcementId)
-        val current = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        val current = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
         val kept = current.filterNot { canonicalGuardId(dispatchedEntryId(it)) == guardId }.toSet()
         if (kept.size != current.size) {
             val editor = prefs.edit().putStringSet(KEY_DISPATCHED_PUSH_IDS, kept)
@@ -2241,7 +2263,7 @@ object AnnouncementScheduleStore {
     private fun dispatchedEntryVersionFor(context: Context, announcementId: String): Long {
         if (announcementId.isBlank()) return 0L
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val set = prefs.getStringSet(KEY_DISPATCHED_PUSH_IDS, emptySet()) ?: emptySet()
+        val set = prefs.safeGetStringSet(KEY_DISPATCHED_PUSH_IDS)
         // Round 21 Area C (P3-1): the HIGHEST recorded
         // version — legacy + canonical entries for one id
         // can coexist, and firstOrNull read whichever the
@@ -2477,7 +2499,7 @@ object AnnouncementFrequencyStore {
     // "configurable" claim was dead and the cap was always 3 in practice.
     fun loadPersistedDailyCap(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        configuredMaxShowsPerDay = prefs.getInt(KEY_DAILY_CAP, DEFAULT_DAILY_CAP)
+        configuredMaxShowsPerDay = prefs.safeGetInt(KEY_DAILY_CAP, DEFAULT_DAILY_CAP)
     }
 
     fun setConfiguredMaxShowsPerDay(context: Context, value: Int) {
@@ -3409,7 +3431,7 @@ object AnnouncementFrequencyStore {
     fun clearCachedAudienceContextsOnce(context: Context) {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getBoolean("ann_audience_ctx_migrated_vc7", false)) return
+        if (prefs.safeGetBoolean("ann_audience_ctx_migrated_vc7", false)) return
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith("ann_audience_ctx_") }.forEach { editor.remove(it) }
         editor.putBoolean("ann_audience_ctx_migrated_vc7", true)

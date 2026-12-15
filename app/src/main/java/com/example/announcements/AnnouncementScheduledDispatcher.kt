@@ -753,9 +753,12 @@ object AnnouncementScheduledDispatcher {
         val legacyKey = legacyRetryKey(announcementId, versionMillis)
         // Migrate a legacy attempt count — the bounded retry
         // budget must not reset just because the key shape did.
+        // Round 32 Area C (P3-5): each retry count reads
+        // guarded on its own — a corrupt-typed value is
+        // 0 for that key, the legacy twin still counts.
         val attempt = maxOf(
-            prefs.getInt(key, 0),
-            if (legacyKey != key) prefs.getInt(legacyKey, 0) else 0
+            prefs.safeGetInt(key, 0),
+            if (legacyKey != key) prefs.safeGetInt(legacyKey, 0) else 0
         )
         if (attempt >= RETRY_DELAYS_MILLIS.size) return
         val editor = prefs.edit().putInt(key, attempt + 1)

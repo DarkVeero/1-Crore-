@@ -599,8 +599,15 @@ internal fun clampBookCreatedAtMillis(value: Long): Long =
 // judged whole on both forms: integral (2.0, the JSON
 // numeric shape) is that volume, fractional (2.5) is no
 // volume at all — never truncated.
+// Round 32 Area C (P3-1): حصہ / hissa / part name a stored
+// volume too, exactly as the Round 31 query side already
+// treated them — 72 stored rows carry "حصہ N" and 169
+// titles end in it, yet volumeNumber read null, so the
+// volume filter dropped them, ordering put them last and
+// "حصہ-18" never deduped against "حصہ 18". Latin forms
+// carry a word boundary so "counterpart 2" is no volume.
 private val BOOK_VOLUME_PREFIX =
-    Regex("(?i)(jild|جلد|vol\\.?|volume)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
+    Regex("(?i)(\\bjild|جلد|\\bvol\\.?|\\bvolume|\\bhissa|حصہ|\\bpart)\\s*-?\\s*(-?\\d+(?:\\.\\d+)?)")
 
 /**
  * Round 16 Area C (P3-2/P3-4): Urdu (۰-۹) and Arabic-Indic

@@ -34,6 +34,33 @@ internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
         data["announcementId"], data["id"], data["announcement_id"]
     ).orEmpty()
 
+/**
+ * Round 32 Area C (P4-3): the sync piggyback flag, judged
+ * like every sibling FCM field (type is trimmed +
+ * case-insensitive since Round 31) — " TRUE " / "True"
+ * from a sender variant silently skipped the sync wake.
+ */
+internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
+    data["sync"]?.trim().equals("true", ignoreCase = true)
+
+/**
+ * Round 32 Area C (P4-3): the pause retract's version,
+ * read with the announcement timestamp parser — the raw
+ * toLongOrNull read an ISO stamp as 0 and an epoch-
+ * SECONDS stamp as a tiny 1970 version, so a pending
+ * unpause comparison judged the pause ancient and the
+ * retract was dropped (or a stale pause won). First
+ * alias carrying a real timestamp wins, like the parser.
+ */
+internal fun fcmPauseVersionMillis(data: Map<String, String>): Long =
+    AnnouncementParser.parseTimestampAlias(
+        listOf(
+            "updatedAtMillis", "updatedAt",
+            "versionMillis", "pushSentVersion"
+        ).map { data[it] },
+        defaultMillis = 0L
+    ).coerceAtLeast(0L)
+
 class AnnouncementMessagingService : FirebaseMessagingService() {
 
     // S-P3-2: the handler runs on an IO coroutine, not on the FCM thread.
@@ -121,7 +148,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // Fallback, unchanged: opening the app syncs (triggerSync on
         // resume + the 5-minute loop), and the 15-min periodic SyncWorker
         // covers phones that got no announcement push at all.
-        if (message.data["sync"] == "true") {
+        if (fcmSyncRequested(message.data)) {
             SyncWorker.enqueueWhenOnline(applicationContext)
         }
         // Fix 71: a delete push carries no notification — it tells this phone
@@ -209,11 +236,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
             // the push has one, so a pending unpause stamped newer
             // is preserved instead of retracted (version compare in
             // removeAnnouncementPreservingPending / the dispatcher).
-            val pauseVersionMillis = listOf(
-                "updatedAtMillis", "updatedAt", "versionMillis", "pushSentVersion"
-            ).firstNotNullOfOrNull { key ->
-                message.data[key]?.trim()?.toLongOrNull()?.takeIf { it > 0L }
-            } ?: 0L
+            val pauseVersionMillis = fcmPauseVersionMillis(message.data)
             val storedForPause = if (pausedId.isBlank()) null else
                 AnnouncementScheduleStore.getAnnouncementById(applicationContext, pausedId)
             // Round 9 Area C (P2-3): includes the production

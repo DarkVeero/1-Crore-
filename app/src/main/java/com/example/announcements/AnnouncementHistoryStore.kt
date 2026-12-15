@@ -282,19 +282,29 @@ object AnnouncementHistoryStore {
         // and borrows only the previous body; a blank
         // title+body re-record (pure status upgrade) and
         // an older version keep the previous copy whole.
+        // Round 32 Area C (P3-3): the version compare
+        // guards BOTH branches, like the cloud merge —
+        // a body-carrying STALE redelivery used to win
+        // whole with no compare, reverting the newer
+        // title/body in history, and its status landed
+        // unconditionally over the newer entry's. A
+        // strictly older version now keeps the previous
+        // copy AND its status; only the winner (same-or-
+        // newer) may move the status.
+        val isStale = previous != null &&
+            announcement.updatedAtMillis <
+            previous.announcement.updatedAtMillis
         val mergedItem = when {
             previous == null -> announcement
+            isStale -> previous.announcement
             announcement.body.isNotBlank() -> announcement
             announcement.title.isBlank() -> previous.announcement
-            announcement.updatedAtMillis <
-                previous.announcement.updatedAtMillis ->
-                previous.announcement
             else -> announcement.copy(body = previous.announcement.body)
         }
         val newEntry = AnnouncementHistoryEntry(
             announcement = mergedItem,
             recordedAtMillis = effectiveTimestamp,
-            status = status
+            status = if (isStale) previous!!.status else status
         )
 
         val updated = (listOf(newEntry) + existing.filterNot { it.announcement.id == announcement.id })

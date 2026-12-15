@@ -140,7 +140,9 @@ object MilestoneAnnouncementManager {
     fun getCompletedMilestoneIds(context: Context, userId: String): Set<String> =
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val stored = prefs.getStringSet(completedKey(userId), emptySet()) ?: emptySet()
+        // Round 32 Area C (P3-5): a corrupt-typed value
+        // reads as no completions, never a throw.
+        val stored = prefs.safeGetStringSet(completedKey(userId))
         // Round 5 Area C (P3): normalise legacy non-canonical entries
         // ("milestone_0100000" stored by an older build) to the
         // canonical id, or that completion would be orphaned by the
