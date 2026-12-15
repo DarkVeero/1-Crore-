@@ -139,7 +139,7 @@ class AreaCRound36Test {
             url = "", sha256 = "", bytes = 1, version = 99
         )
         assertTrue(
-            LocalDataSync.importStarterData(db, starter, file)
+            LocalDataSync.importStarterData(db, starter, file, allowZeroCounts = true)
         )
         val preserved = dao.getByCategory("Durood")
         assertEquals(

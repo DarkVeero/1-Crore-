@@ -239,7 +239,7 @@ class AreaCRound10Test {
         val json = """{"qa":[{"id":"q1","question":"Q","answer":"A"}],
             "notes":[{"id":"n1","title":"Notes","type":"notes"}],
             "books":[{"id":"b1","title":"Book","type":"book"}]}"""
-        assertTrue(LocalDataSync.importStarterData(db, json, fallback))
+        assertTrue(LocalDataSync.importStarterData(db, json, fallback, allowZeroCounts = true))
         assertEquals(
             1,
             db.localDataMetaDao().getMeta(LocalDataSync.KEY_STARTER)?.version

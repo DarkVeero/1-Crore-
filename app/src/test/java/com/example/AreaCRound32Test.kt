@@ -262,14 +262,14 @@ class AreaCRound32Test {
         val ok = """{"qa":[{"id":"q1","question":"Q","answer":"A"}],
             "notes":[{"id":"n1","title":"Notes One","type":"notes"}],
             "books":[{"id":"b1","title":"Book One","type":"book"}]}"""
-        assertTrue(LocalDataSync.importStarterData(db, ok, manifest(13)))
+        assertTrue(LocalDataSync.importStarterData(db, ok, manifest(13, allowZeroCounts = true)))
 
         // Incoming BOOK id n1 collides with the stored note.
         val bookCollides = """{"qa":[{"id":"q2","question":"Q","answer":"A"}],
             "notes":[{"id":"n2","title":"Notes Two","type":"notes"}],
             "books":[{"id":"n1","title":"Usurper","type":"book"}]}"""
         assertFalse(
-            LocalDataSync.importStarterData(db, bookCollides, manifest(14))
+            LocalDataSync.importStarterData(db, bookCollides, manifest(14, allowZeroCounts = true))
         )
         assertEquals(
             "Notes One", db.localBookDao().getById("n1")?.title
@@ -283,7 +283,7 @@ class AreaCRound32Test {
             "notes":[{"id":"b1","title":"Usurper","type":"notes"}],
             "books":[{"id":"b2","title":"Book Two","type":"book"}]}"""
         assertFalse(
-            LocalDataSync.importStarterData(db, notesCollide, manifest(14))
+            LocalDataSync.importStarterData(db, notesCollide, manifest(14, allowZeroCounts = true))
         )
         assertEquals(
             "Book One", db.localBookDao().getById("b1")?.title

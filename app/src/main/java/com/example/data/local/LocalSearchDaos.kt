@@ -144,6 +144,58 @@ fun buildTokenQueryForCategory(
     )
 }
 
+/**
+ * Round 42 Area C (F1): audience-scoped darja
+ * fetch. The darja equality cap filled with the
+ * majority audience (عالمیہ دوم: 347 girls rows
+ * crowded out 15 boys rows) and the keyword union
+ * carried only the typed synonym, which shipped
+ * keywords may not contain at all. This stage
+ * scopes by the stored audience (requested +
+ * students/general) OR a blank audience whose
+ * keywords carry ANY recognised synonym.
+ */
+fun buildAudienceDarjaQuery(
+    darja: String,
+    type: String?,
+    audience: String,
+    synonyms: List<String>,
+    limit: Int
+): SupportSQLiteQuery {
+    val trimChars =
+        "char(9,10,11,12,13,28,29,30,31,32,160,5760," +
+            "8192,8193,8194,8195,8196,8197,8198,8199," +
+            "8200,8201,8202,8232,8233,8239,8287,12288)"
+    val args = mutableListOf<Any>(darja)
+    val typeClause = if (type == null) "" else {
+        args.add(type)
+        " AND LOWER(TRIM(type, $trimChars)) = ?"
+    }
+    args.add(audience)
+    val synonymClause = if (synonyms.isEmpty()) {
+        "1 = 0"
+    } else {
+        args.addAll(synonyms.map { "% $it %" })
+        synonyms.joinToString(" OR ") {
+            "keywordsText LIKE ?"
+        }
+    }
+    args.add(limit)
+    return SimpleSQLiteQuery(
+        "SELECT * FROM local_books WHERE " +
+            "TRIM(darja, $trimChars) = ?" + typeClause +
+            " AND (LOWER(TRIM(audience, $trimChars)) " +
+            "IN (?, 'students', 'general') OR " +
+            "(TRIM(audience, $trimChars) = '' AND " +
+            "($synonymClause))) " +
+            "ORDER BY CASE WHEN createdAtMillis " +
+            "BETWEEN 946684800000 AND 4102444800000 " +
+            "THEN createdAtMillis ELSE 0 END DESC " +
+            "LIMIT ?",
+        args.toTypedArray()
+    )
+}
+
 @Dao
 interface LocalBookDao {
     // Fix 299 (darja equality fetch): the darja's newest docs first,
@@ -168,6 +220,12 @@ interface LocalBookDao {
 
     @RawQuery
     suspend fun searchByTokens(query: SupportSQLiteQuery): List<LocalBookEntity>
+
+    // Round 42 Area C (F1): audience-scoped stage.
+    @RawQuery
+    suspend fun searchAudienceDarja(
+        query: SupportSQLiteQuery
+    ): List<LocalBookEntity>
 
     // Fix 306: the type-scoped twin (see buildTokenQueryForType).
     @RawQuery

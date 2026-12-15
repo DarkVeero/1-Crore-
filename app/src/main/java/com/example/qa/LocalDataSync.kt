@@ -164,9 +164,135 @@ object LocalDataSync {
     // overlong URL field drops to blank (the row
     // itself stays; a blank link hides its button) —
     // never truncated, a cut URL is a wrong URL.
-    internal fun boundedDataUrl(raw: String): String =
-        raw.trim().takeIf { it.length <= MAX_DATA_URL_CHARS }
+    internal fun boundedDataUrl(raw: String): String {
+        // Round 42 Area C (F15): judge length
+        // before trim copies a mega URL.
+        if (raw.length > MAX_DATA_URL_CHARS + 1_024) {
+            return ""
+        }
+        return raw.trim()
+            .takeIf { it.length <= MAX_DATA_URL_CHARS }
             ?: ""
+    }
+
+    /** Bounded trimmed id, judged before trim. */
+    internal fun boundedImportId(raw: String): String? {
+        if (raw.length > MAX_IMPORT_ID_CHARS + 1_024) {
+            return null
+        }
+        return raw.trim().takeIf {
+            it.isNotEmpty() &&
+                it.length <= MAX_IMPORT_ID_CHARS
+        }
+    }
+
+    /** F15: nesting depth judged before JSONObject. */
+    internal fun jsonDepthAcceptable(
+        text: String,
+        maxDepth: Int = 100
+    ): Boolean {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (c in text) {
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else when (c) {
+                '"' -> inString = true
+                '{', '[' -> if (++depth > maxDepth) {
+                    return false
+                }
+                '}', ']' -> depth--
+            }
+        }
+        return true
+    }
+
+    // Round 42 Area C (F16): ONE enum-like
+    // normalisation table for import + preserved
+    // rows. Mega-padded values judge by trimmed
+    // span, so " Durood " / " note " cannot drop
+    // to blank/default and bypass guards.
+    internal fun canonicalImportType(raw: String): String {
+        val span = com.example.data.BackupCodec
+            .boundedTrimmedSpan(
+                raw, MAX_IMPORT_SHORT_FIELD_CHARS
+            )?.lowercase() ?: return "book"
+        return when (span) {
+            "note", "notes" -> "notes"
+            "book", "books" -> "book"
+            "shurooh", "shuroo", "sharh" -> "sharh"
+            "solution", "solutions", "guide" -> "guide"
+            "" -> "book"
+            else -> span
+        }
+    }
+
+    internal fun canonicalImportLanguage(
+        raw: String
+    ): String {
+        val span = com.example.data.BackupCodec
+            .boundedTrimmedSpan(
+                raw, MAX_IMPORT_SHORT_FIELD_CHARS
+            )?.lowercase() ?: return "ur"
+        return when (span) {
+            "urdu", "urd", "ur-pk", "ur_pk" -> "ur"
+            "english", "eng", "en-us", "en-gb" -> "en"
+            "arabic", "ara", "ar-sa" -> "ar"
+            "pashto", "pushto", "ps" -> "ps"
+            "farsi", "persian", "fa" -> "fa"
+            "" -> "ur"
+            else -> span.substringBefore('-')
+                .substringBefore('_')
+        }
+    }
+
+    internal fun canonicalImportAudience(
+        raw: String
+    ): String? {
+        val span = com.example.data.BackupCodec
+            .boundedTrimmedSpan(
+                raw, MAX_IMPORT_SHORT_FIELD_CHARS
+            )?.lowercase() ?: return null
+        if (span.isEmpty()) return null
+        return when (span) {
+            "boys", "boy", "male", "ladke", "ladka",
+            "larka", "larkay", "لڑکے", "لڑکا",
+            "بنین", "طالب" -> "boys"
+            "girls", "girl", "female", "ladki",
+            "larki", "larkiyan", "لڑکیاں", "لڑکی",
+            "بنات", "طالبہ", "خواتین" -> "girls"
+            else -> span
+        }
+    }
+
+    internal fun canonicalImportDarja(
+        raw: String
+    ): String {
+        val span = com.example.data.BackupCodec
+            .boundedTrimmedSpan(
+                raw, MAX_IMPORT_SHORT_FIELD_CHARS
+            ) ?: return ""
+        // Collapse double-space + presentation
+        // variants (NFKC) so equality fetch meets.
+        val normalized = java.text.Normalizer
+            .normalize(span, java.text.Normalizer.Form.NFKC)
+        return normalized.replace(
+            Regex("\\s+"), " "
+        ).trim()
+    }
+
+    internal fun canonicalImportCategory(
+        raw: String
+    ): String =
+        com.example.data.BackupCodec
+            .boundedTrimmedSpan(
+                raw, MAX_IMPORT_SHORT_FIELD_CHARS
+            ) ?: ""
 
     // Round 38 Area C (NEW-6): per-field import bounds
     // for the data-file rows. Only the URL fields were
@@ -237,16 +363,12 @@ object LocalDataSync {
     private fun boundedEnumField(
         raw: String,
         default: String
-    ): String {
-        if (raw.length >
-            MAX_IMPORT_SHORT_FIELD_CHARS + 1_024
-        ) return default
-        return raw.trim().lowercase()
-            .takeIf {
-                it.isNotEmpty() &&
-                    it.length <= MAX_IMPORT_SHORT_FIELD_CHARS
-            } ?: default
-    }
+    ): String =
+        com.example.data.BackupCodec
+            .boundedTrimmedSpan(
+                raw, MAX_IMPORT_SHORT_FIELD_CHARS
+            )?.lowercase()
+            ?.takeIf { it.isNotEmpty() } ?: default
 
     // Bundled snapshot (File A). RAW JSON — AAPT2 decompresses .gz
     // assets at packaging, so the export script writes the raw
@@ -761,7 +883,10 @@ object LocalDataSync {
             )
             return
         }
-        val imported = importStarterData(db, jsonText, effectiveFile)
+        val imported = importStarterData(
+            db, jsonText, effectiveFile,
+            allowZeroCounts = fellBackToV1
+        )
         if (imported) {
             if (!fellBackToV1) {
                 rememberSha256(context, KEY_STARTER, file.sha256)
@@ -878,6 +1003,9 @@ object LocalDataSync {
         } catch (e: CancellationException) {
             // Round 4 Area C (P3): cancellation is not a sync failure.
             throw e
+        } catch (e: StackOverflowError) {
+            Log.w(TAG, "File $key sync failed: nesting", e)
+            false
         } catch (e: Exception) {
             Log.w(TAG, "File $key sync failed", e)
             false
@@ -895,8 +1023,26 @@ object LocalDataSync {
     internal suspend fun importStarterData(
         db: AppDatabase,
         jsonText: String,
-        file: ManifestFile
+        file: ManifestFile,
+        allowZeroCounts: Boolean = false
     ): Boolean {
+        // F15: deeply nested JSON must reject, not
+        // crash (StackOverflowError is not Exception).
+        // (Root parse below is guarded by caller
+        // syncFile catch; see parse guard there.)
+        // Round 42 Area C (F4): zero manifest counts
+        // reject for starter (a 1-row file replaced
+        // 2,220). Only the bundled v1 asset fallback
+        // (trusted APK content, counts unknown)
+        // passes allowZeroCounts.
+        if (!allowZeroCounts &&
+            (file.qaCount <= 0 || file.notesCount <= 0 ||
+                file.booksCount <= 0)
+        ) {
+            Log.w(TAG, "Starter import rejected: zero counts")
+            return false
+        }
+        if (!jsonDepthAcceptable(jsonText)) return false
         val root = JSONObject(jsonText)
         // Round 39 Area C (F9): length precheck before
         // any row materializes (see MAX_IMPORT_ROWS).
@@ -1059,6 +1205,7 @@ object LocalDataSync {
         jsonText: String,
         file: ManifestFile
     ): Boolean {
+        if (!jsonDepthAcceptable(jsonText)) return false
         val root = JSONObject(jsonText)
         if (!importArrayLengthAcceptable(
                 root.optJSONArray("books"), file.booksCount
@@ -1118,8 +1265,13 @@ object LocalDataSync {
     internal suspend fun importDuroodData(
         db: AppDatabase,
         jsonText: String,
-        file: ManifestFile
+        file: ManifestFile,
+        allowZeroCounts: Boolean = false
     ): Boolean {
+        if (!allowZeroCounts && file.duroodCount <= 0) {
+            return false
+        }
+        if (!jsonDepthAcceptable(jsonText)) return false
         val root = JSONObject(jsonText)
         if (!importArrayLengthAcceptable(
                 root.optJSONArray("durood"), file.duroodCount
@@ -1175,13 +1327,13 @@ object LocalDataSync {
             // lookup, and read as distinct from "qa_1" in
             // the duplicate check. Blank-after-trim drops
             // the row (count mismatch rejects the file).
-            val id = obj.strOr("id", "").trim()
+            val id = boundedImportId(
+                obj.strOr("id", "")
+            ) ?: continue
             val nameUr = obj.strOr("nameUr", "")
             // Round 38 Area C (NEW-6): identity/name
             // bounds reject the row (see policy above).
-            if (id.isBlank() ||
-                id.length > MAX_IMPORT_ID_CHARS ||
-                nameUr.isBlank() ||
+            if (nameUr.isBlank() ||
                 nameUr.length > MAX_IMPORT_TITLE_CHARS
             ) continue
             // Roman-Urdu name (owner order 12 Dec 2026 — Roman mein
@@ -1209,7 +1361,22 @@ object LocalDataSync {
             // The hawala itself is shown exactly as on the poster;
             // entries without one keep a blank reference and the
             // card hides the Source line (no invented hawala).
-            val hawalaUr = obj.strOr("hawalaUr", "").trim()
+            // F15: judge lengths before trim/join.
+            if (arabicText.length >
+                MAX_IMPORT_ANSWER_CHARS ||
+                fazilatUr.length >
+                MAX_IMPORT_ANSWER_CHARS ||
+                riwayatUr.length >
+                MAX_IMPORT_ANSWER_CHARS ||
+                arabicText.length + fazilatUr.length +
+                riwayatUr.length >
+                MAX_IMPORT_ANSWER_CHARS
+            ) continue
+            val hawalaRaw = obj.strOr("hawalaUr", "")
+            if (hawalaRaw.length >
+                MAX_IMPORT_REFERENCE_CHARS + 1_024
+            ) continue
+            val hawalaUr = hawalaRaw.trim()
                 .removePrefix("حوالہ:")
                 .removePrefix("حوالہ :")
                 .trim()
@@ -1228,8 +1395,12 @@ object LocalDataSync {
             ) continue
             // Derived once (was twice): the JSON and the
             // fetch text can never drift.
+            val duroodKeywords = stringList(
+                obj.optJSONArray("keywords")
+            )
             val duroodNorm = derivedNormFor(
-                obj, listOf(nameUr, nameRoman, fazilatUr)
+                obj, listOf(nameUr, nameRoman, fazilatUr),
+                duroodKeywords
             )
             out.add(
                 LocalQaEntity(
@@ -1257,9 +1428,11 @@ object LocalDataSync {
                         duroodNorm,
                         MAX_KEYWORDS_NORM
                     ),
-                    keywordsJson = stringListJson(obj.optJSONArray("keywords")),
+                    keywordsJson = org.json.JSONArray(
+                        duroodKeywords
+                    ).toString(),
                     keywordsText = com.example.data.local.keywordsToText(
-                        stringList(obj.optJSONArray("keywords"))
+                        duroodKeywords
                     ),
                     // Round 31 Area C (P4): honour an
                     // explicit active=false like the qa/book
@@ -1280,7 +1453,10 @@ object LocalDataSync {
         rows: List<LocalQaEntity>
     ): List<LocalQaEntity> = rows.map { row ->
         row.copy(
-            category = row.category.trim(),
+            id = row.id.trim(),
+            category = canonicalImportCategory(
+                row.category
+            ),
             bookName = row.bookName.trim()
         )
     }
@@ -1289,10 +1465,20 @@ object LocalDataSync {
         rows: List<LocalBookEntity>
     ): List<LocalBookEntity> = rows.map { row ->
         row.copy(
-            type = row.type.trim().lowercase()
-                .ifBlank { "book" },
-            darja = row.darja.trim(),
-            bookName = row.bookName.trim()
+            id = row.id.trim(),
+            type = canonicalImportType(row.type),
+            source = boundedEnumField(row.source, "drive"),
+            darja = canonicalImportDarja(row.darja),
+            audience = row.audience?.let {
+                canonicalImportAudience(it)
+            },
+            language = canonicalImportLanguage(
+                row.language
+            ),
+            bookName = row.bookName.trim(),
+            topic = row.topic.trim(),
+            yearUr = row.yearUr?.trim()
+                ?.takeIf { it.isNotEmpty() }
         )
     }
 
@@ -1327,6 +1513,7 @@ object LocalDataSync {
         text: String,
         requireHttpsUrls: Boolean = false
     ): Manifest? {
+        if (!jsonDepthAcceptable(text)) return null
         val root = JSONObject(text)
         val version = root.optInt("version", 0)
         if (version <= 0) return null
@@ -1385,6 +1572,17 @@ object LocalDataSync {
                 entries?.optInt("durood", 0) ?: 0
             )
             if (counts.any { it < 0 }) return reject()
+            // Round 42 Area C (F4): zero counts reject
+            // per file kind at the manifest too.
+            val requiredCounts = when (key) {
+                KEY_STARTER -> counts.take(3)
+                KEY_BOOKS -> listOf(counts[2])
+                KEY_DUROOD -> listOf(counts[3])
+                else -> emptyList()
+            }
+            if (requiredCounts.any { it <= 0 }) {
+                return reject()
+            }
             return ManifestFile(
                 url = url,
                 sha256 = obj.strOr("sha256", ""),
@@ -1829,10 +2027,9 @@ object LocalDataSync {
             // answer/reference/durood text over bound
             // rejects the row; optional fields drop
             // whole to blank. Nothing truncates.
-            val qaId = obj.strOr("id", "").trim()
-            if (qaId.isBlank() ||
-                qaId.length > MAX_IMPORT_ID_CHARS
-            ) continue
+            val qaId = boundedImportId(
+                obj.strOr("id", "")
+            ) ?: continue
             val question = obj.strOr("question", "")
             val answer = obj.strOr("answer", "")
             val answerEn = obj.strOr("answerEn", "")
@@ -1862,6 +2059,20 @@ object LocalDataSync {
                 referenceEn.length > MAX_IMPORT_REFERENCE_CHARS ||
                 referenceAr.length > MAX_IMPORT_REFERENCE_CHARS
             ) continue
+            // Round 42 Area C (F4): blank-core rows
+            // reject — no question/title or no answer
+            // in any language is a dead row.
+            val hasQuestion = listOf(
+                question, questionUr, questionEn,
+                questionAr, title, titleEn, titleAr
+            ).any { it.isNotBlank() }
+            val hasAnswer = listOf(
+                answer, answerEn, answerAr, duroodTextAr
+            ).any { it.isNotBlank() }
+            if (!hasQuestion || !hasAnswer) continue
+            val qaKeywords = stringList(
+                obj.optJSONArray("keywords")
+            )
             // Round 24 Area C (P2): derived ONCE (the JSON and
             // the fetch text can never drift) and the Arabic
             // title/question are derivation sources — excluded
@@ -1874,7 +2085,8 @@ object LocalDataSync {
                 listOf(
                     title, question, titleEn, questionEn,
                     questionUr, titleAr, questionAr
-                )
+                ),
+                qaKeywords
             )
             out.add(
                 LocalQaEntity(
@@ -1906,7 +2118,7 @@ object LocalDataSync {
                     // "Madani Muzakra " variants broke
                     // category equality (readiness counts,
                     // durood preservation).
-                    category = boundedOptionalField(
+                    category = canonicalImportCategory(
                         obj.strOr("category", "")
                     ),
                     duroodTextAr = duroodTextAr,
@@ -1933,9 +2145,11 @@ object LocalDataSync {
                     keywordsNormText = com.example.data.local.keywordsToText(
                         qaNorm, MAX_KEYWORDS_NORM
                     ),
-                    keywordsJson = stringListJson(obj.optJSONArray("keywords")),
+                    keywordsJson = org.json.JSONArray(
+                        qaKeywords
+                    ).toString(),
                     keywordsText = com.example.data.local.keywordsToText(
-                        stringList(obj.optJSONArray("keywords"))
+                        qaKeywords
                     ),
                     active = parseActiveFlag(obj)
                 )
@@ -1960,13 +2174,15 @@ object LocalDataSync {
             // bound rejects the row; optional fields
             // drop whole to blank/default (see the
             // policy at MAX_IMPORT_ID_CHARS).
-            val bookId = obj.strOr("docId", "").trim()
-                .ifBlank { obj.strOr("id", "").trim() }
-            if (bookId.isBlank() ||
-                bookId.length > MAX_IMPORT_ID_CHARS
-            ) continue
+            val bookId = boundedImportId(
+                obj.strOr("docId", "")
+            ) ?: boundedImportId(obj.strOr("id", ""))
+                ?: continue
             val title = obj.strOr("title", "")
-            if (title.length > MAX_IMPORT_TITLE_CHARS) {
+            // F4: blank book title rejects the row.
+            if (title.isBlank() ||
+                title.length > MAX_IMPORT_TITLE_CHARS
+            ) {
                 continue
             }
             val keywords = stringList(obj.optJSONArray("keywords"))
@@ -1979,8 +2195,8 @@ object LocalDataSync {
                     // Round 3 Area C: normalize type — "Notes" /
                     // " notes " rows were invisible to the exact
                     // type='notes' readiness/merge queries.
-                    type = boundedEnumField(
-                        obj.strOr("type", "book"), "book"
+                    type = canonicalImportType(
+                        obj.strOr("type", "book")
                     ),
                     // Round 12 Area C (P3-3): normalize source /
                     // language like type — " DawatEIslami " /
@@ -2007,7 +2223,7 @@ object LocalDataSync {
                     // Round 13 Area C (P3-1): trim darja at
                     // import like type/source/language — a
                     // padded darja missed the equality fetch.
-                    darja = boundedOptionalField(
+                    darja = canonicalImportDarja(
                         obj.strOr("darja", "")
                     ),
                     // Round 38 Area C (NEW-6): a mega
@@ -2042,18 +2258,20 @@ object LocalDataSync {
                     yearUr = boundedOptionalField(
                         obj.strOr("yearUr", "")
                     ).takeIf { it.isNotEmpty() },
-                    audience = boundedOptionalField(
+                    audience = canonicalImportAudience(
                         obj.strOr("audience", "")
-                    ).takeIf { it.isNotEmpty() },
-                    language = boundedEnumField(
-                        obj.strOr("language", "ur"), "ur"
+                    ),
+                    language = canonicalImportLanguage(
+                        obj.strOr("language", "ur")
                     ),
                     // Round 14 Area C (P3-5): bounded at import —
                     // negative/Infinity/mega sizes rendered raw
                     // ("Infinity MB") on the book card.
                     sizeBytes = clampBookSizeBytes(obj.optLong("sizeBytes", 0L)),
                     sizeMB = clampBookSizeMB(obj.optDouble("sizeMB", 0.0)),
-                    keywordsJson = stringListJson(obj.optJSONArray("keywords")),
+                    keywordsJson = org.json.JSONArray(
+                        keywords
+                    ).toString(),
                     keywordsText = com.example.data.local.keywordsToText(keywords),
                     active = parseActiveFlag(obj),
                     createdAtMillis = parseCreatedAtMillis(obj)
@@ -2106,14 +2324,53 @@ object LocalDataSync {
     // Missing/null keeps the legacy active meaning; only a
     // recognised true form is active.
     internal fun parseActiveFlag(obj: JSONObject): Boolean {
-        if (!obj.has("active") || obj.isNull("active")) return true
-        return when (val raw = obj.opt("active")) {
-            is Boolean -> raw
-            is Number -> raw.toDouble() == 1.0
-            is String -> raw.trim().lowercase() in
-                setOf("true", "1", "yes", "on", "active", "enabled")
-            else -> false
+        // Round 42 Area C (F4): isActive/enabled/
+        // deleted/status read like active.
+        fun flagValue(key: String): Boolean? {
+            if (!obj.has(key) || obj.isNull(key)) {
+                return null
+            }
+            return when (val raw = obj.opt(key)) {
+                is Boolean -> raw
+                is Number -> raw.toDouble() == 1.0
+                is String -> when (
+                    raw.trim().lowercase()
+                ) {
+                    "true", "1", "yes", "on",
+                    "active", "enabled" -> true
+                    "false", "0", "no", "off",
+                    "inactive", "disabled",
+                    "paused" -> false
+                    else -> false
+                }
+                else -> false
+            }
         }
+        if (flagValue("deleted") == true ||
+            flagValue("isDeleted") == true ||
+            flagValue("is_deleted") == true
+        ) return false
+        for (key in listOf("status", "state")) {
+            val raw = obj.opt(key) as? String
+                ?: continue
+            if (raw.length > 64) return false
+            when (raw.trim().lowercase()
+                .replace('-', '_').replace(' ', '_')) {
+                "active", "live", "published",
+                "enabled" -> Unit
+                "paused", "deleted", "retracted",
+                "removed", "draft", "archived",
+                "inactive", "disabled" -> return false
+                "" -> Unit
+                else -> return false
+            }
+        }
+        for (key in listOf(
+            "active", "isActive", "is_active", "enabled"
+        )) {
+            flagValue(key)?.let { return it }
+        }
+        return true
     }
 
     // Round 14 Area C (P2-2): keywords/keywordsNorm for books,
@@ -2146,12 +2403,15 @@ object LocalDataSync {
     // phrase-only or name-only row is findable by one word.
     private fun derivedNormFor(
         obj: JSONObject,
-        fallbackTexts: List<String>
+        fallbackTexts: List<String>,
+        keywords: List<String> = stringList(
+            obj.optJSONArray("keywords")
+        )
     ): List<String> = mergeKeywordsNorm(
         stringList(
             obj.optJSONArray("keywordsNorm"), MAX_KEYWORDS_NORM
         ),
-        stringList(obj.optJSONArray("keywords")),
+        keywords,
         fallbackTexts
     )
 

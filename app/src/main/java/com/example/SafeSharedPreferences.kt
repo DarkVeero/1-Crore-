@@ -123,14 +123,97 @@ internal fun corruptRawChunkKey(key: String, index: Int): String =
         corruptRawKey(key) + "#" + (index + 1)
     }
 
-/** The whole preserved copy for [key], chunks rejoined. */
+// Round 42 Area C (F2): preserve ONCE per raw
+// fingerprint. Every corrupt read used to
+// stringify, rejoin up to 8 chunks, substring-
+// search and re-chunk the whole preserved copy —
+// on frequent dispatched/tombstone checks too.
+// A bounded marker (chunk count + last 16 raw
+// fingerprints) short-circuits repeats; a partial
+// chunk set (missing middle, oversized chunk,
+// count mismatch) is refused whole, never
+// silently joined; and a key that itself ends
+// with the corrupt suffix escapes to a distinct
+// base so its slot never collides with another
+// key's preserved chunk.
+internal fun corruptRawBase(key: String): String =
+    if (Regex("#corrupt_raw(#\\d+)?$").containsMatchIn(key)) {
+        key + "#escaped" + CORRUPT_RAW_SUFFIX
+    } else {
+        corruptRawKey(key)
+    }
+
+internal fun corruptRawChunkKeyFor(
+    key: String,
+    index: Int
+): String =
+    if (index == 0) corruptRawBase(key)
+    else corruptRawBase(key) + "#" + (index + 1)
+
+private fun corruptRawMarkerKey(key: String): String =
+    corruptRawBase(key) + "#marker"
+
+private fun corruptRawFingerprint(repr: String): String {
+    val sample = if (repr.length <= 16_384) {
+        repr
+    } else {
+        repr.take(8_192) + repr.takeLast(8_192)
+    }
+    val digest = java.security.MessageDigest
+        .getInstance("SHA-256")
+        .digest(sample.toByteArray(Charsets.UTF_8))
+    return repr.length.toString() + ":" +
+        digest.joinToString("") { "%02x".format(it) }
+            .take(32)
+}
+
+private fun readCorruptMarker(
+    prefs: SharedPreferences,
+    key: String
+): Pair<Int?, List<String>> {
+    val raw = prefs.safeGetString(
+        corruptRawMarkerKey(key), null
+    ) ?: return null to emptyList()
+    val parts = raw.split("\n")
+    return parts.firstOrNull()?.toIntOrNull() to
+        parts.drop(1).filter { it.isNotBlank() }
+            .takeLast(16)
+}
+
+/** The whole preserved copy for [key], chunks rejoined.
+ * A partial/oversized chunk set reads null. */
 internal fun SharedPreferences.readPreservedCorruptRaw(
     key: String
 ): String? {
-    val parts = (0 until CORRUPT_RAW_MAX_CHUNKS).mapNotNull {
-        safeGetString(corruptRawChunkKey(key, it), null)
+    val (markedCount, _) = readCorruptMarker(this, key)
+    val parts = ArrayList<String>()
+    for (index in 0 until CORRUPT_RAW_MAX_CHUNKS) {
+        val chunk = safeGetString(
+            corruptRawChunkKeyFor(key, index), null
+        )
+        if (chunk == null) {
+            // Gap: any later chunk = partial set.
+            val laterPresent =
+                (index + 1 until CORRUPT_RAW_MAX_CHUNKS)
+                    .any {
+                        safeGetString(
+                            corruptRawChunkKeyFor(key, it),
+                            null
+                        ) != null
+                    }
+            if (laterPresent) return null
+            break
+        }
+        if (chunk.length > CORRUPT_RAW_CHUNK_CHARS) {
+            return null
+        }
+        parts.add(chunk)
     }
-    return if (parts.isEmpty()) null else parts.joinToString("")
+    if (parts.isEmpty()) return null
+    if (markedCount != null && markedCount != parts.size) {
+        return null
+    }
+    return parts.joinToString("")
 }
 
 /** Removes every preserved chunk for [key]. */
@@ -138,8 +221,10 @@ internal fun SharedPreferences.Editor.removeCorruptRaw(
     key: String
 ): SharedPreferences.Editor {
     for (index in 0 until CORRUPT_RAW_MAX_CHUNKS) {
+        remove(corruptRawChunkKeyFor(key, index))
         remove(corruptRawChunkKey(key, index))
     }
+    remove(corruptRawMarkerKey(key))
     return this
 }
 
@@ -149,33 +234,71 @@ internal fun SharedPreferences.preserveCorruptRaw(
 ) {
     if (raw == null) return
     runCatching {
+        val maxChars = CORRUPT_RAW_CHUNK_CHARS *
+            CORRUPT_RAW_MAX_CHUNKS
         val repr = when (raw) {
-            is Set<*> -> raw.map { it.toString() }
-                .sorted().joinToString("\n")
+            is Set<*> -> {
+                // Bounded scan: a mega set never
+                // stringifies/sorts whole per read.
+                val items = raw.asSequence()
+                    .take(4_096)
+                    .map { it.toString().take(4_096) }
+                    .sorted().toList()
+                val joined = items.joinToString("\n")
+                if (raw.size > 4_096) {
+                    joined + "\n[+" +
+                        (raw.size - 4_096) + " more]"
+                } else joined
+            }
+            is String -> raw
             else -> raw.toString()
         }
         if (repr.isBlank()) return@runCatching
+        val fingerprint = corruptRawFingerprint(repr)
+        val (_, marked) = readCorruptMarker(this, key)
+        if (fingerprint in marked) return@runCatching
         val existing = readPreservedCorruptRaw(key)
+        if (existing == null) {
+            // Partial chunk set present: refuse to
+            // overwrite/join it; the partial copy
+            // stays for manual recovery.
+            val anyChunk =
+                (0 until CORRUPT_RAW_MAX_CHUNKS).any {
+                    safeGetString(
+                        corruptRawChunkKeyFor(key, it), null
+                    ) != null
+                }
+            if (anyChunk) return@runCatching
+        }
         val alreadyPreserved = existing != null &&
+            existing.length <= maxChars &&
             (existing == repr ||
                 existing.startsWith(repr + "\n") ||
                 existing.endsWith("\n" + repr) ||
                 ("\n" + repr + "\n") in existing)
-        if (alreadyPreserved) return@runCatching
-        val maxChars = CORRUPT_RAW_CHUNK_CHARS *
-            CORRUPT_RAW_MAX_CHUNKS
+        val editor = edit()
+        if (alreadyPreserved) {
+            // Record the fingerprint so the next
+            // read short-circuits before any join.
+            val chunks = existing!!.chunked(
+                CORRUPT_RAW_CHUNK_CHARS
+            ).size
+            editor.putString(
+                corruptRawMarkerKey(key),
+                (listOf(chunks.toString()) +
+                    (marked + fingerprint).takeLast(16))
+                    .joinToString("\n")
+            ).apply()
+            return@runCatching
+        }
         var merged = when {
             existing.isNullOrBlank() -> repr
             else -> existing + "\n" + repr
         }
         if (merged.length > maxChars) {
             merged = if (repr.length >= maxChars) {
-                // Single raw over the whole budget:
-                // head-kept at the bound (see policy).
                 repr.take(maxChars)
             } else {
-                // Drop oldest entries first; the newest
-                // raw at the tail stays verbatim.
                 val excess = merged.length - maxChars
                 val cut = merged.indexOf('\n', excess)
                 if (cut in 0 until merged.length - repr.length) {
@@ -187,13 +310,21 @@ internal fun SharedPreferences.preserveCorruptRaw(
         }
         if (merged == existing) return@runCatching
         val chunks = merged.chunked(CORRUPT_RAW_CHUNK_CHARS)
-        val editor = edit()
+            .take(CORRUPT_RAW_MAX_CHUNKS)
         chunks.forEachIndexed { index, chunk ->
-            editor.putString(corruptRawChunkKey(key, index), chunk)
+            editor.putString(
+                corruptRawChunkKeyFor(key, index), chunk
+            )
         }
         for (index in chunks.size until CORRUPT_RAW_MAX_CHUNKS) {
-            editor.remove(corruptRawChunkKey(key, index))
+            editor.remove(corruptRawChunkKeyFor(key, index))
         }
+        editor.putString(
+            corruptRawMarkerKey(key),
+            (listOf(chunks.size.toString()) +
+                (marked + fingerprint).takeLast(16))
+                .joinToString("\n")
+        )
         editor.apply()
     }
 }

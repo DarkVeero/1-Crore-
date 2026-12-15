@@ -41,8 +41,43 @@ internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
     // loses the retract. Invalid-form ids alone
     // still retract nothing (Round 39 F3).
     firstStorableAnnouncementId(
-        data["announcementId"], data["id"], data["announcement_id"]
+        data["announcementId"], data["id"],
+        data["announcement_id"], data["docId"],
+        data["documentId"], data["announcementID"]
     ).orEmpty()
+
+/** Round 42 Area C (F17): delete/pause type forms —
+ * type/event/action, hyphen/space/case variants.
+ * Only explicit retract words match; a button
+ * action (link/share/update) never retracts. */
+internal fun fcmRetractKind(
+    data: Map<String, String>
+): String? {
+    val forms = listOf("type", "event", "action")
+        .mapNotNull { data[it] }
+        .map {
+            it.trim().lowercase()
+                .replace('-', '_').replace(' ', '_')
+        }
+    return when {
+        forms.any {
+            it in setOf(
+                "announcement_deleted",
+                "announcement_delete", "delete_announcement",
+                "deleted", "delete", "retract",
+                "announcement_retracted"
+            )
+        } -> "deleted"
+        forms.any {
+            it in setOf(
+                "announcement_paused",
+                "announcement_pause", "pause_announcement",
+                "paused", "pause"
+            )
+        } -> "paused"
+        else -> null
+    }
+}
 
 /**
  * Round 32 Area C (P4-3): the sync piggyback flag, judged
@@ -51,7 +86,11 @@ internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
  * from a sender variant silently skipped the sync wake.
  */
 internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
-    data["sync"]?.trim().equals("true", ignoreCase = true)
+    listOf("sync", "syncRequested", "requestSync")
+        .any { key ->
+            data[key]?.trim()?.lowercase() in
+                setOf("true", "1", "yes", "on")
+        }
 
 /**
  * Round 32 Area C (P4-3): the pause retract's version,
@@ -66,7 +105,10 @@ internal fun fcmPauseVersionMillis(data: Map<String, String>): Long =
     AnnouncementParser.parseTimestampAlias(
         listOf(
             "updatedAtMillis", "updatedAt",
-            "versionMillis", "pushSentVersion"
+            "versionMillis", "pushSentVersion",
+            "version", "pausedAtMillis", "pausedAt",
+            "pauseVersionMillis", "updated_at",
+            "updated_at_millis"
         ).map { data[it] },
         defaultMillis = 0L
     ).coerceAtLeast(0L)
@@ -169,9 +211,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // case-insensitively (and trimmed) — a sender
         // writing "Announcement_Deleted" fell through to
         // the announcement parse and the retract was lost.
-        if (message.data["type"]?.trim()
-                .equals("announcement_deleted", ignoreCase = true)
-        ) {
+        if (fcmRetractKind(message.data) == "deleted") {
             // Round 9 Area C (P3-5): owner guard, same as the
             // parsed branch below.
             if (!fcmOwnerGuardPasses()) return
@@ -235,9 +275,7 @@ class AnnouncementMessagingService : FirebaseMessagingService() {
         // announcement that was already pushed. Cancel the scheduled copy
         // and dismiss an on-screen popup, but keep the history entry (the
         // doc still exists; it reappears on unpause).
-        if (message.data["type"]?.trim()
-                .equals("announcement_paused", ignoreCase = true)
-        ) {
+        if (fcmRetractKind(message.data) == "paused") {
             // Round 9 Area C (P3-5): owner guard, same as the
             // parsed branch below.
             if (!fcmOwnerGuardPasses()) return

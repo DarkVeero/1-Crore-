@@ -89,7 +89,7 @@ class AreaCRound12Test {
             url = "https://example.com/starter.json.gz",
             sha256 = "a".repeat(64), bytes = 100, version = 13
         )
-        assertTrue(LocalDataSync.importStarterData(db, json, file))
+        assertTrue(LocalDataSync.importStarterData(db, json, file, allowZeroCounts = true))
         val b1 = db.localBookDao().getById("b1")
         assertEquals("dawateislami", b1?.source)
         assertEquals("ur", b1?.language)

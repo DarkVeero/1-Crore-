@@ -923,27 +923,56 @@ internal fun ordinalBookVolumeNumber(raw: String?): Int? {
 internal fun ordinalPairBookVolumeNumbers(
     raw: String?
 ): Set<Int> {
+    // Round 42 Area C (F12): ordinal LISTS and
+    // RANGES beside a volume word, either order —
+    // حصہ اول و دوم و سوم {1,2,3}, اول و دوم حصہ,
+    // حصہ اول تا سوم {1,2,3}. The volume word must
+    // name it (darja pairs stay no volume); an
+    // all-equal list is that single volume (empty).
     val clean = cleanNullTextOrNull(raw)?.trim()
         ?: return emptySet()
     val words = stripArabicDiacritics(
         normalizeUrduDigits(clean.lowercase())
     ).split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
-    for (i in 0 until words.size - 2) {
-        if (words[i] !in BOOK_VOLUME_WORDS) continue
-        val first = BOOK_VOLUME_ORDINAL_WORDS[words[i + 1]]
-            ?: continue
-        val secondIndex = if (words[i + 2] == "و") {
-            i + 3
-        } else {
-            i + 2
+    fun collect(from: Int, step: Int): Set<Int>? {
+        val values = mutableListOf<Int>()
+        var i = from
+        var rangePending = false
+        while (i in words.indices) {
+            val word = words[i]
+            val ordinal = BOOK_VOLUME_ORDINAL_WORDS[word]
+            when {
+                ordinal != null -> {
+                    if (rangePending &&
+                        values.isNotEmpty()
+                    ) {
+                        val lo = minOf(values.last(), ordinal)
+                        val hi = maxOf(values.last(), ordinal)
+                        if (hi - lo > 20) return null
+                        values.addAll(lo..hi)
+                    } else {
+                        values.add(ordinal)
+                    }
+                    rangePending = false
+                    i += step
+                }
+                word == "و" && values.isNotEmpty() ->
+                    i += step
+                word == "تا" && values.isNotEmpty() -> {
+                    rangePending = true
+                    i += step
+                }
+                else -> break
+            }
         }
-        if (secondIndex >= words.size) continue
-        val second =
-            BOOK_VOLUME_ORDINAL_WORDS[words[secondIndex]]
-                ?: continue
-        if (first == second) continue
-        return setOf(first, second)
+        val distinct = values.toSet()
+        return if (distinct.size >= 2) distinct else null
+    }
+    for (i in words.indices) {
+        if (words[i] !in BOOK_VOLUME_WORDS) continue
+        collect(i + 1, 1)?.let { return it }
+        collect(i - 1, -1)?.let { return it }
     }
     return emptySet()
 }
@@ -1121,14 +1150,27 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
     if (combinedBookVolumeNumbers(raw).isNotEmpty()) return null
     if (equalCombinedVolumeNumber(raw) != null) return null
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
-    return combinedVolumeBody(normalizeUrduDigits(clean))
-        .replace(Regex("\\s+"), "")
-        // Round 41 Area C (NEW8): the Arabic comma
-        // keys as the ASCII comma — جلد-3،4 and
-        // جلد 3,4 are one unsafe label, but their
-        // keys ("3،4" vs "3,4") never met, so the
-        // twin rows never deduped.
+    // Round 42 Area C (F21): separator/number
+    // variants key as one label — en/em-dash and
+    // تا as hyphen, Arabic comma as ASCII, leading
+    // zeros and integral decimals (03 / 3.0) as the
+    // plain number.
+    val body = combinedVolumeBody(
+        normalizeUrduDigits(clean)
+    ).replace(Regex("\\s+"), "")
         .replace('،', ',')
+        .replace('–', '-').replace('—', '-')
+        .replace("تا", "-")
+    return Regex("-?\\d+(?:\\.\\d+)?")
+        .replace(body) { match ->
+            val text = match.value
+            val value = text.toDoubleOrNull()
+            if (value != null && value.isFinite() &&
+                value == value.toLong().toDouble()
+            ) {
+                value.toLong().toString()
+            } else text
+        }
         .takeIf { it.isNotEmpty() }
 }
 

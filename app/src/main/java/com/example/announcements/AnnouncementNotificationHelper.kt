@@ -482,11 +482,25 @@ object AnnouncementNotificationHelper {
         // FCM data keys as fallback.
         val showOnce = extras.getBoolean(EXTRA_ANNOUNCEMENT_SHOW_ONCE, false) ||
             extras.getString("showOnce")?.trim()?.equals("true", ignoreCase = true) == true
+        // Round 42 Area C (F25): ISO-string launch
+        // stamps parse like the announcement parser.
         val startAtMillis = extras.getLong(EXTRA_ANNOUNCEMENT_START_AT, 0L).takeIf { it > 0L }
-            ?: extras.getString("startAtMillis")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: AnnouncementParser.parseTimestampAlias(
+                listOf(
+                    extras.getString("startAtMillis"),
+                    extras.getString("startAt")
+                ),
+                defaultMillis = 0L
+            ).takeIf { it > 0L }
             ?: 0L
         val updatedAtMillis = extras.getLong(EXTRA_ANNOUNCEMENT_UPDATED_AT, 0L).takeIf { it > 0L }
-            ?: extras.getString("updatedAtMillis")?.toLongOrNull()?.takeIf { it > 0L }
+            ?: AnnouncementParser.parseTimestampAlias(
+                listOf(
+                    extras.getString("updatedAtMillis"),
+                    extras.getString("updatedAt")
+                ),
+                defaultMillis = 0L
+            ).takeIf { it > 0L }
             ?: 0L
 
         val isAnnouncementType = type.equals("announcement", ignoreCase = true)
@@ -555,7 +569,7 @@ object AnnouncementNotificationHelper {
             data = android.net.Uri.parse(
                 announcementPendingIntentData(
                     "launch",
-                    announcementId ?: "${title.orEmpty()}:${body.orEmpty()}"
+                    announcementId ?: "${cleanTitle.orEmpty()}:${cleanBody.orEmpty()}"
                 )
             )
             putExtra(EXTRA_FROM_ANNOUNCEMENT_NOTIFICATION, true)
@@ -588,7 +602,7 @@ object AnnouncementNotificationHelper {
                 putExtra(EXTRA_ANNOUNCEMENT_UPDATED_AT, updatedAtMillis)
             }
         }
-        val seed = announcementId ?: "${title.orEmpty()}:${body.orEmpty()}"
+        val seed = announcementId ?: "${cleanTitle.orEmpty()}:${cleanBody.orEmpty()}"
         val requestCode = (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
         return PendingIntent.getActivity(
             appContext,
@@ -778,26 +792,59 @@ object AnnouncementNotificationHelper {
         val deadlineElapsedMillis =
             android.os.SystemClock.elapsedRealtime() + BANNER_TOTAL_DEADLINE_MILLIS
         return runCatching {
-            val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            // Round 42 Area C (F18): redirects are
+            // followed manually (max 3), each hop
+            // re-validated strict-https/public-host —
+            // an auto-follow could land on loopback/
+            // LAN. Content-Type must be image/* when
+            // the server declares one.
+            var currentUrl = url
+            var openConnection: java.net.HttpURLConnection? = null
+            var redirects = 0
+            while (true) {
+                val candidate = java.net.URL(currentUrl)
+                    .openConnection()
+                    as java.net.HttpURLConnection
+                candidate.instanceFollowRedirects = false
+                candidate.connectTimeout =
+                    remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock
+                            .elapsedRealtime(), 5_000
+                    )
+                candidate.readTimeout =
+                    remainingTimeoutMillis(
+                        deadlineElapsedMillis,
+                        android.os.SystemClock
+                            .elapsedRealtime(), 8_000
+                    )
+                candidate.doInput = true
+                candidate.connect()
+                val code = candidate.responseCode
+                if (code in 301..308 && code != 304) {
+                    val location = candidate
+                        .getHeaderField("Location")
+                    candidate.disconnect()
+                    if (location.isNullOrBlank() ||
+                        ++redirects > 3
+                    ) return@runCatching null
+                    val resolved = java.net.URL(
+                        java.net.URL(currentUrl), location
+                    ).toString()
+                    currentUrl = httpsUrlForOpening(resolved)
+                        ?: return@runCatching null
+                    continue
+                }
+                openConnection = candidate
+                break
+            }
+            val connection = openConnection
+                ?: return@runCatching null
             // Round 12 Area C (P3-4): disconnect on EVERY path —
             // non-OK, oversized, undecodable and thrown alike.
             // The connection was never disconnected, so each
             // banner fetch held its socket until GC/timeout.
             try {
-                // Round 15 Area C (P3-5): each blocking phase is
-                // capped at the time LEFT to the total deadline,
-                // not a fresh 5s/8s window (see
-                // remainingTimeoutMillis).
-                connection.connectTimeout = remainingTimeoutMillis(
-                    deadlineElapsedMillis,
-                    android.os.SystemClock.elapsedRealtime(), 5_000
-                )
-                connection.readTimeout = remainingTimeoutMillis(
-                    deadlineElapsedMillis,
-                    android.os.SystemClock.elapsedRealtime(), 8_000
-                )
-                connection.doInput = true
-                connection.connect()
                 if (android.os.SystemClock.elapsedRealtime() >=
                     deadlineElapsedMillis
                 ) {
@@ -808,6 +855,14 @@ object AnnouncementNotificationHelper {
                     android.os.SystemClock.elapsedRealtime(), 8_000
                 )
                 if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) {
+                    return@runCatching null
+                }
+                val contentType = connection.contentType
+                    ?.substringBefore(';')?.trim()
+                    ?.lowercase()
+                if (contentType != null &&
+                    !contentType.startsWith("image/")
+                ) {
                     return@runCatching null
                 }
                 val bytes = connection.inputStream.use { stream ->

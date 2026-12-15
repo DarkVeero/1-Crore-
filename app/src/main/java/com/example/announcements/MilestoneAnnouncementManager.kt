@@ -125,8 +125,15 @@ object MilestoneAnnouncementManager {
             buttonText = effectiveButtonText,
             buttonAction = if (cleanUrl != null) AnnouncementAction.LINK else AnnouncementAction.NONE,
             buttonUrl = cleanUrl,
-            startAtMillis = nowMillis,
-            endAtMillis = nowMillis + 30L * AnnouncementItem.ONE_DAY_MILLIS,
+            startAtMillis = nowMillis.coerceIn(
+                0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            ),
+            endAtMillis = (nowMillis.coerceIn(
+                0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            ) + 30L * AnnouncementItem.ONE_DAY_MILLIS)
+                .coerceAtMost(
+                    AnnouncementParser.MAX_TIMESTAMP_MILLIS
+                ),
             maxShowsPerDay = 1,
             maxShowsPerWeek = 1,
             priority = priority,
@@ -134,10 +141,15 @@ object MilestoneAnnouncementManager {
         )
     }
 
-    private fun completedKey(userId: String): String {
-        val safeUser = userId.trim().ifBlank { "default" }
-        return "completed_milestones_$safeUser"
-    }
+    // Round 42 Area C (F25): segmented user key,
+    // legacy read-migrates in the getter below.
+    internal fun completedKey(userId: String): String =
+        "completed_milestones_v2_" +
+            AnnouncementFrequencyStore.userKeySegment(userId)
+
+    private fun legacyCompletedKey(userId: String): String =
+        "completed_milestones_" +
+            userId.trim().ifBlank { "default" }
 
     fun getCompletedMilestoneIds(context: Context, userId: String): Set<String> =
         AnnouncementStoreLock.withLock {
@@ -154,8 +166,15 @@ object MilestoneAnnouncementManager {
         // can ever match, so the scan stops once all
         // are found and never parses a mega entry
         // (a huge stored set read whole before).
-        val rawValue = runCatching { prefs.all[key] }
+        var rawValue = runCatching { prefs.all[key] }
             .getOrNull()
+        var fromLegacy = false
+        if (rawValue == null) {
+            rawValue = runCatching {
+                prefs.all[legacyCompletedKey(userId)]
+            }.getOrNull()
+            fromLegacy = rawValue != null
+        }
         if (rawValue != null && rawValue !is Set<*>) {
             prefs.preserveCorruptRaw(key, rawValue)
             return@withLock emptySet()
@@ -182,8 +201,15 @@ object MilestoneAnnouncementManager {
         // reader of the raw set kept seeing the second identity.
         // (Also shrinks a huge/corrupt-entry set to the
         // at-most-3 real completions.)
-        if (normalized != stored) {
-            prefs.edit().putStringSet(key, normalized).apply()
+        if (normalized != stored || fromLegacy) {
+            // Write the new key BEFORE dropping the
+            // legacy one, in one edit.
+            val editor = prefs.edit()
+                .putStringSet(key, normalized)
+            if (fromLegacy) {
+                editor.remove(legacyCompletedKey(userId))
+            }
+            editor.apply()
         }
         normalized
         }

@@ -274,7 +274,11 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
             "salaat", "salawat", "salam", "salaam", "virtue",
             "blessing", "blessings",
             "درود", "فضیلت", "فضائل", "شریف", "پاک",
-            "صلوٰة", "صلوۃ", "صلاۃ", "صلوات", "سلام"
+            "صلوٰة", "صلوۃ", "صلاۃ", "صلوات", "سلام",
+            // Round 42 Area C (F19): definite-article
+            // and izafat generic forms.
+            "الصلاة", "الصلوة", "السلام",
+            "duroodi", "shareefi"
         ).map { stripArabicDiacritics(it.lowercase()) }.toSet()
         private val GENERIC_MATCH_TOKENS =
             GENERIC_MATCH_RAW_TOKENS
@@ -288,8 +292,9 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                 (raw.length > 1 && raw.endsWith('e') &&
                     raw.dropLast(1) in GENERIC_MATCH_RAW_TOKENS)
 
-        // array-contains-any accepts at most 10 values.
-        private const val MAX_QUERY_TOKENS = 10
+        // Round 42 Area C (F19): exact titles past
+        // 10 content tokens truncated mid-title.
+        private const val MAX_QUERY_TOKENS = 16
         // Fix 277 (B-NEW-11): raised from 10 to 30 — the old unordered
         // first-10 could miss the best match entirely (an 11th entry
         // with more keyword hits never reached the scorer). Scoring

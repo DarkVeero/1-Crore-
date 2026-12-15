@@ -680,7 +680,10 @@ object AnnouncementScheduledDispatcher {
     internal fun encodeRetryKey(announcementId: String, versionMillis: Long): String {
         val escaped = announcementId
             .replace("\\", "\\\\").replace("_", "\\_")
-        return "retry2_${escaped}_${versionMillis.coerceAtLeast(0L)}"
+        val version = if (versionMillis in
+            0L..AnnouncementParser.MAX_TIMESTAMP_MILLIS
+        ) versionMillis else 0L
+        return "retry2_${escaped}_$version"
     }
 
     internal fun legacyRetryKey(announcementId: String, versionMillis: Long): String =
@@ -703,7 +706,9 @@ object AnnouncementScheduledDispatcher {
             }
             if (idx <= 0 || idx == body.lastIndex) return null
             val version = body.substring(idx + 1).toLongOrNull() ?: return null
-            if (version < 0L) return null
+            if (version < 0L ||
+                version > AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            ) return null
             val rawId = body.substring(0, idx)
             val out = StringBuilder(rawId.length)
             var j = 0
@@ -725,6 +730,9 @@ object AnnouncementScheduledDispatcher {
             val idx = body.lastIndexOf('_')
             if (idx <= 0 || idx == body.lastIndex) return null
             val version = body.substring(idx + 1).toLongOrNull() ?: return null
+            if (version < 0L ||
+                version > AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            ) return null
             return body.substring(0, idx) to version
         }
         return null
@@ -767,16 +775,28 @@ object AnnouncementScheduledDispatcher {
         // attempt clamps into [0, size] — both keys
         // negative read as attempt -5, passed the spent
         // check, and crashed on RETRY_DELAYS_MILLIS[-5].
-        val attempt = maxOf(
-            prefs.safeGetIntPreserving(key, 0),
-            if (legacyKey != key) {
-                prefs.safeGetIntPreserving(legacyKey, 0)
-            } else {
-                0
-            }
-        ).coerceIn(0, RETRY_DELAYS_MILLIS.size)
+        // Round 42 Area C (F13): leading-zero /
+        // legacy variants of the same id+version
+        // share ONE budget — max attempt wins and
+        // every variant key is removed below.
+        val canonicalVersion = parseRetryKey(key)?.second ?: 0L
+        val variantKeys = prefs.all.keys.asSequence()
+            .take(1_000)
+            .filter { candidate ->
+                val parsed = parseRetryKey(candidate)
+                parsed != null &&
+                    parsed.first == announcementId &&
+                    parsed.second == canonicalVersion
+            }.toList()
+        val attempt = (variantKeys + key + legacyKey)
+            .distinct()
+            .maxOfOrNull {
+                prefs.safeGetIntPreserving(it, 0)
+            }?.coerceIn(0, RETRY_DELAYS_MILLIS.size) ?: 0
         if (attempt >= RETRY_DELAYS_MILLIS.size) return
         val editor = prefs.edit().putInt(key, attempt + 1)
+        variantKeys.filter { it != key }
+            .forEach { editor.remove(it) }
         if (legacyKey != key) editor.remove(legacyKey)
         // Round 3 Area C: retry keys are bounded — one key per
         // id+version accumulated forever (only a successful post
@@ -785,7 +805,8 @@ object AnnouncementScheduledDispatcher {
         // Round 4 Area C (P3): evict oldest-first by the recorded
         // order (re-arming a key moves it to the newest end);
         // legacy keys with no order entry sort oldest.
-        val liveKeys = prefs.all.keys
+        val liveKeys = prefs.all.keys.asSequence()
+            .take(1_000)
             .filter { parseRetryKey(it) != null }.toSet()
         val order = OrderedIdListStore.read(prefs, KEY_RETRY_ORDER, MAX_RETRY_KEYS)
             .filter { it in liveKeys && it != key && it != legacyKey }
@@ -794,8 +815,12 @@ object AnnouncementScheduledDispatcher {
             it != key && it != legacyKey && it !in order
         }
         val evictionQueue = (unordered + order).toMutableList()
-        while (evictionQueue.size >= MAX_RETRY_KEYS) {
-            editor.remove(evictionQueue.removeAt(0))
+        val evictCount = (evictionQueue.size -
+            MAX_RETRY_KEYS + 1).coerceAtLeast(0)
+        if (evictCount > 0) {
+            evictionQueue.take(evictCount)
+                .forEach { editor.remove(it) }
+            evictionQueue.subList(0, evictCount).clear()
         }
         OrderedIdListStore.write(
             editor, KEY_RETRY_ORDER,
@@ -803,7 +828,9 @@ object AnnouncementScheduledDispatcher {
         )
         editor.apply()
         scheduleAlarmManagerTrigger(
-            appContext, announcementId, nowMillis + RETRY_DELAYS_MILLIS[attempt]
+            appContext, announcementId, nowMillis.coerceIn(
+                0L, AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            ) + RETRY_DELAYS_MILLIS[attempt]
         )
         }
     }
@@ -815,8 +842,10 @@ object AnnouncementScheduledDispatcher {
         val editor = prefs.edit()
         // Exact-id parse, never a prefix: clearing "a" must
         // not wipe "a_1"'s attempts (P3-4).
-        val removed = prefs.all.keys
+        val removed = prefs.all.keys.asSequence()
+            .take(1_000)
             .filter { retryKeyBelongsTo(it, announcementId) }
+            .toList()
         removed.forEach { editor.remove(it) }
         OrderedIdListStore.write(
             editor, KEY_RETRY_ORDER,
@@ -894,7 +923,12 @@ object AnnouncementScheduledDispatcher {
     ): Pair<String, AnnouncementAudienceContext> {
         val appContext = context.applicationContext
         val userId = WidgetAndFloatingBridge.resolveUserId(appContext, db, userIdOverride)
-        val todayKey = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
+        val todayKey = Instant.ofEpochMilli(
+            nowMillis.coerceIn(
+                AnnouncementParser.MIN_TIMESTAMP_MILLIS,
+                AnnouncementParser.MAX_TIMESTAMP_MILLIS
+            )
+        ).atZone(zoneId).toLocalDate().toString()
         // Round 13 Area C (P3-4): runCatchingCancellable — plain
         // runCatching swallowed CancellationException from the
         // suspend DAO reads, so a cancelled dispatch kept

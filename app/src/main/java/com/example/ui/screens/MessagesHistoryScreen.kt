@@ -298,6 +298,10 @@ private fun AnnouncementHistoryCard(
                 }
                 val bannerPainter = rememberAsyncImagePainter(
                     model = imageRequest,
+                    imageLoader = remember(context) {
+                        com.example.ui.components
+                            .safeAnnouncementImageLoader(context)
+                    },
                     onError = { imageLoadFailed = true }
                 )
                 Box(

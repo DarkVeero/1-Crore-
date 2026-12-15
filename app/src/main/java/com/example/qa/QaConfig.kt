@@ -167,10 +167,56 @@ internal fun isCacheFresh(cachedAtMillis: Long, nowMillis: Long, ttlMillis: Long
  * owner meant to switch off.
  */
 internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
-    if (!data.containsKey("aiEnabled") || data["aiEnabled"] == null) {
-        return true
+    // Round 42 Area C (F5): ai_enabled read too,
+    // first present (canonical first) wins.
+    for (key in listOf("aiEnabled", "ai_enabled")) {
+        if (data.containsKey(key) && data[key] != null) {
+            return data[key] as? Boolean ?: false
+        }
     }
-    return data["aiEnabled"] as? Boolean ?: false
+    return true
+}
+
+/** Round 42 Area C (F5): language alias table. */
+internal fun canonicalConfigLanguage(raw: String): String? =
+    when (raw.trim().lowercase()
+        .replace('_', '-')) {
+        "ur", "urd", "urdu", "ur-pk" -> "ur"
+        "en", "eng", "english", "en-us", "en-gb" -> "en"
+        "ar", "ara", "arabic", "ar-sa", "ar-eg" -> "ar"
+        else -> {
+            val base = raw.trim().lowercase()
+                .replace('_', '-').substringBefore('-')
+            when (base) {
+                "ur", "en", "ar" -> base
+                else -> null
+            }
+        }
+    }
+
+/**
+ * Absent/empty list = defaults; a NON-EMPTY list
+ * with no recognised language fails closed
+ * (empty), never re-enables all three.
+ */
+internal fun parseConfigLanguages(
+    data: Map<String, Any?>
+): List<String> {
+    val raw = data["languages"] as? List<*>
+        ?: return listOf("ur", "en", "ar")
+    val strings = raw.asSequence().take(20)
+        .mapNotNull { it as? String }
+        .mapNotNull {
+            boundedConfigSpanOrNull(it, 16)
+        }.toList()
+    if (strings.isEmpty()) {
+        return if (raw.isEmpty()) {
+            listOf("ur", "en", "ar")
+        } else emptyList()
+    }
+    return strings.mapNotNull {
+        canonicalConfigLanguage(it)
+    }.distinct()
 }
 
 // Round 12 Area C (owner-decision text): the website pill text
@@ -257,7 +303,13 @@ internal fun boundedConfigString(raw: String?, default: String, maxLength: Int):
     // Round 42 Area A F6: span-judged (see
     // boundedConfigSpanOrNull) — padded-valid kept,
     // mega span takes the default, never a mega trim.
-    boundedConfigSpanOrNull(raw, maxLength) ?: default
+    boundedConfigSpanOrNull(raw, maxLength)
+        // Round 42 Area C (F22): labels/instructions
+        // carry no bidi/format spoof controls.
+        ?.let {
+            com.example.announcements
+                .stripUrlFormatControls(it)
+        }?.takeIf { it.isNotBlank() } ?: default
 
 internal fun boundedConfigUrl(raw: String?, default: String): String =
     // F6: span-judged before the 2,048 reject; an
@@ -359,18 +411,7 @@ object QaConfigStore {
                             data["shareLabel"] as? String,
                             DEFAULT_SHARE_LABEL, MAX_CONFIG_LABEL_LENGTH
                         ),
-                        languages = (data["languages"] as? List<*>)
-                            ?.mapNotNull { it as? String }
-                            // F6: span-judged like every
-                            // other cloud string here.
-                            ?.mapNotNull {
-                                boundedConfigSpanOrNull(
-                                    it,
-                                    MAX_CONFIG_LANGUAGE_LENGTH
-                                )
-                            }
-                            ?.take(MAX_CONFIG_LANGUAGES)
-                            ?.takeIf { it.isNotEmpty() } ?: listOf("ur", "en", "ar"),
+                        languages = parseConfigLanguages(data),
                         websiteButtonText = boundedWebsiteButtonText(
                             data["websiteButtonText"] as? String
                         ),

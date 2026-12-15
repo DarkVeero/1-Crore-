@@ -17,6 +17,7 @@ import com.example.data.local.titleCombinedBookVolumeNumbers
 import com.example.data.local.MAX_BOOK_VOLUME
 import com.example.data.local.SEARCH_NUMBER_WORDS
 import com.example.data.local.boundedBookVolumeNumber
+import com.example.data.local.buildAudienceDarjaQuery
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.calendarYearKeywordParts
 import com.example.data.local.normalizeKeywords
@@ -218,6 +219,50 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // mean both boys and girls (see matchesFilters).
         internal val BOTH_AUDIENCES = setOf("students", "general")
 
+        // Round 42 Area C (F7/F8): ONE quantifier
+        // table and ONE volume-noun table for
+        // stopwords, fetch want-words, nameWordCount
+        // and set detection. Decision: dono/both =
+        // the first TWO volumes (a pair request),
+        // har/each/every = the whole set.
+        internal val SET_QUANTIFIERS = setOf(
+            "tamam", "saari", "sari", "kul", "poori",
+            "puri", "poora", "pura", "poore", "sara",
+            "saara", "saray", "har", "dono", "both",
+            "each", "every", "all", "sab", "sabhi",
+            "mukammal", "complete",
+            "تمام", "ساری", "پوری", "پورا", "پورے",
+            "سارا", "سارے", "ہر", "دونوں", "سب",
+            "کل", "مکمل"
+        ).map { stripArabicDiacritics(it) }.toSet()
+        internal val VOLUME_NOUNS = setOf(
+            "jild", "jilden", "jildain", "jildon",
+            "jildoun", "volume", "volumes", "vol",
+            "vols", "hissa", "hissay", "hissain",
+            "hisse", "hisson", "hissoun", "part",
+            "parts", "set", "sets",
+            "جلد", "جلدیں", "جلدوں", "حصہ", "حصے",
+            "حصوں", "سیٹ", "المجلد", "مجلد", "الجز",
+            "جز"
+        ).map { stripArabicDiacritics(it) }.toSet()
+        // Round 42 Area C (F1/F11): ONE audience
+        // synonym table — parse, filter fallback
+        // and the audience-scoped DAO fetch all read
+        // it, so a synonym the query accepts is a
+        // synonym the fetch can reach.
+        internal val BOYS_AUDIENCE_WORDS = listOf(
+            "boys", "boy", "male", "لڑکوں", "لڑکے",
+            "لڑکا", "طلبہ", "طلبا", "طالب", "بنین",
+            "بوائز", "talaba", "talba", "ladke",
+            "larkay", "larka", "ladka"
+        )
+        internal val GIRLS_AUDIENCE_WORDS = listOf(
+            "girls", "girl", "female", "لڑکیوں",
+            "لڑکیاں", "لڑکی", "طالبات", "طالبہ",
+            "بنات", "خواتین", "گرلز", "talibat",
+            "talibaat", "ladki", "larkiyan", "larki"
+        )
+
         // Same stopwords as QaRepository, plus words that carry no meaning
         // for a book search — "pdf" / "book" / "kitab" describe the WANT,
         // not the book, so they are dropped before the query.
@@ -272,6 +317,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // جلدوں still survived as a name token and
             // poisoned the fetch (حصوں was already here).
             "تمام", "ساری", "پہلی", "جلد", "جلدیں", "جلدوں",
+            // Round 42 Area C (F7/F8): quantifier
+            // family + vol/vols describe the WANT.
+            "poora", "pura", "poore", "sara", "saara",
+            "saray", "har", "dono", "both", "each",
+            "every", "vol", "vols",
+            "پورا", "پورے", "سارا", "سارے", "ہر",
+            "دونوں",
             // Round 38 Area C (NEW-5): Urdu set synonyms
             // (سب/کل/مکمل + سیٹ), same want-word rule.
             "سب", "کل", "مکمل", "سیٹ",
@@ -319,7 +371,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // [jilden] alone, the quantifier the
                 // user typed never reached the fetch.
                 "tamam", "saari", "sari", "kul",
-                "poori", "puri",
+                "poori", "puri", "poora", "pura",
+                "poore", "sara", "saara", "saray",
+                "har", "dono", "both", "each", "every",
+                "پورا", "پورے", "سارا", "سارے", "ہر",
+                "دونوں", "vol", "vols",
                 "all", "pehli", "first",
                 "تمام", "ساری", "پوری", "پہلی",
                 "jild", "jilden", "jildain", "jildon",
@@ -331,7 +387,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "المجلد", "مجلد", "الجز", "جز"
             ).map { stripArabicDiacritics(it) }.toSet()
 
-        private const val MAX_QUERY_TOKENS = 10
+        // Round 42 Area C (F19): exact titles past 10
+        // content tokens truncated mid-title.
+        private const val MAX_QUERY_TOKENS = 16
         private const val MAX_RESULTS = 10
         // Fix 288: in-memory search cache — last 20 queries, 10-min TTL.
         private const val SEARCH_CACHE_MAX_ENTRIES = 20
@@ -508,9 +566,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "عالمیہ دوم" to listOf("عالمیہ ثانیہ"),
                 "خاصہ دوم" to listOf("خاصہ ثانیہ", "khasa doam"),
                 "عالمیہ اول" to listOf("عالمیہ اولٰی", "عالمیہ اولی"),
-                "عامہ دوم" to listOf("aamma doam"),
+                "عامہ دوم" to listOf("aamma doam", "aama doam"),
                 "عالیہ دوم" to listOf("aaliya doam"),
-                "عامہ اول" to listOf("aamma awwal")
+                "عالمیہ دوم" to listOf("aalmiya doam"),
+                "عامہ اول" to listOf("aamma awwal"),
+                // Awwal twins audited (F10): khasa/
+                // aaliya/aalmiya awwal already trigger
+                // in DARJA_ALWAYS_TRIGGERS below.
+                "عالیہ اول" to listOf("aaliya awwal"),
+                "عالمیہ اول" to listOf("aalmiya awwal")
             )
         private val DARJA_ALWAYS_TRIGGERS: List<Pair<String, List<String>>> = listOf(
             // Fix 298: the colloquial ordinal forms ("پہلے سال",
@@ -617,14 +681,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         private val TYPE_WORDS = setOf(
             "notes", "note", "sharh", "sharah", "paper", "papers",
             "past", "guide", "نوٹس", "نوتس", "نوٹ", "شرح", "پیپر",
-            "پیپرز", "گائیڈ"
+            "پیپرز", "گائیڈ",
+            // Round 42 Area C (F25): type synonyms.
+            "shurooh", "shuroo", "solution", "solutions",
+            "hal", "حل", "شروح"
         ).map { stripArabicDiacritics(it) }.toSet()
-        private val AUDIENCE_WORDS = setOf(
-            "boys", "girls", "boy", "girl",
-            "لڑکوں", "لڑکیوں", "لڑکے", "لڑکیاں",
-            "طلبہ", "طالبات", "طلبا",
-            "بوائز", "گرلز", "talaba", "talba", "talibat", "talibaat"
-        ).map { stripArabicDiacritics(it) }.toSet()
+        private val AUDIENCE_WORDS =
+            (BOYS_AUDIENCE_WORDS + GIRLS_AUDIENCE_WORDS)
+                .map { stripArabicDiacritics(it) }.toSet()
         // Single tokens that are darja words, never book words —
         // dropped from the fetch tokens and the named-book tokens.
         private val DARJA_TOKEN_WORDS = setOf(
@@ -839,6 +903,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             content.isEmpty() ->
                 rawTokens.filter {
                     it in SET_FETCH_WANT_WORDS
+                }.ifEmpty {
+                    // Round 42 Area C (F19): an
+                    // all-stopword exact title
+                    // (Kitab / کتاب / The Book)
+                    // tokenized empty and answered
+                    // not-available.
+                    rawTokens.filter {
+                        it in setOf(
+                            "book", "books", "kitab",
+                            "kitaab", "کتاب", "the"
+                        )
+                    }
                 }
             content.all { tok ->
                 tok.all { c -> c.isDigit() } &&
@@ -871,7 +947,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // no count while "bahar 3 set" did. Whole
         // folded tokens, the first-N word table.
         return reversedSetCountWord(query)
-            ?.let { FIRST_N_NUMBER_WORDS[it] }
+            ?.let {
+                if (it == "do") 2
+                else FIRST_N_NUMBER_WORDS[it]
+            }
     }
 
     // Round 40 Area C (NEW5): the number word of a
@@ -890,14 +969,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     ): String? {
         val words = foldedQueryTokens(query)
         for (i in 0 until words.size - 1) {
-            if (words[i] in FIRST_N_NUMBER_WORDS &&
-                words[i + 1] in setOf(
-                    "set", "sets", "سیٹ",
-                    "jilden", "jildain",
-                    "hissay", "hisse",
-                    "parts", "volumes",
-                    "جلدیں", "حصے"
-                )
+            // Round 42 Area C (F8): singular/oblique/
+            // vol nouns count like plurals; Roman
+            // do=2 ONLY beside a volume/set noun
+            // (elsewhere it is the verb/stopword).
+            val isCount = words[i] in FIRST_N_NUMBER_WORDS ||
+                words[i] == "do"
+            if (isCount &&
+                words[i + 1] in VOLUME_NOUNS
             ) return words[i]
         }
         return null
@@ -906,7 +985,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     private fun requestedType(query: String): String? {
         return when {
             containsWordTrigger(query, "شرح") ||
+                containsWordTrigger(query, "شروح") ||
                 containsWordTrigger(query, "sharh", allowPlural = true) ||
+                containsWordTrigger(query, "shurooh") ||
+                containsWordTrigger(query, "shuroo") ||
                 containsWordTrigger(query, "sharah", allowPlural = true) -> "sharh"
             containsWordTrigger(query, "نوٹس") || containsWordTrigger(query, "نوتس") ||
                 containsWordTrigger(query, "notes") ||
@@ -914,6 +996,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             containsWordTrigger(query, "پیپر") ||
                 containsWordTrigger(query, "paper", allowPlural = true) -> "past_paper"
             containsWordTrigger(query, "گائیڈ") ||
+                containsWordTrigger(query, "حل") ||
+                containsWordTrigger(query, "solution", allowPlural = true) ||
                 containsWordTrigger(query, "guide", allowPlural = true) -> "guide"
             else -> null
         }
@@ -1161,30 +1245,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // Fix 295: boys / girls from the query, or null. Urdu: لڑکوں /
     // طلبہ / بوائز (boys), لڑکیوں / طالبات / گرلز (girls).
     internal fun parseAudience(query: String): String? {
-        // Round 31 Area C (P4): both genders named means
-        // BOTH — "boys girls dono" parsed boys-first and
-        // hard-filtered girls' books out of a both
-        // request. Both = no audience restriction (null,
-        // the unfiltered meaning every consumer already
-        // handles). The nominative/singular forms join:
-        // لڑکے / لڑکیاں / طلبا (hamza-less) / boy / girl.
-        val boys = containsWordTrigger(query, "لڑکوں") ||
-            containsWordTrigger(query, "لڑکے") ||
-            containsWordTrigger(query, "طلبہ") ||
-            containsWordTrigger(query, "طلبا") ||
-            containsWordTrigger(query, "بوائز") ||
-            containsWordTrigger(query, "boys") ||
-            containsWordTrigger(query, "boy") ||
-            containsWordTrigger(query, "talaba") ||
-            containsWordTrigger(query, "talba")
-        val girls = containsWordTrigger(query, "لڑکیوں") ||
-            containsWordTrigger(query, "لڑکیاں") ||
-            containsWordTrigger(query, "طالبات") ||
-            containsWordTrigger(query, "گرلز") ||
-            containsWordTrigger(query, "girls") ||
-            containsWordTrigger(query, "girl") ||
-            containsWordTrigger(query, "talibat") ||
-            containsWordTrigger(query, "talibaat")
+        // Round 42 Area C (F11): the shared synonym
+        // table — singular, طالب/طالبہ, بنات/بنین,
+        // خواتین, Roman ladke/ladki/larkay/
+        // larkiyan and male/female parse too.
+        val boys = BOYS_AUDIENCE_WORDS.any {
+            containsWordTrigger(query, it)
+        }
+        val girls = GIRLS_AUDIENCE_WORDS.any {
+            containsWordTrigger(query, it)
+        }
         return when {
             boys && girls -> null
             boys -> "boys"
@@ -1341,8 +1411,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // hard equality below excluded every one of them from
             // a boys/girls search. Blank counts as unstated and
             // falls through to the keyword fallback.
-            val entryAudience = entry.audience?.trim()?.lowercase()
-                ?.takeIf { it.isNotEmpty() }
+            val entryAudience = entry.audience?.trim()
+                ?.lowercase()?.let { raw ->
+                    when (raw) {
+                        in BOYS_AUDIENCE_WORDS -> "boys"
+                        in GIRLS_AUDIENCE_WORDS -> "girls"
+                        else -> raw
+                    }
+                }?.takeIf { it.isNotEmpty() }
             if (entryAudience != null) {
                 if (entryAudience != aud &&
                     entryAudience !in BOTH_AUDIENCES
@@ -1357,7 +1433,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // query parser accepts it (parseAudience) but the
                 // entry fallback missed it, so a girls book whose
                 // keywords say "talibaat" vanished from results.
-                val hits = if (aud == "boys") listOf("boys", "boy", "بوائز", "لڑکوں", "لڑکے", "طلبہ", "طلبا", "talaba", "talba") else listOf("girls", "girl", "گرلز", "لڑکیوں", "لڑکیاں", "طالبات", "talibat", "talibaat")
+                val hits = if (aud == "boys") {
+                    BOYS_AUDIENCE_WORDS
+                } else GIRLS_AUDIENCE_WORDS
                 if (hits.none { containsWordTrigger(haystack, it) }) return false
             }
         }
@@ -1770,7 +1848,45 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                             filters
                         )
                     }.getOrDefault(emptyList())
-                    (darjaEntries + keywordEntries).distinctBy { it.id }
+                    // Round 42 Area C (F1): audience-
+                    // scoped DAO stage — every
+                    // recognised synonym, stored
+                    // audience first, so the minority
+                    // audience reaches the scorer
+                    // however the query spelled it.
+                    val audienceEntries =
+                        if (filters.audience == null) {
+                            emptyList()
+                        } else {
+                            runCatchingCancellable {
+                                val synonyms = (
+                                    if (filters.audience ==
+                                        "boys"
+                                    ) {
+                                        BOYS_AUDIENCE_WORDS
+                                    } else {
+                                        GIRLS_AUDIENCE_WORDS
+                                    }
+                                ).map {
+                                    stripArabicDiacritics(
+                                        it.lowercase()
+                                    )
+                                }.distinct()
+                                bookDao.searchAudienceDarja(
+                                    buildAudienceDarjaQuery(
+                                        filters.darjaLabel,
+                                        if (filters.typeIsHard) {
+                                            filters.requestedType
+                                        } else null,
+                                        filters.audience,
+                                        synonyms,
+                                        MAX_SET_RESULTS
+                                    )
+                                ).map { it.toBookEntry() }
+                            }.getOrDefault(emptyList())
+                        }
+                    (darjaEntries + audienceEntries +
+                        keywordEntries).distinctBy { it.id }
                 } else {
                     darjaEntries
                 }
@@ -2148,18 +2264,25 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             base = stripBareCombinedPhrases(base, combinedVolumes)
         }
         if (ordinalPairVolumes.isNotEmpty()) {
+            // Round 42 Area C (F12): strip the whole
+            // ordinal list/range span, either order —
+            // a triple/range/reversed tail stranded
+            // in the base and never met its twin.
+            val ordinalList =
+                "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "(?:\\s+(?:و|تا)\\s+" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "|\\s+(?:$BOOK_VOLUME_ORDINAL_PATTERN))*"
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                        // Round 41 Area C (NEW4): the و
-                        // is optional — حصہ اول دوم
-                        // strips whole like حصہ اول و
-                        // دوم, else دوم stranded in the
-                        // base and the pair never met
-                        // its twin.
-                        "\\s+(?:و\\s+)?" +
-                        "(?:$BOOK_VOLUME_ORDINAL_PATTERN)"
+                        "\\s*-?\\s*$ordinalList"
+                ),
+                ""
+            ).replace(
+                Regex(
+                    "(?i)$ordinalList\\s+" +
+                        "($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
             )
@@ -2538,79 +2661,20 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
 
     internal fun isSetRequest(query: String): Boolean {
-        // Round 1 Area C: word-boundary triggers — "all" inside
-        // "Allah"/"small" (or "kul" inside "kulliyat") next to a jild
-        // word used to fake a whole-set request.
-        // Round 33 Area C (P3-3): hissa/part name the
-        // set's volumes too — "tamam hissay" / تمام حصے /
-        // "first 3 parts" / "pehli 3 hissay" formed no
-        // set (top-10 unordered, no dedup/cap) while the
-        // بہار شریعت حصہ rows are exactly that set.
-        // Round 34 Area C (F2): Roman oblique plurals
-        // (hisse/jildon/jildoun/hisson/hissoun) name
-        // the set's volumes like jilden/hissay do.
-        val hasVolumeWord = containsWordTrigger(query, "jild") ||
-            containsWordTrigger(query, "jilden") ||
-            containsWordTrigger(query, "jildain") ||
-            containsWordTrigger(query, "jildon") ||
-            containsWordTrigger(query, "jildoun") ||
-            containsWordTrigger(query, "hisse") ||
-            containsWordTrigger(query, "hisson") ||
-            containsWordTrigger(query, "hissoun") ||
-            containsWordTrigger(query, "جلد") ||
-            containsWordTrigger(query, "volume", allowPlural = true) ||
-            containsWordTrigger(query, "hissa") ||
-            containsWordTrigger(query, "hissay") ||
-            containsWordTrigger(query, "hissain") ||
-            containsWordTrigger(query, "part", allowPlural = true) ||
-            containsWordTrigger(query, "حصہ") ||
-            containsWordTrigger(query, "حصے") ||
-            containsWordTrigger(query, "حصوں") ||
-            // Round 35 Area C (F2): جلدوں names the set
-            // like حصوں (explicit, not via جلد substring).
-            containsWordTrigger(query, "جلدوں") ||
-            // Round 36 Area C (C3): the Arabic volume
-            // words name the set too — "تمام الجزء" /
-            // "تمام جزء" formed no set. Token-judged
-            // (folded words), never substring: جز inside
-            // جزیرہ (island) is no volume word.
-            hasArabicVolumeWord(query) ||
-            // Round 38 Area C (NEW-5): "mukammal set" /
-            // "مکمل سیٹ" — the set noun itself names
-            // the volumes. Still gated by a quantifier
-            // below, so a bare "set" is no set request.
-            containsWordTrigger(query, "set") ||
-            containsWordTrigger(query, "sets") ||
-            "سیٹ" in foldedQueryTokens(query)
-        if (!hasVolumeWord) return false
-        // Round 39 Area C (F7): a digit before the set
-        // noun forms the set by itself — "bahar 3 set"
-        // / "3 sets" / "۳ سیٹ" read no set and no
-        // count (top-10 unordered) while "3 jild" /
-        // "pehli 3 jild" did. The digit is the
-        // quantifier; a bare "set" alone still forms
-        // nothing (no digit, no quantifier below).
+        // Round 42 Area C (F7/F8): shared volume-noun
+        // and quantifier tables, whole folded
+        // tokens — poora/sara/har/dono/both/each/
+        // every and پورا/سارا/ہر/دونوں form the set
+        // beside a volume/set noun like tamam does.
+        val tokens = foldedQueryTokens(query)
+        if (tokens.none { it in VOLUME_NOUNS }) {
+            return false
+        }
         if (reversedSetCount(query) != null) return true
-        // Round 38 Area C (NEW-5): sab/sabhi/mukammal/
-        // complete and سب/کل/مکمل are set quantifiers
-        // like tamam — but ONLY beside a volume/set
-        // noun (the gate above): "sab kitab",
-        // "mukammal kitab", "complete book" and
-        // "سبق جلد" / "کلاس جلد" (token-judged Urdu)
-        // form no set.
-        val urduTokens = foldedQueryTokens(query)
-        return containsWordTrigger(query, "tamam") || containsWordTrigger(query, "تمام") ||
-            containsWordTrigger(query, "saari") || containsWordTrigger(query, "sari") ||
-            containsWordTrigger(query, "ساری") || containsWordTrigger(query, "kul") ||
-            containsWordTrigger(query, "all") || containsWordTrigger(query, "poori") ||
-            containsWordTrigger(query, "puri") || containsWordTrigger(query, "پوری") ||
-            containsWordTrigger(query, "pehli") || containsWordTrigger(query, "پہلی") ||
-            containsWordTrigger(query, "first") ||
-            containsWordTrigger(query, "sab") ||
-            containsWordTrigger(query, "sabhi") ||
-            containsWordTrigger(query, "mukammal") ||
-            containsWordTrigger(query, "complete") ||
-            urduTokens.any { it in setOf("سب", "کل", "مکمل") }
+        return tokens.any {
+            it in SET_QUANTIFIERS ||
+                it in setOf("pehli", "first", "پہلی")
+        }
     }
 
     // Fix 270: "pehli 3 jild" / "first 3 volumes" -> 3.
@@ -2630,21 +2694,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // three chapters" and a bare "teen" count nothing.
     private fun firstNumberWordCount(query: String): Int? {
         val words = foldedQueryTokens(query)
-        val volumeWords = setOf(
-            "jild", "jilden", "jildain", "jildon",
-            "jildoun", "volume", "volumes", "hissa",
-            "hissay", "hissain", "hisse", "hisson",
-            "hissoun", "part", "parts", "set", "sets",
-            "جلد", "جلدیں", "جلدوں", "حصہ", "حصے",
-            "حصوں", "سیٹ", "المجلد", "مجلد", "الجز", "جز"
-        )
         for (i in 0 until words.size - 2) {
             if (words[i] !in setOf("pehli", "first", "پہلی")) {
                 continue
             }
-            val count = FIRST_N_NUMBER_WORDS[words[i + 1]]
-                ?: continue
-            if (words[i + 2] in volumeWords) return count
+            val count = if (words[i + 1] == "do") 2
+                else FIRST_N_NUMBER_WORDS[words[i + 1]]
+                    ?: continue
+            if (words[i + 2] in VOLUME_NOUNS) return count
         }
         return null
     }
@@ -2665,7 +2722,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 40 Area C (NEW5): number-word reversed
         // set count ("bahar teen set" = first 3).
         reversedSetCountWord(query)
-            ?.let { return FIRST_N_NUMBER_WORDS[it] }
+            ?.let {
+                return if (it == "do") 2
+                    else FIRST_N_NUMBER_WORDS[it]
+            }
+        // Round 42 Area C (F7) decision: dono/both
+        // beside a volume noun = first two.
+        val folded = foldedQueryTokens(query)
+        if (folded.any { it in VOLUME_NOUNS } &&
+            folded.any {
+                it in setOf("dono", "both", "دونوں")
+            }
+        ) return 2
         val normalized = normalizeUrduDigits(query)
         // Round 29 Area C (P3): decimal captured whole —
         // "pehli 2.5 jild" truncated to first 2; a
@@ -2691,7 +2759,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 39 Area C (F7): the set noun in the
             // reversed count too — "3 set" / "3 sets" /
             // "۳ سیٹ" read no count while "3 jild" did.
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
+            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|volumes|volume|vols|vol|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -3086,61 +3154,47 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // sharh), darja words, audience words, volume words and digits
     // never count as name words.
     private fun nameWordCount(entry: BookEntry): Int {
-        val name = entry.bookName.ifBlank { entry.title }
-        return stripArabicDiacritics(name.lowercase())
-            .split(Regex("[^\\p{L}\\p{N}]+"))
-            .filter { it.isNotEmpty() && it !in TYPE_WORDS &&
-                it !in AUDIENCE_WORDS && it !in DARJA_TOKEN_WORDS &&
-                it !in STOPWORDS &&
-                // Round 41 Area C (NEW9): a single
-                // letter is izafat, not a name word —
-                // "Bahar-e-Shariat" / بہار و شریعت
-                // counted e/و and lost the exact-name
-                // tie-break to a plainer spelling of
-                // the same book. Set want-words are
-                // the WANT, not the name — مکمل/سیٹ/
-                // تمام/set (already stopwords) and
-                // پوری/all (not) penalised the exact
-                // set row the same way.
-                it.length > 1 &&
-                it !in SET_FETCH_WANT_WORDS &&
-                // Round 37 Area C (F8): every folded
-                // ordinal word (bare ثاني/ثالث, Urdu
-                // چہارم..دہم, Roman soum/chaharam) is a
-                // volume word, not a name word — only
-                // the definite Arabic forms below were
-                // excluded before.
-                it !in BOOK_VOLUME_ORDINAL_WORD_SET &&
-                it !in setOf(
-                    "jild", "جلد", "vol", "volume",
-                    // Round 33 Area C (P3-3): hissa/part
-                    // are volume words, not name words.
-                    // Round 34 Area C (F2): oblique
-                    // plurals likewise.
-                    "hissa", "hissay", "hissain", "part", "parts",
-                    "hisse", "jildon", "jildoun",
-                    "hisson", "hissoun",
-                    // Round 35 Area C (F2): جلدیں/جلدوں are
-                    // volume words, not name words.
-                    "جلدیں", "جلدوں",
-                    "حصہ", "حصے", "حصوں",
-                    // Round 36 Area C (C3): the Arabic
-                    // volume words (folded: الجزء ->
-                    // الجز, جزء -> جز) and Arabic volume
-                    // ordinals (الأول -> الاول, الثاني
-                    // -> الثانی, …) are volume words,
-                    // not name words — "صحيح مسلم الجزء
-                    // الثاني" counted 4 name words
-                    // against a 2-word exact name.
-                    "المجلد", "مجلد", "الجز", "جز",
-                    "الاول", "الثانی", "الثالث", "الرابع",
-                    "الخامس", "السادس", "السابع", "الثامن",
-                    "التاسع", "العاشر"
-                ) &&
-                it.none { ch -> ch.isDigit() }
-            }
-            .distinct()
-            .size
+        // Round 42 Area C (F9): generic bookName
+        // ("Books"/"Book"/"Kitab"/کتاب, 28 shipped
+        // rows) is absent — fall back to the title;
+        // a name with no content words never wins
+        // the tie-break with zero. Only izafat
+        // single letters (e/و) drop; other single
+        // letters are real title words.
+        fun countOf(name: String): Int =
+            stripArabicDiacritics(name.lowercase())
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.isNotEmpty() &&
+                    it !in TYPE_WORDS &&
+                    it !in AUDIENCE_WORDS &&
+                    it !in DARJA_TOKEN_WORDS &&
+                    it !in STOPWORDS &&
+                    it !in setOf("e", "و") &&
+                    it !in SET_FETCH_WANT_WORDS &&
+                    it !in BOOK_VOLUME_ORDINAL_WORD_SET &&
+                    it !in VOLUME_NOUNS &&
+                    it !in setOf(
+                        "الاول", "الثانی", "الثالث",
+                        "الرابع", "الخامس", "السادس",
+                        "السابع", "الثامن", "التاسع",
+                        "العاشر"
+                    ) &&
+                    it.none { ch -> ch.isDigit() }
+                }
+                .distinct()
+                .size
+        val generic = setOf(
+            "books", "book", "kitab", "kitaab", "کتاب"
+        )
+        val bookName = entry.bookName.trim()
+        val fromBookName = if (
+            stripArabicDiacritics(bookName.lowercase())
+                in generic
+        ) 0 else countOf(bookName)
+        val count = if (fromBookName > 0) {
+            fromBookName
+        } else countOf(entry.title)
+        return if (count > 0) count else 999
     }
 
     internal fun scoreEntries(

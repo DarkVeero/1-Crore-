@@ -139,15 +139,18 @@ internal enum class QaAnswerLang(val label: String) {
 // picker shows. Unknown codes are ignored; an empty/unreadable list
 // falls back to all three languages, never to an empty picker.
 internal fun configuredAnswerLangs(config: QaConfig): List<QaAnswerLang> {
-    val mapped = config.languages.mapNotNull { code ->
-        when (code.trim().lowercase()) {
+    // Round 42 Area C (F5): aliases canonicalise;
+    // an explicitly empty/unrecognised restriction
+    // fails closed (empty picker), never all three.
+    if (config.languages.isEmpty()) return emptyList()
+    return config.languages.mapNotNull { code ->
+        when (com.example.qa.canonicalConfigLanguage(code)) {
             "ur" -> QaAnswerLang.URDU
             "en" -> QaAnswerLang.ENGLISH
             "ar" -> QaAnswerLang.ARABIC
             else -> null
         }
     }.distinct()
-    return mapped.ifEmpty { QaAnswerLang.values().toList() }
 }
 
 // Round 24 Area C (P3): auto-detect must not bypass the
@@ -161,7 +164,7 @@ internal fun clampConfiguredAnswerLang(
     config: QaConfig
 ): QaAnswerLang {
     val configured = configuredAnswerLangs(config)
-    return if (detected in configured) detected else configured.first()
+    return if (detected in configured) detected else configured.firstOrNull() ?: QaAnswerLang.URDU
 }
 
 // Fix 293: the topic row's title follows the picked language like
@@ -329,9 +332,13 @@ internal object AskHistoryStore {
         val items = mutableListOf<AskHistoryItem>()
         var start = 0
         var linesScanned = 0
+        // Round 42 Area C (F14): garbage head must
+        // not hide the valid tail — scan until
+        // MAX_HISTORY valid, bounded by total size.
         while (start <= raw.length &&
+            start <= 2_000_000 &&
             items.size < MAX_HISTORY &&
-            linesScanned < MAX_HISTORY * 5
+            linesScanned < 100_000
         ) {
             val newline = raw.indexOf('\n', start)
             val lineEnd = if (newline < 0) raw.length else newline
@@ -361,7 +368,7 @@ internal object AskHistoryStore {
             if (newline < 0) break
             start = newline + 1
         }
-        return items
+        return items.distinctBy { it.mode to it.query }
     }
 
     private const val MAX_LINE_CHARS = 4_096
@@ -468,6 +475,15 @@ internal fun isAllowedAskLink(url: String): Boolean {
     // validate every label; no userinfo, no backslash anywhere
     // (browsers treat it as a path separator).
     if ('\\' in clean) return false
+    // Round 42 Area C (F25): nested scheme in the
+    // authority is a spoof, never a host.
+    val authority = clean.substringAfter("://", "")
+        .substringBefore('/').substringBefore('?')
+        .substringBefore('#')
+    if (authority.contains("://") ||
+        authority.equals("https", true) ||
+        authority.equals("http", true)
+    ) return false
     // Round 40 Area C (NEW9): judge the encoded
     // form, like the announcement validator — a
     // non-ASCII path/query/fragment IRI is a real
@@ -2861,6 +2877,7 @@ private fun BookCard(
     answerLang: QaAnswerLang,
     onTopic: (() -> Unit)? = null
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val palette = AppThemeColors.palette
     val typeLabel = when (entry.type) {
         "sharh" -> "Sharh"
@@ -2919,6 +2936,9 @@ private fun BookCard(
                         model = percentEncodeNonAsciiUrlSuffix(
                             entry.coverUrl
                         ) ?: entry.coverUrl.trim(),
+                        imageLoader = remember {
+                            safeAnnouncementImageLoader(context)
+                        },
                         contentDescription = entry.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

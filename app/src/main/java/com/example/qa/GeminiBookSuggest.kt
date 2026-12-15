@@ -66,15 +66,19 @@ object GeminiBookSuggest {
     // fullwidth brackets, and sibling instruction tags
     // (<system>, <instruction>, …). All are neutralised.
     private val DELIMITER_TAG = Regex(
-        "(?i)(?:<|&lt;|\\uFF1C)\\s*/?\\s*" +
+        "(?i)(?:<|&lt;|&#0*60;|&#x0*3c;|\\uFF1C)\\s*/?\\s*" +
             "(?:user[\\s_-]*request|system|instruction|instructions|" +
-            "assistant|human|prompt)\\b[^>\\uFF1E]*?(?:>|&gt;|\\uFF1E)"
+            "assistant|human|prompt)\\b" +
+            "(?:[^>\\uFF1E]*?(?:>|&gt;|&#0*62;|&#x0*3e;|\\uFF1E)|[^>\\uFF1E]*$)"
     )
 
     internal fun sanitizePromptData(text: String, maxChars: Int = MAX_QUERY_CHARS): String =
-        text.replace(DELIMITER_TAG, "[data]")
-            // Round 14 Area C (P3-2): surrogate-safe — a plain
-            // take split an emoji pair at the boundary.
+        // Round 42 Area C (F22): bound BEFORE regex
+        // work; strip format/bidi spoof controls so
+        // a zero-width-split tag cannot hide.
+        com.example.announcements.stripUrlFormatControls(
+            text.truncateSurrogateSafe(maxChars + 512)
+        ).replace(DELIMITER_TAG, "[data]")
             .truncateSurrogateSafe(maxChars)
 
     // Round 4 Area C (P3): stored ids were printed raw into the
@@ -102,8 +106,11 @@ object GeminiBookSuggest {
     ): List<String> {
         val aliasToId = promptAliases(items).toMap()
         val listedIds = aliasToId.values.toSet()
-        return returned.mapNotNull { raw ->
-            val clean = raw.trim()
+        return returned.take(100).mapNotNull { raw ->
+            val clean = com.example.announcements
+                .stripUrlFormatControls(
+                    raw.truncateSurrogateSafe(256)
+                ).trim()
             aliasToId[clean] ?: clean.takeIf { it in listedIds }
         }.distinct()
     }
@@ -150,6 +157,8 @@ object GeminiBookSuggest {
             throw e
         } catch (e: Exception) {
             emptyList()
+        } catch (e: StackOverflowError) {
+            emptyList()
         }
     }
 
@@ -187,6 +196,8 @@ object GeminiBookSuggest {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            emptyList()
+        } catch (e: StackOverflowError) {
             emptyList()
         }
     }
@@ -233,6 +244,8 @@ object GeminiBookSuggest {
             throw e
         } catch (e: Exception) {
             UnderstoodQuery()
+        } catch (e: StackOverflowError) {
+            UnderstoodQuery()
         }
     }
 
@@ -240,6 +253,7 @@ object GeminiBookSuggest {
     // reply (it sometimes adds fences or a short line around it). Ids are
     // filtered to the given items — an invented id never survives.
     internal fun parseUnderstood(reply: String, knownIds: Set<String>): UnderstoodQuery {
+        if (reply.length > 262_144) return UnderstoodQuery()
         val start = reply.indexOf('{')
         val end = reply.lastIndexOf('}')
         if (start < 0 || end <= start) return UnderstoodQuery()
@@ -249,22 +263,35 @@ object GeminiBookSuggest {
             // literal "null" via optString — skip them, and cap
             // term length.
             val terms = obj.optJSONArray("terms")?.let { array ->
-                (0 until array.length())
+                (0 until minOf(array.length(), 100))
                     .filter { !array.isNull(it) }
                     .mapNotNull {
-                        array.optString(it).trim().truncateSurrogateSafe(80).takeIf { t -> t.isNotEmpty() }
+                        com.example.announcements
+                            .stripUrlFormatControls(
+                                array.optString(it)
+                                    .truncateSurrogateSafe(256)
+                            ).trim().truncateSurrogateSafe(80)
+                            .takeIf { t -> t.isNotEmpty() }
                     }
             }.orEmpty()
             val ids = obj.optJSONArray("ids")?.let { array ->
-                (0 until array.length())
+                (0 until minOf(array.length(), 100))
                     .filter { !array.isNull(it) }
-                    .mapNotNull { array.optString(it).trim().takeIf { t -> t.isNotEmpty() } }
+                    .mapNotNull {
+                        com.example.announcements
+                            .stripUrlFormatControls(
+                                array.optString(it)
+                                    .truncateSurrogateSafe(256)
+                            ).trim().takeIf { t -> t.isNotEmpty() }
+                    }
             }.orEmpty()
             UnderstoodQuery(
                 terms = terms.distinct().take(8),
                 ids = ids.filter { it in knownIds }.distinct()
             )
         } catch (e: Exception) {
+            UnderstoodQuery()
+        } catch (e: StackOverflowError) {
             UnderstoodQuery()
         }
     }
@@ -367,10 +394,16 @@ object GeminiBookSuggest {
     internal fun concatGeminiPartsText(parts: org.json.JSONArray?): String {
         if (parts == null) return ""
         val out = StringBuilder()
-        for (i in 0 until parts.length()) {
+        for (i in 0 until minOf(parts.length(), 100)) {
+            if (out.length >= 65_536) break
             val part = parts.optJSONObject(i) ?: continue
             if (part.isNull("text")) continue
-            out.append(part.optString("text"))
+            out.append(
+                part.optString("text")
+                    .truncateSurrogateSafe(
+                        65_536 - out.length
+                    )
+            )
         }
         return out.toString()
     }
@@ -378,20 +411,28 @@ object GeminiBookSuggest {
     // Pulls the JSON array out of Gemini's reply (it sometimes adds
     // fences or a short line around the array) and returns the titles.
     internal fun parseTitles(reply: String, maxItems: Int = MAX_SUGGESTED_TITLES): List<String> {
+        if (reply.length > 262_144) return emptyList()
         val start = reply.indexOf('[')
         val end = reply.lastIndexOf(']')
         if (start < 0 || end <= start) return emptyList()
         val raw = reply.substring(start, end + 1)
         return try {
             val array = org.json.JSONArray(raw)
-            (0 until array.length())
+            (0 until minOf(array.length(), 100))
                 .filter { !array.isNull(it) }
                 .mapNotNull {
-                    array.optString(it).trim().truncateSurrogateSafe(200).takeIf { t -> t.isNotEmpty() }
+                    com.example.announcements
+                        .stripUrlFormatControls(
+                            array.optString(it)
+                                .truncateSurrogateSafe(512)
+                        ).trim().truncateSurrogateSafe(200)
+                        .takeIf { t -> t.isNotEmpty() }
                 }
                 .distinct()
                 .take(maxItems)
         } catch (e: Exception) {
+            emptyList()
+        } catch (e: StackOverflowError) {
             emptyList()
         }
     }

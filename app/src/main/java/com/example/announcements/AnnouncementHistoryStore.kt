@@ -46,7 +46,7 @@ object AnnouncementHistoryStore {
     internal fun boundedRecordedAtMillis(
         recordedAtMillis: Long,
         nowMillis: Long = System.currentTimeMillis()
-    ): Long = recordedAtMillis.coerceIn(0L, nowMillis)
+    ): Long = recordedAtMillis.coerceIn(0L, maxOf(nowMillis, 0L))
 
     internal fun boundedHistoryStatus(status: String?): String =
         when (status?.trim()?.lowercase()) {
@@ -79,12 +79,16 @@ object AnnouncementHistoryStore {
         val raw = runCatching { prefs.all[key] }
             .getOrNull() ?: return
         val corrupt = when (raw) {
-            is String -> raw.isNotBlank() && try {
-                JSONArray(raw)
-                false
-            } catch (_: Exception) {
-                true
-            }
+            is String -> raw.isNotBlank() && (
+                raw.length > 4_000_000 || try {
+                    JSONArray(raw)
+                    false
+                } catch (_: Exception) {
+                    true
+                } catch (_: StackOverflowError) {
+                    true
+                }
+            )
             else -> true
         }
         if (corrupt) prefs.preserveCorruptRaw(key, raw)
@@ -109,19 +113,22 @@ object AnnouncementHistoryStore {
         editor.putString(key, arr.toString())
     }
 
-    private val _historyUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    private val _historyUpdates = MutableSharedFlow<String>(extraBufferCapacity = 128)
     val historyUpdates: SharedFlow<String> = _historyUpdates.asSharedFlow()
 
     // Fix R3-A-P3-2 (Round 3): ids the owner deleted, so an on-screen
     // popup for one can be dismissed at once. The FCM service has no
     // path to the ViewModel — this flow is it.
-    private val _deletedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    // Round 42 Area C (F24): delete/pause bursts
+    // must not drop — a retract burst past 32 lost
+    // dismissals and left deleted popups on screen.
+    private val _deletedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 512)
     val deletedAnnouncementIds: SharedFlow<String> = _deletedAnnouncementIds.asSharedFlow()
 
     // Fix 118 (Round 6 S6-P3-2): a pause retract dismisses an on-screen
     // popup at once. Unlike the delete flow, NOTHING is purged — the
     // history entry stays (the doc still exists and reappears on unpause).
-    private val _pausedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    private val _pausedAnnouncementIds = MutableSharedFlow<String>(extraBufferCapacity = 512)
     val pausedAnnouncementIds: SharedFlow<String> = _pausedAnnouncementIds.asSharedFlow()
 
     fun emitPausedAnnouncementId(announcementId: String) {
@@ -129,10 +136,16 @@ object AnnouncementHistoryStore {
         _pausedAnnouncementIds.tryEmit(announcementId)
     }
 
-    private fun historyKey(userId: String): String {
-        val safeUser = userId.trim().ifBlank { "default" }
-        return "history_items_$safeUser"
-    }
+    // Round 42 Area C (F3/F25): segmented user keys
+    // like the frequency store; legacy keys
+    // read-migrate once.
+    internal fun historyKey(userId: String): String =
+        "history_items_v2_" +
+            AnnouncementFrequencyStore.userKeySegment(userId)
+
+    private fun legacyHistoryKey(userId: String): String =
+        "history_items_" +
+            userId.trim().ifBlank { "default" }
 
     // Fix 147 (Round 9 L4-P1-4): local tombstones for deleted
     // announcements. The merge re-adds cloud-only entries, so without a
@@ -152,10 +165,13 @@ object AnnouncementHistoryStore {
     // A versioned tombstone blocks only its own-or-older version; a
     // newer version flows. Bare entries (deletes, and expiry purges
     // written by older builds) stay permanent.
-    private fun tombstoneKey(userId: String): String {
-        val safeUser = userId.trim().ifBlank { "default" }
-        return "history_tombstones_$safeUser"
-    }
+    internal fun tombstoneKey(userId: String): String =
+        "history_tombstones_v2_" +
+            AnnouncementFrequencyStore.userKeySegment(userId)
+
+    private fun legacyTombstoneKey(userId: String): String =
+        "history_tombstones_" +
+            userId.trim().ifBlank { "default" }
 
     /** Raw tombstone entries: "id" (permanent delete) or
      * "id:version" (expiry; version may be 0 for an unstamped
@@ -164,12 +180,31 @@ object AnnouncementHistoryStore {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         // Round 41 Area C (NEW6): versioned read —
         // corrupt entries filter before the cap.
-        return LinkedHashSet(
-            OrderedIdListStore.read(
-                prefs, tombstoneKey(userId), MAX_TOMBSTONES,
-                versionedAnnouncementIds = true
-            )
+        val current = OrderedIdListStore.read(
+            prefs, tombstoneKey(userId), MAX_TOMBSTONES,
+            versionedAnnouncementIds = true
         )
+        val legacy = OrderedIdListStore.read(
+            prefs, legacyTombstoneKey(userId),
+            MAX_TOMBSTONES,
+            versionedAnnouncementIds = true
+        )
+        if (legacy.isEmpty()) {
+            return LinkedHashSet(current)
+        }
+        // Merge both (write-first paths may have
+        // created the new key before migration).
+        val merged = (current + legacy).distinct()
+            .takeLast(MAX_TOMBSTONES)
+        val editor = prefs.edit()
+        OrderedIdListStore.write(
+            editor, tombstoneKey(userId), merged,
+            MAX_TOMBSTONES,
+            versionedAnnouncementIds = true
+        )
+        editor.remove(legacyTombstoneKey(userId))
+            .apply()
+        return LinkedHashSet(merged)
     }
 
     // Round 13 Area C (P3-11): last-colon parse — an id with
@@ -203,7 +238,8 @@ object AnnouncementHistoryStore {
         entries: Set<String>,
         announcementId: String,
         versionMillis: Long
-    ): Boolean = entries.any { entry ->
+    ): Boolean = entries.asSequence().take(1_000)
+        .any { entry ->
         if (tombstoneEntryId(entry) != announcementId) {
             false
         } else {
@@ -234,7 +270,7 @@ object AnnouncementHistoryStore {
         // was cancelled. Corrupt = empty for that key
         // only; every other key still derives its ids.
         val keys = runCatching { prefs.all.keys }.getOrDefault(emptySet())
-        for (key in keys) {
+        for (key in keys.take(200)) {
             // Round 37 Area C (F3): a preserved corrupt
             // copy is never a source. The prefix scan
             // matched history_items_<uid>#corrupt_raw
@@ -251,9 +287,15 @@ object AnnouncementHistoryStore {
                     val raw = runCatching {
                         prefs.safeGetString(key, null)
                     }.getOrNull() ?: continue
+                    if (raw.length > 4_000_000) {
+                        prefs.preserveCorruptRaw(key, raw)
+                        continue
+                    }
                     try {
                         val arr = JSONArray(raw)
-                        for (i in 0 until arr.length()) {
+                        for (i in 0 until minOf(
+                            arr.length(), 500
+                        )) {
                             val annObj = arr.optJSONObject(i)
                                 ?.optJSONObject("announcement")
                                 ?: continue
@@ -514,19 +556,41 @@ object AnnouncementHistoryStore {
         // future/Long.MAX stamp pinned its entry on top
         // forever; a huge status rode every write).
         val key = historyKey(userId)
-        val rawValue = runCatching { prefs.all[key] }
-            .getOrNull() ?: return emptyList()
+        var rawValue = runCatching { prefs.all[key] }
+            .getOrNull()
+        if (rawValue == null) {
+            val legacyKey = legacyHistoryKey(userId)
+            rawValue = runCatching { prefs.all[legacyKey] }
+                .getOrNull()
+            if (rawValue != null) {
+                if (rawValue !is String) {
+                    prefs.preserveCorruptRaw(key, rawValue)
+                    prefs.edit().remove(legacyKey).apply()
+                    return emptyList()
+                }
+                prefs.edit().putString(key, rawValue)
+                    .remove(legacyKey).apply()
+            }
+        }
+        if (rawValue == null) return emptyList()
         val raw = rawValue as? String
         if (raw == null) {
             prefs.preserveCorruptRaw(key, rawValue)
             return emptyList()
         }
         if (raw.isBlank()) return emptyList()
+        if (raw.length > 4_000_000) {
+            prefs.preserveCorruptRaw(key, raw)
+            return emptyList()
+        }
         val nowMillis = System.currentTimeMillis()
         return try {
             val arr = JSONArray(raw)
+            if (arr.length() > 500) {
+                prefs.preserveCorruptRaw(key, raw)
+            }
             buildList {
-                for (i in 0 until arr.length()) {
+                for (i in 0 until minOf(arr.length(), 500)) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val annObj = obj.optJSONObject("announcement") ?: continue
                     val item = AnnouncementItem.fromJsonObject(annObj) ?: continue
@@ -565,6 +629,9 @@ object AnnouncementHistoryStore {
         } catch (_: Exception) {
             prefs.preserveCorruptRaw(key, raw)
             emptyList()
+        } catch (_: StackOverflowError) {
+            prefs.preserveCorruptRaw(key, raw)
+            emptyList()
         }
     }
 
@@ -591,7 +658,7 @@ object AnnouncementHistoryStore {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = JSONArray()
-        entries
+        entries.take(500)
             // Round 36 Area C (C6): never re-serialize an
             // unvalidated stamp/status (see bounded()).
             .map { it.bounded() }
@@ -694,7 +761,7 @@ object AnnouncementHistoryStore {
         // keeps the first copy (stable).
         val distinctCloud = buildList {
             val indexById = mutableMapOf<String, Int>()
-            cloudAnnouncements.forEach { item ->
+            cloudAnnouncements.take(500).forEach { item ->
                 if (item.id.isBlank()) return@forEach
                 val existingIndex = indexById[item.id]
                 if (existingIndex == null) {
@@ -708,10 +775,13 @@ object AnnouncementHistoryStore {
             }
         }
         val cloudIds = distinctCloud.map { it.id }.toSet()
+        // Round 42 Area C (F24): map lookup, never
+        // O(local x cloud) first{} scans.
+        val cloudById = distinctCloud.associateBy { it.id }
 
         val keptLocal = buildList {
             val seenLocalIds = mutableSetOf<String>()
-            localEntries.forEach { entry ->
+            localEntries.take(500).forEach { entry ->
                 val id = entry.announcement.id
                 if (id.isBlank() || !seenLocalIds.add(id)) return@forEach
                 // Fix 147 (Round 9 L4-P1-4): a tombstoned id never stays,
@@ -758,7 +828,7 @@ object AnnouncementHistoryStore {
                     // after a correction — keep only the local status and
                     // recorded time, so a user who saw v1 does not keep
                     // reading the superseded title/body in history.
-                    val cloudItem = distinctCloud.first { it.id == id }
+                    val cloudItem = cloudById.getValue(id)
                     // Round 30 Area C (P3): version-compare
                     // like the record path — a stale cloud
                     // fetch (v1) reverted a newer local copy
