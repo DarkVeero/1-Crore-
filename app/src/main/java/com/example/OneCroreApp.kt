@@ -75,13 +75,18 @@ class OneCroreApp : Application(), Configuration.Provider {
                 com.example.announcements.AnnouncementScheduledDispatcher.reschedulePendingAnnouncements(this@OneCroreApp)
             }.onFailure { Log.w(TAG, "Startup: pending-announcement reschedule failed", it) }
             runCatching {
-                val repo = com.example.data.DuroodRepository(
-                    localDb = com.example.data.local.AppDatabase.getInstance(this@OneCroreApp),
-                    firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(),
-                    auth = com.google.firebase.auth.FirebaseAuth.getInstance()
-                )
+                // Round 9 Area A (flagged): the secondary
+                // constructor is the one wired to the NAMED
+                // Firestore database + appContext. The old
+                // primary-constructor call used the DEFAULT
+                // Firestore instance (the app's data lives in
+                // the named DB, so the startup retry wrote to
+                // the wrong database) and a null appContext,
+                // which made the repository's deletion guard
+                // a no-op on this path.
+                val repo = com.example.data.DuroodRepository(this@OneCroreApp)
                 repo.retryPendingAnnouncementCloudWrites(this@OneCroreApp)
-            }
+            }.onFailure { Log.w(TAG, "Startup: pending announcement retry failed", it) }
         }
     }
 

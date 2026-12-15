@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDate
 
 data class WidgetCountsSnapshot(
@@ -63,6 +64,11 @@ object WidgetAndFloatingBridge {
     // could expire mid-delete and taps/reminders resumed
     // under the account being wiped.
     const val DELETE_TOTAL_BUDGET_MILLIS = 7L * 60L * 1000L
+    // Round 9 Area A P2: begin's wait for an in-flight tap
+    // write is bounded — a wedged holder used to hang the
+    // delete tap forever with the pending guard published.
+    // A tap write is one short Room increment; 5s is generous.
+    internal const val BEGIN_DELETION_WAIT_MILLIS = 5_000L
 
     // Round 7 Area A P2: check-write races. A bare
     // isDeletionInProgress check followed by a write let the
@@ -104,14 +110,34 @@ object WidgetAndFloatingBridge {
             // the guard. The holder never needs the main thread.
             // A tap starting during the wait sees the pending uid
             // above and refuses instead of queueing a write.
-            runBlocking { deletionWriteMutex.withLock { } }
+            val settled = runBlocking {
+                withTimeoutOrNull(BEGIN_DELETION_WAIT_MILLIS) {
+                    deletionWriteMutex.withLock { }
+                    true
+                }
+            } ?: false
+            if (!settled) {
+                throw IllegalStateException(
+                    "Account deletion could not start — please try again."
+                )
+            }
             synchronized(deletionGuardLock) {
-                context.applicationContext
+                // Round 9 Area A P2: commit() result honoured —
+                // a failed commit meant NO persisted guard while
+                // the delete proceeded as if widget/reminder/
+                // background paths were fenced. Fail the begin
+                // so the caller aborts before anything destructive.
+                val committed = context.applicationContext
                     .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putString(KEY_DELETING_USER_ID, userId)
                     .putLong(KEY_DELETING_SINCE_MILLIS, System.currentTimeMillis())
                     .commit()
+                if (!committed) {
+                    throw IllegalStateException(
+                        "Account deletion could not start — please try again."
+                    )
+                }
                 if (pendingDeletionUserId == userId) {
                     pendingDeletionUserId = null
                 }
@@ -131,18 +157,26 @@ object WidgetAndFloatingBridge {
         }
     }
 
-    fun endAccountDeletion(context: Context, userId: String) {
+    /**
+     * Clears the guard. Returns false when the persisted clear
+     * could not be committed (after one retry) — the guard then
+     * stands until its expiry, which callers must not mistake
+     * for a clean release. Round 9 Area A P2: the commit()
+     * result used to be ignored here too.
+     */
+    fun endAccountDeletion(context: Context, userId: String): Boolean {
         synchronized(deletionGuardLock) {
             if (pendingDeletionUserId == userId) {
                 pendingDeletionUserId = null
             }
             val prefs = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return
-            prefs.edit()
+            if (prefs.getString(KEY_DELETING_USER_ID, null) != userId) return true
+            fun clearOnce(): Boolean = prefs.edit()
                 .remove(KEY_DELETING_USER_ID)
                 .remove(KEY_DELETING_SINCE_MILLIS)
                 .commit()
+            return clearOnce() || clearOnce()
         }
     }
 

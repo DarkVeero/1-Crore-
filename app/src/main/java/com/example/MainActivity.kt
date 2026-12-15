@@ -28,6 +28,19 @@ import com.example.widget.OneCroreWidgetProvider
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 
+/**
+ * Round 9 Area A P3: a widget action is honoured only on the
+ * fresh delivery that carried it, for the account signed in at
+ * that moment. Reading it on every onCreate replayed the stale
+ * intent after recreation, and holding it while signed out let
+ * it execute after a later sign-in (possibly another account).
+ */
+internal fun widgetActionAcceptable(
+    isFreshCreate: Boolean,
+    isSignedIn: Boolean,
+    action: String?
+): String? = action?.takeIf { isFreshCreate && isSignedIn }
+
 class MainActivity : ComponentActivity() {
     private var pendingVerificationCode by mutableStateOf<String?>(null)
     private var pendingWidgetAction by mutableStateOf<String?>(null)
@@ -45,7 +58,12 @@ class MainActivity : ComponentActivity() {
         ThemePreferenceStore.reloadFromDevicePrefs(this)
         pendingVerificationCode = extractVerificationOobCode(intent?.data)
         // Round 3 Area A P3: token-verified widget action only.
-        pendingWidgetAction = OneCroreWidgetProvider.verifiedWidgetAction(this, intent)
+        // Round 9 Area A P3: fresh create + signed in only (see
+        // widgetActionAcceptable), and the extra is consumed
+        // from the intent so a recreation cannot replay it.
+        pendingWidgetAction = consumeWidgetAction(
+            intent, isFreshCreate = savedInstanceState == null
+        )
         pendingAnnouncementRequest = AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)
         pendingOpenUpdateInstall = intent?.getBooleanExtra(
             UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
@@ -124,11 +142,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun consumeWidgetAction(
+        intent: Intent?,
+        isFreshCreate: Boolean
+    ): String? {
+        val action = OneCroreWidgetProvider.verifiedWidgetAction(this, intent)
+        // Consume either way: the launch intent must never carry
+        // a widget action into a later recreation.
+        intent?.removeExtra(OneCroreWidgetProvider.EXTRA_WIDGET_ACTION)
+        val isSignedIn = runCatching {
+            Firebase.auth.currentUser?.uid
+        }.getOrNull()?.isNotBlank() == true
+        return widgetActionAcceptable(isFreshCreate, isSignedIn, action)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingVerificationCode = extractVerificationOobCode(intent.data)
-        OneCroreWidgetProvider.verifiedWidgetAction(this, intent)?.let { action ->
+        consumeWidgetAction(intent, isFreshCreate = true)?.let { action ->
             pendingWidgetAction = action
         }
         AnnouncementNotificationHelper.extractLaunchRequestFromIntent(intent)?.let { request ->

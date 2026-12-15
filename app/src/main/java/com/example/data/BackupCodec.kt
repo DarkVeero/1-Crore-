@@ -365,6 +365,32 @@ object BackupCodec {
         return root.toString(2)
     }
 
+    /**
+     * Round 9 Area A P3: exact bounded integer read. JSONObject
+     * optInt truncates through Number.intValue(), so a crafted
+     * 4294967297 (2^32 + 1) wrapped to 1 and passed the range
+     * check. Only an exact integral value inside [range] counts;
+     * fractional, non-finite and out-of-range values are dropped.
+     */
+    internal fun boundedInt(obj: JSONObject, key: String, range: IntRange): Int? {
+        val raw = obj.opt(key) ?: return null
+        val value: Long = when (raw) {
+            is Number -> {
+                val asDouble = raw.toDouble()
+                if (!asDouble.isFinite() || asDouble % 1.0 != 0.0) return null
+                // Reject before toLong() can saturate/wrap.
+                if (asDouble < range.first.toDouble() ||
+                    asDouble > range.last.toDouble()
+                ) return null
+                raw.toLong()
+            }
+            is String -> raw.trim().toLongOrNull() ?: return null
+            else -> return null
+        }
+        return value.takeIf { it in range.first.toLong()..range.last.toLong() }
+            ?.toInt()
+    }
+
     fun decode(jsonText: String): BackupPayload {
         val root = JSONObject(jsonText)
         val exportedAtMillis = root.optLong("exportedAtMillis", 0L)
@@ -421,10 +447,11 @@ object BackupCodec {
                         dayLastSyncedCountsMap.remove(dateKey)
                     }
                     // R4-C9: a day's own target, when recorded.
-                    val dayTarget = item.optInt("dailyTarget", 0)
-                    if (item.has("dailyTarget") &&
-                        dayTarget in 1..10_000_000
-                    ) {
+                    // Round 9 Area A P3: optInt truncates a
+                    // crafted >2^31 value (4294967297 -> 1) into
+                    // range — read it bounded instead.
+                    val dayTarget = boundedInt(item, "dailyTarget", 1..10_000_000)
+                    if (dayTarget != null) {
                         dayDailyTargetsMap[dateKey] = dayTarget
                     } else {
                         dayDailyTargetsMap.remove(dateKey)
@@ -564,11 +591,13 @@ object BackupCodec {
         return BackupPayload(
             displayName = profileObj?.optString("displayName")?.trim()
                 ?.takeIf { it.isNotBlank() }?.take(MAX_DISPLAY_NAME_LENGTH),
-            dailyTarget = profileObj?.optInt("dailyTarget", 0)?.takeIf { it in 1..10_000_000 },
-            reminder1Hour = profileObj?.optInt("reminder1Hour", -1)?.takeIf { it in 0..23 },
-            reminder1Minute = profileObj?.optInt("reminder1Minute", -1)?.takeIf { it in 0..59 },
-            reminder2Hour = profileObj?.optInt("reminder2Hour", -1)?.takeIf { it in 0..23 },
-            reminder2Minute = profileObj?.optInt("reminder2Minute", -1)?.takeIf { it in 0..59 },
+            // Round 9 Area A P3: bounded reads — optInt wrapped
+            // crafted >2^31 values back into these ranges.
+            dailyTarget = profileObj?.let { boundedInt(it, "dailyTarget", 1..10_000_000) },
+            reminder1Hour = profileObj?.let { boundedInt(it, "reminder1Hour", 0..23) },
+            reminder1Minute = profileObj?.let { boundedInt(it, "reminder1Minute", 0..59) },
+            reminder2Hour = profileObj?.let { boundedInt(it, "reminder2Hour", 0..23) },
+            reminder2Minute = profileObj?.let { boundedInt(it, "reminder2Minute", 0..59) },
             remindersEnabled = if (profileObj?.has("remindersEnabled") == true) {
                 profileObj.optBoolean("remindersEnabled")
             } else {

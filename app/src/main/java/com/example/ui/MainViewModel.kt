@@ -211,6 +211,12 @@ data class MainUiState(
     // Round 5 Area A P2: account deletion in flight — Settings
     // blocks Logout (and the VM blocks mutations) until it ends.
     val isDeletingAccount: Boolean = false,
+    // Round 9 Area A P2: restore/export in flight — Settings
+    // blocks Logout during them too (signing out mid-restore
+    // stranded it half-applied; mid-export lost the backup).
+    // They exposed no state before, so only delete blocked it.
+    val isRestoringBackup: Boolean = false,
+    val isExportingBackup: Boolean = false,
     val statusMessage: String? = null,
     val lastSyncErrorMessage: String? = null,
     val accountCreatedAtMillis: Long = 0L,
@@ -393,6 +399,14 @@ class MainViewModel(
     // while a delete runs; mutations check it in the VM.
     private val deleteInFlightFlow = MutableStateFlow(false)
     private val deleteInFlight: Boolean get() = deleteInFlightFlow.value
+    // Round 9 Area A P2: restore/export in-flight state for
+    // the UI (logout block). Set synchronously with the
+    // accountOperationInFlight claim, cleared on every exit.
+    private val restoreInFlightFlow = MutableStateFlow(false)
+    private val exportInFlightFlow = MutableStateFlow(false)
+    // Round 9 Area A P2: the init stores load, kept so a
+    // failed delete can tell it was cancelled and re-run it.
+    private var initialStoresJob: Job? = null
     // Round 6 Area A P1: every launchSafe mutation is tracked so
     // account deletion can cancel AND WAIT for in-flight
     // mutations instead of racing them — the entry/execution
@@ -775,17 +789,22 @@ class MainViewModel(
     }
 
     private val statusAndThemeFlow = combine(
-        combine(isSyncingFlow, deleteInFlightFlow) { syncing, deleting ->
-            syncing to deleting
+        combine(
+            isSyncingFlow, deleteInFlightFlow,
+            restoreInFlightFlow, exportInFlightFlow
+        ) { syncing, deleting, restoring, exporting ->
+            listOf(syncing, deleting, restoring, exporting)
         },
         statusMessageFlow,
         lastSyncErrorFlow,
         initializedFlow,
         ThemePreferenceStore.themeModeFlow(appContext)
-    ) { syncingAndDeleting, statusMsg, lastSyncError, initialized, themeMode ->
+    ) { flags, statusMsg, lastSyncError, initialized, themeMode ->
         StatusAndThemeUi(
-            isSyncing = syncingAndDeleting.first,
-            isDeletingAccount = syncingAndDeleting.second,
+            isSyncing = flags[0],
+            isDeletingAccount = flags[1],
+            isRestoringBackup = flags[2],
+            isExportingBackup = flags[3],
             statusMessage = statusMsg,
             lastSyncErrorMessage = lastSyncError,
             initialized = initialized,
@@ -817,6 +836,8 @@ class MainViewModel(
             isOnline = isOnline,
             isSyncing = statusAndTheme.isSyncing,
             isDeletingAccount = statusAndTheme.isDeletingAccount,
+            isRestoringBackup = statusAndTheme.isRestoringBackup,
+            isExportingBackup = statusAndTheme.isExportingBackup,
             statusMessage = statusAndTheme.statusMessage,
             lastSyncErrorMessage = statusAndTheme.lastSyncErrorMessage,
             accountCreatedAtMillis = accountCreatedAtMillis,
@@ -857,24 +878,40 @@ class MainViewModel(
         )
     )
 
-    init {
-        // Fix 118 (Round 6 S6-P3-4): restore the last sync error from
-        // storage — the old comment said it was recorded "persistently"
-        // but the flow died with the process, so Settings showed no error
-        // after a restart. Cleared on the next successful sync.
-        lastSyncErrorFlow.value = appContext
-            .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_LAST_SYNC_ERROR, null)
-        // Fix 122 (Round 7 U-P3-10): fill the two stores that used to be
-        // parsed on the main thread at construction.
-        launchTracked(Dispatchers.IO) {
-            announcementHistoryFlow.value =
-                AnnouncementHistoryStore.getHistoryNewestFirst(appContext, currentUserId)
-            announcementHistoryLoadedFlow.value = true
-            userGroupsFlow.value = GroupRepository.getGroupsForUser(appContext, currentUserId)
-            userGroupSlotCountFlow.value =
-                GroupRepository.groupSlotCountForUser(appContext, currentUserId)
-            userGroupsLoadedFlow.value = true
+    /**
+     * Fix 122 (Round 7 U-P3-10): fill the two stores that used
+     * to be parsed on the main thread at construction.
+     * Round 9 Area A P2: extracted so a failed delete can
+     * re-run it — the delete cancels this tracked job, and a
+     * cancellation before the loaded flags were set left
+     * Messages History / the groups hub blank forever. Each
+     * store settles its own loaded flag, and an abort settles
+     * both (the delete-failure restart then refills them).
+     */
+    private fun loadInitialStores() {
+        initialStoresJob = launchTracked(
+            Dispatchers.IO,
+            onAborted = {
+                announcementHistoryLoadedFlow.value = true
+                userGroupsLoadedFlow.value = true
+            }
+        ) {
+            try {
+                announcementHistoryFlow.value =
+                    AnnouncementHistoryStore.getHistoryNewestFirst(
+                        appContext, currentUserId
+                    )
+            } finally {
+                announcementHistoryLoadedFlow.value = true
+            }
+            try {
+                userGroupsFlow.value =
+                    GroupRepository.getGroupsForUser(appContext, currentUserId)
+                userGroupSlotCountFlow.value =
+                    GroupRepository.groupSlotCountForUser(appContext, currentUserId)
+            } finally {
+                userGroupsLoadedFlow.value = true
+            }
             // Fix 134 (30 Nov 2026): restore groups from the cloud on
             // login/app start, like the main Durood counts — clear data must
             // not strand the user with an empty hub. Silent no-op when
@@ -889,6 +926,17 @@ class MainViewModel(
             userGroupSlotCountFlow.value =
                 GroupRepository.groupSlotCountForUser(appContext, currentUserId)
         }
+    }
+
+    init {
+        // Fix 118 (Round 6 S6-P3-4): restore the last sync error from
+        // storage — the old comment said it was recorded "persistently"
+        // but the flow died with the process, so Settings showed no error
+        // after a restart. Cleared on the next successful sync.
+        lastSyncErrorFlow.value = appContext
+            .getSharedPreferences(SYNC_ERROR_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_SYNC_ERROR, null)
+        loadInitialStores()
         val dateFilter = IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED)
             addAction(Intent.ACTION_TIME_CHANGED)
@@ -1135,10 +1183,14 @@ class MainViewModel(
         loadInitialUserSession()
     }
 
-    private fun loadInitialUserSession() {
+    private fun loadInitialUserSession(keepInitialized: Boolean = false) {
+        if (deleteInFlight) return
         initialLoadJob?.cancel()
         initialLoadJob = viewModelScope.launch {
-            initializedFlow.value = false
+            // Round 9 Area A P2: a delete-failure restart of an
+            // already-initialized session must not flash the
+            // loading screen by clearing the flag first.
+            if (!keepInitialized) initializedFlow.value = false
             initialLoadOfflineErrorFlow.value = false
             // Fix 304: a retry re-arms the database-error flag too —
             // without this, a recovered database would keep showing
@@ -1632,6 +1684,11 @@ class MainViewModel(
     private fun launchTracked(
         dispatcher: kotlinx.coroutines.CoroutineDispatcher? = null,
         onRejected: () -> Unit = {},
+        // Round 9 Area A P2: fired when the block started but
+        // did not finish (cancelled after start, or threw).
+        // Defaults to onRejected; callers whose rejection
+        // cleanup differs from their abort cleanup pass both.
+        onAborted: (() -> Unit)? = null,
         block: suspend () -> Unit
     ): Job {
         // Round 8 Area A P1 (launchTracked LAZY + delete
@@ -1652,28 +1709,44 @@ class MainViewModel(
                 runCatching { onRejected() }
             }
         }
+        val aborted = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun abortOnce() {
+            if (aborted.compareAndSet(false, true)) {
+                runCatching { (onAborted ?: onRejected)() }
+            }
+        }
         if (blockedByDelete()) {
             rejectOnce()
             return Job().apply { complete() }
         }
         val executed = java.util.concurrent.atomic.AtomicBoolean(false)
-        val job = if (dispatcher == null) {
-            viewModelScope.launch(start = CoroutineStart.LAZY) {
-                if (blockedByDelete()) {
-                    rejectOnce()
-                    return@launch
-                }
-                executed.set(true)
-                block()
+        // Round 9 Area A P2: the block ran with NO catch — a
+        // throw crashed the app, and a cancellation after start
+        // lost the caller's callback/state completion entirely
+        // (announcement onComplete never fired, init loaded
+        // flags never set). Catch, settle via onAborted exactly
+        // once, and rethrow only cancellation.
+        suspend fun runBlock() {
+            if (blockedByDelete()) {
+                rejectOnce()
+                return
             }
+            executed.set(true)
+            try {
+                block()
+            } catch (e: CancellationException) {
+                abortOnce()
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Tracked job failed", e)
+                abortOnce()
+            }
+        }
+        val job = if (dispatcher == null) {
+            viewModelScope.launch(start = CoroutineStart.LAZY) { runBlock() }
         } else {
             viewModelScope.launch(dispatcher, start = CoroutineStart.LAZY) {
-                if (blockedByDelete()) {
-                    rejectOnce()
-                    return@launch
-                }
-                executed.set(true)
-                block()
+                runBlock()
             }
         }
         trackMutationJob(job) { cause ->
@@ -1913,21 +1986,57 @@ class MainViewModel(
                 "Another account operation is in progress — please wait and retry export."
             )
         }
+        exportInFlightFlow.value = true
         try {
         // Round 1 P1-3: groups are local-only, so the backup is their only
         // durability — include the user's groups as registry JSON.
         // Fix 129 (Round 8 P3-5): the registry read + JSON encode ran on
         // the caller's thread (Settings, Main) — move it to IO.
+        // Round 9 Area A P3: consistent snapshot. Groups/ledger
+        // were read BEFORE the personal snapshot with nothing
+        // checking they still matched afterwards — a group tap
+        // landing in between (it writes group + personal counts)
+        // produced a backup whose halves came from different
+        // instants. Re-read the group side after the personal
+        // snapshot; only an unchanged group side proves the
+        // halves coexisted. Retry a bounded number of times,
+        // then ask the user to retry instead of handing back a
+        // torn backup.
         return withContext(Dispatchers.IO) {
-            val groupJson = GroupRepository.getGroupsForUser(appContext, currentUserId)
-                .map { GroupRepository.encodeGroupForBackup(it) }
-            // Fix 322 Step 7: the group daily ledger rides with the
-            // backup — without it a restore brought the groups back with
-            // an empty history.
-            val ledger = GroupRepository.getGroupDailyLedgerSnapshot(appContext, currentUserId)
-            repository.exportBackupJson(currentUserId, groupJson, ledger)
+            fun groupSide(): Triple<
+                List<String>,
+                List<org.json.JSONObject>,
+                Map<String, Map<String, Long>>
+            > {
+                val json = GroupRepository
+                    .getGroupsForUser(appContext, currentUserId)
+                    .map { GroupRepository.encodeGroupForBackup(it) }
+                val ledger = GroupRepository
+                    .getGroupDailyLedgerSnapshot(appContext, currentUserId)
+                return Triple(json.map { it.toString() }, json, ledger)
+            }
+            var lastError: Exception? = null
+            repeat(EXPORT_SNAPSHOT_ATTEMPTS) {
+                val (encodedBefore, groupJsonBefore, ledgerBefore) = groupSide()
+                val encoded = repository.exportBackupJson(
+                    currentUserId, groupJsonBefore, ledgerBefore
+                )
+                val (encodedAfter, _, ledgerAfter) = groupSide()
+                if (encodedBefore == encodedAfter &&
+                    ledgerBefore == ledgerAfter
+                ) {
+                    return@withContext encoded
+                }
+                lastError = IllegalStateException(
+                    "Counts changed during export — please try again."
+                )
+            }
+            throw lastError ?: IllegalStateException(
+                "Backup export failed — please try again."
+            )
         }
         } finally {
+            exportInFlightFlow.value = false
             accountOperationInFlight.set(false)
         }
     }
@@ -1941,15 +2050,23 @@ class MainViewModel(
                 "Another account operation is in progress — please wait and retry restore."
             return
         }
+        restoreInFlightFlow.value = true
         launchTracked(
             // Round 8 Area A P1: if the restore block never runs
             // (delete refused it / cancelled before start), the
             // account-operation flag claimed above must still
             // release — it was only freed in the block's finally.
             onRejected = {
+                restoreInFlightFlow.value = false
                 accountOperationInFlight.set(false)
                 statusMessageFlow.value =
                     "Restore could not start — please try again."
+            },
+            // Cancelled/threw after start: the block's finally
+            // releases the claim; just settle the UI state.
+            onAborted = {
+                restoreInFlightFlow.value = false
+                accountOperationInFlight.set(false)
             }
         ) {
             // Fix 316 (BUG-10): a Room throw during a user-initiated backup
@@ -2062,6 +2179,7 @@ class MainViewModel(
                     "Invalid backup file."
                 }
             } finally {
+                restoreInFlightFlow.value = false
                 accountOperationInFlight.set(false)
             }
             // Round 4 Area A P3: sync runs even when the group half
@@ -2074,6 +2192,12 @@ class MainViewModel(
     }
 
     fun refreshGlobalStats() {
+        // Round 9 Area A P1: no named refresh job/listener may
+        // start during account deletion — it escaped the
+        // delete's cancel snapshot, re-attached listeners
+        // mid-wipe, and its throttle stamp then suppressed the
+        // post-failure restart refresh.
+        if (deleteInFlight) return
         val cachedNow = GlobalStatsCache.getCached(appContext)
         if (globalStatsFlow.value == null && cachedNow != null) {
             globalStatsFlow.value = cachedNow
@@ -2093,6 +2217,7 @@ class MainViewModel(
         if (globalStatsRefreshJob?.isActive == true || refreshNow - lastGlobalStatsRefreshMillis < 2_000L) return
         lastGlobalStatsRefreshMillis = refreshNow
         globalStatsRefreshJob = viewModelScope.launch {
+          try {
             val currentCached = GlobalStatsCache.getCached(appContext)
             if (globalStatsFlow.value == null && currentCached != null) {
                 globalStatsFlow.value = currentCached
@@ -2134,6 +2259,11 @@ class MainViewModel(
                     }
                 }
             }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            Log.w("MainViewModel", "Global stats refresh failed", e)
+          }
         }
     }
 
@@ -2163,15 +2293,20 @@ class MainViewModel(
             )
         }
     ): Boolean {
+        if (deleteInFlight) return false
         if (globalStatsListenerRemover != null) return true
         val remover = attachObserver(
             { stats ->
-                onGlobalStatsUpdated(stats)
-                stopGlobalStatsBootstrapRecovery()
+                if (!deleteInFlight) {
+                    onGlobalStatsUpdated(stats)
+                    stopGlobalStatsBootstrapRecovery()
+                }
             },
             {
-                globalStatsFlow.value = null
-                stopGlobalStatsBootstrapRecovery()
+                if (!deleteInFlight) {
+                    globalStatsFlow.value = null
+                    stopGlobalStatsBootstrapRecovery()
+                }
             },
             { error ->
                 handleGlobalStatsListenerError(error)
@@ -2193,13 +2328,14 @@ class MainViewModel(
         viewModelScope.launch {
             globalStatsListenerRemover?.invoke()
             globalStatsListenerRemover = null
-            if (globalStatsFlow.value == null) {
+            if (!deleteInFlight && globalStatsFlow.value == null) {
                 startGlobalStatsBootstrapRecovery(attachImmediately = false)
             }
         }
     }
 
     internal fun startGlobalStatsBootstrapRecovery(attachImmediately: Boolean = true) {
+        if (deleteInFlight) return
         if (attachImmediately) {
             attachGlobalStatsListenerIfNeeded()
         }
@@ -2208,6 +2344,7 @@ class MainViewModel(
             val delays = longArrayOf(1_200L, 2_500L, 5_000L, 10_000L)
             for (waitMs in delays) {
                 delay(waitMs)
+                if (deleteInFlight) return@launch
                 if (globalStatsFlow.value != null) {
                     stopGlobalStatsBootstrapRecovery()
                     break
@@ -2246,7 +2383,7 @@ class MainViewModel(
                     }
                 }
             }
-            if (globalStatsFlow.value == null) {
+            if (!deleteInFlight && globalStatsFlow.value == null) {
                 attachGlobalStatsListenerIfNeeded()
             }
         }
@@ -2269,6 +2406,9 @@ class MainViewModel(
                     false,
                     "Account deletion in progress — please wait."
                 )
+            },
+            onAborted = {
+                onComplete?.invoke(false, "Something went wrong. Please try again.")
             }
         ) {
             val now = System.currentTimeMillis()
@@ -2383,6 +2523,9 @@ class MainViewModel(
                     false,
                     "Account deletion in progress — please wait."
                 )
+            },
+            onAborted = {
+                onComplete?.invoke(false, "Something went wrong. Please try again.")
             }
         ) {
             val result = repository.deleteAnnouncement(item.id)
@@ -2503,6 +2646,7 @@ class MainViewModel(
     // their cloud write, so the Settings indicator stays true while the app
     // is open. Cheap local-store read; safe to call after every retry.
     private fun refreshPendingAnnouncementCount() {
+        if (deleteInFlight) return
         viewModelScope.launch {
             pendingAnnouncementCountFlow.value = runCatching {
                 repository.countPendingAnnouncementCloudWrites(appContext)
@@ -2511,6 +2655,12 @@ class MainViewModel(
     }
 
     fun refreshAnnouncements() {
+        // Round 9 Area A P1: no named refresh job/listener may
+        // start during account deletion — it escaped the
+        // delete's cancel snapshot, re-attached listeners
+        // mid-wipe, and its throttle stamp then suppressed the
+        // post-failure restart refresh.
+        if (deleteInFlight) return
         if (isDirectAnnouncementFlow.value) return
         // S-P2-5 (SM-C3): same 2s recency throttle as refreshGlobalStats —
         // the entry triggers (ON_RESUME, Home Unit effect, isOnline,
@@ -2520,7 +2670,13 @@ class MainViewModel(
         if (announcementRefreshJob?.isActive == true || refreshNow - lastAnnouncementRefreshMillis < 2_000L) return
         lastAnnouncementRefreshMillis = refreshNow
         announcementRefreshJob = viewModelScope.launch {
-            performAnnouncementRefresh()
+            try {
+                performAnnouncementRefresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Announcement refresh failed", e)
+            }
         }
     }
 
@@ -2554,6 +2710,7 @@ class MainViewModel(
     }
 
     fun refreshAnnouncementHistory() {
+        if (deleteInFlight) return
         val now = System.currentTimeMillis()
         if (!NetworkMonitor.isCurrentlyOnline(appContext)) {
             applyMergedAnnouncementHistory(cloudAnnouncements = null)
@@ -2713,6 +2870,7 @@ class MainViewModel(
         audienceContextOverride: AnnouncementAudienceContext? = null,
         fetchFn: suspend (Long) -> DuroodRepository.AnnouncementFetchResult = repository::fetchActiveAnnouncementsDetailed
     ) {
+        if (deleteInFlight) return
         val refreshToken = announcementRefreshToken.incrementAndGet()
         if (isDirectAnnouncementFlow.value || refreshToken != announcementRefreshToken.get()) return
 
@@ -2908,11 +3066,13 @@ class MainViewModel(
     }
 
     private fun startAnnouncementBootstrapRetry(expectedToken: Long) {
+        if (deleteInFlight) return
         if (announcementRetryJob?.isActive == true) return
         announcementRetryJob = viewModelScope.launch {
             val delays = longArrayOf(1_500L, 3_500L, 7_000L)
             for (waitMs in delays) {
                 delay(waitMs)
+                if (deleteInFlight) break
                 if (isDirectAnnouncementFlow.value || expectedToken != announcementRefreshToken.get()) break
                 val now = System.currentTimeMillis()
                 val fetchResult = repository.fetchActiveAnnouncementsDetailed(nowMillis = now)
@@ -3038,6 +3198,7 @@ class MainViewModel(
     }
 
     fun openAnnouncementFromNotification(request: AnnouncementLaunchRequest) {
+        if (deleteInFlight) return
         val directToken = directAnnouncementToken.incrementAndGet()
         directAnnouncementJob?.cancel()
         pendingDirectAction = null
@@ -4235,6 +4396,10 @@ class MainViewModel(
      * flushes the current member's pending counts immediately if needed, and refreshes the group document on open.
      */
     fun openGroupDetail(groupId: String) {
+        // Round 9 Area A P1: opening detail during delete
+        // attached the single-doc listener + refresh/flush
+        // jobs after the delete's cancel snapshot.
+        if (deleteInFlight) return
         if (groupId.isBlank()) return
         // Round 7 Area B P3 (detail membership verify): a
         // detail route for a group this user is not a member
@@ -4254,7 +4419,13 @@ class MainViewModel(
         attachOpenGroupSingleDocListener(groupId)
         openGroupRefreshJob?.cancel()
         openGroupRefreshJob = viewModelScope.launch {
-            performOpenGroupRefresh(groupId, reason = "open_refresh", forceCloudFlush = false)
+            try {
+                performOpenGroupRefresh(groupId, reason = "open_refresh", forceCloudFlush = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Group detail refresh failed", e)
+            }
         }
         // Fix 314: load every member's daily record so the detail screen
         // can sum Week / Month / Custom periods.
@@ -4345,6 +4516,20 @@ class MainViewModel(
 
     fun openMemberHistory(groupId: String, memberId: String) {
         if (groupId.isBlank() || memberId.isBlank()) return
+        if (deleteInFlight) {
+            // Settle, never wedge isLoading (Round 9 Area A P2).
+            memberHistoryLoadGeneration++
+            memberHistoryStateFlow.value = MemberHistoryUiState(
+                groupId = groupId,
+                memberId = memberId,
+                displayName = "",
+                days = emptyList(),
+                dailyTarget = 0,
+                isLoading = false,
+                errorMessage = "Account deletion in progress — please wait."
+            )
+            return
+        }
         val loadGeneration = ++memberHistoryLoadGeneration
         val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
         val member = group?.members?.firstOrNull { it.userId == memberId }
@@ -4407,7 +4592,7 @@ class MainViewModel(
                 // (not the captured copy): the viewer may have tapped
                 // since this screen opened, and the merged state must
                 // never overwrite fresh ledger days with stale ones.
-                launchTracked {
+                launchTracked(onAborted = { /* instant ledger render stands */ }) {
                     val docDays = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull()
                         ?.let { filterDaysFromGroupAndJoin(it.days, group.createdAtMillis, member.joinedAtMillis) } ?: emptyMap()
                     val freshLedgerDays = filterDaysFromGroupAndJoin(
@@ -4452,7 +4637,18 @@ class MainViewModel(
                 isLoading = true,
                 errorMessage = null
             )
-            launchTracked {
+            launchTracked(
+                onAborted = {
+                    if (loadGeneration == memberHistoryLoadGeneration) {
+                        memberHistoryStateFlow.value =
+                            memberHistoryStateFlow.value?.copy(
+                                isLoading = false,
+                                errorMessage =
+                                    "Could not load history. Check your connection and try again."
+                            )
+                    }
+                }
+            ) {
                 val fallbackDays = selfGroupDaysWithDocFallback(group, groupId).first
                 if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
                 val days = fallbackDays.entries.map { (dateKey, count) ->
@@ -4485,7 +4681,18 @@ class MainViewModel(
             isLoading = true,
             errorMessage = null
         )
-        launchTracked {
+        launchTracked(
+            onAborted = {
+                if (loadGeneration == memberHistoryLoadGeneration) {
+                    memberHistoryStateFlow.value =
+                        memberHistoryStateFlow.value?.copy(
+                            isLoading = false,
+                            errorMessage =
+                                "Could not load history. Check your connection and try again."
+                        )
+                }
+            }
+        ) {
             val result = GroupRepository.fetchMemberHistory(appContext, groupId, memberId)
             if (loadGeneration != memberHistoryLoadGeneration) return@launchTracked
             result.fold(
@@ -4570,6 +4777,21 @@ class MainViewModel(
     // the card never blanks to a full-card spinner.
     fun loadGroupPeriodHistories(groupId: String) {
         if (groupId.isBlank()) return
+        if (deleteInFlight) {
+            // Round 9 Area A P1/P2: no load during delete, and
+            // never leave isLoading wedged behind it.
+            val previous = groupPeriodHistoriesFlow.value
+            groupPeriodHistoriesFlow.value = previous.copy(
+                groupId = groupId,
+                histories = if (previous.groupId == groupId) {
+                    previous.histories
+                } else {
+                    emptyMap()
+                },
+                isLoading = false
+            )
+            return
+        }
         val loadGeneration = ++groupPeriodHistoriesGeneration
         openGroupPeriodHistoriesJob?.cancel()
         openGroupPeriodHistoriesJob = viewModelScope.launch {
@@ -4583,6 +4805,23 @@ class MainViewModel(
                 thisJob?.isActive == true &&
                     openGroupPeriodHistoriesJob == thisJob &&
                     loadGeneration == groupPeriodHistoriesGeneration
+            // Round 9 Area A P2: settle isLoading on cancel/
+            // failure — a delete cancelling this load (or a
+            // throw) left the history card spinning forever.
+            // Generation (not isActive) decides ownership here:
+            // a cancelled job is by definition not active, but
+            // a superseded load must still not write state.
+            fun settleLoading(error: String?) {
+                if (loadGeneration == groupPeriodHistoriesGeneration &&
+                    groupPeriodHistoriesFlow.value.groupId == groupId
+                ) {
+                    groupPeriodHistoriesFlow.value =
+                        groupPeriodHistoriesFlow.value.copy(
+                            isLoading = false, errorMessage = error
+                        )
+                }
+            }
+            try {
             // Fix 323 Item A: prefer the LIVE group from userGroupsFlow
             // (same precedent as openMemberHistory) — the registry copy
             // can be stale (e.g. todayCount from before the last sync),
@@ -4689,6 +4928,15 @@ class MainViewModel(
                     pendingGroupCelebrationFlow.value = notice
                 }
             }
+            } catch (e: CancellationException) {
+                settleLoading(null)
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Group period histories load failed", e)
+                settleLoading(
+                    "Could not load some members' history. Check your connection and try again."
+                )
+            }
         }
     }
 
@@ -4698,12 +4946,19 @@ class MainViewModel(
      * Triggered when opening manual header Refresh or resuming while Group Detail is open.
      */
     fun refreshOpenGroupDetailNow(groupId: String? = openGroupIdFlow.value) {
+        if (deleteInFlight) return
         val targetId = groupId?.takeIf { it.isNotBlank() } ?: return
         openGroupFlushJob?.cancel()
         openGroupFlushJob = null
         openGroupRefreshJob?.cancel()
         openGroupRefreshJob = viewModelScope.launch {
-            performOpenGroupRefresh(targetId, reason = "manual_refresh", forceCloudFlush = true)
+            try {
+                performOpenGroupRefresh(targetId, reason = "manual_refresh", forceCloudFlush = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Group detail refresh failed", e)
+            }
         }
     }
 
@@ -4724,13 +4979,15 @@ class MainViewModel(
     }
 
     private fun attachOpenGroupSingleDocListener(groupId: String) {
+        if (deleteInFlight) return
         if (openGroupListenerRemover != null && openGroupListenerGroupId == groupId) return
         openGroupListenerRemover?.invoke()
         openGroupListenerRemover = null
         openGroupListenerGroupId = groupId
         val customHook = groupListenerAttachHook
         val remover = if (customHook != null) {
-            customHook(groupId) { remoteGroup ->
+            customHook(groupId) hook@{ remoteGroup ->
+                if (deleteInFlight) return@hook
                 // A-NEW-3 (Round 11): same dirty-member guard as the
                 // production listener path (GroupManager.kt:1680-1681) —
                 // a hooked merge must not adopt the remote member over
@@ -4750,10 +5007,10 @@ class MainViewModel(
                 context = appContext,
                 groupId = groupId,
                 onUpdated = {
-                    reloadUserGroupsAndCelebrations()
+                    if (!deleteInFlight) reloadUserGroupsAndCelebrations()
                 },
                 onDeleted = {
-                    reloadUserGroupsAndCelebrations()
+                    if (!deleteInFlight) reloadUserGroupsAndCelebrations()
                 },
                 // Fix 150 (Round 10 L1-P2-2): a dead listener used to
                 // leave stale data on screen with no hint — surface the
@@ -4773,6 +5030,7 @@ class MainViewModel(
         reason: String,
         forceCloudFlush: Boolean
     ) {
+        if (deleteInFlight) return
         isGroupRefreshingFlow.value = true
         try {
             flushPendingCountsForGroup(groupId, reason = reason, forceCloudFlush = forceCloudFlush)
@@ -4808,9 +5066,11 @@ class MainViewModel(
     }
 
     private fun scheduleDebouncedOpenGroupFlush(groupId: String) {
+        if (deleteInFlight) return
         openGroupFlushJob?.cancel()
         openGroupFlushJob = viewModelScope.launch {
             delay(groupFlushDebounceMillis)
+            if (deleteInFlight) return@launch
             // Fix 139 (Round 9 L1-P1-3): no open-screen guard — a flush
             // for a dirty group is still useful after leaving the screen
             // (that is the whole point: counts must reach the cloud
@@ -4829,6 +5089,7 @@ class MainViewModel(
         reason: String,
         forceCloudFlush: Boolean
     ) {
+        if (deleteInFlight) return
         // Fix 322 Step 6: coalesce — if a flush for this group is
         // already in flight (e.g. the open refresh still running on slow
         // data when the debounced tap flush fires), let it finish and
@@ -4961,6 +5222,11 @@ class MainViewModel(
     }
 
     private fun reloadUserGroupsAndCelebrations() {
+        // Round 9 Area A P1: group-update collector / leave
+        // loop reloads during delete re-synced the pill and
+        // repopulated group state mid-wipe. The delete-failure
+        // restore reloads after the guard releases.
+        if (deleteInFlight) return
         val groups = GroupRepository.getGroupsForUser(appContext, currentUserId)
         userGroupsFlow.value = groups
         userGroupSlotCountFlow.value =
@@ -5472,8 +5738,26 @@ class MainViewModel(
         // committed BEFORE anything else so widget/floating taps,
         // reminders, background sync and repository mutations all
         // refuse from this instant — not only VM entry points.
-        runCatching {
+        // Round 9 Area A P2: a failed begin (commit failure /
+        // bounded tap-mutex wait) ABORTS the delete — the old
+        // runCatching proceeded with no persisted guard at all.
+        val beginResult = runCatching {
             WidgetAndFloatingBridge.beginAccountDeletion(appContext, currentUserId)
+        }
+        if (beginResult.isFailure) {
+            Log.w(
+                "MainViewModel", "Account deletion could not start",
+                beginResult.exceptionOrNull()
+            )
+            // Clear any partial guard the failed begin left.
+            runCatching {
+                WidgetAndFloatingBridge.endAccountDeletion(appContext, currentUserId)
+            }
+            deleteInFlightFlow.value = false
+            accountOperationInFlight.set(false)
+            statusMessageFlow.value =
+                "Account deletion could not start — please try again."
+            return
         }
         // Round 7 Area A P1: one total deadline for the whole
         // delete, under the persisted guard's expiry — every
@@ -5497,6 +5781,17 @@ class MainViewModel(
         // (stuck on the loading screen) — remember to restart it on
         // every failure path.
         val initialLoadWasPending = !initializedFlow.value
+        // Round 9 Area A P2: loads the delete is about to
+        // cancel whose state would otherwise wedge — the init
+        // stores load, an in-flight member-history load, and
+        // an in-flight period-histories load. A failed delete
+        // re-runs each (restoreAfterDeleteFailure).
+        val initialLoadWasActive = initialLoadJob?.isActive == true
+        val initialStoresWasActive = initialStoresJob?.isActive == true
+        val memberHistoryAtDelete = memberHistoryStateFlow.value
+            ?.takeIf { it.isLoading }
+        val periodHistoriesAtDelete = groupPeriodHistoriesFlow.value
+            .takeIf { it.isLoading && it.groupId.isNotBlank() }
         // Round 8 Area A P2 (delete failure restart): remember
         // what the delete is about to cancel/detach so a
         // failed delete can put it back — the old restore
@@ -5563,16 +5858,38 @@ class MainViewModel(
         fun releaseDeleteGuard() {
             if (!guardReleased.compareAndSet(false, true)) return
             if (!keepPersistedGuard) {
-                runCatching {
+                val cleared = runCatching {
                     WidgetAndFloatingBridge.endAccountDeletion(appContext, currentUserId)
+                }.getOrDefault(false)
+                if (!cleared) {
+                    // Guard stands until expiry; taps stay fenced
+                    // rather than resuming under a stale delete.
+                    Log.w(
+                        "MainViewModel",
+                        "Deletion guard clear could not be committed"
+                    )
                 }
             }
             deleteInFlightFlow.value = false
             accountOperationInFlight.set(false)
         }
         fun restartInitialLoadIfNeeded() {
+            // Round 9 Area A P2: re-run whatever init work the
+            // delete cancelled — not only the pending-initial
+            // case. An active initial session load that was
+            // cancelled after initialized=true never finished
+            // its refresh/sync tail; the stores load left the
+            // loaded flags unset (Messages History blank).
+            if (initialStoresWasActive ||
+                !announcementHistoryLoadedFlow.value ||
+                !userGroupsLoadedFlow.value
+            ) {
+                loadInitialStores()
+            }
             if (initialLoadWasPending && !initializedFlow.value) {
                 loadInitialUserSession()
+            } else if (initialLoadWasActive) {
+                loadInitialUserSession(keepInitialized = true)
             }
         }
         val deleteJob = viewModelScope.launch {
@@ -5742,6 +6059,29 @@ class MainViewModel(
                     } catch (_: Exception) {
                         // Reminder restore is best-effort.
                     }
+                }
+                // Round 9 Area A P2: member/period history loads
+                // the delete cancelled re-run here (their states
+                // settled isLoading=false on cancellation, but
+                // nothing ever refilled them).
+                val memberToRestore = memberHistoryAtDelete
+                if (memberToRestore != null &&
+                    memberHistoryStateFlow.value?.groupId ==
+                        memberToRestore.groupId &&
+                    memberHistoryStateFlow.value?.memberId ==
+                        memberToRestore.memberId
+                ) {
+                    openMemberHistory(
+                        memberToRestore.groupId, memberToRestore.memberId
+                    )
+                }
+                val periodToRestore = periodHistoriesAtDelete
+                if (periodToRestore != null &&
+                    periodToRestore.groupId != groupIdToRestore &&
+                    groupPeriodHistoriesFlow.value.groupId ==
+                        periodToRestore.groupId
+                ) {
+                    loadGroupPeriodHistories(periodToRestore.groupId)
                 }
                 restartInitialLoadIfNeeded()
                 statusMessageFlow.value = message
@@ -5970,6 +6310,8 @@ class MainViewModel(
     private data class StatusAndThemeUi(
         val isSyncing: Boolean,
         val isDeletingAccount: Boolean,
+        val isRestoringBackup: Boolean = false,
+        val isExportingBackup: Boolean = false,
         val statusMessage: String?,
         val lastSyncErrorMessage: String?,
         val initialized: Boolean,
@@ -6011,6 +6353,8 @@ class MainViewModel(
         // Round 6 Area A P2: delete bounds (well under the
         // persisted guard's 10-minute expiry).
         const val DELETE_MUTATION_WAIT_TIMEOUT_MS = 10_000L
+        // Round 9 Area A P3: export snapshot consistency retries.
+        const val EXPORT_SNAPSHOT_ATTEMPTS = 3
         const val DELETE_PHASE_TIMEOUT_MS = 20_000L
         // Fix 118 (Round 6 S6-P3-4): the last sync error is persisted so
         // Settings still shows it after a restart.

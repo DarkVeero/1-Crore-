@@ -93,11 +93,13 @@ import com.example.update.AppUpdateManager
 import com.google.firebase.Firebase
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.tasks.await
 import java.time.LocalDate
 import java.util.Locale
@@ -149,6 +151,24 @@ fun SettingsScreen(
     var missedWindowNoticeDismissed by remember { mutableStateOf(false) }
     var pendingRestoreJson by remember { mutableStateOf<String?>(null) }
     var localNotice by remember { mutableStateOf<String?>(null) }
+    // Round 9 Area A P2/P3: export generation + file write and
+    // the restore file read run in this composition scope —
+    // their in-flight state lives here (the VM exposes the
+    // restore/export operations themselves), so Logout can be
+    // blocked for the whole operation, not only during delete.
+    var exportInFlightLocal by remember { mutableStateOf(false) }
+    var restoreReadInFlight by remember { mutableStateOf(false) }
+    var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    val logoutBlocked = uiState.isDeletingAccount ||
+        uiState.isRestoringBackup || uiState.isExportingBackup ||
+        exportInFlightLocal || restoreReadInFlight
+    val logoutBlockedSubtitle = when {
+        uiState.isDeletingAccount ->
+            "Account deletion in progress — please wait"
+        uiState.isRestoringBackup || restoreReadInFlight ->
+            "Backup restore in progress — please wait"
+        else -> "Backup export in progress — please wait"
+    }
     val effectiveEmail = remember(userEmail) {
         userEmail ?: runCatching { Firebase.auth.currentUser?.email }.getOrNull().orEmpty()
     }
@@ -191,16 +211,18 @@ fun SettingsScreen(
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
-        if (uri != null) {
+        // Round 9 Area A P3: the bytes were generated BEFORE
+        // the picker launched (see the Export button) — picking
+        // an existing file truncates it immediately, so a
+        // generation failure/cancel after the pick used to
+        // destroy the previous backup. Only the write remains.
+        val bytes = pendingExportBytes
+        pendingExportBytes = null
+        if (uri == null || bytes == null) {
+            exportInFlightLocal = false
+        } else {
             scope.launch {
                 try {
-                    // Round 2 Area A P2-8: generate + validate the
-                    // bytes fully BEFORE opening the destination —
-                    // opening truncates an existing backup file, so
-                    // nothing may fail after that point except the
-                    // write itself. File IO runs off Main.
-                    val bytes = onExportBackupJson().toByteArray(Charsets.UTF_8)
-                    require(bytes.isNotEmpty()) { "Backup was empty." }
                     withContext(Dispatchers.IO) {
                         // Round 1 Area A: a null stream is a failure,
                         // not a success.
@@ -212,8 +234,12 @@ fun SettingsScreen(
                         }
                     }
                     localNotice = "Backup saved successfully."
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     localNotice = "Backup export failed: ${e.localizedMessage}"
+                } finally {
+                    exportInFlightLocal = false
                 }
             }
         }
@@ -223,6 +249,7 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            restoreReadInFlight = true
             scope.launch {
                 try {
                     // Round 2 Area A P2-8: read off Main, size-capped,
@@ -240,8 +267,12 @@ fun SettingsScreen(
                     } else {
                         localNotice = "Selected file is empty."
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     localNotice = "Could not read file: ${e.localizedMessage}"
+                } finally {
+                    restoreReadInFlight = false
                 }
             }
         }
@@ -534,7 +565,33 @@ fun SettingsScreen(
                         WhiteBorderPillButton(
                             text = "Export Backup",
                             onClick = {
-                                exportLauncher.launch("1crore_backup_${uiState.currentDate}.json")
+                                if (exportInFlightLocal) return@WhiteBorderPillButton
+                                exportInFlightLocal = true
+                                scope.launch {
+                                    try {
+                                        // Generate + validate fully
+                                        // BEFORE the picker: choosing
+                                        // an existing file truncates
+                                        // it, so generation must not
+                                        // be able to fail after that.
+                                        val bytes = onExportBackupJson()
+                                            .toByteArray(Charsets.UTF_8)
+                                        require(bytes.isNotEmpty()) {
+                                            "Backup was empty."
+                                        }
+                                        pendingExportBytes = bytes
+                                        exportLauncher.launch(
+                                            "1crore_backup_${uiState.currentDate}.json"
+                                        )
+                                    } catch (e: CancellationException) {
+                                        exportInFlightLocal = false
+                                        throw e
+                                    } catch (e: Exception) {
+                                        exportInFlightLocal = false
+                                        localNotice =
+                                            "Backup export failed: ${e.localizedMessage}"
+                                    }
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -576,13 +633,13 @@ fun SettingsScreen(
                     // stranded it half-done (tombstone written,
                     // Auth user gone from the session, retry
                     // impossible without signing back in).
-                    subtitle = if (uiState.isDeletingAccount) {
-                        "Account deletion in progress — please wait"
+                    subtitle = if (logoutBlocked) {
+                        logoutBlockedSubtitle
                     } else {
                         "Sign out of this device"
                     },
                     onClick = {
-                        if (!uiState.isDeletingAccount) showLogoutDialog = true
+                        if (!logoutBlocked) showLogoutDialog = true
                     },
                     testTag = "settings_logout_row"
                 )
@@ -939,9 +996,9 @@ fun SettingsScreen(
                         // Round 5 Area A P2: re-check at confirm —
                         // a delete may have started while this
                         // dialog was open.
-                        enabled = !uiState.isDeletingAccount,
+                        enabled = !logoutBlocked,
                         onClick = {
-                            if (uiState.isDeletingAccount) return@BlackPillButton
+                            if (logoutBlocked) return@BlackPillButton
                             showLogoutDialog = false
                             // Round 1 A-P2-1: sign-out cleanup (floating
                             // button, widget user, reminders) lives inside
@@ -980,9 +1037,27 @@ fun SettingsScreen(
             onConfirmDelete = {
                 showDeleteDialog = false
                 scope.launch {
-                    try {
-                        credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                    // Round 9 Area A P2: bounded — an unbounded
+                    // clearCredentialState in the composition
+                    // scope could hang the delete tap forever,
+                    // and its failure was swallowed. Surface it
+                    // and continue: the delete itself must not
+                    // be held hostage by credential cleanup.
+                    val cleared = try {
+                        withTimeoutOrNull(5_000L) {
+                            credentialManager.clearCredentialState(
+                                ClearCredentialStateRequest()
+                            )
+                            true
+                        } ?: false
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
+                        false
+                    }
+                    if (!cleared) {
+                        localNotice =
+                            "Could not clear saved sign-in state — continuing with account deletion."
                     }
                     onDeleteAccount {
                         signOutUser(context, credentialManager, scope)

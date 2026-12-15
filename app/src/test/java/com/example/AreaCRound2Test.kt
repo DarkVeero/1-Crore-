@@ -343,6 +343,10 @@ class AreaCRound2Test {
     @Test
     fun disablingRemindersKeepsQuotaAndConfig() = runBlocking {
         ReminderScheduler.resetForTest(context)
+        // Round 9 Area A P2: scheduling is uid-checked — this
+        // user is the signed-in/active one.
+        com.example.widget.WidgetAndFloatingBridge
+            .setActiveUserId(context, "u1")
         ReminderScheduler.scheduleReminders(
             context, enabled = true, r1Hour = 18, r1Minute = 30,
             r2Hour = 21, r2Minute = 15, userId = "u1"

@@ -90,6 +90,78 @@ class DuroodRepository(
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
     }
 
+    // Round 9 Area A P1: cross-device delete vs sync. The
+    // tombstone was checked once at sync start; a delete on
+    // another device landing mid-sync was then overwritten by
+    // the day/counter pushes, and the create-profile blind
+    // set() erased the tombstone itself (resurrecting the
+    // account). Every push transaction now reads the profile
+    // doc inside the transaction (a tombstone landing mid-tx
+    // forces a retry that sees it), profile create/update go
+    // through guarded transactions, and each push phase
+    // re-checks on the server before it starts.
+    private fun isTombstoneSnap(
+        snap: com.google.firebase.firestore.DocumentSnapshot
+    ): Boolean = snap.exists() &&
+        runCatching { snap.getBoolean("deleted") }.getOrNull() == true
+
+    private fun deletedAccountException() =
+        IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
+
+    private suspend fun assertProfileNotTombstoned(uid: String) {
+        val profileRef = firestore.collection("users").document(uid)
+        val snap = try {
+            profileRef.get(Source.SERVER).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, profileRef.path, auth)
+            throw e
+        }
+        if (isTombstoneSnap(snap)) throw deletedAccountException()
+    }
+
+    /** Create/merge the profile only if it is not a tombstone,
+     *  atomically: the read and the write share one transaction,
+     *  so a tombstone landing in between retries and is seen.
+     *  Merge (not blind set) preserves fields this payload does
+     *  not carry. */
+    private suspend fun createProfileGuarded(
+        uid: String,
+        payload: Map<String, Any>
+    ) {
+        val profileRef = firestore.collection("users").document(uid)
+        var tombstoned = false
+        firestore.runTransaction { tx ->
+            tombstoned = isTombstoneSnap(tx.get(profileRef))
+            if (!tombstoned) {
+                tx.set(profileRef, payload, SetOptions.merge())
+            }
+            null
+        }.await()
+        if (tombstoned) throw deletedAccountException()
+    }
+
+    /** Update the profile only if it still exists and is not a
+     *  tombstone, atomically (see createProfileGuarded). A doc
+     *  that vanished mid-sync was deleted on another device. */
+    private suspend fun updateProfileGuarded(
+        uid: String,
+        payload: Map<String, Any>
+    ) {
+        val profileRef = firestore.collection("users").document(uid)
+        var gone = false
+        firestore.runTransaction { tx ->
+            val snap = tx.get(profileRef)
+            gone = !snap.exists() || isTombstoneSnap(snap)
+            if (!gone) {
+                tx.update(profileRef, payload)
+            }
+            null
+        }.await()
+        if (gone) throw deletedAccountException()
+    }
+
     fun observeProfile(userId: String): Flow<UserProfileEntity?> = profileDao.observeProfile(userId)
 
     fun observeAllDays(userId: String): Flow<List<DailyCountEntity>> = dailyDao.observeAllDays(userId)
@@ -1204,11 +1276,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                     try {
-                        profileRef.set(createPayload).await()
+                        createProfileGuarded(uid, createPayload)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        handleFirestoreError(e, OperationType.CREATE, profileRef.path, auth)
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) != true
+                        ) {
+                            handleFirestoreError(e, OperationType.CREATE, profileRef.path, auth)
+                        }
                         throw e
                     }
                 }
@@ -1452,13 +1529,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                         try {
-                            profileRef.update(updatePayload).await()
+                            updateProfileGuarded(uid, updatePayload)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            handleFirestoreError(
-                                e, OperationType.UPDATE, profileRef.path, auth
-                            )
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) != true
+                            ) {
+                                handleFirestoreError(
+                                    e, OperationType.UPDATE, profileRef.path, auth
+                                )
+                            }
                             throw e
                         }
                     }
@@ -1500,11 +1582,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 try {
-                    profileRef.update(updatePayload).await()
+                    updateProfileGuarded(uid, updatePayload)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    handleFirestoreError(e, OperationType.UPDATE, profileRef.path, auth)
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) != true
+                    ) {
+                        handleFirestoreError(e, OperationType.UPDATE, profileRef.path, auth)
+                    }
                     throw e
                 }
             }
@@ -1539,6 +1626,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // 3. Push explicit manual edits first so intentional reductions stay authoritative.
             // S-P2-1 + Round 5 P1: one transaction per chunk, conflict
             // check inside it on fresh reads (see pushManualDaysToCloudBatch).
+            // Round 9 Area A P1: re-check the tombstone before
+            // the push phases begin; every push transaction
+            // then re-reads the profile atomically inside the
+            // tx (see the helpers above), so no extra server
+            // read is spent before each phase.
+            assertProfileNotTombstoned(uid)
             val pushedManualDateKeys = mutableSetOf<String>()
             val localDaysBeforeMerge = dailyDao.getAllDays(uid)
             val manualEditDays = localDaysBeforeMerge.filter { it.isManualEdit && it.pendingSync }
@@ -2042,10 +2135,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                         try {
-                            profileRef.set(createPayload).await()
+                            createProfileGuarded(uid, createPayload)
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            // A tombstone here is not best-effort:
+                            // the account was deleted elsewhere.
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) == true
+                            ) throw e
                         }
                     } else if (cloudProfileSnap != null && (!cloudDocHasSetup || cloudProfile?.setupCompleted != true)) {
                         val updatePayload = mapOf(
@@ -2065,10 +2164,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                         try {
-                            profileRef.update(updatePayload).await()
+                            updateProfileGuarded(uid, updatePayload)
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            if (e.message?.contains(
+                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                                ) == true
+                            ) throw e
                         }
                     }
                 }
@@ -2425,10 +2528,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // commits (the lambda may retry/abort).
             val txConflicts = mutableListOf<ManualEditConflict>()
             val txStaleClears = mutableListOf<String>()
+            var tombstoned = false
             try {
                 firestore.runTransaction { tx ->
                     txConflicts.clear()
                     txStaleClears.clear()
+                    // Round 9 Area A P1: profile read inside
+                    // the tx — a tombstone landing mid-push
+                    // retries the tx and blocks every write.
+                    tombstoned = isTombstoneSnap(
+                        tx.get(firestore.collection("users").document(uid))
+                    )
+                    if (tombstoned) return@runTransaction null
                     // Firestore transactions require all reads
                     // before any write.
                     val snaps = chunk.map { day ->
@@ -2492,6 +2603,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 handleFirestoreError(e, OperationType.WRITE, collectionPath, auth)
                 throw e
             }
+            if (tombstoned) throw deletedAccountException()
             recordManualEditConflicts(txConflicts)
             txStaleClears.forEach { clearManualEditConflict(uid, it) }
             conflicted.addAll(txConflicts.map { it.dateKey })
@@ -2546,10 +2658,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // messages for a sync that never landed.
             val txConflicts = mutableListOf<ManualEditConflict>()
             val txStaleClears = mutableListOf<String>()
+            var tombstoned = false
             val finalCounts = try {
                 firestore.runTransaction { tx ->
                     txConflicts.clear()
                     txStaleClears.clear()
+                    // Round 9 Area A P1: tombstone read inside
+                    // the tx (see pushManualDaysToCloudBatch).
+                    tombstoned = isTombstoneSnap(
+                        tx.get(firestore.collection("users").document(uid))
+                    )
+                    if (tombstoned) return@runTransaction emptyMap<String, Long>()
                     val results = mutableMapOf<String, Long>()
                     // Round 6 Area A P3: all reads before any
                     // write — this loop interleaved tx.get with
@@ -2678,6 +2797,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 handleFirestoreError(e, OperationType.UPDATE, collectionPath, auth)
                 throw e
             }
+            if (tombstoned) throw deletedAccountException()
 
             recordManualEditConflicts(txConflicts)
             txStaleClears.forEach { clearManualEditConflict(uid, it) }
@@ -2814,10 +2934,18 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // commits (tx lambda may retry/abort) — same as days.
         val txConflicts = mutableListOf<ManualEditConflict>()
         val txStaleClears = mutableListOf<String>()
-        return try {
-            val result: Long? = firestore.runTransaction { tx ->
+        var tombstoned = false
+        val result: Long? = try {
+            firestore.runTransaction { tx ->
                 txConflicts.clear()
                 txStaleClears.clear()
+                // Round 9 Area A P1: tombstone read inside the
+                // tx (see pushManualDaysToCloudBatch) — reads
+                // before writes, so it precedes the counter get.
+                tombstoned = isTombstoneSnap(
+                    tx.get(firestore.collection("users").document(uid))
+                )
+                if (tombstoned) return@runTransaction null
                 val snap = tx.get(docRef)
                 if (!snap.exists()) {
                     val createPayload = mutableMapOf<String, Any>(
@@ -2914,15 +3042,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     }
                 }
             }.await()
-            recordManualEditConflicts(txConflicts)
-            txStaleClears.forEach { clearManualEditConflict(uid, it) }
-            result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, "$collectionPath/${counter.id}", auth)
             throw e
         }
+        if (tombstoned) throw deletedAccountException()
+        recordManualEditConflicts(txConflicts)
+        txStaleClears.forEach { clearManualEditConflict(uid, it) }
+        return result
     }
 
     /**

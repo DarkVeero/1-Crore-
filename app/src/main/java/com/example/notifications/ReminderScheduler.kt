@@ -94,6 +94,46 @@ object ReminderScheduler {
     internal fun isValidSlot(slot: Int?): Boolean = slot == 1 || slot == 2
 
     /**
+     * Round 9 Area A P2: may reminders arm for [targetUid]?
+     * The deletion guard alone let a stale schedule re-arm
+     * after sign-out (cancelAll, then a late profile/sync path
+     * armed again for the signed-out account). Rules:
+     * - explicit signed-out marker: never;
+     * - a signed-in Firebase user: only that uid;
+     * - no Firebase user and no signed-out marker: the boot
+     *   window (auth not restored yet) — arming is safe
+     *   because evaluateAndSendReminder re-checks the uid
+     *   before it notifies or re-arms.
+     */
+    internal fun reminderUidAllowed(
+        signedOut: Boolean,
+        authAvailable: Boolean,
+        firebaseUid: String?,
+        targetUid: String?
+    ): Boolean {
+        val target = targetUid?.trim()?.takeIf { it.isNotBlank() }
+            ?: return false
+        if (signedOut) return false
+        if (authAvailable && !firebaseUid.isNullOrBlank()) {
+            return firebaseUid == target
+        }
+        return true
+    }
+
+    private fun reminderUidAllowedNow(
+        context: Context,
+        targetUid: String?
+    ): Boolean {
+        val identity = WidgetAndFloatingBridge.firebaseIdentity()
+        return reminderUidAllowed(
+            signedOut = WidgetAndFloatingBridge.isSignedOut(context),
+            authAvailable = identity.authAvailable,
+            firebaseUid = identity.uid,
+            targetUid = targetUid
+        )
+    }
+
+    /**
      * Round 6 Area C (P3): setup-completed resolution. The Room
      * profile is the truth when it exists — a profile that says
      * setup is NOT completed must never be overridden by the saved
@@ -256,6 +296,17 @@ object ReminderScheduler {
         // they then fired for the deleted account. The failed-
         // delete restore reschedules after the guard clears.
         if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, userId)) return
+        // Round 9 Area A P2: uid check at schedule time (see
+        // reminderUidAllowed). A blank uid may only DISARM
+        // (the not-setup evaluate path) and never while signed
+        // out — saving a config then would resurrect one that
+        // cancelAll just wiped.
+        if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
+        if (userId.isNullOrBlank()) {
+            if (enabled) return
+        } else if (!reminderUidAllowedNow(appContext, userId)) {
+            return
+        }
         saveScheduleConfig(
             context = appContext,
             userId = userId,
@@ -564,8 +615,15 @@ object ReminderScheduler {
         dbOverride: AppDatabase? = null
     ) {
         val appContext = context.applicationContext
+        // Round 9 Area A P2: signed out means signed out — the
+        // Room profile of the last account must not re-arm its
+        // reminders at startup/boot. (The boot window with
+        // auth not yet restored has no signed-out marker and
+        // still arms; evaluate re-checks before notifying.)
+        if (WidgetAndFloatingBridge.isSignedOut(appContext)) return
         val db = dbOverride ?: AppDatabase.getInstance(appContext)
         val uid = resolveReminderUserId(appContext, db)
+        if (uid != null && !reminderUidAllowedNow(appContext, uid)) return
         val profile = uid?.let { db.userProfileDao().getProfile(it) }
 
         // Fix (Round 11 C-NEW-8): at BOOT_COMPLETED Firebase auth is often
@@ -667,6 +725,13 @@ object ReminderScheduler {
         fun restoreDueMarkerIfBlocked() {
             val slot = activeSlot ?: return
             if (!enabled || !setupCompleted) return
+            // Round 9 Area A P2: a sign-out/delete landing
+            // mid-evaluation must not resurrect the due marker
+            // cancelAll just cleared.
+            if (WidgetAndFloatingBridge.isSignedOut(appContext) ||
+                WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
+                runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
+            ) return
             val nowMillis = now.toInstant().toEpochMilli()
             if (prevDueMarker !in 1L..nowMillis) return
             if (!isSameLocalDate(prevDueMarker, now)) return
@@ -679,6 +744,16 @@ object ReminderScheduler {
                 .apply()
         }
 
+        // Round 9 Area A P2: re-check the uid immediately
+        // before re-arming — the entry check ran before the
+        // profile/config reads, and a sign-out in between
+        // (cancelAll included) was undone by this reschedule.
+        if (WidgetAndFloatingBridge.isSignedOut(appContext) ||
+            WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
+            runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
+        ) {
+            return@withLock false
+        }
         // Reschedule upcoming reminders; advance past today's window for the slot that just fired
         // so minor RTC wakeups (e.g. 17:59:59) don't re-trigger the same slot a second later.
         scheduleReminders(
@@ -797,12 +872,18 @@ object ReminderScheduler {
         // between still got its reminder shown (and quota
         // spent). The reschedule above already refused under
         // the guard lock; this closes the notify side.
-        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid)) {
+        if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
+            WidgetAndFloatingBridge.isSignedOut(appContext) ||
+            runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
+        ) {
             return@withLock false
         }
         return@withLock try {
             NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
-            if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid)) {
+            if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
+                WidgetAndFloatingBridge.isSignedOut(appContext) ||
+                runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
+            ) {
                 runCatching {
                     NotificationManagerCompat.from(appContext).cancel(2000 + slot)
                 }

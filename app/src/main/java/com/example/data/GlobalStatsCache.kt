@@ -37,6 +37,26 @@ object GlobalStatsCache {
     private const val KEY_FETCHED_AT_MILLIS = "fetched_at_millis"
     private const val KEY_SERVER_UPDATED_AT_MILLIS = "server_updated_at_millis"
     private const val KEY_SENT_MILESTONES = "sent_milestones"
+    // Round 9 Area A P3: bounds for a crafted/corrupt stats doc.
+    // The aggregate only ever writes real sums; anything past
+    // these caps is not a total this app may display or cache
+    // (an unbounded Long also saturated from "1e30"-style
+    // strings and a huge milestone list was iterated whole).
+    internal const val MAX_GLOBAL_TOTAL_COUNT = 1_000_000_000_000L
+    internal const val MAX_GLOBAL_USER_COUNT = 100_000_000L
+    internal const val MAX_SENT_MILESTONES = 100
+    private const val MAX_RAW_MILESTONE_ENTRIES = 1_000
+    // Server clock may run ahead of the phone, but not by days:
+    // a far-future updatedAtMillis would pin the subtitle at
+    // "just now" forever and hide a dead aggregate.
+    internal const val MAX_SERVER_UPDATED_AHEAD_MILLIS = 24L * 60L * 60L * 1000L
+
+    internal fun boundedServerUpdatedAtMillis(
+        rawMillis: Long,
+        fetchedAtMillis: Long
+    ): Long = rawMillis.takeIf {
+        it > 0L && it <= fetchedAtMillis + MAX_SERVER_UPDATED_AHEAD_MILLIS
+    } ?: 0L
 
     fun shouldFetchFromServer(
         cached: GlobalCounterStats?,
@@ -50,36 +70,46 @@ object GlobalStatsCache {
         return ageMillis < 0L || ageMillis >= CACHE_TTL_MILLIS
     }
 
-    private fun parseNonNegativeLong(raw: Any?): Long? {
+    private fun parseNonNegativeLong(raw: Any?, maxValue: Long = Long.MAX_VALUE): Long? {
         val value = when (raw) {
-            is Number -> raw.toLong()
+            is Number -> {
+                // A fractional/NaN/infinite Number is not a count;
+                // toLong() would silently truncate or saturate it.
+                val asDouble = raw.toDouble()
+                if (!asDouble.isFinite() || asDouble % 1.0 != 0.0) return null
+                raw.toLong()
+            }
             is String -> {
                 val cleaned = raw.trim().replace(",", "")
-                cleaned.toLongOrNull() ?: cleaned.toDoubleOrNull()?.toLong()
+                cleaned.toLongOrNull() ?: cleaned.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it % 1.0 == 0.0 }
+                    ?.toLong()
             }
             else -> null
         }
-        return value?.takeIf { it >= 0L }
+        return value?.takeIf { it in 0L..maxValue }
     }
 
     internal fun parseMilestoneList(raw: Any?): List<Long> {
-        val items: Collection<*> = when (raw) {
-            is Iterable<*> -> raw.toList()
-            is Array<*> -> raw.toList()
-            is Map<*, *> -> raw.entries.filter { (_, v) -> v != false && v != null }.map { it.key }
+        // Cap the RAW iteration too — a crafted doc must not make
+        // the phone walk an unbounded list just to discard it.
+        val items: List<*> = when (raw) {
+            is Iterable<*> -> raw.take(MAX_RAW_MILESTONE_ENTRIES)
+            is Array<*> -> raw.take(MAX_RAW_MILESTONE_ENTRIES)
+            is Map<*, *> -> raw.entries.take(MAX_RAW_MILESTONE_ENTRIES)
+                .filter { (_, v) -> v != false && v != null }.map { it.key }
             else -> emptyList<Any?>()
         }
         return items.mapNotNull { entry ->
-            when (entry) {
-                is Number -> entry.toLong().takeIf { it > 0L }
-                is String -> {
-                    val trimmed = entry.trim()
-                    val digits = trimmed.removePrefix("milestone_").replace(",", "")
-                    digits.toLongOrNull()?.takeIf { it > 0L }
-                }
-                else -> null
-            }
-        }.distinct().sorted()
+            parseNonNegativeLong(
+                when (entry) {
+                    is String -> entry.trim()
+                        .removePrefix("milestone_").replace(",", "")
+                    else -> entry
+                },
+                MAX_GLOBAL_TOTAL_COUNT
+            )?.takeIf { it > 0L }
+        }.distinct().sorted().take(MAX_SENT_MILESTONES)
     }
 
     fun parseGlobalStatsDocument(
@@ -88,15 +118,22 @@ object GlobalStatsCache {
         fetchedAtMillis: Long
     ): GlobalCounterStats? {
         if (!exists || data == null) return null
-        val totalCount = parseNonNegativeLong(data["totalCount"]) ?: return null
-        val userCount = parseNonNegativeLong(data["userCount"]) ?: return null
+        val totalCount = parseNonNegativeLong(
+            data["totalCount"], MAX_GLOBAL_TOTAL_COUNT
+        ) ?: return null
+        val userCount = parseNonNegativeLong(
+            data["userCount"], MAX_GLOBAL_USER_COUNT
+        ) ?: return null
         val sentMilestones = parseMilestoneList(
             data["sentMilestones"] ?: data["milestonesSent"] ?: data["milestones"]
         )
         // Fix 160 (Round 10 L3-P2-4): the aggregate writes updatedAtMillis
         // on every hourly run; the app reads it so Home can show how old
         // the global total really is (see formatSubtitleLine).
-        val serverUpdatedAtMillis = parseNonNegativeLong(data["updatedAtMillis"]) ?: 0L
+        val serverUpdatedAtMillis = boundedServerUpdatedAtMillis(
+            parseNonNegativeLong(data["updatedAtMillis"]) ?: 0L,
+            fetchedAtMillis
+        )
         return GlobalCounterStats(
             totalCount = totalCount,
             userCount = userCount,
@@ -165,12 +202,19 @@ object GlobalStatsCache {
         val total = prefs.getLong(KEY_TOTAL_COUNT, 0L)
         val users = prefs.getLong(KEY_USER_COUNT, 0L)
         val fetchedAt = prefs.getLong(KEY_FETCHED_AT_MILLIS, 0L)
-        if (total < 0L || users < 0L || fetchedAt <= 0L) return null
+        if (total !in 0L..MAX_GLOBAL_TOTAL_COUNT ||
+            users !in 0L..MAX_GLOBAL_USER_COUNT || fetchedAt <= 0L
+        ) return null
         val sentMilestones = prefs.getString(KEY_SENT_MILESTONES, null)
             ?.split(",")
-            ?.mapNotNull { it.trim().toLongOrNull()?.takeIf { v -> v > 0L } }
+            ?.take(MAX_RAW_MILESTONE_ENTRIES)
+            ?.mapNotNull {
+                it.trim().toLongOrNull()
+                    ?.takeIf { v -> v in 1L..MAX_GLOBAL_TOTAL_COUNT }
+            }
             ?.distinct()
             ?.sorted()
+            ?.take(MAX_SENT_MILESTONES)
             ?: emptyList()
         return GlobalCounterStats(
             totalCount = total,
@@ -181,12 +225,17 @@ object GlobalStatsCache {
             // a restart with the cached total — without it, a cold start
             // would show the age of the fetch, not the age of the total.
             // 0 for caches written before this field existed.
-            serverUpdatedAtMillis = prefs.getLong(KEY_SERVER_UPDATED_AT_MILLIS, 0L).coerceAtLeast(0L)
+            serverUpdatedAtMillis = boundedServerUpdatedAtMillis(
+                prefs.getLong(KEY_SERVER_UPDATED_AT_MILLIS, 0L),
+                fetchedAt
+            )
         )
     }
 
     fun saveCached(context: Context, stats: GlobalCounterStats) {
-        if (stats.totalCount < 0L || stats.userCount < 0L) return
+        if (stats.totalCount !in 0L..MAX_GLOBAL_TOTAL_COUNT ||
+            stats.userCount !in 0L..MAX_GLOBAL_USER_COUNT
+        ) return
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -194,8 +243,19 @@ object GlobalStatsCache {
             .putLong(KEY_TOTAL_COUNT, stats.totalCount)
             .putLong(KEY_USER_COUNT, stats.userCount)
             .putLong(KEY_FETCHED_AT_MILLIS, stats.fetchedAtMillis)
-            .putLong(KEY_SERVER_UPDATED_AT_MILLIS, stats.serverUpdatedAtMillis.coerceAtLeast(0L))
-            .putString(KEY_SENT_MILESTONES, stats.sentMilestones.distinct().sorted().joinToString(","))
+            .putLong(
+                KEY_SERVER_UPDATED_AT_MILLIS,
+                boundedServerUpdatedAtMillis(
+                    stats.serverUpdatedAtMillis, stats.fetchedAtMillis
+                )
+            )
+            .putString(
+                KEY_SENT_MILESTONES,
+                stats.sentMilestones
+                    .filter { it in 1L..MAX_GLOBAL_TOTAL_COUNT }
+                    .distinct().sorted().take(MAX_SENT_MILESTONES)
+                    .joinToString(",")
+            )
             .apply()
     }
 
