@@ -56,6 +56,8 @@ import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.isValidHttpUrlWithHost
+import com.example.announcements.httpsUrlForOpening
+import com.example.announcements.percentEncodeNonAsciiUrlSuffix
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.PureBlack
 
@@ -188,7 +190,12 @@ internal fun buildLinkifiedAnnouncementBody(
                 val end = start + trimmedUrl.length
                 addLink(
                     url = LinkAnnotation.Url(
-                        url = trimmedUrl,
+                        // Round 40 Area C (NEW9): open
+                        // the encoded form; the body
+                        // text keeps the original IRI.
+                        url = percentEncodeNonAsciiUrlSuffix(
+                            trimmedUrl
+                        ) ?: trimmedUrl,
                         styles = TextLinkStyles(
                             style = SpanStyle(
                                 color = linkColor,
@@ -271,7 +278,7 @@ fun AnnouncementDialog(
                     if (showBanner) {
                         val imageRequest = remember(bannerUrl, context) {
                             ImageRequest.Builder(context)
-                                .data(bannerUrl)
+                                .data(httpsUrlForOpening(bannerUrl) ?: bannerUrl)
                                 .crossfade(true)
                                 .build()
                         }

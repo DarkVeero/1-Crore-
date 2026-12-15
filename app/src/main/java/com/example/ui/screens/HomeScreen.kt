@@ -125,6 +125,7 @@ import com.example.ui.components.formatNumber
 import com.example.ui.components.formatSyncTime
 import com.example.ui.components.homeLastSyncedSubtext
 import com.example.ui.components.isAllowedAskLink
+import com.example.announcements.percentEncodeNonAsciiUrlSuffix
 import com.example.ui.components.rememberReduceMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1918,7 +1919,10 @@ private fun AkQurbatBrandCard(
                                         Intent(
                                             Intent.ACTION_VIEW,
                                             Uri.parse(
-                                                websiteConfig.websiteUrl.trim()
+                                                percentEncodeNonAsciiUrlSuffix(
+                                                    websiteConfig.websiteUrl
+                                                ) ?: websiteConfig
+                                                    .websiteUrl.trim()
                                             )
                                         ).apply {
                                             addFlags(

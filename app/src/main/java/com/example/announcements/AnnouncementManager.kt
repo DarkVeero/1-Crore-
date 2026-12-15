@@ -117,10 +117,23 @@ internal object OrderedIdListStore {
     internal fun isStorableAnnouncementId(id: String): Boolean =
         id == id.trim() && isValidAnnouncementId(id)
 
+    // Round 40 Area C (NEW7): [plainAnnouncementIds]
+    // lists hold bare announcement ids (pending
+    // deletes), unlike tombstone/retry entries
+    // (escaped id:version / retry keys). A stored
+    // corrupt plain id ("a/b", ".", "..", "__x__" —
+    // written before the entry guards, or hand-
+    // edited) survived read, replayed
+    // document("a/b") which throws forever, was
+    // never removed, and held a cap slot. Plain
+    // reads filter invalid ids BEFORE the cap (the
+    // slot frees) and quarantine the raw aside;
+    // the next write persists only valid ids.
     fun read(
         prefs: SharedPreferences,
         key: String,
-        maxSize: Int = DEFAULT_MAX_IDS
+        maxSize: Int = DEFAULT_MAX_IDS,
+        plainAnnouncementIds: Boolean = false
     ): List<String> {
         val cap = maxSize.coerceAtLeast(0)
         val raw = runCatching { prefs.all[key] }.getOrNull()
@@ -162,8 +175,17 @@ internal object OrderedIdListStore {
             prefs.preserveCorruptRaw(key, raw)
             return emptyList()
         }
+        if (plainAnnouncementIds && parsed.any {
+                it.isNotEmpty() &&
+                    !isStorableAnnouncementId(it)
+            }
+        ) {
+            prefs.preserveCorruptRaw(key, raw)
+        }
         val bounded = parsed.filter {
-            it.isNotEmpty() && it.length <= MAX_ID_CHARS
+            it.isNotEmpty() && it.length <= MAX_ID_CHARS &&
+                (!plainAnnouncementIds ||
+                    isStorableAnnouncementId(it))
         }
         // Dedupe keeping the newest position.
         val seen = HashSet<String>()
@@ -180,10 +202,13 @@ internal object OrderedIdListStore {
         editor: SharedPreferences.Editor,
         key: String,
         ids: List<String>,
-        maxSize: Int = DEFAULT_MAX_IDS
+        maxSize: Int = DEFAULT_MAX_IDS,
+        plainAnnouncementIds: Boolean = false
     ) {
         val bounded = ids.filter {
-            it.isNotEmpty() && it.length <= MAX_ID_CHARS
+            it.isNotEmpty() && it.length <= MAX_ID_CHARS &&
+                (!plainAnnouncementIds ||
+                    isStorableAnnouncementId(it))
         }
         val seen = HashSet<String>()
         val deduped = bounded.asReversed()
@@ -200,17 +225,25 @@ internal object OrderedIdListStore {
         key: String,
         id: String,
         maxSize: Int,
-        syncCommit: Boolean = false
+        syncCommit: Boolean = false,
+        plainAnnouncementIds: Boolean = false
     ): List<String> {
-        val current = read(prefs, key, maxSize).toMutableList()
+        val current = read(
+            prefs, key, maxSize, plainAnnouncementIds
+        ).toMutableList()
         if (id.isNotEmpty() && id.length <= MAX_ID_CHARS &&
+            (!plainAnnouncementIds ||
+                isStorableAnnouncementId(id)) &&
             id !in current
         ) {
             current.add(id)
             while (current.size > maxSize) current.removeAt(0)
         }
         val editor = prefs.edit()
-        write(editor, key, current, maxSize)
+        write(
+            editor, key, current, maxSize,
+            plainAnnouncementIds
+        )
         if (syncCommit) editor.commit() else editor.apply()
         return current
     }
@@ -355,6 +388,69 @@ internal const val MAX_ANNOUNCEMENT_BUTTON_LENGTH = 40
 internal const val MAX_ANNOUNCEMENT_URL_LENGTH = 2_048
 
 /**
+ * Round 40 Area C (NEW9): percent-encode the
+ * non-ASCII characters of a URL's path / query /
+ * fragment (an IRI — https://ur.wikipedia.org/wiki/پاکستان),
+ * UTF-8 byte by byte. java.net.URI is ASCII-only,
+ * so every validator rejected such links whole
+ * and the linkify match (which keeps non-ASCII
+ * path letters) rendered dead. The authority is
+ * NEVER encoded: a non-ASCII host is not a host
+ * this app opens (strict ASCII labels below), so
+ * it returns null. ASCII text — existing %XX
+ * escapes included — passes through untouched.
+ * Storage/display keep the original IRI; only
+ * validation and opening use the encoded form.
+ */
+internal fun percentEncodeNonAsciiUrlSuffix(
+    url: String
+): String? {
+    val clean = url.trim()
+    val authorityStart = clean.indexOf("://")
+        .takeIf { it >= 0 }?.plus(3) ?: return null
+    var authorityEnd = clean.length
+    for (i in authorityStart until clean.length) {
+        if (clean[i] == '/' || clean[i] == '?' ||
+            clean[i] == '#'
+        ) {
+            authorityEnd = i
+            break
+        }
+    }
+    if (clean.substring(authorityStart, authorityEnd)
+            .any { it.code > 127 }
+    ) return null
+    val out = StringBuilder(clean.length)
+    out.append(clean, 0, authorityEnd)
+    var i = authorityEnd
+    while (i < clean.length) {
+        val codePoint = Character.codePointAt(clean, i)
+        if (codePoint <= 127) {
+            out.append(clean[i])
+            i++
+        } else {
+            val bytes = String(
+                Character.toChars(codePoint)
+            ).toByteArray(Charsets.UTF_8)
+            for (byte in bytes) {
+                out.append('%')
+                out.append(
+                    "%02X".format(byte.toInt() and 0xFF)
+                )
+            }
+            i += Character.charCount(codePoint)
+        }
+    }
+    return out.toString()
+}
+
+/** The encoded form to actually open/load, or null
+ * when [url] is not a valid https link. */
+internal fun httpsUrlForOpening(url: String): String? =
+    url.trim().takeIf { isValidHttpUrlWithHost(it) }
+        ?.let { percentEncodeNonAsciiUrlSuffix(it) }
+
+/**
  * Round 13 Area C (P3-11): a link is valid only with a real
  * host. The old startsWith check accepted "https://" alone
  * and "https://exa mple" — dead buttons and broken banner
@@ -389,7 +485,12 @@ internal fun isValidHttpUrlWithHost(url: String): Boolean {
     // path separator, so the opened destination can
     // differ from the parsed one.
     if ('\\' in clean) return false
-    val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return false
+    // Round 40 Area C (NEW9): judge the encoded
+    // form — a non-ASCII path/query/fragment is a
+    // real IRI, a non-ASCII host still fails.
+    val encoded = percentEncodeNonAsciiUrlSuffix(clean)
+        ?: return false
+    val uri = runCatching { java.net.URI(encoded) }.getOrNull() ?: return false
     if (uri.userInfo != null) return false
     if (uri.port != -1 && uri.port !in 1..65535) return false
     // Round 33 Area C (P4-5): host LABELS validated,
@@ -454,7 +555,9 @@ internal fun isPreservableHttpUrl(url: String): Boolean {
     if (clean.isEmpty() || clean.length > MAX_ANNOUNCEMENT_URL_LENGTH) return false
     if (clean.any { it.isWhitespace() || it.isISOControl() }) return false
     if (!clean.startsWith("http://", ignoreCase = true)) return false
-    val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return false
+    val encoded = percentEncodeNonAsciiUrlSuffix(clean)
+        ?: return false
+    val uri = runCatching { java.net.URI(encoded) }.getOrNull() ?: return false
     if (!uri.userInfo.isNullOrEmpty()) return false
     return !uri.host.isNullOrBlank()
 }
@@ -476,6 +579,24 @@ internal fun firstStoredAnnouncementUrl(vararg values: Any?): String? =
  */
 internal fun firstNonBlankString(vararg values: Any?): String? =
     values.firstNotNullOfOrNull { (it as? String)?.trim()?.takeIf { v -> v.isNotEmpty() } }
+
+/**
+ * Round 40 Area C (NEW6): the first alias that is a
+ * STORABLE announcement id. The first-non-blank
+ * chains let an invalid primary ("announcementId":
+ * "a/b") shadow a valid alias ("id": "valid_1") —
+ * the retract was lost, the FCM parse rejected
+ * whole, and the launch tap minted nothing, each
+ * judged only after the invalid id had won.
+ */
+internal fun firstStorableAnnouncementId(
+    vararg values: Any?
+): String? =
+    values.firstNotNullOfOrNull {
+        (it as? String)?.trim()?.takeIf { v ->
+            OrderedIdListStore.isStorableAnnouncementId(v)
+        }
+    }
 
 /**
  * Round 16 Area C (P3-5): the first alias that is a VALID
@@ -1444,10 +1565,19 @@ object AnnouncementParser {
     ): AnnouncementItem? {
         // Round 16 Area C (P3-5): a blank announcementId must
         // not shadow a real id alias (or the message id).
-        val id = firstNonBlankString(
+        // Round 40 Area C (NEW6): an INVALID primary
+        // must not shadow a valid alias either — the
+        // first storable alias wins. The FCM
+        // messageId is judged separately, after the
+        // aliases: it is a transport id, not an
+        // announcement alias, and a non-storable one
+        // falls through to the deterministic push_
+        // mint below instead of rejecting the parse.
+        val id = firstStorableAnnouncementId(
             data["announcementId"], data["id"],
-            data["announcement_id"], messageId
-        ).orEmpty()
+            data["announcement_id"]
+        ) ?: firstStorableAnnouncementId(messageId)
+            .orEmpty()
         // Fix 311 (owner 6 Dec 2026): DATA wins over the notification
         // payload — our sender is data-only, and a notification block
         // (e.g. a Firebase console test message) must never override
@@ -2104,7 +2234,9 @@ object AnnouncementScheduleStore {
         // Round 4 Area C (P3): ordered storage — eviction drops
         // the oldest pending delete, never an arbitrary one.
         OrderedIdListStore.addBounded(
-            prefs, KEY_PENDING_DELETE_IDS, announcementId, MAX_PENDING_DELETES
+            prefs, KEY_PENDING_DELETE_IDS, announcementId,
+            MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
         )
         // Round 8 Area C (P2): stamp WHO queued this delete — the
         // caller's uid, else the store owner, else the legacy
@@ -2121,7 +2253,8 @@ object AnnouncementScheduleStore {
             ?: readOwnerStamp(prefs, KEY_PENDING_OWNER_USER_ID)
                 ?.takeIf { it != CORRUPT_OWNER_STAMP }
         val liveIds = OrderedIdListStore.read(
-            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
         ).toSet()
         val owners = readPendingDeleteOwners(prefs)
             .filterKeys { it in liveIds }.toMutableMap()
@@ -2138,14 +2271,16 @@ object AnnouncementScheduleStore {
         AnnouncementStoreLock.withLock {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val current = OrderedIdListStore.read(
-            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
         )
         val owners = readPendingDeleteOwners(prefs)
         if (announcementId in current || announcementId in owners) {
             val editor = prefs.edit()
             OrderedIdListStore.write(
                 editor, KEY_PENDING_DELETE_IDS,
-                current - announcementId, MAX_PENDING_DELETES
+                current - announcementId, MAX_PENDING_DELETES,
+                plainAnnouncementIds = true
             )
             writePendingDeleteOwners(editor, owners - announcementId, prefs)
             editor.apply()
@@ -2157,7 +2292,8 @@ object AnnouncementScheduleStore {
     fun getPendingDeletes(context: Context): Set<String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return LinkedHashSet(OrderedIdListStore.read(
-            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+            prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
         ))
     }
 
@@ -2892,7 +3028,8 @@ object AnnouncementScheduleStore {
             )
             val allBefore = getAllAnnouncements(context)
             val liveDeleteIdsBefore = OrderedIdListStore.read(
-                prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+                prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
             )
             val deleteOwnersBefore = readPendingDeleteOwners(prefs)
             val hasUnstampedPending =
@@ -2943,7 +3080,8 @@ object AnnouncementScheduleStore {
                     )
                 }
                 val liveDeleteIds = OrderedIdListStore.read(
-                    prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+                    prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
                 )
                 val owners = readPendingDeleteOwners(prefs)
                     .filterKeys { it in liveDeleteIds }.toMutableMap()
@@ -3065,7 +3203,8 @@ object AnnouncementScheduleStore {
             )
             val editor = prefs.edit().remove(KEY_STORE_OWNER_USER_ID)
             val liveDeleteIds = OrderedIdListStore.read(
-                prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES
+                prefs, KEY_PENDING_DELETE_IDS, MAX_PENDING_DELETES,
+            plainAnnouncementIds = true
             )
             // Round 8 Area C (P2/P3): queued deletes partition the
             // same way — unstamped deletes take the signing-out

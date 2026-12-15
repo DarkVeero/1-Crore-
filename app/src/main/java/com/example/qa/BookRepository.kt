@@ -22,6 +22,7 @@ import com.example.data.local.calendarYearKeywordParts
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeUrduDigits
 import com.example.data.local.ordinalBookVolumeNumber
+import com.example.data.local.ordinalPairBookVolumeNumbers
 import com.example.data.local.splitGluedCalendarYearToken
 import com.example.data.local.stripArabicDiacritics
 import com.example.data.local.buildTokenQueryForType
@@ -303,6 +304,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "set", "sets", "سب", "کل", "مکمل", "سیٹ"
         ).map { stripArabicDiacritics(it) }.toSet()
 
+        // Round 40 Area C (NEW4): every set want-word
+        // (quantifier + volume/set noun), for the
+        // fetch when want-words are all the query
+        // carries beside a set/volume count digit.
+        private val SET_FETCH_WANT_WORDS = SET_WANT_WORDS +
+            setOf(
+                "tamam", "saari", "sari", "poori", "puri",
+                "all", "pehli", "first",
+                "تمام", "ساری", "پوری", "پہلی",
+                "jild", "jilden", "jildain", "jildon",
+                "jildoun", "volume", "volumes",
+                "hissa", "hissay", "hissain", "hisse",
+                "hisson", "hissoun", "part", "parts",
+                "جلد", "جلدیں", "جلدوں",
+                "حصہ", "حصے", "حصوں",
+                "المجلد", "مجلد", "الجز", "جز"
+            ).map { stripArabicDiacritics(it) }.toSet()
+
         private const val MAX_QUERY_TOKENS = 10
         private const val MAX_RESULTS = 10
         // Fix 288: in-memory search cache — last 20 queries, 10-min TTL.
@@ -398,6 +417,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "تخصص فی العلوم العربیۃ",
                 "تخصص فی العلوم العربیه",
                 "takhassus fil uloom ul arabiya",
+                "takhassus fil uloom il arabia",
                 "specialization in arabic sciences"
             ),
             "تخصص فی التوقیت" to listOf(
@@ -462,6 +482,27 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "daura hadith"
             )
         )
+        // Round 40 Area C (NEW1): shipped SYNONYM
+        // phrases for canonical stages (starter-v12
+        // census, exact stored yearUr / keyword text):
+        // عالمیہ ثانیہ (18 yearUr rows) is عالمیہ دوم,
+        // خاصہ ثانیہ (13) is خاصہ دوم, عالمیہ اولٰی
+        // (10) is عالمیہ اول — the bare اولیٰ trigger
+        // below claimed it for عامہ اول. Roman keyword
+        // spellings: aamma doam (19), aaliya doam
+        // (19), khasa doam (14), aamma awwal (15).
+        // Judged FIRST in parseDarja, before every
+        // generic trigger, so a synonym phrase can
+        // never be claimed by a bare ordinal inside it.
+        private val DARJA_SYNONYM_TRIGGERS:
+            List<Pair<String, List<String>>> = listOf(
+                "عالمیہ دوم" to listOf("عالمیہ ثانیہ"),
+                "خاصہ دوم" to listOf("خاصہ ثانیہ", "khasa doam"),
+                "عالمیہ اول" to listOf("عالمیہ اولٰی", "عالمیہ اولی"),
+                "عامہ دوم" to listOf("aamma doam"),
+                "عالیہ دوم" to listOf("aaliya doam"),
+                "عامہ اول" to listOf("aamma awwal")
+            )
         private val DARJA_ALWAYS_TRIGGERS: List<Pair<String, List<String>>> = listOf(
             // Fix 298: the colloquial ordinal forms ("پہلے سال",
             // "تیسرے سال" ...) were all missing — only "سال اول/دوم/..."
@@ -514,13 +555,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // the "awwal"/"awal" and "doum"/"dom" spellings in the data.
         private val DARJA_ROMAN_WORDS: Map<String, Pair<String, List<String>>> = mapOf(
             "عامہ اول" to ("aama" to listOf("awwal", "awal")),
-            "عامہ دوم" to ("aama" to listOf("doum", "dom")),
+            "عامہ دوم" to ("aama" to listOf("doum", "dom", "doam")),
             "خاصہ اول" to ("khasa" to listOf("awwal", "awal")),
-            "خاصہ دوم" to ("khasa" to listOf("doum", "dom")),
+            "خاصہ دوم" to ("khasa" to listOf("doum", "dom", "doam")),
             "عالیہ اول" to ("aaliya" to listOf("awwal", "awal")),
-            "عالیہ دوم" to ("aaliya" to listOf("doum", "dom")),
+            "عالیہ دوم" to ("aaliya" to listOf("doum", "dom", "doam")),
             "عالمیہ اول" to ("aalmiya" to listOf("awwal", "awal")),
-            "عالمیہ دوم" to ("aalmiya" to listOf("doum", "dom")),
+            "عالمیہ دوم" to ("aalmiya" to listOf("doum", "dom", "doam")),
             "تخصص فی الفقہ" to ("takhassus" to emptyList()),
             // Round 39 Area C (F1): the shipped specific
             // stages are canonical labels too — a stored
@@ -586,6 +627,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "سادسہ", "سابعہ", "ثامنہ", "عامہ", "خاصہ", "عالیہ",
             "عالمیہ", "اول", "دوم", "سوم", "aama", "khasa", "aaliya",
             "aalmiya", "awwal", "awal", "doum", "dom", "takhassus",
+            // Round 40 Area C (NEW1): shipped Roman
+            // synonym spellings are darja words too.
+            "aamma", "doam",
             "takhasus", "specialization", "specialisation", "تخصص",
             // Round 39 Area C (F1): the specific-stage
             // words are darja words, not book words —
@@ -733,6 +777,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // count; a bare trailing volume digit stays.
         val setCountDigit = reversedSetCount(query)
             ?.toString()
+        // Round 40 Area C (NEW5): the number WORD of
+        // a reversed set count ("bahar teen set" /
+        // بہار تین سیٹ) drops like its digit twin —
+        // left in, "teen" rode into the fetch as a
+        // name token and poisoned it.
+        val setCountWord = reversedSetCountWord(query)
         // Round 19 Area C (P3-4): airaab folds before the
         // split (Mn marks shatter a vocalised word).
         // Round 19 Area C (P3-5): a year glued to an Urdu
@@ -755,7 +805,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             it !in STOPWORDS &&
                 !(dropNumberWords &&
                     it in FIRST_N_NUMBER_WORDS) &&
-                it != setCountDigit
+                it != setCountDigit &&
+                it != setCountWord
         }
         // Round 39 Area C (F8): want-words drop only
         // when other content remains. A query of ONLY
@@ -765,8 +816,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // empty. (A digit beside them is content and
         // already kept above, so this fires only when
         // nothing else survived.)
-        val tokens = content.ifEmpty {
-            rawTokens.filter { it in SET_WANT_WORDS }
+        // Round 40 Area C (NEW4): the same when the
+        // only surviving content is the set/volume
+        // COUNT digit — مکمل 5 جلدیں / تمام 5 جلدیں /
+        // مکمل سیٹ 2 tokenized to ["5"] / ["2"], a
+        // bare digit fetch/score that matched every
+        // book carrying that number and none of the
+        // asked set. The want-words are the fetch
+        // tokens; the count digit describes the want
+        // (isSetRequest / firstVolumesCount read it
+        // from the raw query, as before).
+        val tokens = when {
+            content.isEmpty() ->
+                rawTokens.filter {
+                    it in SET_FETCH_WANT_WORDS
+                }
+            content.all { tok ->
+                tok.all { c -> c.isDigit() } &&
+                    !isCalendarYearToken(tok)
+            } && isSetRequest(query) ->
+                rawTokens.filter {
+                    it in SET_FETCH_WANT_WORDS
+                }.ifEmpty { content }
+            else -> content
         }
         return tokens.distinct().take(MAX_QUERY_TOKENS)
     }
@@ -782,8 +854,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val match = Regex(
             "(?i)(\\d+(?:\\.\\d+)?)\\s*(sets|set|سیٹ)" +
                 "(?![a-z\\u0600-\\u06FF])"
-        ).find(normalized) ?: return null
-        return parseQueryVolumeMatch(match)
+        ).find(normalized)
+        if (match != null) return parseQueryVolumeMatch(match)
+        // Round 40 Area C (NEW5): a number WORD before
+        // the set noun counts like the digit — "bahar
+        // teen set" / بہار تین سیٹ formed no set and
+        // no count while "bahar 3 set" did. Whole
+        // folded tokens, the first-N word table.
+        return reversedSetCountWord(query)
+            ?.let { FIRST_N_NUMBER_WORDS[it] }
+    }
+
+    // Round 40 Area C (NEW5): the number word of a
+    // reversed set count, or null (see above).
+    internal fun reversedSetCountWord(
+        query: String
+    ): String? {
+        val words = foldedQueryTokens(query)
+        for (i in 0 until words.size - 1) {
+            if (words[i] in FIRST_N_NUMBER_WORDS &&
+                words[i + 1] in setOf("set", "sets", "سیٹ")
+            ) return words[i]
+        }
+        return null
     }
 
     private fun requestedType(query: String): String? {
@@ -867,6 +960,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // normalised first, so "درجہ ۳" parses like "darja 3".
     internal fun parseDarja(query: String): String? {
         val normalized = normalizeDigits(query).lowercase()
+        // Round 40 Area C (NEW1): exact shipped
+        // synonym phrases decide before everything.
+        for ((label, triggers) in DARJA_SYNONYM_TRIGGERS) {
+            if (triggers.any {
+                    containsWordTrigger(normalized, it)
+                }
+            ) return label
+        }
         // Round 39 Area C (F1): a shipped specific stage
         // phrase decides FIRST. تخصص فی الحدیث parsed
         // تخصص فی الفقہ (bare تخصص below) and متوسطہ
@@ -1564,10 +1665,40 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // yearUr / year / keyword fallbacks in
                 // entryDarjaMatches (a paper's yearUr carries its
                 // darja even when the darja field is blank).
-                if (darjaEntries.isEmpty() || filters.bookTokens.isNotEmpty() || filters.calendarYear != null) {
+                // Round 40 Area C (NEW2): a SHORT equality
+                // list unions too. Bare تخصص equality
+                // returns its 12 darja-field rows, but
+                // 230+ yearUr تخصص rows (darja blank)
+                // never reached the scorer — the union
+                // ran only when equality was EMPTY (or a
+                // book/year narrowed it), so the cap-30
+                // list showed at most 12. Whenever the
+                // equality fetch is short of the cap,
+                // the keyword union fills it; with no
+                // discriminating token left, the fetch
+                // falls back to the darja stage token
+                // itself (both scripts), and the union
+                // dedups by id exactly as before.
+                if (darjaEntries.size < MAX_SET_RESULTS ||
+                    filters.bookTokens.isNotEmpty() ||
+                    filters.calendarYear != null
+                ) {
                     val unionTokens = fetchTokensFor(filters, tokens)
                         .filter { it !in darjaFetchTokens(filters.darjaLabel) }
-                        .ifEmpty { fallbackTokens(tokens) }
+                        .ifEmpty {
+                            // The darja stage token, plus
+                            // any audience word the query
+                            // named — "girls takhassus"
+                            // fetches girls+takhassus, not
+                            // the first 30 takhassus rows
+                            // for the audience filter to
+                            // starve on.
+                            (darjaFetchTokens(
+                                filters.darjaLabel
+                            ) + tokens.filter {
+                                it in AUDIENCE_WORDS
+                            }).distinct()
+                        }
                     val keywordEntries = runCatchingCancellable {
                         fetchBooks(
                             unionTokens,
@@ -1874,6 +2005,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val unsafeCombinedKey =
             unsafeCombinedBookVolumeKey(entry.volume)
                 ?: titleUnsafeCombinedKey(entry.title)
+        // Round 40 Area C (NEW10): an ordinal pair
+        // (حصہ اول و دوم) keys on both numbers and
+        // strips whole — stripping only حصہ اول
+        // stranded و دوم in the base.
+        val ordinalPairVolumes =
+            ordinalPairBookVolumeNumbers(entry.volume)
+                .ifEmpty {
+                    ordinalPairBookVolumeNumbers(entry.title)
+                }
         // Fix 282 (R12-B-P3-3): Urdu/Arabic digits are normalised
         // FIRST, so "جلد ۳" strips like "jild 3" (the old \d was
         // ASCII-only and the jild regex never matched it).
@@ -1904,7 +2044,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 Regex(
                     "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)" +
                         "[\\s\\-:_]*\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-                        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+" +
+                        "(?:\\s*(?:/|-|–|—|,|،|تا)\\s*-?\\d+" +
                         "(?:\\.\\d+)?)+\\)?"
                 ),
                 ""
@@ -1920,7 +2060,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // generic-جز tail guard preserved.
                 Regex(
                     "(?i)\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-                        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+" +
+                        "(?:\\s*(?:/|-|–|—|,|،|تا)\\s*-?\\d+" +
                         "(?:\\.\\d+)?)+\\)?[\\s\\-_:]*" +
                         "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
                         "(?![a-z\\u0600-\\u06FF])"
@@ -1942,6 +2082,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // (a year span beside a 3/4 field) stays.
         if (combinedVolumes.isNotEmpty()) {
             base = stripBareCombinedPhrases(base, combinedVolumes)
+        }
+        if (ordinalPairVolumes.isNotEmpty()) {
+            base = base.replace(
+                Regex(
+                    "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
+                        "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                        "\\s+و\\s+" +
+                        "(?:$BOOK_VOLUME_ORDINAL_PATTERN)"
+                ),
+                ""
+            )
         }
         // Round 29 Area C (P3): strip a decimal volume
         // whole — "Jild 2.5" left ".5" behind and the 5
@@ -1998,16 +2149,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // darja ordinal is no longer beside a volume
         // word and survives, exactly as in the digits.
         if (ordinalBookVolumeNumber(entry.title) != null) {
+            // Round 40 Area C (NEW10): a parenthesised
+            // ordinal strips too — shipped مقدمہ تفسیر
+            // میزان الادیان جلد (اول) never met its
+            // جلد 1 twin, the (اول) stranded in base.
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "\\s*-?\\s*(?:$BOOK_VOLUME_ORDINAL_PATTERN)"
+                        "\\s*-?\\s*(?:\\(\\s*" +
+                        "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                        "\\s*\\)|(?:$BOOK_VOLUME_ORDINAL_PATTERN))"
                 ),
                 ""
             ).replace(
                 Regex(
-                    "(?i)(?:$BOOK_VOLUME_ORDINAL_PATTERN)\\s+" +
-                        "($BOOK_VOLUME_WORD_PATTERN)"
+                    "(?i)(?:\\(\\s*" +
+                        "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                        "\\s*\\)|(?:$BOOK_VOLUME_ORDINAL_PATTERN))" +
+                        "\\s+($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
             )
@@ -2038,6 +2197,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             ?: combinedVolumes.sorted()
                 .joinToString("/").ifEmpty { "" }
                 .ifEmpty { unsafeCombinedKey.orEmpty() }
+                .ifEmpty {
+                    ordinalPairVolumes.sorted()
+                        .joinToString("/")
+                }
         return "$normalised|$volumeKey"
     }
 
@@ -2107,6 +2270,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // 3/3" is volume 3, judged by the match below
         // once the guard lets it through.)
         if (hasUnsafeCombinedLikeQuery(query)) return null
+        // Round 40 Area C (NEW10): an ordinal-pair
+        // request (حصہ اول و دوم) names both volumes,
+        // never volume 1 alone.
+        if (ordinalPairBookVolumeNumbers(query)
+                .isNotEmpty()
+        ) return null
         val normalized = normalizeUrduDigits(query)
         // Round 29 Area C (P3): capture a decimal whole,
         // like the Round 28 stored side — "Jild 2.5" used
@@ -2416,8 +2585,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // no-number all-volumes meaning), never the
         // first number of the phrase.
         if (hasUnsafeCombinedLikeQuery(query)) return null
+        // Round 40 Area C (NEW10): an ordinal pair is
+        // a combined label, not a first-N count.
+        if (ordinalPairBookVolumeNumbers(query)
+                .isNotEmpty()
+        ) return null
         // Round 38 Area C (NEW-5): number-word first-N.
         firstNumberWordCount(query)?.let { return it }
+        // Round 40 Area C (NEW5): number-word reversed
+        // set count ("bahar teen set" = first 3).
+        reversedSetCountWord(query)
+            ?.let { return FIRST_N_NUMBER_WORDS[it] }
         val normalized = normalizeUrduDigits(query)
         // Round 29 Area C (P3): decimal captured whole —
         // "pehli 2.5 jild" truncated to first 2; a
@@ -2514,6 +2692,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         if (isCombinedLikeBookVolume(entry.volume) &&
             boundedBookVolumeNumber(entry.volume) == null
         ) return null
+        // Round 40 Area C (NEW10): an ordinal-pair
+        // field is combined, never its first ordinal.
+        if (ordinalPairBookVolumeNumbers(entry.volume)
+                .isNotEmpty()
+        ) return null
         // Round 14 Area C (P3-5): bounded on sort too — a stored
         // "-5" sorted before jild 1 and "999999999999" displayed
         // raw; both now read as unnumbered (last).
@@ -2572,6 +2755,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // ("… جلد 3/3") falls through and reads 3.
         if (titleHasCombinedLikeBookVolume(entry.title) &&
             titleUnsafeCombinedKey(entry.title) != null
+        ) return null
+        // Round 40 Area C (NEW10): an ordinal-pair
+        // title (خلاصۃالنحو حصہ اول و دوم) is
+        // combined, never volume 1.
+        if (ordinalPairBookVolumeNumbers(entry.title)
+                .isNotEmpty()
         ) return null
         val normalized = normalizeUrduDigits(entry.title)
         // Round 28 Area C (P3): a title "… Jild 2.5" must not
@@ -2645,6 +2834,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val fieldCombined =
             combinedBookVolumeNumbers(entry.volume)
         if (fieldCombined.isNotEmpty()) return fieldCombined
+        // Round 40 Area C (NEW10): ordinal pair, field
+        // first then title — a حصہ دوم filter keeps
+        // the اول و دوم row.
+        val fieldPair =
+            ordinalPairBookVolumeNumbers(entry.volume)
+        if (fieldPair.isNotEmpty()) return fieldPair
         volumeNumber(entry)?.let { return setOf(it) }
         val field = entry.volume?.trim().orEmpty()
         if (field.isNotEmpty()) {
@@ -2665,6 +2860,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             if (blocksTitle) return emptySet()
         }
         return titleCombinedBookVolumeNumbers(entry.title)
+            .ifEmpty {
+                ordinalPairBookVolumeNumbers(entry.title)
+            }
     }
 
     // Fix 253: AI rerank — when the AI is on and available, Gemini

@@ -28,6 +28,7 @@ import com.example.announcements.AnnouncementNotificationHelper
 import com.example.announcements.cappedPastDayActivityMillis
 import com.example.announcements.isValidAudienceDateKey
 import com.example.announcements.isValidHttpUrlWithHost
+import com.example.announcements.httpsUrlForOpening
 import com.example.announcements.AnnouncementScheduleStore
 import com.example.announcements.AnnouncementScheduledDispatcher
 import com.example.announcements.MilestoneAnnouncementManager
@@ -5739,7 +5740,12 @@ class MainViewModel(
                 // from an older build never opens.
                 if (isValidHttpUrlWithHost(url)) {
                     val opened = runCatching {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        val intent = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse(
+                                httpsUrlForOpening(url) ?: url
+                            )
+                        ).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         appContext.startActivity(intent)

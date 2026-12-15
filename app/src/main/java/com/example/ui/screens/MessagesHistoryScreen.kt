@@ -52,6 +52,7 @@ import com.example.announcements.AnnouncementHistoryEntry
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.MilestoneAnnouncementManager
 import com.example.announcements.isValidHttpUrlWithHost
+import com.example.announcements.httpsUrlForOpening
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.ScheduleAnnouncementDialog
@@ -291,7 +292,7 @@ private fun AnnouncementHistoryCard(
             if (showBanner) {
                 val imageRequest = remember(bannerUrl, context) {
                     ImageRequest.Builder(context)
-                        .data(bannerUrl)
+                        .data(httpsUrlForOpening(bannerUrl) ?: bannerUrl)
                         .crossfade(true)
                         .build()
                 }

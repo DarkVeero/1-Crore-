@@ -433,7 +433,10 @@ object AnnouncementNotificationHelper {
         // alias — a blank primary extra shadowed the real one.
         // P3-6: URLs go through the strict https/no-userinfo
         // rule, not a scheme prefix check.
-        val rawId = firstNonBlankString(
+        // Round 40 Area C (NEW6): first STORABLE
+        // alias — an invalid primary extra no longer
+        // shadows a valid id and kills the tap.
+        val rawId = firstStorableAnnouncementId(
             extras.getString(EXTRA_ANNOUNCEMENT_ID),
             extras.getString("announcementId"),
             extras.getString("announcement_id"),
@@ -766,9 +769,10 @@ object AnnouncementNotificationHelper {
     // falls back to the text-only style.
     private fun downloadNotificationPicture(imageUrl: String?): android.graphics.Bitmap? {
         // P3-6: strict https/no-userinfo via the shared rule.
-        val url = imageUrl?.trim()?.takeIf {
-            isValidHttpUrlWithHost(it)
-        } ?: return null
+        // Round 40 Area C (NEW9): fetch the encoded
+        // form of an IRI banner.
+        val url = imageUrl?.let { httpsUrlForOpening(it) }
+            ?: return null
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
         // Round 14 Area C (P2-3): monotonic total deadline.
         val deadlineElapsedMillis =

@@ -73,6 +73,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.announcements.hasValidHttpsHostLabels
+import com.example.announcements.percentEncodeNonAsciiUrlSuffix
 import com.example.data.local.boundedBookVolumeNumber
 import com.example.data.local.combinedBookVolumeLabel
 import com.example.data.local.clampBookSizeBytes
@@ -280,16 +281,35 @@ internal object AskHistoryStore {
             // to v1 like a blank/corrupt v2, and the
             // garbage is preserved aside before any
             // persist overwrites it.
+            // Round 40 Area C (NEW8): preserve the
+            // garbage v2 aside even with NO v1 — the
+            // next persist overwrote it unpreserved,
+            // destroying the only copy. A zero-valid
+            // garbage v1 beside it is preserved too,
+            // before persist removes it.
+            prefs.preserveCorruptRaw(KEY_HISTORY, v2)
             val v1 = readHistoryRaw(prefs, KEY_HISTORY_V1)
             if (v1 != null) {
-                prefs.preserveCorruptRaw(KEY_HISTORY, v2)
-                return parseHistoryRaw(v1, escaped = false)
+                val v1Items =
+                    parseHistoryRaw(v1, escaped = false)
+                if (v1Items.isEmpty()) {
+                    prefs.preserveCorruptRaw(
+                        KEY_HISTORY_V1, v1
+                    )
+                }
+                return v1Items
             }
             return v2Items
         }
         val raw = readHistoryRaw(prefs, KEY_HISTORY_V1)
             ?: return emptyList()
-        return parseHistoryRaw(raw, escaped = false)
+        val v1Items = parseHistoryRaw(raw, escaped = false)
+        // Round 40 Area C (NEW8): garbage v1 alone —
+        // persist removed it unpreserved.
+        if (v1Items.isEmpty()) {
+            prefs.preserveCorruptRaw(KEY_HISTORY_V1, raw)
+        }
+        return v1Items
     }
 
     private fun parseHistoryRaw(
@@ -346,6 +366,33 @@ internal object AskHistoryStore {
     private const val MAX_LINE_CHARS = 4_096
 
     private fun persist(context: Context, items: List<AskHistoryItem>) {
+        // Round 40 Area C (NEW8): before this persist
+        // overwrites v2 / removes v1, any zero-valid
+        // garbage still sitting in either slot is
+        // preserved aside (load already does this on
+        // its paths; this covers a valid v2 beside a
+        // garbage v1, which load never inspected).
+        // Valid history being replaced by a user
+        // delete/clear is NOT preserved.
+        val prefs = context.getSharedPreferences(
+            PREFS_NAME, Context.MODE_PRIVATE
+        )
+        readHistoryRaw(prefs, KEY_HISTORY)?.let { existing ->
+            if (parseHistoryRaw(existing, escaped = true)
+                    .isEmpty()
+            ) {
+                prefs.preserveCorruptRaw(KEY_HISTORY, existing)
+            }
+        }
+        readHistoryRaw(prefs, KEY_HISTORY_V1)?.let { existing ->
+            if (parseHistoryRaw(existing, escaped = false)
+                    .isEmpty()
+            ) {
+                prefs.preserveCorruptRaw(
+                    KEY_HISTORY_V1, existing
+                )
+            }
+        }
         val raw = items.take(MAX_HISTORY).joinToString("\n") { item ->
             "${if (item.mode == AskMode.QUESTION) "Q" else "B"}\u0001" +
                 encodeQuery(item.query.truncateSurrogateSafe(MAX_QUERY_CHARS))
@@ -416,8 +463,14 @@ internal fun isAllowedAskLink(url: String): Boolean {
     // validate every label; no userinfo, no backslash anywhere
     // (browsers treat it as a path separator).
     if ('\\' in clean) return false
+    // Round 40 Area C (NEW9): judge the encoded
+    // form, like the announcement validator — a
+    // non-ASCII path/query/fragment IRI is a real
+    // link, a non-ASCII host still fails.
+    val encoded = percentEncodeNonAsciiUrlSuffix(clean)
+        ?: return false
     val uri = try {
-        java.net.URI(clean)
+        java.net.URI(encoded)
     } catch (_: Exception) {
         return false
     }
@@ -896,7 +949,13 @@ fun AskQuestionDialog(
         }
         val opened = runCatching {
             context.startActivity(
-                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url.trim())).apply {
+                Intent(
+                    Intent.ACTION_VIEW,
+                    android.net.Uri.parse(
+                        percentEncodeNonAsciiUrlSuffix(url)
+                            ?: url.trim()
+                    )
+                ).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
@@ -2852,7 +2911,9 @@ private fun BookCard(
                 // Ask links), never http/file/content/intent loads.
                 if (isAllowedAskLink(entry.coverUrl)) {
                     AsyncImage(
-                        model = entry.coverUrl.trim(),
+                        model = percentEncodeNonAsciiUrlSuffix(
+                            entry.coverUrl
+                        ) ?: entry.coverUrl.trim(),
                         contentDescription = entry.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

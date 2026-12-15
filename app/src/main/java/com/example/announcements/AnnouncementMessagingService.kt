@@ -35,14 +35,14 @@ internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
     // stored (the parser rejects it), so there is
     // nothing to retract — and no mega tombstone /
     // tray-cancel identity to mint from it.
-    firstNonBlankString(
+    // Round 40 Area C (NEW6): the first STORABLE
+    // alias wins — an invalid primary ("a/b") no
+    // longer shadows a valid "id" beside it and
+    // loses the retract. Invalid-form ids alone
+    // still retract nothing (Round 39 F3).
+    firstStorableAnnouncementId(
         data["announcementId"], data["id"], data["announcement_id"]
-    )?.takeIf {
-        // Round 39 Area C (F3): invalid-form ids
-        // ("a/b" / "." / "__x__") retract nothing —
-        // they were never storable/showable.
-        OrderedIdListStore.isStorableAnnouncementId(it)
-    }.orEmpty()
+    ).orEmpty()
 
 /**
  * Round 32 Area C (P4-3): the sync piggyback flag, judged

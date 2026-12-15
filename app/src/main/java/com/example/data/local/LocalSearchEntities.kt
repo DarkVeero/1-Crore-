@@ -898,6 +898,42 @@ internal fun ordinalBookVolumeNumber(raw: String?): Int? {
 }
 
 /**
+ * Round 40 Area C (NEW10): an ordinal PAIR beside a
+ * volume word — shipped خلاصۃالنحو حصہ اول و دوم is
+ * volumes {1, 2} in one row, but only the first
+ * ordinal parsed, so a حصہ دوم filter dropped it
+ * and it sorted/deduped as plain volume 1. The pair
+ * is a combined set like جلد 3/4: every number it
+ * carries, never its first. Word-first form only
+ * (the shipped shape); the volume word must name
+ * it, so a darja pair (عامہ اول و دوم) is no volume.
+ * An all-equal pair (حصہ اول و اول) is that single
+ * volume, like the all-equal digit form — this
+ * returns empty and the single parse stands.
+ */
+internal fun ordinalPairBookVolumeNumbers(
+    raw: String?
+): Set<Int> {
+    val clean = cleanNullTextOrNull(raw)?.trim()
+        ?: return emptySet()
+    val words = stripArabicDiacritics(
+        normalizeUrduDigits(clean.lowercase())
+    ).split(Regex("[^\\p{L}\\p{N}]+"))
+        .filter { it.isNotEmpty() }
+    for (i in 0 until words.size - 3) {
+        if (words[i] !in BOOK_VOLUME_WORDS) continue
+        val first = BOOK_VOLUME_ORDINAL_WORDS[words[i + 1]]
+            ?: continue
+        if (words[i + 2] != "و") continue
+        val second = BOOK_VOLUME_ORDINAL_WORDS[words[i + 3]]
+            ?: continue
+        if (first == second) return emptySet()
+        return setOf(first, second)
+    }
+    return emptySet()
+}
+
+/**
  * Round 16 Area C (P3-2/P3-4): Urdu (۰-۹) and Arabic-Indic
  * (٠-٩) digits fold to ASCII. Query tokens, stored volumes
  * and the numeric-looking check must all meet on one digit
@@ -1021,9 +1057,17 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
 // a separator, another number (decimals allowed in the
 // parts), optionally parenthesized, after an optional
 // volume word in the field form.
+// Round 40 Area C (NEW3): the Arabic comma ،
+// (U+060C) is a combined separator exactly like the
+// ASCII comma — shipped titles جلد-3،4 / جلد-1،2 /
+// حصہ-1،2 read as the single first volume, the
+// volume filter dropped them for volume 4/2, and
+// dedup stranded the ،4 tail. Same safe/unsafe
+// decision as ASCII: comma lists (either comma)
+// are UNSAFE combined labels, never safe sets.
 private val COMBINED_LIKE_BODY = Regex(
     "^\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+\\)?$"
+        "(?:\\s*(?:/|-|–|—|,|،|تا)\\s*-?\\d+(?:\\.\\d+)?)+\\)?$"
 )
 
 internal fun isCombinedLikeBookVolume(raw: String?): Boolean {
@@ -1042,7 +1086,7 @@ private fun equalCombinedVolumeNumber(raw: String?): Int? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
     val body = combinedVolumeBody(normalizeUrduDigits(clean))
     if (!body.matches(
-            Regex("^\\d+(?:\\s*(?:/|-|–|—|,|تا)\\s*\\d+)+$")
+            Regex("^\\d+(?:\\s*(?:/|-|–|—|,|،|تا)\\s*\\d+)+$")
         )
     ) return null
     val values = Regex("\\d+").findAll(body)
@@ -1086,7 +1130,7 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     val clean = cleanNullTextOrNull(text)?.trim() ?: return null
     val normalized = normalizeUrduDigits(clean)
     val body = "-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|-|–|—|,|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
+        "(?:\\s*(?:/|-|–|—|,|،|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
     Regex(
         // Round 39 Area C (F6): جلد نمبر 3/4 extracts
         // like جلد 3/4 (paren stays in the capture).
@@ -1149,6 +1193,11 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
     // Round 35 Area C (F4): combined/range — no single
     // volume (see combinedBookVolumeNumbers).
     if (combinedBookVolumeNumbers(clean).isNotEmpty()) return null
+    // Round 40 Area C (NEW10): an ordinal pair field
+    // (حصہ اول و دوم) is combined, never volume 1.
+    if (ordinalPairBookVolumeNumbers(clean)
+            .isNotEmpty()
+    ) return null
     // Round 36 Area C (C2): combined-looking but unsafe
     // (mixed/decimal/comma/out-of-range) — no single
     // volume either; the prefix capture must not take
@@ -1209,6 +1258,13 @@ internal fun normalizeBookVolume(raw: String?): String? {
     // original text at import/read — canonicalizing it
     // to the first number destroyed the range for good.
     if (combinedBookVolumeNumbers(clean).isNotEmpty()) {
+        return clean.takeIf { it.length <= 32 }
+    }
+    // Round 40 Area C (NEW10): an ordinal pair keeps
+    // its original text, like a digit combined form.
+    if (ordinalPairBookVolumeNumbers(clean)
+            .isNotEmpty()
+    ) {
         return clean.takeIf { it.length <= 32 }
     }
     boundedBookVolumeNumber(clean)?.let { return it.toString() }
