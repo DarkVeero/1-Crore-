@@ -102,6 +102,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.boundedIdForTag
+import com.example.boundedNameForDisplay
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementNotificationHelper
 import com.example.data.DuroodRepository
@@ -1517,12 +1519,16 @@ private fun HomeCustomCounterRow(
             // so TalkBack announces what the row opens.
             .clickable(
                 role = Role.Button,
-                onClickLabel = "Open ${counter.name}",
+                onClickLabel = "Open " +
+                    boundedNameForDisplay(counter.name, "Counter"),
                 onClick = onClick
             )
             .minimumInteractiveComponentSize()
             .padding(horizontal = 18.dp, vertical = 14.dp)
-            .testTag("home_custom_counter_${counter.id}"),
+            .testTag(
+                "home_custom_counter_" +
+                    boundedIdForTag(counter.id)
+            ),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
@@ -1531,7 +1537,9 @@ private fun HomeCustomCounterRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = counter.name,
+                text = boundedNameForDisplay(
+                    counter.name, "Counter"
+                ),
                 style = MaterialTheme.typography.titleMedium,
                 color = palette.onCard,
                 fontWeight = FontWeight.Medium,

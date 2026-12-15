@@ -64,6 +64,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.boundedIdForTag
+import com.example.boundedNameForDisplay
 import com.example.data.local.CustomCounterEntity
 import com.example.groups.GroupLogic
 import com.example.data.DuroodRepository
@@ -232,7 +234,11 @@ fun CustomCountersScreen(
         CreateOrEditCustomCounterDialog(
             title = "Edit Counter",
             confirmLabel = "Save",
-            initialName = toEdit.name,
+            // F6: bounded edit seed (raw id identity
+            // kept for the update; saving heals).
+            initialName = boundedNameForDisplay(
+                toEdit.name, "Counter"
+            ),
             initialTarget = toEdit.targetCount.toString(),
             initialCount = toEdit.currentCount,
             onDismiss = { editingCounter = null },
@@ -270,7 +276,9 @@ fun CustomCountersScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = toDelete.name,
+                        text = boundedNameForDisplay(
+                            toDelete.name, "Counter"
+                        ),
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.onCard,
                         fontWeight = FontWeight.SemiBold,
@@ -360,10 +368,14 @@ private fun CustomCounterListItem(
             // own separate actions).
             .clickable(
                 role = Role.Button,
-                onClickLabel = "Open ${counter.name}",
+                onClickLabel = "Open " +
+                    boundedNameForDisplay(counter.name, "Counter"),
                 onClick = onClick
             )
-            .testTag("custom_counter_card_${counter.id}")
+            .testTag(
+                "custom_counter_card_" +
+                    boundedIdForTag(counter.id)
+            )
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
@@ -376,7 +388,9 @@ private fun CustomCounterListItem(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = counter.name,
+                        text = boundedNameForDisplay(
+                            counter.name, "Counter"
+                        ),
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.onCard,
                         fontWeight = FontWeight.SemiBold,
@@ -394,7 +408,10 @@ private fun CustomCounterListItem(
                         onClick = onEdit,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("custom_counter_rename_${counter.id}")
+                            .testTag(
+                                "custom_counter_rename_" +
+                                    boundedIdForTag(counter.id)
+                            )
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Edit,
@@ -402,7 +419,10 @@ private fun CustomCounterListItem(
                             // pencil opens the full edit
                             // dialog (name/target/count),
                             // not rename-only.
-                            contentDescription = "Edit ${counter.name}",
+                            contentDescription = "Edit " +
+                                boundedNameForDisplay(
+                                    counter.name, "Counter"
+                                ),
                             tint = palette.onCard
                         )
                     }
@@ -410,11 +430,17 @@ private fun CustomCounterListItem(
                         onClick = onDelete,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("custom_counter_delete_${counter.id}")
+                            .testTag(
+                                "custom_counter_delete_" +
+                                    boundedIdForTag(counter.id)
+                            )
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete ${counter.name}",
+                            contentDescription = "Delete " +
+                                boundedNameForDisplay(
+                                    counter.name, "Counter"
+                                ),
                             tint = palette.onCard
                         )
                     }
@@ -553,7 +579,9 @@ fun CustomCounterDetailScreen(
                 }
 
                 Text(
-                    text = counter.name.uppercase(Locale.US),
+                    text = boundedNameForDisplay(
+                        counter.name, "Counter"
+                    ).uppercase(Locale.US),
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.onCanvasSubtext,
                     maxLines = 1,
@@ -614,7 +642,13 @@ fun CustomCounterDetailScreen(
                                 triggerCustomTapVibration(context, strong = willComplete)
                             }
                         }
-                        .semantics { contentDescription = "Tap to add 1 to ${counter.name}" }
+                        .semantics {
+                            contentDescription =
+                                "Tap to add 1 to " +
+                                    boundedNameForDisplay(
+                                        counter.name, "Counter"
+                                    )
+                        }
                         .testTag("custom_counter_tap_button")
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -647,7 +681,9 @@ fun CustomCounterDetailScreen(
 
     if (showCustomAmountDialog) {
         CustomCounterAmountDialog(
-            counterName = counter.name,
+            counterName = boundedNameForDisplay(
+                counter.name, "Counter"
+            ),
             // Round 33 Area A F5: permanent cap gets
             // the cap message, not "please wait".
             refusalNotice = if (
@@ -696,7 +732,9 @@ fun CustomCounterDetailScreen(
         CreateOrEditCustomCounterDialog(
             title = "Edit Counter",
             confirmLabel = "Save",
-            initialName = openCounter.name,
+            initialName = boundedNameForDisplay(
+                openCounter.name, "Counter"
+            ),
             initialTarget = openCounter.targetCount.toString(),
             initialCount = openCount,
             onDismiss = { showEditDialog = false },

@@ -211,6 +211,14 @@ class AreaARound21Test {
         )
         assertEquals(
             "Up to date",
+            homeLastSyncedSubtext(
+                false, System.currentTimeMillis()
+            )
+        )
+        // Round 40 Area A F7: a corrupt ancient stamp
+        // (1_000 = 1970) reads as never synced.
+        assertEquals(
+            "Nothing pending",
             homeLastSyncedSubtext(false, 1_000L)
         )
         assertTrue(

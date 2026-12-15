@@ -313,17 +313,29 @@ class DuroodRepository(
      *  read-only paths (heal) need no mint — and must not
      *  fail a heal on a mint commit. */
     private fun existingDeltaDeviceKey(): String? =
-        pendingDeltaPrefs()?.safeGetString(KEY_DELTA_DEVICE, null)
-            ?.takeIf { it.isNotBlank() }
+        // Round 40 Area A F1: shape-validate, never
+        // trust any non-blank stored value — a corrupt
+        // mega key rode as the deltaPushIds map key on
+        // every push (cloud bloat / rules failure) and
+        // was never regenerated. Malformed reads as
+        // absent here; deltaDeviceKey() re-mints and
+        // persists over it. Generated keys have been
+        // 16 lowercase hex since the stamp was
+        // introduced (Round 17), so no legitimate key
+        // is orphaned by the shape check.
+        validDeltaDeviceKey(
+            pendingDeltaPrefs()
+                ?.safeGetString(KEY_DELTA_DEVICE, null)
+        )
 
     /** Stable per-install key for the deltaPushIds map. */
     private fun deltaDeviceKey(): String =
         synchronized(deltaDeviceKeyLock) {
             val prefs = pendingDeltaPrefs()
                 ?: return@synchronized "device"
-            prefs.safeGetString(KEY_DELTA_DEVICE, null)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { return@synchronized it }
+            validDeltaDeviceKey(
+                prefs.safeGetString(KEY_DELTA_DEVICE, null)
+            )?.let { return@synchronized it }
             val generated = UUID.randomUUID().toString()
                 .replace("-", "").take(16)
             // Commit: a regenerated key after process death
@@ -7957,10 +7969,39 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             push.baseline.toString()
         ).joinToString("|")
 
+        /**
+         * Round 40 Area A F1: the only device-key shape
+         * this app has ever minted (Round 17):
+         * UUID hex, dashes stripped, first 16 chars —
+         * 16 lowercase hex. Anything else in prefs is
+         * corrupt and must not be trusted as the
+         * deltaPushIds map key. Pure for tests.
+         */
+        internal fun validDeltaDeviceKey(
+            raw: String?
+        ): String? = raw?.takeIf { key ->
+            key.length == 16 && key.all {
+                it in '0'..'9' || it in 'a'..'f'
+            }
+        }
+
+        // Round 40 Area A F4: raw-length judge BEFORE
+        // split/parse. A real record is ~61 chars
+        // (pushId + 3 bounded numbers); a corrupt mega
+        // value was split whole and its mega-digit
+        // fields parsed on every claim. Over-cap reads
+        // as no record (a fresh claim overwrites it).
+        internal const val MAX_PENDING_DELTA_RAW_CHARS = 128
+
         internal fun decodePendingDeltaPush(
             raw: String?
         ): PendingDeltaPush? {
-            val parts = raw?.split("|") ?: return null
+            if (raw == null ||
+                raw.length > MAX_PENDING_DELTA_RAW_CHARS
+            ) {
+                return null
+            }
+            val parts = raw.split("|")
             if (parts.size != 4) return null
             val pushId = parts[0].takeIf {
                 it.isNotBlank() && it.length <= 64

@@ -131,11 +131,29 @@ private val cachedSyncTimeFormat = ThreadLocal.withInitial<SimpleDateFormat> {
 
 fun formatNumber(value: Long): String = cachedNumberFormat.get()!!.format(value)
 
+/**
+ * Round 40 Area A F7: plausible last-synced bound,
+ * boundedCloudMillis-style (2000-01-01 .. now + 7
+ * days). A corrupt far-future/ancient stamp showed
+ * a nonsense raw date (and "Last synced: <year
+ * 99999>"); it now reads as not synced. A stamp
+ * modestly ahead (clock moved back) still shows
+ * its actual date, as before. Pure for tests.
+ */
+internal fun isPlausibleSyncMillis(
+    millis: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean =
+    millis >= 946_684_800_000L &&
+        millis <= nowMillis + 7L * 24L * 60L * 60L * 1000L
+
 fun formatSyncTime(
     millis: Long,
     nowMillis: Long = System.currentTimeMillis()
 ): String {
-    if (millis <= 0L) return "Not synced yet"
+    if (!isPlausibleSyncMillis(millis, nowMillis)) {
+        return "Not synced yet"
+    }
     val diff = nowMillis - millis
     return when {
         // Round 20 Area A P3-7: a future stamp (clock
@@ -421,7 +439,9 @@ fun homeLastSyncedSubtext(
     hasPendingSync -> formatPendingSyncSummary(
         pendingDuroodCount, pendingDaysCount
     )
-    lastSyncedAtMillis <= 0L -> "Nothing pending"
+    // F7: corrupt stamp reads as never synced.
+    !isPlausibleSyncMillis(lastSyncedAtMillis) ->
+        "Nothing pending"
     else -> "Up to date"
 }
 
@@ -433,7 +453,7 @@ fun settingsSyncStatusLine(
     pendingDuroodCount: Long = 0L,
     pendingDaysCount: Int = 0
 ): String {
-    val base = if (lastSyncedAtMillis <= 0L) {
+    val base = if (!isPlausibleSyncMillis(lastSyncedAtMillis)) {
         "Not synced yet"
     } else {
         "Last synced: ${formatSyncTime(lastSyncedAtMillis)}"
@@ -493,7 +513,9 @@ fun formatOfflineSyncBadgeLabel(
             "Saved on phone, will sync"
         }
         // P3-7: never "Synced · Not synced yet".
-        lastSyncedAtMillis <= 0L -> "Not synced yet"
+        // F7: corrupt stamp likewise.
+        !isPlausibleSyncMillis(lastSyncedAtMillis) ->
+            "Not synced yet"
         else -> "Synced · ${formatSyncTime(lastSyncedAtMillis)}"
     }
 }

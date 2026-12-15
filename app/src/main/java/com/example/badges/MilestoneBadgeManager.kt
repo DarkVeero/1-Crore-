@@ -128,9 +128,23 @@ object MilestoneBadgeManager {
     private fun celebratedTierKey(userId: String): String = "celebrated_tier_${safeUserKey(userId)}"
     private fun timestampsKey(userId: String): String = "timestamps_${safeUserKey(userId)}"
 
-    private fun parseTimestamps(raw: String?): MutableMap<Int, Long> {
+    // Round 40 Area A F3: raw-length judge BEFORE
+    // split. The app writes <= 200 tiers of
+    // "tier:millis" (~3.6K chars); a corrupt mega
+    // value was split on ';' and ':' whole on every
+    // syncAndGetProgress emission (every tap).
+    // Over-cap reads as empty and the next write
+    // heals it bounded via encodeTimestamps.
+    internal const val MAX_RAW_TIMESTAMPS_CHARS = 4_400
+
+    internal fun parseTimestamps(raw: String?): MutableMap<Int, Long> {
         val result = mutableMapOf<Int, Long>()
-        if (raw.isNullOrBlank()) return result
+        if (raw.isNullOrEmpty() ||
+            raw.length > MAX_RAW_TIMESTAMPS_CHARS
+        ) {
+            return result
+        }
+        if (raw.isBlank()) return result
         raw.split(';').forEach { entry ->
             val parts = entry.split(':')
             if (parts.size == 2) {

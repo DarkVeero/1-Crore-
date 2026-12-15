@@ -50,6 +50,19 @@ object GlobalStatsCache {
     internal const val MAX_GLOBAL_USER_COUNT = 100_000_000L
     internal const val MAX_SENT_MILESTONES = 100
     private const val MAX_RAW_MILESTONE_ENTRIES = 1_000
+    // Round 40 Area A F2: raw-length judges BEFORE any
+    // trim/replace/split/parse. A real numeric string
+    // is <= 13 digits (+ commas / "milestone_" prefix);
+    // a corrupt mega cloud string was trimmed, comma-
+    // stripped and parsed whole, and the cached
+    // milestone string was split whole (millions of
+    // tokens) before take(1000) on every cold start.
+    // The cache writes <= 100 milestones of <= 13
+    // digits + commas (~1,400 chars); anything past
+    // the caps, or one entry past 32 chars, is corrupt
+    // whole and reads as no milestones.
+    internal const val MAX_RAW_NUMERIC_CHARS = 32
+    internal const val MAX_CACHED_MILESTONES_RAW_CHARS = 1_400
     // Server clock may run ahead of the phone, but not by days:
     // a far-future updatedAtMillis would pin the subtitle at
     // "just now" forever and hide a dead aggregate.
@@ -113,6 +126,9 @@ object GlobalStatsCache {
                 raw.toLong()
             }
             is String -> {
+                if (raw.length > MAX_RAW_NUMERIC_CHARS) {
+                    return null
+                }
                 val cleaned = raw.trim().replace(",", "")
                 cleaned.toLongOrNull() ?: cleaned.toDoubleOrNull()
                     ?.takeIf { it.isFinite() && it % 1.0 == 0.0 }
@@ -136,8 +152,16 @@ object GlobalStatsCache {
         return items.mapNotNull { entry ->
             parseNonNegativeLong(
                 when (entry) {
-                    is String -> entry.trim()
-                        .removePrefix("milestone_").replace(",", "")
+                    // F2: judge the raw entry length
+                    // before trim/removePrefix/replace —
+                    // an over-cap entry is dropped, never
+                    // copied whole. (The numeric parse
+                    // re-judges its own input too.)
+                    is String -> entry.takeIf {
+                        it.length <= MAX_RAW_NUMERIC_CHARS
+                    }?.trim()
+                        ?.removePrefix("milestone_")
+                        ?.replace(",", "")
                     else -> entry
                 },
                 MAX_GLOBAL_TOTAL_COUNT
@@ -336,17 +360,9 @@ object GlobalStatsCache {
             users !in 0L..MAX_GLOBAL_USER_COUNT ||
             !isPlausibleFetchedAt(fetchedAt)
         ) return null
-        val sentMilestones = prefs.safeGetString(KEY_SENT_MILESTONES, null)
-            ?.split(",")
-            ?.take(MAX_RAW_MILESTONE_ENTRIES)
-            ?.mapNotNull {
-                it.trim().toLongOrNull()
-                    ?.takeIf { v -> v in 1L..MAX_GLOBAL_TOTAL_COUNT }
-            }
-            ?.distinct()
-            ?.sorted()
-            ?.take(MAX_SENT_MILESTONES)
-            ?: emptyList()
+        val sentMilestones = parseCachedMilestones(
+            prefs.safeGetString(KEY_SENT_MILESTONES, null)
+        )
         return GlobalCounterStats(
             totalCount = total,
             userCount = users,
@@ -361,6 +377,43 @@ object GlobalStatsCache {
                 fetchedAt
             )
         )
+    }
+
+    /**
+     * Round 40 Area A F2: cached sent-milestones,
+     * judged by RAW length before split. Over the raw
+     * cap, or carrying one entry past the numeric cap,
+     * the whole cached string is corrupt and reads as
+     * empty (the next save rewrites it bounded) —
+     * never split into millions of tokens first.
+     * Pure for tests.
+     */
+    internal fun parseCachedMilestones(
+        raw: String?
+    ): List<Long> {
+        if (raw.isNullOrEmpty() ||
+            raw.length > MAX_CACHED_MILESTONES_RAW_CHARS
+        ) {
+            return emptyList()
+        }
+        val entries = raw.split(",")
+        if (entries.any {
+                it.length > MAX_RAW_NUMERIC_CHARS
+            }
+        ) {
+            return emptyList()
+        }
+        return entries
+            .take(MAX_RAW_MILESTONE_ENTRIES)
+            .mapNotNull {
+                it.trim().toLongOrNull()
+                    ?.takeIf { v ->
+                        v in 1L..MAX_GLOBAL_TOTAL_COUNT
+                    }
+            }
+            .distinct()
+            .sorted()
+            .take(MAX_SENT_MILESTONES)
     }
 
     fun saveCached(context: Context, stats: GlobalCounterStats) =

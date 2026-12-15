@@ -1,5 +1,6 @@
 package com.example.data
 
+import com.example.capErrorDetailText
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
 import com.example.data.local.UserProfileEntity
@@ -142,6 +143,48 @@ object BackupCodec {
 
     private fun isValidId(id: String): Boolean =
         id.length in 1..MAX_ID_LENGTH && idRegex.matches(id)
+
+    /**
+     * Round 40 Area A F5: bounded non-whitespace span
+     * judge. A backup field can be 16 MB; decode used
+     * to trim()/parse the whole field before any
+     * length check rejected it (mega-digit toLong /
+     * toDouble, mega trim copies, isNotBlank scans).
+     * Here the span between the first and last
+     * non-whitespace char is judged WITHOUT copying:
+     * span past [maxSpanChars] returns null (the
+     * caller rejects/drops the field or entry exactly
+     * as an over-cap trimmed value was dropped
+     * before), and a padded-but-valid field returns
+     * only its bounded span, so padded values that
+     * restored before still restore. All-whitespace
+     * returns "". The scan allocates nothing and
+     * stops as soon as the span is provably over cap.
+     * Pure for tests.
+     */
+    internal fun boundedTrimmedSpan(
+        raw: String,
+        maxSpanChars: Int
+    ): String? {
+        var first = -1
+        var last = -1
+        for (i in raw.indices) {
+            if (!raw[i].isWhitespace()) {
+                if (first < 0) first = i
+                if (i - first + 1 > maxSpanChars) {
+                    return null
+                }
+                last = i
+            }
+        }
+        if (first < 0) return ""
+        return raw.substring(first, last + 1)
+    }
+
+    // F5: numeric-string span cap — sign + 19 digits
+    // is the longest real value; 32 leaves room for
+    // leading zeros without parsing mega digits.
+    private const val MAX_NUMERIC_SPAN_CHARS = 32
 
     /**
      * Round 30 Area A F5 (P3): strip a leading UTF-8
@@ -442,6 +485,9 @@ object BackupCodec {
     }
 
     private fun isValidDateKey(dateKey: String): Boolean {
+        // F5: length judge before the regex — a mega
+        // ledger key was regex-scanned whole.
+        if (dateKey.length != 10) return false
         if (!dateRegex.matches(dateKey)) return false
         return try {
             // Future days are rejected too: a restored future row would
@@ -487,7 +533,7 @@ object BackupCodec {
             "Cannot export backup: too many group histories."
         }
         if (profile != null) {
-            require(profile.displayName.isNotBlank() && profile.displayName.trim().length <= MAX_DISPLAY_NAME_LENGTH) {
+            require(!boundedTrimmedSpan(profile.displayName, MAX_DISPLAY_NAME_LENGTH).isNullOrEmpty()) {
                 "Cannot export backup: display name is invalid."
             }
             require(profile.dailyTarget in 1..10_000_000) {
@@ -513,23 +559,23 @@ object BackupCodec {
         val seenDayKeys = mutableSetOf<String>()
         for (day in days) {
             require(isValidDateKey(day.dateKey)) {
-                "Cannot export backup: day ${day.dateKey} has an invalid date."
+                "Cannot export backup: day ${capErrorDetailText(day.dateKey, 40)} has an invalid date."
             }
             require(seenDayKeys.add(day.dateKey)) {
-                "Cannot export backup: duplicate day ${day.dateKey}."
+                "Cannot export backup: duplicate day ${capErrorDetailText(day.dateKey, 40)}."
             }
             require(day.count in 0L..MAX_COUNT) {
-                "Cannot export backup: count for ${day.dateKey} is over the supported maximum."
+                "Cannot export backup: count for ${capErrorDetailText(day.dateKey, 40)} is over the supported maximum."
             }
             require(day.dailyTarget == 0 || day.dailyTarget in 1..10_000_000) {
-                "Cannot export backup: target for ${day.dateKey} is invalid."
+                "Cannot export backup: target for ${capErrorDetailText(day.dateKey, 40)} is invalid."
             }
             require(day.updatedAtMillis == 0L ||
                 isAllowedMillis(day.updatedAtMillis)) {
-                "Cannot export backup: edit time for ${day.dateKey} is invalid."
+                "Cannot export backup: edit time for ${capErrorDetailText(day.dateKey, 40)} is invalid."
             }
             require(day.lastSyncedCount == -1L || day.lastSyncedCount in 0L..MAX_COUNT) {
-                "Cannot export backup: sync state for ${day.dateKey} is invalid."
+                "Cannot export backup: sync state for ${capErrorDetailText(day.dateKey, 40)} is invalid."
             }
         }
         val seenCounterIds = mutableSetOf<String>()
@@ -538,27 +584,29 @@ object BackupCodec {
                 "Cannot export backup: a counter has an invalid id."
             }
             require(seenCounterIds.add(counter.id)) {
-                "Cannot export backup: duplicate counter ${counter.name}."
+                "Cannot export backup: duplicate counter ${capErrorDetailText(counter.name, 80)}."
             }
-            require(counter.name.isNotBlank() && counter.name.trim().length <= MAX_DISPLAY_NAME_LENGTH) {
+            require(!boundedTrimmedSpan(counter.name, MAX_DISPLAY_NAME_LENGTH).isNullOrEmpty()) {
                 "Cannot export backup: a counter name is invalid."
             }
             require(counter.targetCount in 1L..MAX_COUNT && counter.currentCount in 0L..MAX_COUNT) {
-                "Cannot export backup: counter ${counter.name} is over the supported maximum."
+                "Cannot export backup: counter ${capErrorDetailText(counter.name, 80)} is over the supported maximum."
             }
             require(counter.lastSyncedCount == -1L || counter.lastSyncedCount in 0L..MAX_COUNT) {
-                "Cannot export backup: sync state for counter ${counter.name} is invalid."
+                "Cannot export backup: sync state for counter ${capErrorDetailText(counter.name, 80)} is invalid."
             }
             require(counter.updatedAtMillis == 0L ||
                 isAllowedMillis(counter.updatedAtMillis)) {
-                "Cannot export backup: edit time for counter ${counter.name} is invalid."
+                "Cannot export backup: edit time for counter ${capErrorDetailText(counter.name, 80)} is invalid."
             }
         }
         val seenGroupIdsEncode = mutableSetOf<String>()
         for (group in groups) {
             // Round 38 Area B F1: string-only id (optString
             // coerced a numeric id into a valid-looking one).
-            val gid = (group.opt("id") as? String)?.trim().orEmpty()
+            val gid = (group.opt("id") as? String)
+                ?.let { boundedTrimmedSpan(it, MAX_ID_LENGTH) }
+                .orEmpty()
             require(isValidId(gid)) { "Cannot export backup: a group has an invalid id." }
             require(seenGroupIdsEncode.add(gid)) { "Cannot export backup: duplicate group." }
         }
@@ -570,7 +618,7 @@ object BackupCodec {
             for ((dateKey, count) in daysMap) {
                 if (count <= 0L) continue
                 require(isValidDateKey(dateKey) && count <= MAX_COUNT) {
-                    "Cannot export backup: group history for $dateKey is invalid or over the supported maximum."
+                    "Cannot export backup: group history for ${capErrorDetailText(dateKey, 40)} is invalid or over the supported maximum."
                 }
             }
         }
@@ -580,7 +628,7 @@ object BackupCodec {
             put("exportedAtMillis", System.currentTimeMillis())
             if (profile != null) {
                 put("profile", JSONObject().apply {
-                    put("displayName", profile.displayName.trim())
+                    put("displayName", boundedTrimmedSpan(profile.displayName, MAX_DISPLAY_NAME_LENGTH).orEmpty())
                     put("dailyTarget", profile.dailyTarget)
                     put("reminder1Hour", profile.reminder1Hour)
                     put("reminder1Minute", profile.reminder1Minute)
@@ -627,7 +675,7 @@ object BackupCodec {
             customCounters.filter { !it.isDeleted }.forEach { c ->
                 countersArr.put(JSONObject().apply {
                     put("id", c.id)
-                    put("name", c.name.trim())
+                    put("name", boundedTrimmedSpan(c.name, MAX_DISPLAY_NAME_LENGTH).orEmpty())
                     put("targetCount", c.targetCount)
                     put("currentCount", c.currentCount)
                     // Round 3 Area A P1-2: baseline + edit time.
@@ -717,7 +765,12 @@ object BackupCodec {
                 ) return null
                 raw.toLong()
             }
-            is String -> raw.trim().toLongOrNull() ?: return null
+            // F5: span-judge before parsing — mega
+            // digits / mega padding never reach
+            // trim()/toLongOrNull whole.
+            is String -> boundedTrimmedSpan(
+                raw, MAX_NUMERIC_SPAN_CHARS
+            )?.toLongOrNull() ?: return null
             else -> return null
         }
         return value.takeIf { it in range }
@@ -737,9 +790,19 @@ object BackupCodec {
                 val asDouble = raw.toDouble()
                 !asDouble.isFinite() || asDouble % 1.0 != 0.0
             }
-            is String -> raw.trim().toLongOrNull() == null &&
-                raw.trim().toDoubleOrNull()
-                    ?.let { !it.isFinite() || it % 1.0 != 0.0 } == true
+            is String -> {
+                // F5: one bounded span, parsed once —
+                // an over-span numeric string is poison
+                // (rejects its entry), never parsed whole.
+                val span = boundedTrimmedSpan(
+                    raw, MAX_NUMERIC_SPAN_CHARS
+                ) ?: return true
+                span.toLongOrNull() == null &&
+                    span.toDoubleOrNull()
+                        ?.let {
+                            !it.isFinite() || it % 1.0 != 0.0
+                        } == true
+            }
             else -> false
         }
     }
@@ -757,7 +820,11 @@ object BackupCodec {
         // verifyBackupRoundTrip).
         if (root.has("app") && !root.isNull("app")) {
             val appTag = root.opt("app") as? String
-            require(appTag?.trim() == BACKUP_APP_NAME) {
+            require(
+                appTag?.let {
+                    boundedTrimmedSpan(it, MAX_NUMERIC_SPAN_CHARS)
+                } == BACKUP_APP_NAME
+            ) {
                 FOREIGN_BACKUP_MESSAGE
             }
         }
@@ -807,7 +874,9 @@ object BackupCodec {
         for (i in 0 until minOf(arr.length(), MAX_BACKUP_DAYS)) {
             val item = arr.optJSONObject(i)
             if (item == null) { invalidDays++; continue }
-            val dateKey = (item.opt("dateKey") as? String)?.trim().orEmpty()
+            val dateKey = (item.opt("dateKey") as? String)
+                ?.let { boundedTrimmedSpan(it, 10) }
+                .orEmpty()
             val count = boundedLong(item, "count", 0L..MAX_COUNT)
             if (isValidDateKey(dateKey) && count != null &&
                 !hasFractionalLongField(item, "updatedAtMillis") &&
@@ -868,8 +937,16 @@ object BackupCodec {
             // Round 38 Area B F1: string-only id/name —
             // a numeric id/name coerced through optString
             // restored a counter the backup never held.
-            val id = (item.opt("id") as? String)?.trim().orEmpty()
-            val name = (item.opt("name") as? String)?.trim().orEmpty()
+            val id = (item.opt("id") as? String)
+                ?.let { boundedTrimmedSpan(it, MAX_ID_LENGTH) }
+                .orEmpty()
+            val name = (item.opt("name") as? String)
+                ?.let {
+                    boundedTrimmedSpan(
+                        it, MAX_DISPLAY_NAME_LENGTH
+                    )
+                }
+                .orEmpty()
             val target = boundedLong(item, "targetCount", 1L..MAX_COUNT)
             val current = boundedLong(item, "currentCount", 0L..MAX_COUNT)
             // Round 13 Area A P3-9: an over-long counter name
@@ -919,7 +996,9 @@ object BackupCodec {
         val groupsById = linkedMapOf<String, JSONObject>()
         for (i in 0 until minOf(groupsArr.length(), MAX_BACKUP_GROUPS)) {
             val item = groupsArr.optJSONObject(i)
-            val gid = (item?.opt("id") as? String)?.trim().orEmpty()
+            val gid = (item?.opt("id") as? String)
+                ?.let { boundedTrimmedSpan(it, MAX_ID_LENGTH) }
+                .orEmpty()
             if (item != null && isValidId(gid) &&
                 !hasFractionalLongField(item, "updatedAtMillis")
             ) {
@@ -1062,7 +1141,12 @@ object BackupCodec {
                 return@run null
             }
             val raw = obj.opt("displayName") as? String
-            val trimmed = raw?.trim()
+            // F5: span-judge — mega padding around a
+            // valid name still restores; a mega name
+            // is dropped+counted without a trim copy.
+            val trimmed = raw?.let {
+                boundedTrimmedSpan(it, MAX_DISPLAY_NAME_LENGTH)
+            }
             // P3-9: an over-long name is dropped and
             // counted, never silently truncated.
             if (trimmed.isNullOrBlank() ||
@@ -1116,8 +1200,11 @@ object BackupCodec {
             if (!obj.has("themeMode") || obj.isNull("themeMode")) {
                 return@run null
             }
+            // F5: bounded span instead of an
+            // isNotBlank scan over a mega string.
             val raw = (obj.opt("themeMode") as? String)
-                ?.takeIf { it.isNotBlank() }
+                ?.let { boundedTrimmedSpan(it, MAX_NUMERIC_SPAN_CHARS) }
+                ?.takeIf { it.isNotEmpty() }
             if (raw == null) {
                 droppedProfileFields++
                 null

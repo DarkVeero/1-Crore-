@@ -140,3 +140,39 @@ internal fun joinWarningsCapped(
         maxChars = maxChars
     )
 }
+
+/**
+ * Round 40 Area A F6: bounded display/a11y text for
+ * stored names. Writers cap profile/counter names at
+ * 80 trimmed chars, but a corrupt Room row rendered,
+ * spoke (TalkBack), uppercased and edited its mega
+ * name whole on every recomposition. Display reads
+ * through here: at/under the writer cap verbatim,
+ * past it capped with an ellipsis (dateKey pattern,
+ * Round 39 F1), blank-within-cap reads as the
+ * fallback. The raw stored value / identity is
+ * untouched — no DB rewrite; an edit dialog seeded
+ * from this bounded text heals the row only when the
+ * user actually saves. Pure for tests.
+ */
+internal const val MAX_DISPLAY_NAME_CHARS = 80
+
+internal fun boundedNameForDisplay(
+    raw: String?,
+    fallback: String
+): String =
+    capErrorDetailTextOrNull(raw, MAX_DISPLAY_NAME_CHARS)
+        ?: fallback
+
+/**
+ * Round 40 Area A F6: bounded testTag suffix for a
+ * stored id (writers cap ids at 128; real ids are
+ * 36-char UUIDs). A corrupt mega id rode whole into
+ * semantics/testTags. Raw id stays the identity for
+ * lookups/actions — only the tag is capped, with an
+ * ellipsis marking the cut. Pure for tests.
+ */
+internal const val MAX_ID_TAG_CHARS = 40
+
+internal fun boundedIdForTag(raw: String): String =
+    capErrorDetailText(raw, MAX_ID_TAG_CHARS)

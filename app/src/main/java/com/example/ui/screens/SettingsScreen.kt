@@ -302,10 +302,13 @@ fun SettingsScreen(
 
     val profile = uiState.profile
     val remindersEnabled = profile?.remindersEnabled ?: true
-    val r1Hour = profile?.reminder1Hour ?: 18
-    val r1Min = profile?.reminder1Minute ?: 0
-    val r2Hour = profile?.reminder2Hour ?: 21
-    val r2Min = profile?.reminder2Minute ?: 0
+    // Round 40 Area A F7: coerce corrupt stored
+    // reminder times at read — 13:90 rendered as
+    // "1:90 PM" and rode into the picker / re-save.
+    val r1Hour = profile?.reminder1Hour?.coerceIn(0, 23) ?: 18
+    val r1Min = profile?.reminder1Minute?.coerceIn(0, 59) ?: 0
+    val r2Hour = profile?.reminder2Hour?.coerceIn(0, 23) ?: 21
+    val r2Min = profile?.reminder2Minute?.coerceIn(0, 59) ?: 0
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -2996,12 +2999,18 @@ fun DeleteAccountConfirmDialog(
     )
 }
 
-private fun formatTime12h(hour: Int, minute: Int): String {
-    val amPm = if (hour >= 12) "PM" else "AM"
+internal fun formatTime12h(hour: Int, minute: Int): String {
+    // F7: coerce at format too (defense in depth) —
+    // a corrupt 25:90 can never render as "13:90 PM".
+    val safeHour = hour.coerceIn(0, 23)
+    val safeMinute = minute.coerceIn(0, 59)
+    val amPm = if (safeHour >= 12) "PM" else "AM"
     val h12 = when {
-        hour == 0 -> 12
-        hour > 12 -> hour - 12
-        else -> hour
+        safeHour == 0 -> 12
+        safeHour > 12 -> safeHour - 12
+        else -> safeHour
     }
-    return String.format(Locale.US, "%d:%02d %s", h12, minute, amPm)
+    return String.format(
+        Locale.US, "%d:%02d %s", h12, safeMinute, amPm
+    )
 }

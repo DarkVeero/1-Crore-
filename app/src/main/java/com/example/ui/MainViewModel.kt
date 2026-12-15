@@ -1,6 +1,7 @@
 package com.example.ui
 
 import com.example.safeGetString
+import com.example.boundedNameForDisplay
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
@@ -507,28 +508,55 @@ private fun computeCurrentStreak(
     return streak
 }
 
-private fun computeStartDateFormatted(
+/**
+ * Round 40 Area A F7: plausible display bound for a
+ * stored epoch-millis, boundedCloudMillis-style
+ * (2000-01-01 .. now + 7 days clock-skew allowance).
+ * A corrupt startedAtMillis past Instant's range
+ * crashed Home in ofEpochMilli; a far-future one
+ * showed a nonsense "Started" date. Out-of-bound
+ * reads as unknown (null) so the caller falls
+ * through / hides the line — the raw row is
+ * untouched. Pure for tests.
+ */
+internal fun plausibleDisplayMillis(
+    millis: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): Long? = millis.takeIf {
+    it >= 946_684_800_000L &&
+        it <= nowMillis + 7L * 24L * 60L * 60L * 1000L
+}
+
+internal fun computeStartDateFormatted(
     days: List<DailyCountEntity>,
     profile: UserProfileEntity?,
-    accountCreatedAtMillis: Long
+    accountCreatedAtMillis: Long,
+    nowMillis: Long = System.currentTimeMillis()
 ): String? {
-    val earliestDayMillis = days.minOfOrNull { it.dateKey }?.let { key ->
-        try {
-            LocalDate.parse(key)
-                .atStartOfDay(ZoneId.systemDefault())
-                .toInstant()
-                .toEpochMilli()
-        } catch (_: Exception) {
-            null
+    val earliestDayMillis = days.minOfOrNull { it.dateKey }
+        // F7: a corrupt mega dateKey is never parsed
+        // whole (real keys are exactly 10 chars).
+        ?.takeIf { it.length == 10 }?.let { key ->
+            try {
+                LocalDate.parse(key)
+                    .atStartOfDay(ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
         }
-    }
     // C-P3-8: the fallback used to end at profile.updatedAtMillis, which
     // changes on EVERY profile edit (name, target...) — Home then showed
     // the last edit date as the start date. No date is better than a
     // wrong one: with no real start known, the "Started ..." line hides.
-    val millis = profile?.startedAtMillis?.takeIf { it > 0L }
-        ?: accountCreatedAtMillis.takeIf { it > 0L }
+    val millis = profile?.startedAtMillis
+        ?.let { plausibleDisplayMillis(it, nowMillis) }
+        ?: plausibleDisplayMillis(
+            accountCreatedAtMillis, nowMillis
+        )
         ?: earliestDayMillis
+            ?.let { plausibleDisplayMillis(it, nowMillis) }
     if (millis == null) return null
     return Instant.ofEpochMilli(millis)
         .atZone(ZoneId.systemDefault())
@@ -641,8 +669,16 @@ data class MainUiState(
     // 366-day window the ViewModel combines (R5-U-P2-1 still holds).
     fun withAllDays(days: List<DailyCountEntity>): MainUiState = copy(allDays = days)
 
+    // Round 40 Area A F6: bounded display name —
+    // Home Welcome, the Settings subtitle and the
+    // edit-name seed all read this; a corrupt mega
+    // stored name rendered/spoke/edited whole (and
+    // ifBlank scanned it) every recomposition. The
+    // raw profile row is untouched.
     val displayName: String
-        get() = profile?.displayName?.ifBlank { "Friend" } ?: "Friend"
+        get() = boundedNameForDisplay(
+            profile?.displayName, "Friend"
+        )
 
     val dailyTarget: Int
         get() = profile?.dailyTarget?.coerceAtLeast(1) ?: DuroodRepository.DEFAULT_DAILY_TARGET
