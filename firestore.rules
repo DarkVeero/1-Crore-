@@ -348,6 +348,13 @@ service cloud.firestore {
              // every week). Optional so old clients keep working; 0 = no
              // target (the app writes 0 for null, same as toFirestoreMap).
              (!('weeklyTargetCount' in data) || (data.weeklyTargetCount is int && data.weeklyTargetCount >= 0 && data.weeklyTargetCount <= 100000000)) &&
+             // Round 1 Area B P2-11: target-period fields whitelisted +
+             // validated (optional: old clients/docs omit them = WEEK).
+             // DEPLOY PENDING: until this ruleset deploys, the app
+             // keeps period writes pending and retries after deploy.
+             (!('targetPeriodKind' in data) || (data.targetPeriodKind is string && data.targetPeriodKind in ['weekly', 'monthly', 'custom'])) &&
+             (!('targetPeriodStartDateKey' in data) || (data.targetPeriodStartDateKey is string && (data.targetPeriodStartDateKey == '' || isValidDateKey(data.targetPeriodStartDateKey)))) &&
+             (!('targetPeriodEndDateKey' in data) || (data.targetPeriodEndDateKey is string && (data.targetPeriodEndDateKey == '' || isValidDateKey(data.targetPeriodEndDateKey)))) &&
              data.creatorUserId is string && data.creatorUserId.size() >= 1 &&
              data.ownerUserIds is list && data.ownerUserIds.size() >= 1 && data.ownerUserIds.size() <= 5 &&
              data.memberIds is list && data.memberIds.size() >= 1 &&
@@ -417,10 +424,18 @@ service cloud.firestore {
     function groupOwnerUpdate() {
       // An owner renames / retargets / changes zikr / adds or removes owners.
       // Fix 314: an owner also sets / removes the weekly target.
+      // P2-11: ... and its period (targetPeriodKind + custom range).
+      // P1-3: creatorUserId may change ONLY to heal a legacy doc whose
+      // creator is no longer a member (demoted creator left before the
+      // client transfer fix); the incoming creator must be a member.
+      // Normal owner ops keep the creator untouched.
       return request.auth.uid in existing().ownerUserIds &&
-             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetCount', 'weeklyTargetCount', 'zikrName', 'ownerUserIds', 'updatedAtMillis']) &&
+             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetCount', 'weeklyTargetCount', 'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey', 'zikrName', 'ownerUserIds', 'creatorUserId', 'updatedAtMillis']) &&
              incoming().ownerUserIds.size() >= 1 && incoming().ownerUserIds.size() <= 5 &&
-             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0;
+             incoming().ownerUserIds.toSet().difference(incoming().memberIds.toSet()).size() == 0 &&
+             incoming().creatorUserId in incoming().memberIds &&
+             (incoming().creatorUserId == existing().creatorUserId ||
+              !(existing().creatorUserId in existing().memberIds));
     }
 
     match /groups/{groupId} {
@@ -443,6 +458,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'id', 'name', 'inviteCode', 'type', 'zikrName', 'targetCount',
                          'weeklyTargetCount',
+                         'targetPeriodKind', 'targetPeriodStartDateKey', 'targetPeriodEndDateKey',
                          'creatorUserId', 'ownerUserIds', 'memberIds', 'serverTotalCount',
                          'createdAtMillis', 'updatedAtMillis', 'members'
                        ]) &&

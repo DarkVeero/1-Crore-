@@ -24,6 +24,7 @@ import com.example.groups.GroupLogic
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.filterDaysFromGroupCreation
+import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.groups.isoWeekRangeForKey
 import com.example.groups.sumDaysInRange
@@ -103,7 +104,10 @@ class GroupWeeklyTop3Worker(
         )
         var anyRetry = false
         for (group in groups) {
-            val firedKey = "group_top3_notified_${group.id}_$closedWeekKey"
+            // P3: fired key is PER USER — two accounts on one phone
+            // each get their own Top 3 (the old key let the first
+            // account's notification suppress the second's).
+            val firedKey = "group_top3_notified_${currentUser.uid}_${group.id}_$closedWeekKey"
             if (isFired(context, firedKey)) continue
             val outcome = runCatching {
                 notifyTopThreeForGroup(context, group, weekStart, weekEnd, currentUser.uid)
@@ -135,8 +139,19 @@ class GroupWeeklyTop3Worker(
         val totals = ArrayList<Pair<String, Long>>(group.members.size)
         for (member in group.members) {
             val days = if (member.userId == currentUserId) {
+                // P3 doc fallback: after sign-out / on a second device
+                // the local ledger is empty and the member's own days
+                // live only in their member_history doc — merge both
+                // (ledger wins) like the group screens do. A failed
+                // self-doc fetch falls back to the ledger alone
+                // instead of retrying the whole notification.
+                val ledgerDays = GroupRepository
+                    .readGroupDailyLedgerForGroup(context, group.id, currentUserId)
+                val docDays = GroupRepository
+                    .fetchMemberHistory(context, group.id, currentUserId)
+                    .getOrNull()?.days ?: emptyMap()
                 filterDaysFromGroupCreation(
-                    GroupRepository.readGroupDailyLedgerForGroup(context, group.id, currentUserId),
+                    mergeSelfGroupDays(ledgerDays, docDays),
                     group.createdAtMillis
                 )
             } else {

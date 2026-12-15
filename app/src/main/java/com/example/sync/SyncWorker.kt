@@ -41,10 +41,15 @@ class SyncWorker(
         // like the 5-min foreground loop: personal pending
         // (daily/profile/custom) or dirty groups. Pulls still happen
         // on app open (init sync) and foreground triggers.
+        // P2-7: pending group OPS (leave/remove/rename/target/owner/
+        // join/create/delete) count as pending work too — the old
+        // gate only saw dirty stats, so an offline leave/rename never
+        // retried in the background, only on the next hub open.
+        val hasPendingGroupOps =
+            com.example.groups.GroupRepository.hasPendingGroupOps(applicationContext)
         val hasPendingWork = runCatching {
             repository.observeHasPendingSync(currentUser.uid).first()
-        }.getOrDefault(false) ||
-            com.example.groups.GroupRepository.getDirtyGroupSyncIds(applicationContext).isNotEmpty()
+        }.getOrDefault(false) || hasPendingGroupOps
         if (!hasPendingWork) return Result.success()
 
         val syncResult: kotlin.Result<Unit> = runCatching {
@@ -57,7 +62,18 @@ class SyncWorker(
         val groupFlushResult: kotlin.Result<Unit> = runCatching {
             // Fix 115 (Round 6 S6-P3-3): same — the flush owns its own
             // errors (best-effort, returns Boolean); no outer timeout.
-            com.example.groups.GroupRepository.flushDirtyGroupsToCloud(applicationContext, currentUser.uid)
+            // P2-7: refreshGroupsFromServer retries every pending
+            // group op and flushes dirty stats first; run it when ops
+            // are pending, plain flush otherwise (quota).
+            if (hasPendingGroupOps) {
+                com.example.groups.GroupRepository.refreshGroupsFromServer(
+                    applicationContext, currentUser.uid
+                )
+            } else {
+                com.example.groups.GroupRepository.flushDirtyGroupsToCloud(
+                    applicationContext, currentUser.uid
+                )
+            }
         }
 
         val syncError = syncResult.exceptionOrNull()

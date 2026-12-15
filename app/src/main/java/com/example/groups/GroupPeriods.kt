@@ -199,6 +199,62 @@ fun mergeSelfGroupDays(ledgerDays: Map<String, Long>, docDays: Map<String, Long>
     return docDays + ledgerDays
 }
 
+/**
+ * Round 1 Area B P1-1 + P2-9: the days a member_history mirror push
+ * may write. The old push preserved only doc days BEFORE this phone's
+ * ledger cutover date and took everything on/after it from the local
+ * ledger alone — after sign-out (ledger cleared) or on a second
+ * device (empty ledger, old cutover) that full-set() wiped the
+ * member's real group days from the cloud doc. Now the existing doc
+ * days are ALWAYS preserved (ledger wins per-day, so reductions made
+ * on this phone still land), and both sources are filtered to the
+ * group-creation / member-join date and capped to the members[]
+ * aggregates — so a polluted doc (leaked personal days) still cleans
+ * itself on the next push, without ever wiping legit days just
+ * because this phone's ledger is empty.
+ */
+fun mergeMemberHistoryDaysForPush(
+    existingDocDays: Map<String, Long>,
+    ledgerDays: Map<String, Long>,
+    groupCreatedAtMillis: Long,
+    member: GroupMemberProgress?,
+    today: LocalDate = LocalDate.now()
+): Map<String, Long> {
+    val startMillis = maxOf(groupCreatedAtMillis, member?.joinedAtMillis ?: 0L)
+    val merged = mergeSelfGroupDays(
+        filterDaysFromGroupCreation(ledgerDays, startMillis),
+        filterDaysFromGroupCreation(existingDocDays, startMillis)
+    ).filterValues { it > 0L }
+    return if (member != null) sanitizeGroupMemberDays(merged, member, today) else merged
+}
+
+/**
+ * Round 1 Area B P2-6: one ranking row's period count.
+ * - CUSTOM_ZIKR groups have no member_history docs at all, so their
+ *   rows always show the synced members[] weekly count (the old code
+ *   summed the empty histories and showed "This week: 0" forever).
+ * - A failed history load (member missing from [periodHistories])
+ *   falls back to the instant weekly count for a WEEK period instead
+ *   of a false 0; MONTH/CUSTOM have no instant source, so they show
+ *   no line (null) rather than a wrong number.
+ * - While loading, WEEK shows the instant count; MONTH/CUSTOM keep
+ *   the previous load's count when there is one.
+ */
+fun memberPeriodCountForDisplay(
+    groupType: GroupType,
+    periodKind: GroupPeriodKind,
+    historiesLoading: Boolean,
+    hasHistory: Boolean,
+    periodCount: Long?,
+    instantWeeklyCount: Long
+): Long? = when {
+    groupType == GroupType.CUSTOM_ZIKR -> instantWeeklyCount
+    periodKind == GroupPeriodKind.WEEK && !hasHistory -> instantWeeklyCount
+    historiesLoading && periodKind == GroupPeriodKind.WEEK -> instantWeeklyCount
+    hasHistory -> periodCount
+    else -> null
+}
+
 /** Sum of the days map inside [start, endInclusive]; unparseable keys are skipped. */
 fun sumDaysInRange(
     days: Map<String, Long>,

@@ -71,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +80,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -104,6 +106,7 @@ import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MAX_GROUP_OWNERS
 import com.example.groups.MemberHistoryDoc
+import com.example.groups.memberPeriodCountForDisplay
 import com.example.groups.periodTotals
 import com.example.groups.targetPeriodRange
 import com.example.ui.components.BlackPillButton
@@ -346,8 +349,13 @@ fun GroupsHubScreen(
                     ) {
                         OutlinedTextField(
                             value = joinCodeInput,
-                            onValueChange = { joinCodeInput = it.uppercase().take(48) },
-                            placeholder = { Text("Enter invite code") },
+                            // P1-5: a pasted invite LINK (~63 chars) or
+                            // share message must reach extractInviteCodeInput
+                            // whole — the old uppercase().take(48) cut the
+                            // code off the end of the link before extract
+                            // ever saw it. Cap only against absurd pastes.
+                            onValueChange = { joinCodeInput = it.take(512) },
+                            placeholder = { Text("Enter invite code or paste invite link") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
                             colors = appOutlinedTextFieldColors(),
@@ -754,11 +762,14 @@ fun GroupDetailScreen(
         // histories are still loading (Month / Custom) so a 0 is never
         // shown for unloaded data. This week always has the instant
         // members[] value.
-        fun memberPeriodCount(userId: String): Long? = when {
-            !periodHistoriesLoading -> periodPerMember[userId]
-            group.targetPeriodKind == GroupPeriodKind.WEEK -> instantWeekPerMember[userId]
-            else -> null
-        }
+        fun memberPeriodCount(userId: String): Long? = memberPeriodCountForDisplay(
+            groupType = group.type,
+            periodKind = group.targetPeriodKind,
+            historiesLoading = periodHistoriesLoading,
+            hasHistory = userId in periodHistories,
+            periodCount = periodPerMember[userId],
+            instantWeeklyCount = instantWeekPerMember[userId] ?: 0L
+        )
         val weeklyTarget = group.weeklyTargetCount
 
         Column(
@@ -1112,6 +1123,23 @@ fun GroupDetailScreen(
                     )
                 }
             }
+
+            // P1-5: Share invite — link + code message via the
+            // (previously dead) launchMergedWhatsAppInvite. Shown for
+            // every group type; anyone holding the link/code can join.
+            val shareScope = rememberCoroutineScope()
+            WhiteBorderPillButton(
+                text = "Share invite",
+                onClick = {
+                    shareScope.launch {
+                        GroupRepository.launchMergedWhatsAppInvite(context, group)
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .testTag("group_share_invite_button")
+            )
 
             // Fix 323 Item C (owner order 9 Dec 2026): "+ Custom" and
             // the Floating button sit side by side, equal halves — like
@@ -2488,8 +2516,11 @@ fun GroupPeriodDatePicker(
             TextButton(
                 onClick = {
                     datePickerState.selectedDateMillis?.let { millis ->
+                        // P3: DatePicker millis are UTC midnight —
+                        // converting in the local zone shifts the day
+                        // for negative-offset zones. Read it in UTC.
                         onDateSelected(
-                            Instant.ofEpochMilli(millis).atZone(zoneId).toLocalDate()
+                            Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
                         )
                     }
                 }

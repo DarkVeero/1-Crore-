@@ -51,7 +51,13 @@ data class GroupMemberProgress(
     val lifetimeTotalCount: Long,
     val weeklyCount: Long = 0L,
     val weeklyDateKey: String = "",
-    val updatedAtMillis: Long = 0L
+    val updatedAtMillis: Long = 0L,
+    // Round 1 Area B P2-9: when this member joined (0 = unknown, legacy
+    // rows). Days before the join date are never this member's group
+    // history — the mirror push and the displays filter on it, so a
+    // polluted member_history doc cleans itself on the next push.
+    // Appended last so positional constructions keep compiling.
+    val joinedAtMillis: Long = 0L
 ) {
     fun effectiveTodayCount(currentDateKey: String = LocalDate.now().toString()): Long {
         return if (todayDateKey == currentDateKey) todayCount.coerceAtLeast(0L) else 0L
@@ -209,6 +215,45 @@ data class GroupItem(
     }
 }
 
+/**
+ * Round 1 Area B P1-3: owners + creator after [removedUserId] leaves
+ * or is removed. The creator slot transfers whenever the CREATOR is
+ * the one going — even when other owners remain and even when the
+ * creator had been demoted to a plain member. The old branches kept
+ * creatorUserId pointing at the departed member whenever owners
+ * remained, and firestore.rules (groupSelfLeave /
+ * groupOwnerRemoveMember) require the incoming creator to be in
+ * memberIds — so a demoted creator could never leave or be removed:
+ * every cloud write was denied and the pending flag retried forever.
+ * New creator = earliest remaining member. Owners: drop the removed
+ * user; if none remain, the earliest remaining member becomes sole
+ * owner; a group with no owners at all heals the same way.
+ */
+fun resolveOwnersAndCreatorAfterRemoval(
+    remainingMembers: List<GroupMemberProgress>,
+    currentOwners: List<String>,
+    currentCreatorUserId: String,
+    removedUserId: String
+): Pair<List<String>, String> {
+    val firstRemaining = remainingMembers.firstOrNull()?.userId ?: currentCreatorUserId
+    val remainingOwners = currentOwners.filterNot { it == removedUserId }
+    val nextOwners = remainingOwners.ifEmpty { listOf(firstRemaining) }
+    val nextCreator = when {
+        currentCreatorUserId == removedUserId -> firstRemaining
+        currentCreatorUserId.isBlank() -> firstRemaining
+        remainingMembers.none { it.userId == currentCreatorUserId } -> firstRemaining
+        else -> currentCreatorUserId
+    }
+    return nextOwners to nextCreator
+}
+
+/** P1-3: creator for a write derived from [group] — heals a legacy
+ * doc whose creator is no longer a member to the earliest member. */
+fun healedCreatorUserId(group: GroupItem): String =
+    group.creatorUserId.takeIf { creator -> group.members.any { it.userId == creator } }
+        ?: group.members.firstOrNull()?.userId
+        ?: group.creatorUserId
+
 object GroupLogic {
     const val MAX_GROUPS_PER_USER = 5
     const val GROUP_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
@@ -217,10 +262,20 @@ object GroupLogic {
     const val TARGET_ONE_CRORE = 10_000_000L
     private const val INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
+    // P3 (allocation): precompiled once — normalize/extract run on
+    // every join-box keystroke and every registry scan.
+    private val NON_CODE_CHARS = Regex("[^A-Z0-9]")
+    private val HTTPS_JOIN_LINK = Regex("""(?i)https?://[^\s]+/join/([A-Za-z0-9]+)""")
+    private val SCHEME_JOIN_LINK = Regex("""(?i)onecrore://join/([A-Za-z0-9]+)""")
+    // One code TOKEN after "Invite Code:" — the old greedy capture ate
+    // every following word of a pasted share message into the code.
+    private val INVITE_CODE_LABEL =
+        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-]{2,14})""")
+
     fun normalizeInviteCode(raw: String): String {
         return raw.trim()
             .uppercase(Locale.US)
-            .replace(Regex("[^A-Z0-9]"), "")
+            .replace(NON_CODE_CHARS, "")
     }
 
     fun extractInviteCodeInput(raw: String): String {
@@ -228,17 +283,18 @@ object GroupLogic {
         if (trimmed.isEmpty()) return ""
         // Invite link pasted into the manual join box (or anywhere in a
         // pasted share message) resolves to its code.
-        Regex("""(?i)https?://[^\s]+/join/([A-Za-z0-9]+)""").find(trimmed)
+        HTTPS_JOIN_LINK.find(trimmed)
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
             ?.takeIf { it.length in 4..10 }?.let { return it }
-        Regex("""(?i)onecrore://join/([A-Za-z0-9]+)""").find(trimmed)
+        SCHEME_JOIN_LINK.find(trimmed)
             ?.groupValues?.getOrNull(1)?.let(::normalizeInviteCode)
             ?.takeIf { it.length in 4..10 }?.let { return it }
-        val afterColon = Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9\-\s]+)""")
+        val afterColon = INVITE_CODE_LABEL
             .find(trimmed)
             ?.groupValues
             ?.getOrNull(1)
             ?.let(::normalizeInviteCode)
+            ?.takeIf { it.length in 4..10 }
         if (!afterColon.isNullOrBlank()) {
             return afterColon
         }
@@ -337,7 +393,14 @@ object GroupLogic {
         // authoritative figure. MAIN_DUROOD only: custom-zikr groups
         // have no weekly target to set.
         val weeklyTarget = group.weeklyTargetCount
-        if (group.type == GroupType.MAIN_DUROOD && weeklyTarget != null && weeklyTarget > 0L) {
+        // Round 1 Area B P2-11: judge by the target's PERIOD KIND.
+        // members[] only carries ISO-week totals, so only a WEEK target
+        // can be judged here. A MONTH/CUSTOM target judged on the week
+        // total fired false completes (and false missed rollovers);
+        // those kinds are judged on the detail screen's period sums,
+        // never guessed from the week.
+        if (group.type == GroupType.MAIN_DUROOD && weeklyTarget != null && weeklyTarget > 0L &&
+            group.targetPeriodKind == GroupPeriodKind.WEEK) {
             val weekKey = currentIsoWeekKey(today)
             val weekTotal = group.members.sumOf { it.effectiveWeeklyCount(weekKey) }
             if (weekTotal >= weeklyTarget) {
@@ -383,6 +446,8 @@ object GroupLogic {
     ): GroupCelebrationNotice? {
         val target = group.weeklyTargetCount ?: return null
         if (target <= 0L || group.type != GroupType.MAIN_DUROOD) return null
+        // P2-11: a closed WEEK only judges a WEEK target (see above).
+        if (group.targetPeriodKind != GroupPeriodKind.WEEK) return null
         val safeTotal = closedWeekTotal.coerceAtLeast(0L)
         return if (safeTotal >= target) {
             GroupCelebrationNotice(

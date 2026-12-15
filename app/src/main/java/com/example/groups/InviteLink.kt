@@ -75,7 +75,10 @@ object InviteLink {
  * and TRANSIENT may succeed later (leave a group first / connection
  * returns), so a persisted invite must survive them.
  */
-enum class GroupJoinFailureKind { INVALID_CODE, GROUP_LIMIT, TRANSIENT }
+// PERMANENT (Round 1 Area B P2-12): the server definitively denied
+// the join (PERMISSION_DENIED) — retrying the same code can never
+// land, so a persisted invite must clear instead of retrying forever.
+enum class GroupJoinFailureKind { INVALID_CODE, GROUP_LIMIT, TRANSIENT, PERMANENT }
 
 class GroupJoinException(
     val kind: GroupJoinFailureKind,
@@ -91,7 +94,9 @@ class GroupJoinException(
  */
 fun shouldClearPendingInvite(error: Throwable?): Boolean =
     error == null ||
-        (error is GroupJoinException && error.kind == GroupJoinFailureKind.INVALID_CODE)
+        (error is GroupJoinException &&
+            (error.kind == GroupJoinFailureKind.INVALID_CODE ||
+                error.kind == GroupJoinFailureKind.PERMANENT))
 
 /**
  * Persists a pending invite code across sign-in / setup / process

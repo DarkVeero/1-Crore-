@@ -38,6 +38,7 @@ import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.MemberHistoryDoc
 import com.example.groups.filterDaysFromGroupCreation
+import com.example.groups.mergeMemberHistoryDaysForPush
 import com.example.groups.mergeSelfGroupDays
 import com.example.groups.sanitizeGroupMemberDays
 import com.example.notifications.ReminderScheduler
@@ -417,6 +418,10 @@ class MainViewModel(
     private val isJoiningGroupFlow = MutableStateFlow(false)
     // Fix 313: the open member-history screen's state (null when closed).
     private val memberHistoryStateFlow = MutableStateFlow<MemberHistoryUiState?>(null)
+    // P3 stale-async guard: bumped on every open/close so a slow
+    // history fetch for a previous member/group can never overwrite
+    // the screen the user has since moved to.
+    private var memberHistoryLoadGeneration = 0
     val memberHistoryState: StateFlow<MemberHistoryUiState?> = memberHistoryStateFlow.asStateFlow()
 
     // Fix 314: period histories for the open group detail screen.
@@ -979,7 +984,20 @@ class MainViewModel(
                     // flush): the durable flush is a no-op when nothing is
                     // dirty, and flags clear only on success.
                     viewModelScope.launch {
-                        GroupRepository.flushDirtyGroupsToCloud(appContext, currentUserId)
+                        // P2-7: a reconnect retries ALL pending group
+                        // ops (leave/remove/rename/target/owner/join/
+                        // create/delete), not only dirty stats — they
+                        // live in refreshGroupsFromServer, which also
+                        // flushes dirty groups first. Only when
+                        // something is actually pending (quota).
+                        if (GroupRepository.hasPendingGroupOps(appContext)) {
+                            runCatching {
+                                GroupRepository.refreshGroupsFromServer(appContext, currentUserId)
+                            }
+                            reloadUserGroupsAndCelebrations()
+                        } else {
+                            GroupRepository.flushDirtyGroupsToCloud(appContext, currentUserId)
+                        }
                     }
                     val activeGroupId = openGroupIdFlow.value
                     if (activeGroupId != null) {
@@ -3659,6 +3677,7 @@ class MainViewModel(
 
     fun openMemberHistory(groupId: String, memberId: String) {
         if (groupId.isBlank() || memberId.isBlank()) return
+        val loadGeneration = ++memberHistoryLoadGeneration
         val group = userGroupsFlow.value.firstOrNull { it.id == groupId }
         val member = group?.members?.firstOrNull { it.userId == memberId }
         val isViewerMember = group?.members?.any { it.userId == currentUserId } == true
@@ -3761,6 +3780,7 @@ class MainViewModel(
             )
             viewModelScope.launch {
                 val fallbackDays = selfGroupDaysWithDocFallback(group, groupId)
+                if (loadGeneration != memberHistoryLoadGeneration) return@launch
                 val days = fallbackDays.entries.map { (dateKey, count) ->
                     DailyCountEntity(
                         userId = memberId,
@@ -3793,6 +3813,7 @@ class MainViewModel(
         )
         viewModelScope.launch {
             val result = GroupRepository.fetchMemberHistory(appContext, groupId, memberId)
+            if (loadGeneration != memberHistoryLoadGeneration) return@launch
             result.fold(
                 onSuccess = { doc ->
                     // Fix 321: same creation-date guard — a doc written
@@ -3834,6 +3855,7 @@ class MainViewModel(
     }
 
     fun closeMemberHistory() {
+        memberHistoryLoadGeneration++
         memberHistoryStateFlow.value = null
     }
 
@@ -3859,40 +3881,30 @@ class MainViewModel(
         GroupRepository.seedGroupDailyLedgerTodayIfMissing(appContext, groupId, group, currentUserId)
         val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull() ?: return
         val displayName = profile.displayName.takeIf { it.isNotBlank() } ?: fallbackDisplayName
-        // Fix 324 Item 1: the local ledger is per-user and starts empty
-        // after the migration — but the cloud doc may still hold
-        // pre-cutover days (older legit days, and leaked days until the
-        // Item 2 cleanup). A plain full-set() of the ledger would wipe
-        // those days before the cleanup snapshot. So merge: doc days
-        // BEFORE the cutover date are preserved; doc days on/after the
-        // cutover come from the ledger only (so post-migration
-        // reductions are respected). If the merged payload is empty,
-        // skip the push — nothing to mirror, and an empty set() would
-        // create a pointless empty doc. If the doc fetch fails, skip
-        // this round (best-effort; the next sync retries) rather than
-        // risk wiping days the fetch could not see.
+        // Round 1 Area B P1-1 + P2-9: merge the existing cloud doc
+        // days with this phone's ledger (ledger wins per-day) —
+        // ALWAYS, not only pre-cutover. The old cutover rule wiped
+        // real group days after sign-out (ledger cleared) or on a
+        // second device (empty ledger): doc days on/after this
+        // phone's cutover date were dropped and the full-set()
+        // overwrote them. The merge filters both sources to the
+        // group-creation / join date and caps to members[]
+        // aggregates, so a polluted doc still cleans itself. If the
+        // doc fetch fails, skip this round (best-effort; the next
+        // sync retries) rather than risk wiping unseen days. An
+        // empty result with an empty existing doc skips the push;
+        // an empty result over a polluted doc still pushes, to
+        // overwrite the leak with empty days.
         val ledgerDays = GroupRepository.readGroupDailyLedgerForGroup(appContext, groupId, currentUserId)
-        val cutover = GroupRepository.getLedgerScopedSinceDate(appContext)
         val existingDoc = GroupRepository.fetchMemberHistory(appContext, groupId, currentUserId).getOrNull() ?: return
-        val daysToPush = linkedMapOf<String, Long>()
-        for ((dateKey, count) in existingDoc.days) {
-            if (count > 0L && dateKey < cutover) daysToPush[dateKey] = count
-        }
-        for ((dateKey, count) in ledgerDays) {
-            if (count > 0L) daysToPush[dateKey] = count
-        }
-        if (daysToPush.isEmpty()) return
-        // Owner bug 15 Dec 2026: never re-push leaked personal days
-        // preserved from a pre-cutover doc — cap to members[]
-        // aggregates, so updating the app cleans the cloud doc too.
         val selfMember = group.members.firstOrNull { it.userId == currentUserId }
-        val cleanDaysToPush = if (selfMember != null) {
-            sanitizeGroupMemberDays(daysToPush, selfMember)
-        } else {
-            daysToPush
-        }
-        // Even when clean is empty the push runs: it overwrites a
-        // polluted doc with empty days instead of leaving the leak.
+        val cleanDaysToPush = mergeMemberHistoryDaysForPush(
+            existingDocDays = existingDoc.days,
+            ledgerDays = ledgerDays,
+            groupCreatedAtMillis = group.createdAtMillis,
+            member = selfMember
+        )
+        if (cleanDaysToPush.isEmpty() && existingDoc.days.isEmpty()) return
         GroupRepository.pushMemberHistoryToCloud(
             context = appContext,
             userId = currentUserId,
@@ -4328,6 +4340,18 @@ class MainViewModel(
         }
     }
 
+    // P2-12: join requests queue instead of dropping. The old
+    // in-flight guard returned silently, so a pending-invite join
+    // arriving while a manual join ran lost its callbacks forever
+    // (persisted invite never cleared, navigation never happened).
+    private data class PendingJoinRequest(
+        val code: String,
+        val onJoined: (GroupItem) -> Unit,
+        val onJoinFailed: (Throwable) -> Unit
+    )
+
+    private val pendingJoinRequests = ArrayDeque<PendingJoinRequest>()
+
     fun onJoinGroupByCode(
         code: String,
         onJoined: (GroupItem) -> Unit = {},
@@ -4336,42 +4360,49 @@ class MainViewModel(
         // whether the persisted invite may be cleared.
         onJoinFailed: (Throwable) -> Unit = {}
     ) {
+        pendingJoinRequests.addLast(PendingJoinRequest(code, onJoined, onJoinFailed))
         if (isJoiningGroupFlow.value) return
         isJoiningGroupFlow.value = true
         viewModelScope.launch {
-            isJoiningGroupFlow.value = true
             try {
-                val today = refreshCurrentDate()
-                val todayKey = today.toString()
-                val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
-                val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
-
-                val result = GroupRepository.joinGroupByCode(
-                    context = appContext,
-                    userId = currentUserId,
-                    displayName = displayName,
-                    rawInviteCode = code,
-                    userTodayCount = 0L,
-                    userLifetimeTotal = 0L,
-                    userWeeklyCount = 0L,
-                    todayDateKey = todayKey
-                )
-                result.fold(
-                    onSuccess = { joined ->
-                        reloadUserGroupsAndCelebrations()
-                        statusMessageFlow.value = "Joined ${joined.name}"
-                        // Fix 313: seed this member's history doc in the
-                        // joined group so the other members can open it.
-                        if (joined.type == GroupType.MAIN_DUROOD) {
-                            viewModelScope.launch { runCatching { pushMemberHistoryForGroup(joined.id) } }
-                        }
-                        onJoined(joined)
-                    },
-                    onFailure = { err ->
-                        statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Invalid code"
-                        onJoinFailed(err)
+                while (pendingJoinRequests.isNotEmpty()) {
+                    val request = pendingJoinRequests.removeFirst()
+                    try {
+                        val today = refreshCurrentDate()
+                        val todayKey = today.toString()
+                        val profile = runCatching { repository.getProfileOnce(currentUserId) }.getOrNull()
+                        val displayName = profile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackDisplayName
+                        val result = GroupRepository.joinGroupByCode(
+                            context = appContext,
+                            userId = currentUserId,
+                            displayName = displayName,
+                            rawInviteCode = request.code,
+                            userTodayCount = 0L,
+                            userLifetimeTotal = 0L,
+                            userWeeklyCount = 0L,
+                            todayDateKey = todayKey
+                        )
+                        result.fold(
+                            onSuccess = { joined ->
+                                reloadUserGroupsAndCelebrations()
+                                statusMessageFlow.value = "Joined ${joined.name}"
+                                // Fix 313: seed this member's history doc in the
+                                // joined group so the other members can open it.
+                                if (joined.type == GroupType.MAIN_DUROOD) {
+                                    viewModelScope.launch { runCatching { pushMemberHistoryForGroup(joined.id) } }
+                                }
+                                request.onJoined(joined)
+                            },
+                            onFailure = { err ->
+                                statusMessageFlow.value = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "Invalid code"
+                                request.onJoinFailed(err)
+                            }
+                        )
+                    } catch (err: Exception) {
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                        request.onJoinFailed(err)
                     }
-                )
+                }
             } finally {
                 isJoiningGroupFlow.value = false
             }

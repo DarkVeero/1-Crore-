@@ -9893,12 +9893,16 @@ class ExampleRobolectricTest {
         assertEquals(com.example.groups.GroupPeriodKind.CUSTOM, group.targetPeriodKind)
         assertEquals("2026-12-10", group.targetPeriodStartDateKey)
         assertEquals("2026-12-31", group.targetPeriodEndDateKey)
-        // The period rides only when explicitly included — the default
-        // map omits it, so taps/joins/leaves on old groups keep passing
-        // the current rules until the deploy.
-        val plainMap = com.example.groups.GroupRepository.groupFirestoreMapForTest(group)
+        // Round 1 Area B P2-11: the default map PRESERVES a non-default
+        // period (full-set writes must not wipe it from the cloud doc);
+        // explicit false is the pre-rules-deploy create fallback.
+        val plainMap = com.example.groups.GroupRepository.groupFirestoreMapForTest(
+            group, includeTargetPeriodKind = false
+        )
         assertFalse("targetPeriodKind" in plainMap)
         assertFalse("targetPeriodStartDateKey" in plainMap)
+        val preservedMap = com.example.groups.GroupRepository.groupFirestoreMapForTest(group)
+        assertEquals("custom", preservedMap["targetPeriodKind"])
         val map = com.example.groups.GroupRepository.groupFirestoreMapForTest(group, includeTargetPeriodKind = true)
         assertEquals("custom", map["targetPeriodKind"])
         assertEquals("2026-12-10", map["targetPeriodStartDateKey"])
