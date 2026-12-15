@@ -315,18 +315,48 @@ object WidgetAndFloatingBridge {
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_SIGNED_OUT, false)
 
-    fun getUnsyncedTapCount(context: Context): Long {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L).coerceAtLeast(0L)
-    }
+    // Round 12 Area A P3-9: the unsynced-tap counter is
+    // read-modify-written under deletionGuardLock (the same
+    // lock cacheLatestCounts / setActiveUserId use) — bare
+    // prefs RMW lost concurrent widget taps and a stale
+    // writer could resurrect the count after a threshold
+    // reset, delaying/duplicating the batch sync.
+    fun getUnsyncedTapCount(context: Context): Long =
+        synchronized(deletionGuardLock) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                .coerceAtLeast(0L)
+        }
 
     fun resetUnsyncedTapCount(context: Context) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
-            .apply()
+        synchronized(deletionGuardLock) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_UNSYNCED_TAP_COUNT, 0L)
+                .apply()
+        }
     }
+
+    /**
+     * Atomically count one unsynced tap. Returns true when
+     * the batch threshold was reached (counter reset to 0,
+     * caller should sync now).
+     */
+    internal fun recordUnsyncedTap(context: Context): Boolean =
+        synchronized(deletionGuardLock) {
+            val prefs = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val next = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L) + 1L
+            if (next >= BATCH_SYNC_TAP_THRESHOLD) {
+                prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, 0L).apply()
+                true
+            } else {
+                prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, next).apply()
+                false
+            }
+        }
 
     fun cacheLatestCounts(
         context: Context,
@@ -552,10 +582,8 @@ object WidgetAndFloatingBridge {
         // Queue background WorkManager outbox sync (NO cloud write per single tap)
         SyncWorker.enqueueWhenOnline(appContext)
 
-        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val newUnsyncedTaps = prefs.getLong(KEY_UNSYNCED_TAP_COUNT, 0L) + 1L
-        if (newUnsyncedTaps >= BATCH_SYNC_TAP_THRESHOLD) {
-            prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, 0L).apply()
+        // P3-9: atomic RMW (see recordUnsyncedTap).
+        if (recordUnsyncedTap(appContext)) {
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {
                 bridgeScope.launch {
                     try {
@@ -569,8 +597,6 @@ object WidgetAndFloatingBridge {
                     }
                 }
             }
-        } else {
-            prefs.edit().putLong(KEY_UNSYNCED_TAP_COUNT, newUnsyncedTaps).apply()
         }
 
         return WidgetCountsSnapshot(

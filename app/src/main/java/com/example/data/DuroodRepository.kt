@@ -467,31 +467,32 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // Round 10 Area A P3-5: creation was uncapped while backup
         // export hard-fails above MAX_BACKUP_COUNTERS — a user who
         // created 1,001 counters could never export a backup.
-        // Cap creation at the same limit, atomically with the
-        // insert so concurrent creates cannot both slip past.
-        localDb.withTransaction {
-            val activeCount = customDao.getActiveCounters(userId).size
-            if (activeCount >= MAX_CUSTOM_COUNTERS) {
-                throw IllegalStateException(
-                    "You have reached the limit of " +
-                        "${MAX_CUSTOM_COUNTERS} custom counters. " +
-                        "Delete a counter before creating a new one."
-                )
-            }
-            customDao.upsertCounter(
-                CustomCounterEntity(
-                    id = id,
-                    userId = userId,
-                    name = cleanName,
-                    targetCount = clampedTarget,
-                    currentCount = 0L,
-                    pendingSync = true,
-                    isManualEdit = false,
-                    isDeleted = false,
-                    createdAtMillis = now,
-                    updatedAtMillis = now,
-                    metadataPendingSync = true
-                )
+        // Cap creation at the same limit.
+        // Round 12 Area A P3-4: insert through the atomic
+        // count-check DAO method shared with the cloud pull,
+        // so a create racing a pull insert cannot pass the
+        // cap on a stale count.
+        val inserted = customDao.insertCounterIfUnderCap(
+            CustomCounterEntity(
+                id = id,
+                userId = userId,
+                name = cleanName,
+                targetCount = clampedTarget,
+                currentCount = 0L,
+                pendingSync = true,
+                isManualEdit = false,
+                isDeleted = false,
+                createdAtMillis = now,
+                updatedAtMillis = now,
+                metadataPendingSync = true
+            ),
+            MAX_CUSTOM_COUNTERS
+        )
+        if (inserted != 1) {
+            throw IllegalStateException(
+                "You have reached the limit of " +
+                    "${MAX_CUSTOM_COUNTERS} custom counters. " +
+                    "Delete a counter before creating a new one."
             )
         }
         return id
@@ -1230,6 +1231,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
      * value, so another device's increment cannot be lost).
      * Returns false when the doc vanished or its count can no
      * longer be read exactly — then nothing is overwritten.
+     * Round 12 Area A P2-2: EVERY field is re-salvaged from
+     * snap.data inside the transaction — only the count was
+     * fresh before, so a rename / target / manual-edit stamp
+     * landing between the sync fetch and the heal was
+     * overwritten with the stale fetch-time values. Stamps
+     * and targets are bounded on the way back in, exactly
+     * like the pull merge bounds them.
      */
     private suspend fun healMalformedCloudDay(
         uid: String,
@@ -1241,19 +1249,13 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         firestore.runTransaction { tx ->
             val snap = tx.get(docRef)
             if (!snap.exists()) return@runTransaction null
-            val count = salvageCloudLong(snap.data?.get("count"))
+            val fresh = salvageCloudDay(salvaged.dateKey, snap.data)
                 ?: return@runTransaction null
             val createdAt = runCatching { snap.getTimestamp("createdAt") }
                 .getOrNull()
             tx.set(
                 docRef,
-                mapOf<String, Any>(
-                    "userId" to uid,
-                    "dateKey" to salvaged.dateKey,
-                    "count" to count.coerceIn(0L, MAX_COUNT),
-                    "clientUpdatedAt" to salvaged.clientUpdatedAt,
-                    "manualEditAtMillis" to salvaged.manualEditAtMillis,
-                    "dailyTarget" to salvaged.dailyTarget,
+                healedDayFields(uid, fresh) + mapOf<String, Any>(
                     "createdAt" to (createdAt ?: FieldValue.serverTimestamp()),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -1278,30 +1280,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         firestore.runTransaction { tx ->
             val snap = tx.get(docRef)
             if (!snap.exists()) return@runTransaction null
-            val count = salvageCloudLong(snap.data?.get("currentCount"))
+            // P2-2: fresh salvage of every field (see day twin).
+            val fresh = salvageCloudCounter(salvaged.id, snap.data)
                 ?: return@runTransaction null
             val createdAt = runCatching { snap.getTimestamp("createdAt") }
                 .getOrNull()
             tx.set(
                 docRef,
-                mapOf<String, Any>(
-                    "userId" to uid,
-                    // Cloud metadata wins when it salvaged
-                    // cleanly; local fills only the defaults a
-                    // malformed name/target fell back to.
-                    "name" to sanitizeCloudName(
-                        salvaged.name.takeIf { it != "Counter" }
-                            ?: localCounter?.name ?: salvaged.name,
-                        "Counter"
-                    ),
-                    "targetCount" to sanitizeCloudTarget(
-                        salvaged.targetCount.takeIf { it != 1L }
-                            ?: localCounter?.targetCount
-                            ?: salvaged.targetCount
-                    ),
-                    "currentCount" to count.coerceIn(0L, MAX_COUNT),
-                    "clientUpdatedAt" to salvaged.clientUpdatedAt,
-                    "manualEditAtMillis" to salvaged.manualEditAtMillis,
+                healedCounterFields(
+                    uid = uid,
+                    fresh = fresh,
+                    localName = localCounter?.name,
+                    localTargetCount = localCounter?.targetCount
+                ) + mapOf<String, Any>(
                     "createdAt" to (createdAt ?: FieldValue.serverTimestamp()),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -1855,10 +1846,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // the same malformed doc inside a transaction and
             // throw there instead.
             val malformedDayKeys = mutableSetOf<String>()
+            // Round 12 Area A P3-1: invalid-id docs were
+            // skipped with no warning at all.
+            var invalidDayDocCount = 0
             val salvagedDayModels =
                 mutableMapOf<String, FirestoreDailyCount>()
             val cloudByDate = cloudCountsSnap.documents.mapNotNull { doc ->
-                if (!isValidCloudDateKey(doc.id)) return@mapNotNull null
+                if (!isValidCloudDateKey(doc.id)) {
+                    invalidDayDocCount++
+                    return@mapNotNull null
+                }
                 // Round 11 Area A P3-3: a malformed doc whose
                 // count reads exactly from the raw map is
                 // salvaged and healed below; only a count that
@@ -1912,6 +1909,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         "pending on this phone. Please contact support."
                 )
             }
+            invalidCloudDocWarning("day", invalidDayDocCount)
+                ?.let { syncWarnings.add(it) }
 
             // 3. Push explicit manual edits first so intentional reductions stay authoritative.
             // S-P2-1 + Round 5 P1: one transaction per chunk, conflict
@@ -2095,10 +2094,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // push loops leave it pending instead of reading the
             // malformed doc inside a transaction.
             val malformedCounterIds = mutableSetOf<String>()
+            var invalidCounterDocCount = 0
             val salvagedCounterModels =
                 mutableMapOf<String, FirestoreCustomCounter>()
             val cloudCustomById = cloudCustomSnap.documents.mapNotNull { doc ->
-                if (!isValidCloudCounterId(doc.id)) return@mapNotNull null
+                if (!isValidCloudCounterId(doc.id)) {
+                    invalidCounterDocCount++
+                    return@mapNotNull null
+                }
                 // Round 11 Area A P3-3: same salvage as days.
                 val model = parseCloudDocOrNull(doc.id) {
                     doc.toObject(FirestoreCustomCounter::class.java)
@@ -2144,13 +2147,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     "sync skipped ${malformedCounterIds.size} malformed " +
                         "custom_counters doc(s): ${malformedCounterIds.take(5)}"
                 )
-                syncWarnings.add(
-                    "${malformedCounterIds.size} counter record(s) in the cloud " +
-                        "are damaged and could not be repaired safely — " +
-                        "those counters stay pending on this phone. " +
-                        "Please contact support."
-                )
+                // Round 12 Area A P3-2: a malformed doc whose
+                // counter was deleted on this phone is removed
+                // by the deletion loop below — it does not
+                // "stay pending", so it earns no warning.
+                val deletedLocalIds = customDao
+                    .getAllCountersIncludingDeleted(uid)
+                    .filter { it.isDeleted }
+                    .map { it.id }
+                    .toSet()
+                val warnMalformedCount = malformedCounterIds
+                    .count { it !in deletedLocalIds }
+                if (warnMalformedCount > 0) {
+                    syncWarnings.add(
+                        "$warnMalformedCount counter record(s) in the cloud " +
+                            "are damaged and could not be repaired safely — " +
+                            "those counters stay pending on this phone. " +
+                            "Please contact support."
+                    )
+                }
             }
+            invalidCloudDocWarning("counter", invalidCounterDocCount)
+                ?.let { syncWarnings.add(it) }
 
             // Round 11 Area A P2-1: a re-created counter that
             // is present in the cloud has landed — the marker
@@ -2172,7 +2190,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val localCustomAll = customDao.getAllCountersIncludingDeleted(uid)
             for (local in localCustomAll) {
                 if (local.isDeleted) {
-                    if (cloudCustomById.containsKey(local.id)) {
+                    // Round 12 Area A P3-2: keep the delete
+                    // intent for a MALFORMED doc too — it is
+                    // absent from cloudCustomById, so the doc
+                    // was never deleted, the tombstone was
+                    // hard-deleted below, and a later heal
+                    // resurrected the counter. Delete the doc
+                    // first; only then drop the tombstone (a
+                    // delete failure throws and keeps it).
+                    if (deletedCounterCloudDocPresent(
+                            inCloudMap =
+                                cloudCustomById.containsKey(local.id),
+                            inMalformedSet =
+                                local.id in malformedCounterIds
+                        )
+                    ) {
                         val docRef = customCollection.document(local.id)
                         try {
                             docRef.delete().await()
@@ -2231,7 +2263,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // Round 11 Area A P3-2: cloud pull respects the
             // cap too — distinct local + cloud sets used to
             // merge past 1,000 active and break backup export.
-            var pullActiveCounterCount = localCustomMap.size
+            // Round 12 Area A P3-4: the cap check is atomic
+            // with the insert (insertCounterIfUnderCap), not
+            // a snapshot count from before the loop — a local
+            // create landing mid-pull no longer slips past.
             var capSkippedCloudCounters = 0
             for ((counterId, cloudCounter) in cloudCustomById) {
                 if (counterId in pushedManualCustomIds) continue
@@ -2266,10 +2301,6 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     )
                 )
                 if (local == null) {
-                    if (cloudCounterInsertAllowance(pullActiveCounterCount) <= 0) {
-                        capSkippedCloudCounters++
-                        continue
-                    }
                     val inserted = CustomCounterEntity(
                         id = counterId,
                         userId = uid,
@@ -2287,9 +2318,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     )
                     // Round 3 Area A P2-2/P2-4: insert only if still
                     // absent (and never over another user's row).
-                    if (customDao.upsertCounterIfUnchanged(expected = null, entity = inserted)) {
-                        localCustomMap[counterId] = inserted
-                        pullActiveCounterCount++
+                    // P3-4: cap recount inside the same
+                    // transaction as the insert.
+                    when (customDao.insertCounterIfUnderCap(
+                        inserted, MAX_CUSTOM_COUNTERS
+                    )) {
+                        1 -> localCustomMap[counterId] = inserted
+                        0 -> capSkippedCloudCounters++
+                        else -> Unit // appeared meanwhile; next sync merges
                     }
                 } else {
                     val cloudName = cloudCounter.name.ifBlank { local.name }
@@ -3134,8 +3170,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 val baseline = if (day.lastSyncedCount >= 0L) day.lastSyncedCount else cloudCount
                                 val delta = day.count - baseline
                                 if (delta > 0L) {
+                                    // Round 12 Area A P3-5: cap
+                                    // the final write — an
+                                    // increment past MAX_COUNT
+                                    // is rejected by the rules
+                                    // and wedged the whole batch.
+                                    // Within cap: increment as
+                                    // before. At/over cap: write
+                                    // the capped absolute value.
+                                    val countWrite: Any =
+                                        if (deltaPushWithinCap(cloudCount, delta)) {
+                                            FieldValue.increment(delta)
+                                        } else {
+                                            cappedDeltaFinalCount(
+                                                cloudCount, delta
+                                            )
+                                        }
                                     val updatePayload = mutableMapOf<String, Any>(
-                                        "count" to FieldValue.increment(delta),
+                                        "count" to countWrite,
                                         "clientUpdatedAt" to day.updatedAtMillis,
                                         "updatedAt" to FieldValue.serverTimestamp()
                                     )
@@ -3145,7 +3197,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                         updatePayload["dailyTarget"] = day.dailyTarget
                                     }
                                     tx.update(docRef, updatePayload)
-                                    results[day.dateKey] = cloudCount + delta
+                                    results[day.dateKey] =
+                                        cappedDeltaFinalCount(cloudCount, delta)
                                 } else {
                                     // Round 3 Area A P1-1: delta 0 must
                                     // still push metadata — a day whose
@@ -3407,8 +3460,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         val baseline = if (counter.lastSyncedCount >= 0L) counter.lastSyncedCount else cloudCount
                         val delta = counter.currentCount - baseline
                         if (delta > 0L) {
+                            // Round 12 Area A P3-5: counter
+                            // twin of the day cap — never
+                            // increment the real doc past
+                            // MAX_COUNT; write the capped
+                            // absolute value at/over cap.
+                            val countWrite: Any =
+                                if (deltaPushWithinCap(cloudCount, delta)) {
+                                    FieldValue.increment(delta)
+                                } else {
+                                    cappedDeltaFinalCount(cloudCount, delta)
+                                }
                             val updatePayload = mutableMapOf<String, Any>(
-                                "currentCount" to FieldValue.increment(delta),
+                                "currentCount" to countWrite,
                                 "clientUpdatedAt" to counter.updatedAtMillis,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
@@ -3417,7 +3481,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 updatePayload["targetCount"] = counter.targetCount
                             }
                             tx.update(docRef, updatePayload)
-                            cloudCount + delta
+                            cappedDeltaFinalCount(cloudCount, delta)
                         } else {
                             // Round 3 Area A P1-1: delta 0 must still
                             // push rename/target metadata — the old
@@ -5791,6 +5855,110 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     salvageCloudLong(data["manualEditAtMillis"]) ?: 0L
             )
         }
+
+        /**
+         * Round 12 Area A P2-2: canonical heal payload for a
+         * day doc, built ONLY from the fresh in-transaction
+         * salvage. Count capped, stamps bounded (a far-future
+         * manualEditAtMillis must not win every merge
+         * forever), dailyTarget sanitized.
+         */
+        internal fun healedDayFields(
+            uid: String,
+            fresh: FirestoreDailyCount,
+            nowMillis: Long = System.currentTimeMillis()
+        ): Map<String, Any> = mapOf(
+            "userId" to uid,
+            "dateKey" to fresh.dateKey,
+            "count" to fresh.count.coerceIn(0L, MAX_COUNT),
+            "clientUpdatedAt" to
+                boundedCloudMillis(fresh.clientUpdatedAt, nowMillis),
+            "manualEditAtMillis" to
+                boundedCloudMillis(fresh.manualEditAtMillis, nowMillis),
+            "dailyTarget" to sanitizeCloudDailyTarget(fresh.dailyTarget)
+        )
+
+        /** Counter twin of [healedDayFields]. Cloud metadata
+         *  wins when it salvaged cleanly; local fills only the
+         *  defaults a malformed name/target fell back to. */
+        internal fun healedCounterFields(
+            uid: String,
+            fresh: FirestoreCustomCounter,
+            localName: String?,
+            localTargetCount: Long?,
+            nowMillis: Long = System.currentTimeMillis()
+        ): Map<String, Any> = mapOf(
+            "userId" to uid,
+            "name" to sanitizeCloudName(
+                fresh.name.takeIf { it != "Counter" }
+                    ?: localName ?: fresh.name,
+                "Counter"
+            ),
+            "targetCount" to sanitizeCloudTarget(
+                fresh.targetCount.takeIf { it != 1L }
+                    ?: localTargetCount
+                    ?: fresh.targetCount
+            ),
+            "currentCount" to fresh.currentCount.coerceIn(0L, MAX_COUNT),
+            "clientUpdatedAt" to
+                boundedCloudMillis(fresh.clientUpdatedAt, nowMillis),
+            "manualEditAtMillis" to
+                boundedCloudMillis(fresh.manualEditAtMillis, nowMillis)
+        )
+
+        /**
+         * Round 12 Area A P3-1: sync warning for cloud docs
+         * whose id itself is invalid (not a date / not a
+         * counter id). They were skipped silently — sync
+         * reported plain success while a damaged record sat
+         * in the cloud forever. The raw id is never echoed
+         * (it is untrusted and unbounded).
+         */
+        internal fun invalidCloudDocWarning(
+            kind: String,
+            count: Int
+        ): String? = if (count <= 0) {
+            null
+        } else {
+            "$count $kind record(s) in the cloud have an " +
+                "invalid id and were skipped — they cannot be " +
+                "repaired safely. Please contact support."
+        }
+
+        /**
+         * Round 12 Area A P3-2: a locally-deleted counter's
+         * cloud doc is present when it is in the parsed map
+         * OR in the malformed set — the tombstone hard-delete
+         * used to drop the local row while the malformed doc
+         * stayed, and a later successful heal resurrected
+         * the deleted counter.
+         */
+        internal fun deletedCounterCloudDocPresent(
+            inCloudMap: Boolean,
+            inMalformedSet: Boolean
+        ): Boolean = inCloudMap || inMalformedSet
+
+        /**
+         * Round 12 Area A P3-5: final cloud count for a delta
+         * push, capped at MAX_COUNT. The increment used to
+         * push the real doc past the cap (rules reject
+         * > MAX_COUNT, so the whole batch transaction failed
+         * and sync wedged). At/over the cap the caller writes
+         * this absolute value instead of incrementing.
+         */
+        internal fun cappedDeltaFinalCount(
+            cloudCount: Long,
+            delta: Long
+        ): Long = (cloudCount.coerceIn(0L, MAX_COUNT) +
+            delta.coerceAtLeast(0L)).coerceAtMost(MAX_COUNT)
+
+        /** True when a delta push may use FieldValue.increment
+         *  (final count stays within the cap). */
+        internal fun deltaPushWithinCap(
+            cloudCount: Long,
+            delta: Long
+        ): Boolean = cloudCount.coerceIn(0L, MAX_COUNT) +
+            delta.coerceAtLeast(0L) <= MAX_COUNT
 
         /**
          * Round 11 Area A P3-2: how many NEW cloud counters may

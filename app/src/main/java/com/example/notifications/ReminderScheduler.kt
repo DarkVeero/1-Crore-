@@ -663,6 +663,39 @@ object ReminderScheduler {
         return db.userProfileDao().getLatestUserId()
     }
 
+    /**
+     * Round 12 Area A P3-6: which slots a catch-up evaluation
+     * must fire, in order. Both slots due today (phone off /
+     * app closed past both times) used to fire only slot 1 —
+     * slot 2 waited for a later safeguard run that might land
+     * after midnight, when its due marker no longer counted
+     * as today and the reminder was simply lost.
+     */
+    internal fun dueCatchUpSlots(
+        due1Millis: Long,
+        due2Millis: Long,
+        now: ZonedDateTime,
+        lastSentSlot1Date: String?,
+        lastSentSlot2Date: String?
+    ): List<Int> {
+        val nowMillis = now.toInstant().toEpochMilli()
+        val todayKey = now.toLocalDate().toString()
+        val slots = mutableListOf<Int>()
+        if (due1Millis in 1L..nowMillis &&
+            isSameLocalDate(due1Millis, now) &&
+            lastSentSlot1Date != todayKey
+        ) {
+            slots.add(1)
+        }
+        if (due2Millis in 1L..nowMillis &&
+            isSameLocalDate(due2Millis, now) &&
+            lastSentSlot2Date != todayKey
+        ) {
+            slots.add(2)
+        }
+        return slots
+    }
+
     suspend fun evaluateAndSendReminder(
         context: Context,
         slotOverride: Int?,
@@ -671,21 +704,64 @@ object ReminderScheduler {
         now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault()),
         expectedTriggerMillis: Long? = null
     ): Boolean = evalMutex.withLock {
-        if (slotOverride != null && !isValidSlot(slotOverride)) return@withLock false
+        // P3-6: a catch-up run fires/advances EACH due slot
+        // in this same evaluation (per-slot schedule advance
+        // + quota mark inside the locked body), instead of
+        // slot 1 only. An explicit slot (alarm/work delivery)
+        // and a non-catch-up run keep the single-slot path.
+        if (slotOverride == null && allowCatchUp) {
+            val dueSlots = findDueCatchUpSlots(
+                context.applicationContext, now
+            )
+            if (dueSlots.size > 1) {
+                var anyFired = false
+                for (dueSlot in dueSlots) {
+                    val fired = evaluateAndSendReminderLocked(
+                        context = context,
+                        slotOverride = dueSlot,
+                        allowCatchUp = true,
+                        dbOverride = dbOverride,
+                        now = now,
+                        expectedTriggerMillis = null
+                    )
+                    anyFired = anyFired || fired
+                }
+                return@withLock anyFired
+            }
+        }
+        evaluateAndSendReminderLocked(
+            context = context,
+            slotOverride = slotOverride,
+            allowCatchUp = allowCatchUp,
+            dbOverride = dbOverride,
+            now = now,
+            expectedTriggerMillis = expectedTriggerMillis
+        )
+    }
+
+    private suspend fun evaluateAndSendReminderLocked(
+        context: Context,
+        slotOverride: Int?,
+        allowCatchUp: Boolean = true,
+        dbOverride: AppDatabase? = null,
+        now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault()),
+        expectedTriggerMillis: Long? = null
+    ): Boolean {
+        if (slotOverride != null && !isValidSlot(slotOverride)) return false
         val appContext = context.applicationContext
         val db = dbOverride ?: AppDatabase.getInstance(appContext)
-        val uid = resolveReminderUserId(appContext, db) ?: return@withLock false
+        val uid = resolveReminderUserId(appContext, db) ?: return false
         // Round 6 Area A P1: an alarm/work run already in flight
         // when deletion starts must not send or re-arm.
         if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid)) {
-            return@withLock false
+            return false
         }
         // R3-P2-39: a surviving alarm/WorkManager run must not remind a
         // logged-out or deleted user. cancelAll is the only defence today,
         // and it can fail part-way (or a run can already be in flight), so
         // the reminder itself checks the signed-in account matches the
         // resolved uid before doing anything.
-        if (Firebase.auth.currentUser?.uid != uid) return@withLock false
+        if (Firebase.auth.currentUser?.uid != uid) return false
         val profile = db.userProfileDao().getProfile(uid)
         val savedCfg = getSavedScheduleConfig(appContext)
 
@@ -706,7 +782,8 @@ object ReminderScheduler {
         val r2M = profile?.reminder2Minute ?: savedCfg?.r2Minute ?: 0
         val dailyTarget = (profile?.dailyTarget ?: 2600).coerceAtLeast(1).toLong()
 
-        val activeSlot = slotOverride ?: findDueCatchUpSlot(appContext, now)
+        val activeSlot = slotOverride
+            ?: findDueCatchUpSlots(appContext, now).firstOrNull()
 
         // Round 3 Area C (P2): capture today's due marker before
         // scheduleReminders advances it to tomorrow. If this
@@ -752,7 +829,7 @@ object ReminderScheduler {
             WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
             runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
         ) {
-            return@withLock false
+            return false
         }
         // Reschedule upcoming reminders; advance past today's window for the slot that just fired
         // so minor RTC wakeups (e.g. 17:59:59) don't re-trigger the same slot a second later.
@@ -773,11 +850,11 @@ object ReminderScheduler {
             now = now
         )
 
-        if (!enabled || !setupCompleted) return@withLock false
-        val slot = activeSlot ?: return@withLock false
+        if (!enabled || !setupCompleted) return false
+        val slot = activeSlot ?: return false
         if (slotOverride == null && !allowCatchUp) {
             restoreDueMarkerIfBlocked()
-            return@withLock false
+            return false
         }
 
         // C-P3-5: both slots set to the same time used to fire two identical
@@ -785,7 +862,7 @@ object ReminderScheduler {
         // The guard lives here, not only in Settings, so equal times arriving
         // via backup restore or cloud sync are covered too.
         if (slot == 2 && r1H == r2H && r1M == r2M) {
-            return@withLock false
+            return false
         }
 
         // Round 1 Area C (delayed slot): an alarm/work delivery for
@@ -812,7 +889,7 @@ object ReminderScheduler {
             } else {
                 now.isBefore(slotToday.minusMinutes(5))
             }
-            if (stale) return@withLock false
+            if (stale) return false
         }
 
         val todayKey = now.toLocalDate().toString()
@@ -821,13 +898,13 @@ object ReminderScheduler {
         // Correct condition: NO reminder if today's daily target is already complete
         if (!isTargetIncomplete(todayCount, dailyTarget)) {
             restoreDueMarkerIfBlocked()
-            return@withLock false
+            return false
         }
 
         ensureNotificationChannel(appContext)
         if (!areNotificationsAllowed(appContext)) {
             restoreDueMarkerIfBlocked()
-            return@withLock false
+            return false
         }
 
         // C-P3-4: check the per-slot + max-2-per-day quota BEFORE notifying,
@@ -837,7 +914,7 @@ object ReminderScheduler {
         // reminders even though nothing was shown.
         if (!canSendSlotToday(appContext, todayKey, slot)) {
             restoreDueMarkerIfBlocked()
-            return@withLock false
+            return false
         }
 
         val formatter = NumberFormat.getNumberInstance(Locale.US)
@@ -876,9 +953,9 @@ object ReminderScheduler {
             WidgetAndFloatingBridge.isSignedOut(appContext) ||
             runCatching { Firebase.auth.currentUser?.uid }.getOrNull() != uid
         ) {
-            return@withLock false
+            return false
         }
-        return@withLock try {
+        return try {
             NotificationManagerCompat.from(appContext).notify(2000 + slot, notification)
             if (WidgetAndFloatingBridge.isDeletionInProgress(appContext, uid) ||
                 WidgetAndFloatingBridge.isSignedOut(appContext) ||
@@ -887,7 +964,7 @@ object ReminderScheduler {
                 runCatching {
                     NotificationManagerCompat.from(appContext).cancel(2000 + slot)
                 }
-                return@withLock false
+                return false
             }
             // C-P3-4: spend the quota only now that the notification is shown.
             // runCatching: if the DataStore write itself fails, the shown
@@ -906,25 +983,19 @@ object ReminderScheduler {
         }
     }
 
-    private suspend fun findDueCatchUpSlot(context: Context, now: ZonedDateTime): Int? {
+    private suspend fun findDueCatchUpSlots(
+        context: Context,
+        now: ZonedDateTime
+    ): List<Int> {
         val prefs = context.getSharedPreferences(SCHEDULE_PREFS_NAME, Context.MODE_PRIVATE)
-        val nowMillis = now.toInstant().toEpochMilli()
-        val todayKey = now.toLocalDate().toString()
         val dataPrefs = context.reminderPrefs.data.first()
-
-        val due1 = prefs.getLong(KEY_DUE_SLOT_1_MILLIS, 0L)
-        if (due1 in 1L..nowMillis && isSameLocalDate(due1, now) &&
-            dataPrefs[KEY_LAST_SENT_SLOT_1_DATE] != todayKey
-        ) {
-            return 1
-        }
-        val due2 = prefs.getLong(KEY_DUE_SLOT_2_MILLIS, 0L)
-        if (due2 in 1L..nowMillis && isSameLocalDate(due2, now) &&
-            dataPrefs[KEY_LAST_SENT_SLOT_2_DATE] != todayKey
-        ) {
-            return 2
-        }
-        return null
+        return dueCatchUpSlots(
+            due1Millis = prefs.getLong(KEY_DUE_SLOT_1_MILLIS, 0L),
+            due2Millis = prefs.getLong(KEY_DUE_SLOT_2_MILLIS, 0L),
+            now = now,
+            lastSentSlot1Date = dataPrefs[KEY_LAST_SENT_SLOT_1_DATE],
+            lastSentSlot2Date = dataPrefs[KEY_LAST_SENT_SLOT_2_DATE]
+        )
     }
 
     // C-P3-3: the old markDueSlotConsumedForToday wrote now.plusDays(1) into

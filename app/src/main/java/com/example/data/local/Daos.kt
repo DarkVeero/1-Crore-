@@ -596,6 +596,28 @@ interface CustomCounterDao {
         return true
     }
 
+    // Round 12 Area A P3-4: atomic count-check + insert for
+    // NEW counters. Creation checked the cap inside its own
+    // transaction, but the cloud pull checked a snapshot
+    // count taken before the merge loop and inserted in a
+    // separate transaction — a create landing mid-pull (or
+    // a pull insert landing mid-create) pushed the active
+    // set past the cap and broke backup export. Both paths
+    // now insert through here: the recount and the insert
+    // are one transaction, serialized against each other.
+    // Returns 1 = inserted, 0 = cap reached,
+    // -1 = row already exists (never steals/overwrites).
+    @Transaction
+    suspend fun insertCounterIfUnderCap(
+        entity: CustomCounterEntity,
+        cap: Int
+    ): Int {
+        if (getCounter(entity.id) != null) return -1
+        if (getActiveCounters(entity.userId).size >= cap) return 0
+        upsertCounter(entity)
+        return 1
+    }
+
     @Query("DELETE FROM custom_counters WHERE userId = :userId")
     suspend fun deleteAllForUser(userId: String)
 }

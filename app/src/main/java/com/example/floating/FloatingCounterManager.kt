@@ -149,6 +149,40 @@ object FloatingCounterManager {
         !isSignOutInFlight() &&
             WidgetAndFloatingBridge.hasRealUserId(context.applicationContext)
 
+    /** Persisted pill intent (survives force-stop / process
+     *  death, unlike the in-memory state + overlay). */
+    internal fun isPersistedRunning(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_IS_RUNNING, false)
+
+    enum class PersistedRestoreAction { NONE, RESTORE, STOP }
+
+    /**
+     * Round 12 Area A P3-7: after a force-stop the service
+     * and overlay are gone but the persisted target (main /
+     * group) remains — reopening the app never restored it,
+     * the toggle showed OFF, and tapping it started the MAIN
+     * pill, losing the group target. On host resume: restore
+     * the persisted target when the gate allows (signed in,
+     * no sign-out/deletion, overlay permission granted);
+     * when the gate refuses, STOP (clear persisted intent +
+     * stop the service) instead of leaving an orphan
+     * foreground service / stale running prefs.
+     */
+    internal fun persistedRestoreAction(
+        persistedRunning: Boolean,
+        actuallyRunning: Boolean,
+        canDrawOverlays: Boolean,
+        canEnable: Boolean
+    ): PersistedRestoreAction = when {
+        !persistedRunning || actuallyRunning ->
+            PersistedRestoreAction.NONE
+        canDrawOverlays && canEnable ->
+            PersistedRestoreAction.RESTORE
+        else -> PersistedRestoreAction.STOP
+    }
+
     fun setPendingStartAfterPermission(context: Context, pending: Boolean) {
         // Arming a pending start is enabling too (widget path).
         if (pending && !canEnableFloatingButton(context)) return
@@ -263,6 +297,21 @@ object FloatingCounterManager {
             }
         } else if (isRunning(appContext) && !canDrawOverlays(appContext)) {
             stopFloatingButton(appContext)
+        } else {
+            // P3-7: force-stop / process-death recovery —
+            // restore the persisted target on reopen, gated.
+            when (persistedRestoreAction(
+                persistedRunning = isPersistedRunning(appContext),
+                actuallyRunning = isRunning(appContext),
+                canDrawOverlays = canDrawOverlays(appContext),
+                canEnable = canEnableFloatingButton(appContext)
+            )) {
+                PersistedRestoreAction.RESTORE ->
+                    return restorePersistedFloatingMode(appContext)
+                PersistedRestoreAction.STOP ->
+                    stopFloatingButton(appContext)
+                PersistedRestoreAction.NONE -> Unit
+            }
         }
         return false
     }
@@ -501,10 +550,22 @@ object FloatingCounterManager {
         }
     }
 
-    internal fun restorePersistedFloatingMode(context: Context) {
+    /**
+     * Restore the persisted pill target. Returns true only
+     * when the pill is actually running afterwards — the
+     * service stops itself on false instead of staying
+     * foreground with no bubble (P3-7 gated restore).
+     */
+    internal fun restorePersistedFloatingMode(context: Context): Boolean {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_IS_RUNNING, false)) return
+        if (!prefs.getBoolean(KEY_IS_RUNNING, false)) return false
+        if (!canEnableFloatingButton(appContext) ||
+            !canDrawOverlays(appContext)
+        ) {
+            stopFloatingButton(appContext)
+            return false
+        }
         val savedMode = prefs.getString(KEY_TARGET_MODE, MODE_MAIN_WIRE)
         val savedGroupId = prefs.getString(KEY_TARGET_GROUP_ID, null)
         if (savedMode == MODE_GROUP_WIRE && !savedGroupId.isNullOrBlank()) {
@@ -519,13 +580,12 @@ object FloatingCounterManager {
             val knownNonMember = !userId.isNullOrBlank() &&
                 group?.members?.none { it.userId == userId } == true
             if (group != null && !knownNonMember) {
-                startGroupFloatingButton(appContext, group)
-                return
+                return startGroupFloatingButton(appContext, group)
             }
             stopFloatingButton(appContext)
-            return
+            return false
         }
-        startFloatingButton(appContext)
+        return startFloatingButton(appContext)
     }
 
     fun stopFloatingButton(context: Context) {

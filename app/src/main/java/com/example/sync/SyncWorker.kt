@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -60,19 +61,54 @@ class SyncWorker(
             com.example.groups.GroupRepository.hasPendingGroupOps(
                 applicationContext, currentUser.uid
             )
-        val hasPendingWork = runCatching {
+        // Round 12 Area A P3-8: runCatching swallowed
+        // CancellationException — a cancelled worker ran the
+        // group half anyway and reported retry/success
+        // instead of stopping. Every half rethrows CE.
+        val hasPendingWork = runCatchingCancellable {
             repository.observeHasPendingSync(currentUser.uid).first()
         }.getOrDefault(false) || hasPendingGroupOps
         if (!hasPendingWork) return Result.success()
 
-        val syncResult: kotlin.Result<Unit> = runCatching {
+        val syncResult: kotlin.Result<Unit> = runCatchingCancellable {
             // Fix 115 (Round 6 S6-P3-3): no outer timeout here — syncWithCloud
             // already bounds itself with the same 10s timeout, and the outer
             // wrapper always fired first, so the inner timeout path never ran.
             repository.syncWithCloud().getOrThrow()
         }
 
-        val groupFlushResult: kotlin.Result<Unit> = runCatching {
+        // P3-8: re-check sign-out between the halves — the
+        // personal sync can take seconds, and flushing groups
+        // under an account that just signed out (or switched,
+        // or started deleting) writes under the wrong uid.
+        if (!shouldRunGroupFlushAfterSync(
+                currentUid = runCatching {
+                    Firebase.auth.currentUser?.uid
+                }.getOrNull(),
+                expectedUid = currentUser.uid,
+                signedOut = com.example.widget.WidgetAndFloatingBridge
+                    .isSignedOut(applicationContext),
+                deletionInProgress =
+                    com.example.widget.WidgetAndFloatingBridge
+                        .isDeletionInProgress(
+                            applicationContext, currentUser.uid
+                        )
+            )
+        ) {
+            return if (com.example.widget.WidgetAndFloatingBridge
+                    .isDeletionInProgress(
+                        applicationContext, currentUser.uid
+                    )
+            ) {
+                Result.retry()
+            } else {
+                // Signed out / switched: the next periodic run
+                // evaluates whoever is signed in then.
+                Result.success()
+            }
+        }
+
+        val groupFlushResult: kotlin.Result<Unit> = runCatchingCancellable {
             // Fix 115 (Round 6 S6-P3-3): same — the flush owns its own
             // errors (best-effort, returns Boolean); no outer timeout.
             // P2-7: refreshGroupsFromServer retries every pending
@@ -151,6 +187,27 @@ class SyncWorker(
     }
 
     companion object {
+        /** runCatching that never swallows cancellation. */
+        internal suspend fun <T> runCatchingCancellable(
+            block: suspend () -> T
+        ): kotlin.Result<T> = try {
+            kotlin.Result.success(block())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            kotlin.Result.failure(e)
+        }
+
+        /** P3-8: group half runs only for the same signed-in
+         *  account, not signed out, not deleting. */
+        internal fun shouldRunGroupFlushAfterSync(
+            currentUid: String?,
+            expectedUid: String,
+            signedOut: Boolean,
+            deletionInProgress: Boolean
+        ): Boolean = currentUid == expectedUid &&
+            !signedOut && !deletionInProgress
+
         /**
          * Round 11 Area A P3-4: retry iff at least one part
          * failed transiently. Non-retryable failures and the

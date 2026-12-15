@@ -181,6 +181,9 @@ fun SettingsScreen(
     // app-scope results landing after navigation away are
     // still shown on return instead of dying with remember.
     val localNotice by transfer.notice.collectAsState()
+    // Round 12 Area A P3-11: generation keys the banner timer
+    // (same-text replacement restarts it) and the clear.
+    val localNoticeGeneration by transfer.noticeGeneration.collectAsState()
     val deleteConfirmInFlight by transfer.deleteConfirmInFlight.collectAsState()
     fun setLocalNotice(message: String?) = transfer.setNotice(message)
     // Round 11 Area A P2-3: deleteConfirmInFlight covers the
@@ -238,6 +241,23 @@ fun SettingsScreen(
         }
     }
 
+    // Round 12 Area A P3-10: a launcher throw (no activity
+    // resolves the intent) used to crash the tap / strand
+    // state. Every picker/permission launch below is caught
+    // and surfaced as a notice instead.
+    fun launchNotificationPermission() {
+        try {
+            notificationPermLauncher.launch(
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+        } catch (e: Exception) {
+            setLocalNotice(
+                "Could not open the notification permission " +
+                    "request: ${e.localizedMessage}"
+            )
+        }
+    }
+
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -289,9 +309,21 @@ fun SettingsScreen(
     LaunchedEffect(exportPickerPending) {
         if (exportPickerPending && transfer.pendingExportBytes != null) {
             transfer.exportPickerPending.value = false
-            exportLauncher.launch(
-                "1crore_backup_${uiState.currentDate}.json"
-            )
+            try {
+                exportLauncher.launch(
+                    "1crore_backup_${uiState.currentDate}.json"
+                )
+            } catch (e: Exception) {
+                // Round 12 Area A P3-10: no document provider
+                // resolved the picker — the export claim (and
+                // the logout block on it) was stranded forever
+                // with the bytes held. Release + say so.
+                transfer.finishExport()
+                setLocalNotice(
+                    "Backup export failed: could not open the " +
+                        "file picker. Please try again."
+                )
+            }
         }
     }
 
@@ -299,7 +331,12 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            transfer.restoreReadInFlight.value = true
+            // Round 12 Area A P2-3: claim a generation for
+            // this pick. A second pick supersedes this read;
+            // only the latest claim may stash JSON / notice /
+            // clear the in-flight flag, so a slower first
+            // file can no longer overwrite the second pick.
+            val restoreClaim = transfer.claimRestoreRead()
             settingsAppScope.launch {
                 try {
                     // Round 2 Area A P2-8: read off Main, size-capped,
@@ -313,16 +350,22 @@ fun SettingsScreen(
                         }
                     }
                     if (content.isNotBlank()) {
-                        transfer.pendingRestoreJson.value = content
-                    } else {
+                        transfer.stashPendingRestore(
+                            content, restoreClaim
+                        )
+                    } else if (transfer.isRestoreClaimCurrent(restoreClaim)) {
                         setLocalNotice("Selected file is empty.")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    setLocalNotice("Could not read file: ${e.localizedMessage}")
+                    if (transfer.isRestoreClaimCurrent(restoreClaim)) {
+                        setLocalNotice(
+                            "Could not read file: ${e.localizedMessage}"
+                        )
+                    }
                 } finally {
-                    transfer.restoreReadInFlight.value = false
+                    transfer.finishRestoreRead(restoreClaim)
                 }
             }
         }
@@ -355,12 +398,21 @@ fun SettingsScreen(
             // showing — a status arriving under a local notice (or
             // vice versa) was wiped unseen. Clear only the source
             // that was shown, and restart when the source changes.
-            LaunchedEffect(bannerText, localNotice != null) {
+            // Round 12 Area A P3-11: key on the notice
+            // generation too — a same-text replacement notice
+            // did not restart this timer and was cleared by
+            // its predecessor's deadline.
+            LaunchedEffect(
+                bannerText, localNotice != null, localNoticeGeneration
+            ) {
                 if (bannerText != null) {
                     val wasLocalNotice = localNotice != null
+                    val shownGeneration = localNoticeGeneration
                     delay(4000L)
                     if (wasLocalNotice) {
-                        transfer.clearNoticeIfCurrent(bannerText)
+                        transfer.clearNoticeIfCurrent(
+                            bannerText, shownGeneration
+                        )
                     } else {
                         onClearStatusMessage()
                     }
@@ -388,7 +440,12 @@ fun SettingsScreen(
                         )
                         IconButton(
                             onClick = {
-                                setLocalNotice(null)
+                                if (localNotice != null) {
+                                    transfer.clearNoticeIfCurrent(
+                                        localNotice,
+                                        localNoticeGeneration
+                                    )
+                                }
                                 onClearStatusMessage()
                             },
                             modifier = Modifier
@@ -454,7 +511,7 @@ fun SettingsScreen(
                                     Manifest.permission.POST_NOTIFICATIONS
                                 ) == PackageManager.PERMISSION_GRANTED
                                 if (!granted) {
-                                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    launchNotificationPermission()
                                     return@Switch
                                 }
                             }
@@ -481,7 +538,7 @@ fun SettingsScreen(
                                         Manifest.permission.POST_NOTIFICATIONS
                                     ) != PackageManager.PERMISSION_GRANTED
                                 ) {
-                                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    launchNotificationPermission()
                                 } else {
                                     // Fix R4-U-P2-1 (Round 4):
                                     // ACTION_APP_NOTIFICATION_SETTINGS exists only
@@ -668,7 +725,22 @@ fun SettingsScreen(
                                 ) {
                                     return@WhiteBorderPillButton
                                 }
-                                restoreLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                try {
+                                    restoreLauncher.launch(
+                                        arrayOf(
+                                            "application/json",
+                                            "text/plain", "*/*"
+                                        )
+                                    )
+                                } catch (e: Exception) {
+                                    // P3-10: no file picker on
+                                    // this device — say so
+                                    // instead of crashing.
+                                    setLocalNotice(
+                                        "Could not open the file " +
+                                            "picker. Please try again."
+                                    )
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -1101,6 +1173,17 @@ fun SettingsScreen(
         DeleteAccountConfirmDialog(
             onDismiss = { showDeleteDialog = false },
         isGoogleOnly = !hasPasswordLinked,
+            // Round 12 Area A P3-3: claim the delete fence at
+            // verify START, not after it. During the (bounded
+            // ~25s) password verify, logout/export/restore
+            // were unblocked: a logout in that window cleared
+            // the VM, and the confirmed delete's drop notice
+            // died with it. A failed/cancelled verify releases
+            // exactly its own claim token.
+            onVerifyStart = { transfer.claimDeleteConfirmToken() },
+            onVerifyAbandoned = { token ->
+                transfer.clearDeleteConfirm(token)
+            },
             onVerifyPassword = onVerifyPasswordForDelete ?: { enteredPassword ->
                 val user = Firebase.auth.currentUser
                 val email = user?.email
@@ -1122,13 +1205,17 @@ fun SettingsScreen(
             },
             onConfirmDelete = {
                 showDeleteDialog = false
-                // Round 11 Area A P2-3: claim the delete-confirm
-                // fence synchronously, BEFORE the credential
-                // clear — logout/export/restore block on it
-                // until the VM delete starts or is dropped
-                // (with a clear message). A second confirm is
-                // ignored.
-                if (!transfer.claimDeleteConfirm()) {
+                // Round 11 Area A P2-3 + Round 12 P3-3: the
+                // delete-confirm fence is already claimed (at
+                // verify start) and stays claimed through the
+                // credential clear until the VM delete starts
+                // or is dropped (with a clear message). Claim
+                // here only if somehow unclaimed; a claim
+                // failure with the fence down means another
+                // confirm owns it — ignore this one.
+                if (!transfer.deleteConfirmInFlight.value &&
+                    !transfer.claimDeleteConfirm()
+                ) {
                     return@DeleteAccountConfirmDialog
                 }
                 // P3-3: app scope — leaving Settings during the
@@ -1744,7 +1831,15 @@ fun DeleteAccountConfirmDialog(
     onDismiss: () -> Unit,
     onConfirmDelete: () -> Unit,
     onVerifyPassword: suspend (String) -> Result<Unit> = { Result.success(Unit) },
-    isGoogleOnly: Boolean = false
+    isGoogleOnly: Boolean = false,
+    // Round 12 Area A P3-3: fence claim at verify start.
+    // Returns the claim token, null when a delete is already
+    // claimed, or -1 when the caller needs no fence (tests).
+    // On verify success the claim stays held and ownership
+    // passes to onConfirmDelete; on failure/cancel/dismiss
+    // onVerifyAbandoned releases exactly that token.
+    onVerifyStart: () -> Long? = { -1L },
+    onVerifyAbandoned: (Long) -> Unit = {}
 ) {
     val palette = AppThemeColors.palette
     val scope = rememberCoroutineScope()
@@ -1756,11 +1851,19 @@ fun DeleteAccountConfirmDialog(
     // instead of trapping the user until it finishes. The re-auth itself is
     // also bounded by runAuthWithTimeout now, so the wait is at most ~25s.
     var verifyJob by remember { mutableStateOf<Job?>(null) }
+    var verifyClaim by remember { mutableStateOf<Long?>(null) }
+
+    fun abandonVerify() {
+        verifyJob?.cancel()
+        verifyJob = null
+        isVerifying = false
+        verifyClaim?.takeIf { it != -1L }?.let(onVerifyAbandoned)
+        verifyClaim = null
+    }
 
     AlertDialog(
         onDismissRequest = {
-            verifyJob?.cancel()
-            verifyJob = null
+            abandonVerify()
             onDismiss()
         },
         containerColor = palette.cardSurface,
@@ -1812,8 +1915,7 @@ fun DeleteAccountConfirmDialog(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(
                     onClick = {
-                        verifyJob?.cancel()
-                        verifyJob = null
+                        abandonVerify()
                         onDismiss()
                     },
                     modifier = Modifier.testTag("delete_account_cancel_button")
@@ -1832,17 +1934,45 @@ fun DeleteAccountConfirmDialog(
                             passwordError = "Password must be at least 6 characters"
                             return@BlackPillButton
                         }
+                        // P3-3: claim the fence BEFORE the
+                        // verify starts — logout/export/restore
+                        // block for the whole verify window.
+                        val claim = onVerifyStart()
+                        if (claim == null) {
+                            passwordError =
+                                "Account deletion is already " +
+                                    "in progress — please wait."
+                            return@BlackPillButton
+                        }
+                        verifyClaim = claim
                         isVerifying = true
                         passwordError = null
                         verifyJob = scope.launch {
-                            val result = onVerifyPassword(password)
+                            val result = try {
+                                onVerifyPassword(password)
+                            } catch (e: CancellationException) {
+                                if (claim != -1L) {
+                                    onVerifyAbandoned(claim)
+                                }
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
                             isVerifying = false
                             verifyJob = null
                             result.fold(
                                 onSuccess = {
+                                    // Fence stays claimed;
+                                    // ownership passes to the
+                                    // confirm handler.
+                                    verifyClaim = null
                                     onConfirmDelete()
                                 },
                                 onFailure = { err ->
+                                    if (claim != -1L) {
+                                        onVerifyAbandoned(claim)
+                                    }
+                                    verifyClaim = null
                                     passwordError = err.message ?: "Incorrect password. Please try again."
                                 }
                             )

@@ -301,8 +301,16 @@ fun AppNavigation(
     // store holds only MainViewModel, so clearing it on
     // sign-out / account switch stops the old account's
     // collectors (sync/theme/groups/conflicts) for good.
-    var authSessionGeneration by remember { mutableIntStateOf(0) }
-    var lastAuthUid by remember { mutableStateOf(auth.currentUser?.uid) }
+    // Round 12 Area A P2-1: rememberSaveable, not remember —
+    // rotation recreates the activity but retains the VM
+    // store; a plain remember reset the generation to 0, the
+    // session key changed, and a DUPLICATE MainViewModel was
+    // created beside the retained one (two sync/group
+    // collectors). lastAuthUid must survive too, or the
+    // re-registered listener compared against the current
+    // uid and missed a sign-out that landed while rotated.
+    var authSessionGeneration by rememberSaveable { mutableIntStateOf(0) }
+    var lastAuthUid by rememberSaveable { mutableStateOf(auth.currentUser?.uid) }
     val viewModelStoreOwner = LocalViewModelStoreOwner.current
 
     DisposableEffect(auth, viewModelStoreOwner) {

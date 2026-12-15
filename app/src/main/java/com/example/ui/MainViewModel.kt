@@ -394,16 +394,42 @@ class BackupTransferState {
     // work (export write, restore read, credential clear)
     // live here, VM-held — a plain remember notice was lost
     // when the user navigated away before the result landed.
+    // Round 12 Area A P3-11: every notice carries a generation.
+    // The clear used to be a check-then-set on the TEXT: a
+    // newer notice with the SAME text (e.g. a second
+    // "Backup saved successfully.") was cleared by the first
+    // notice's timer, and a notice landing between the check
+    // and the set was wiped unseen. Generation + lock make
+    // the clear atomic and same-text-safe; Settings keys its
+    // auto-clear timer on the generation so a same-text
+    // replacement restarts the full display time.
     val notice = MutableStateFlow<String?>(null)
+    val noticeGeneration = MutableStateFlow(0L)
+    private val noticeLock = Any()
 
     fun setNotice(message: String?) {
-        notice.value = message
+        synchronized(noticeLock) {
+            noticeGeneration.value += 1L
+            notice.value = message
+        }
     }
 
-    /** Claim-safe clear: only the notice that was shown is
-     *  cleared, never a newer one that replaced it. */
-    fun clearNoticeIfCurrent(shown: String?) {
-        if (notice.value == shown) notice.value = null
+    /** Claim-safe clear: only the exact notice generation that
+     *  was shown is cleared, never a newer one (even with the
+     *  same text) that replaced it. A null generation keeps
+     *  the legacy text-only check for old callers. */
+    fun clearNoticeIfCurrent(shown: String?, generation: Long? = null) {
+        synchronized(noticeLock) {
+            if (generation != null &&
+                generation != noticeGeneration.value
+            ) {
+                return
+            }
+            if (notice.value == shown) {
+                noticeGeneration.value += 1L
+                notice.value = null
+            }
+        }
     }
 
     // Round 11 Area A P2-3: claimed synchronously the instant
@@ -411,14 +437,107 @@ class BackupTransferState {
     // window before the VM delete fence starts. Logout /
     // export / restore block on it; the VM clears it when the
     // delete starts or is dropped (with a clear message).
+    // Round 12 Area A P3-3: the claim is now taken at
+    // password-verify START (see DeleteAccountConfirmDialog)
+    // and carries a token, so a failed/cancelled verify
+    // releases exactly its own claim and a logout can no
+    // longer slip into the verify window and strand the
+    // confirmed delete (its drop notice died with the VM).
     val deleteConfirmInFlight = MutableStateFlow(false)
+    private val deleteClaimLock = Any()
+    private var deleteClaimGeneration = 0L
+    private var activeDeleteClaim: Long? = null
+
+    /** Claim the delete-confirm fence; null = already claimed. */
+    fun claimDeleteConfirmToken(): Long? =
+        synchronized(deleteClaimLock) {
+            if (deleteConfirmInFlight.value) {
+                return@synchronized null
+            }
+            deleteConfirmInFlight.value = true
+            val token = ++deleteClaimGeneration
+            activeDeleteClaim = token
+            token
+        }
 
     fun claimDeleteConfirm(): Boolean =
-        deleteConfirmInFlight.compareAndSet(false, true)
+        claimDeleteConfirmToken() != null
+
+    fun isDeleteConfirmClaimCurrent(token: Long?): Boolean =
+        synchronized(deleteClaimLock) {
+            token != null && token == activeDeleteClaim &&
+                deleteConfirmInFlight.value
+        }
+
+    /** Token-safe clear: a stale verify releases nothing. */
+    fun clearDeleteConfirm(token: Long?): Boolean =
+        synchronized(deleteClaimLock) {
+            if (token == null || token != activeDeleteClaim) {
+                return@synchronized false
+            }
+            activeDeleteClaim = null
+            deleteConfirmInFlight.value = false
+            true
+        }
 
     fun clearDeleteConfirm() {
-        deleteConfirmInFlight.value = false
+        synchronized(deleteClaimLock) {
+            activeDeleteClaim = null
+            deleteConfirmInFlight.value = false
+        }
     }
+
+    // Round 12 Area A P2-3: restore-read claim/generation,
+    // like the export claim. The read was unclaimed: pick a
+    // slow file, pick a second file, and the slower FIRST
+    // read landed last and overwrote the second pick's
+    // pending JSON (the confirm dialog then restored the
+    // wrong file), and its finally cleared restoreReadInFlight
+    // while the second read still ran (logout unblocked
+    // mid-read). Each pick claims a generation; only the
+    // latest claim may stash the JSON, show a notice, or
+    // clear the in-flight flag. A newer pick supersedes —
+    // it is never blocked by the older read.
+    private val restoreClaimLock = Any()
+    private var restoreClaimGeneration = 0L
+    private var activeRestoreClaim: Long? = null
+
+    /** Claim the restore-read slot, superseding any older
+     *  read still in flight. Returns the claim token. */
+    fun claimRestoreRead(): Long = synchronized(restoreClaimLock) {
+        val token = ++restoreClaimGeneration
+        activeRestoreClaim = token
+        restoreReadInFlight.value = true
+        token
+    }
+
+    fun isRestoreClaimCurrent(token: Long): Boolean =
+        synchronized(restoreClaimLock) {
+            token == activeRestoreClaim
+        }
+
+    /** Stash the picked JSON only if this read is still the
+     *  latest pick. False = superseded, discard silently. */
+    fun stashPendingRestore(json: String, token: Long): Boolean =
+        synchronized(restoreClaimLock) {
+            if (token != activeRestoreClaim) {
+                return@synchronized false
+            }
+            pendingRestoreJson.value = json
+            true
+        }
+
+    /** Finish a restore read: only the latest claim clears
+     *  the in-flight flag. False = superseded. */
+    fun finishRestoreRead(token: Long): Boolean =
+        synchronized(restoreClaimLock) {
+            if (token != activeRestoreClaim) {
+                return@synchronized false
+            }
+            activeRestoreClaim = null
+            restoreReadInFlight.value = false
+            true
+        }
 
     @Volatile
     var pendingExportBytes: ByteArray? = null

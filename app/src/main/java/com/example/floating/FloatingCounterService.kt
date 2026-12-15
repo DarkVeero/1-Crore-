@@ -130,7 +130,22 @@ class FloatingCounterService : Service() {
                     return START_NOT_STICKY
                 }
                 if (!FloatingCounterManager.state.value.isRunning) {
-                    FloatingCounterManager.restorePersistedFloatingMode(applicationContext)
+                    // Round 12 Area A P3-7: gated restore —
+                    // if the persisted target cannot restore
+                    // (signed out / deleting / group gone /
+                    // start failed), stop the service instead
+                    // of staying foreground with a "floating
+                    // button is on" notification and no bubble.
+                    val restored = FloatingCounterManager
+                        .restorePersistedFloatingMode(applicationContext)
+                    if (!restored ||
+                        !FloatingCounterManager.state.value.isRunning
+                    ) {
+                        FloatingOverlayController.removeOverlayViews()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                 } else {
                     FloatingOverlayController.showOverlayViewsIfNeeded(applicationContext)
                 }
