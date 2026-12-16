@@ -202,7 +202,11 @@ class GroupRound48AreaBTest {
             "evil.com/join?code=well-known",
             "evil.com/join/FAKE-123",
             "example.com/about?code=FAKE-12",
-            "example.com/join-us?code=FAKE-12"
+            // Round 57 Area B: join-us is a
+            // route segment now and strips
+            // (GroupRound57AreaBTest); the
+            // non-route twin still stays.
+            "example.com/about-us?code=FAKE-12"
         )) {
             assertEquals(
                 name,

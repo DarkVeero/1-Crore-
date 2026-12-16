@@ -371,6 +371,7 @@ data class GroupItem(
         data class Ranked(
             val member: GroupMemberProgress,
             val weekly: Long,
+            val lifetime: Long,
             val nameKey: String
         )
         return members
@@ -378,6 +379,13 @@ data class GroupItem(
                 Ranked(
                     member,
                     member.effectiveWeeklyCount(),
+                    // Round 57 Area B: a corrupt
+                    // negative lifetime tie-breaks
+                    // as 0, exactly as
+                    // rankedMembers already judged
+                    // it — never below a real 0.
+                    member.lifetimeTotalCount
+                        .coerceAtLeast(0L),
                     boundedNameForDisplay(member.displayName, "")
                         .lowercase(Locale.US)
                 )
@@ -385,7 +393,7 @@ data class GroupItem(
             .filter { it.weekly > 0L }
             .sortedWith(
                 compareByDescending<Ranked> { it.weekly }
-                    .thenByDescending { it.member.lifetimeTotalCount }
+                    .thenByDescending { it.lifetime }
                     .thenBy { it.nameKey }
                     .thenBy { it.member.userId }
             )
@@ -452,9 +460,9 @@ object GroupLogic {
     // /join/ABC234/extra are not this group's link (the old
     // lookahead accepted the ABC234 prefix of both).
     private val HTTPS_JOIN_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+._~:])""")
     private val SCHEME_JOIN_LINK =
-        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
+        Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+._~:])""")
     // Round 11 Area B P3-2: the query form the landing page
     // and InviteLink already accept — /join?code=CODE (and
     // /join/?code=CODE) pasted into the manual join box used
@@ -469,21 +477,32 @@ object GroupLogic {
     // those parsers. The lookaheads reject a duplicate
     // code= on EITHER side of the matched one.
     private val HTTPS_JOIN_QUERY_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
+        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+._~:])""")
     private val SCHEME_JOIN_QUERY_LINK =
-        Regex("""(?i)onecrore://join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+])""")
+        Regex("""(?i)onecrore://join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+._~:])""")
     // Round 13 Area B P3 (parser parity): percent-escapes
     // never decode a code into validity (%41BC234,
     // ABC234%2Fextra), a semicolon is not a query separator
     // (?code=ABC234;x=1 and ?x=1;code=ABC234 reject, exactly
     // as InviteLink and the landing page parse them), and a
     // label code followed by /extra is not this code.
+    // Round 57 Area B: the boundary set was still
+    // short — . _ ~ : after the six chars
+    // (ABC234.json, ABC234_extra, ABC234~extra,
+    // ABC234:extra, and the label twins) extracted
+    // the ABC234 prefix in the join box while the
+    // landing page and InviteLink reject the whole
+    // value as not exactly six chars. The full
+    // . ; + _ ~ : set now rejects on path, query,
+    // scheme and label alike (;extra / +extra
+    // already did); a genuine code at end / space /
+    // &param / #frag still extracts.
     // Exactly six alphanumeric characters after "Invite Code:"
     // — a hyphenated ABC-234 no longer normalizes into a valid
     // code here (the link/landing shape is strict; a bare
     // hand-typed code still normalizes below).
     private val INVITE_CODE_LABEL =
-        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%])""")
+        Regex("""(?i)invite\s*code\s*[:\-]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9\-/%;+._~:])""")
 
     // Round 42 Area B N1/N3: a real code is 6 chars;
     // padded/hyphenated-short forms stay well inside
@@ -794,18 +813,25 @@ object GroupLogic {
         text: String
     ): String? {
         val folded = StringBuilder(text.length)
-        // Origin index of each folded char; the
-        // fold maps every code point to at most
-        // one char, so the folded view never
-        // grows. Round 56 Area B F4: the loop
-        // is code-point based — a mathematical
+        // Origin index of each folded char.
+        // Round 56 Area B F4: the loop is
+        // code-point based — a mathematical
         // bold letter is a surrogate PAIR, and
         // originEnd keeps the pair whole when
         // its folded char is cut from the
         // original (the old +1 left the low
-        // surrogate standing).
-        val origin = IntArray(text.length)
-        val originEnd = IntArray(text.length)
+        // surrogate standing). Round 57 Area
+        // B: a circled number folds to TWO
+        // chars (⑫ -> 12, so FAKE⑫ reads
+        // FAKE12), so the origin arrays size
+        // for two folded chars per input
+        // char; every other fold is at most
+        // one, and both chars of the pair
+        // carry the same origin span, so a
+        // cut through either cuts the glyph
+        // whole.
+        val origin = IntArray(text.length * 2)
+        val originEnd = IntArray(text.length * 2)
         var foldedLength = 0
         var i = 0
         while (i < text.length) {
@@ -816,10 +842,13 @@ object GroupLogic {
             val mapped =
                 foldInviteLabelCodePoint(codePoint)
             if (mapped != null) {
-                folded.append(mapped)
-                origin[foldedLength] = i
-                originEnd[foldedLength] = i + width
-                foldedLength++
+                for (mappedChar in mapped) {
+                    folded.append(mappedChar)
+                    origin[foldedLength] = i
+                    originEnd[foldedLength] =
+                        i + width
+                    foldedLength++
+                }
             }
             i += width
         }
@@ -854,24 +883,67 @@ object GroupLogic {
      * bold reads as the FAKE12 it is. Case
      * is preserved, exactly as the BMP fold
      * below; a name with no label match
-     * stays byte-identical.
+     * stays byte-identical. Round 57 Area
+     * B: squared / negative-circled /
+     * negative-squared / regional-indicator
+     * letters (🄲🄾🄳🄴, 🅲🅾🅳🅴, 🇨🇴🇩🇪)
+     * fold to the capital they picture,
+     * and a circled / parenthesized /
+     * full-stop / negative-circled /
+     * double-circled NUMBER folds to its
+     * digits (⑫ -> 12), so a FAKE⑫ token
+     * reads FAKE12 whole.
      */
     private fun foldInviteLabelCodePoint(
         codePoint: Int
-    ): Char? {
+    ): String? {
         if (codePoint in 0x1D400..0x1D6A3) {
             val offset = (codePoint - 0x1D400) % 52
             return if (offset < 26) {
-                'A' + offset
+                ('A' + offset).toString()
             } else {
-                'a' + (offset - 26)
+                ('a' + (offset - 26)).toString()
             }
+        }
+        if (codePoint in 0x1F130..0x1F149) {
+            return ('A' +
+                (codePoint - 0x1F130)).toString()
+        }
+        if (codePoint in 0x1F150..0x1F169) {
+            return ('A' +
+                (codePoint - 0x1F150)).toString()
+        }
+        if (codePoint in 0x1F170..0x1F189) {
+            return ('A' +
+                (codePoint - 0x1F170)).toString()
+        }
+        if (codePoint in 0x1F1E6..0x1F1FF) {
+            return ('A' +
+                (codePoint - 0x1F1E6)).toString()
         }
         if (Character.getType(codePoint) ==
             Character.DECIMAL_DIGIT_NUMBER.toInt()
         ) {
-            return '0' +
-                Character.digit(codePoint, 10)
+            return ('0' +
+                Character.digit(codePoint, 10))
+                .toString()
+        }
+        // Circled-number glyphs (BMP, but the
+        // fold is two chars for 10..20, so
+        // they ride here, not in the Char
+        // fold below): ①..⑳, ⑴..⒇, ⒈..⒛,
+        // ❶..❿, ⓵..⓾ and ⓿.
+        val circledNumber = when (codePoint) {
+            in 0x2460..0x2473 -> codePoint - 0x245F
+            in 0x2474..0x2487 -> codePoint - 0x2473
+            in 0x2488..0x249B -> codePoint - 0x2487
+            in 0x2776..0x277F -> codePoint - 0x2775
+            in 0x24F5..0x24FE -> codePoint - 0x24F4
+            0x24FF -> 0
+            else -> -1
+        }
+        if (circledNumber >= 0) {
+            return circledNumber.toString()
         }
         if (codePoint > 0xFFFF) {
             // Supplementary and not folded
@@ -881,9 +953,13 @@ object GroupLogic {
             // pair was to the old char
             // loop) and the origin span
             // cuts the pair whole.
-            return Character.highSurrogate(codePoint)
+            return Character
+                .highSurrogate(codePoint)
+                .toString()
         }
-        return foldInviteLabelChar(codePoint.toChar())
+        return foldInviteLabelChar(
+            codePoint.toChar()
+        )?.toString()
     }
 
     /**
@@ -919,6 +995,16 @@ object GroupLogic {
         val code = ch.code
         if (code == 0x0640) return null
         if (code == 0x093C) return null
+        // Round 57 Area B: variation
+        // selectors and the keycap mark
+        // drop in this view only, so
+        // 🅲️🅾️🅳️🅴 and FAKE1️⃣2️⃣ read
+        // CODE / FAKE12 plain.
+        if (code == 0xFE0E || code == 0xFE0F ||
+            code == 0x20E3
+        ) {
+            return null
+        }
         if (ch.category == CharCategory.FORMAT) {
             return null
         }
@@ -965,9 +1051,9 @@ object GroupLogic {
             return 'a' + (code - 0x249C)
         }
         if (code == 0x24EA) return '0'
-        if (code in 0x2460..0x2468) {
-            return '1' + (code - 0x2460)
-        }
+        // Circled numbers ①..⑳ ride
+        // foldInviteLabelCodePoint above
+        // (⑫ folds to two chars).
         // Round 56 Area B F4: an accented
         // Latin letter folds to its base
         // (ċöó / codë read code) — NFD
@@ -1092,6 +1178,109 @@ object GroupLogic {
             'ᴡ' -> 'w'
             'ʏ' -> 'y'
             'ᴢ' -> 'z'
+            // Round 57 Area B: modifier /
+            // superscript / subscript letters
+            // and digits (ᶜᵒᵈᵉ, ᶠᵃᵏᵉ¹²,
+            // FAKE₁₂) and the letterlike
+            // capitals (ℂode) fold to the
+            // ASCII they picture, case as
+            // pictured — a space-only
+            // superscript token keeps the
+            // lowercase guard, exactly as
+            // small caps do above.
+            'ᵃ' -> 'a'
+            'ᵇ' -> 'b'
+            'ᶜ' -> 'c'
+            'ᵈ' -> 'd'
+            'ᵉ' -> 'e'
+            'ᶠ' -> 'f'
+            'ᵍ' -> 'g'
+            'ʰ' -> 'h'
+            'ⁱ' -> 'i'
+            'ʲ' -> 'j'
+            'ᵏ' -> 'k'
+            'ˡ' -> 'l'
+            'ᵐ' -> 'm'
+            'ⁿ' -> 'n'
+            'ᵒ' -> 'o'
+            'ᵖ' -> 'p'
+            'ʳ' -> 'r'
+            'ˢ' -> 's'
+            'ᵗ' -> 't'
+            'ᵘ' -> 'u'
+            'ᵛ' -> 'v'
+            'ʷ' -> 'w'
+            'ˣ' -> 'x'
+            'ʸ' -> 'y'
+            'ᶻ' -> 'z'
+            'ᴬ' -> 'A'
+            'ᴮ' -> 'B'
+            'ᴰ' -> 'D'
+            'ᴱ' -> 'E'
+            'ᴳ' -> 'G'
+            'ᴴ' -> 'H'
+            'ᴵ' -> 'I'
+            'ᴶ' -> 'J'
+            'ᴷ' -> 'K'
+            'ᴸ' -> 'L'
+            'ᴹ' -> 'M'
+            'ᴺ' -> 'N'
+            'ᴼ' -> 'O'
+            'ᴾ' -> 'P'
+            'ᴿ' -> 'R'
+            'ᵀ' -> 'T'
+            'ᵁ' -> 'U'
+            'ⱽ' -> 'V'
+            'ᵂ' -> 'W'
+            '⁰' -> '0'
+            '¹' -> '1'
+            '²' -> '2'
+            '³' -> '3'
+            '⁴' -> '4'
+            '⁵' -> '5'
+            '⁶' -> '6'
+            '⁷' -> '7'
+            '⁸' -> '8'
+            '⁹' -> '9'
+            'ₐ' -> 'a'
+            'ₑ' -> 'e'
+            'ₕ' -> 'h'
+            'ᵢ' -> 'i'
+            'ⱼ' -> 'j'
+            'ₖ' -> 'k'
+            'ₗ' -> 'l'
+            'ₘ' -> 'm'
+            'ₙ' -> 'n'
+            'ₒ' -> 'o'
+            'ₚ' -> 'p'
+            'ᵣ' -> 'r'
+            'ₛ' -> 's'
+            'ₜ' -> 't'
+            'ᵤ' -> 'u'
+            'ᵥ' -> 'v'
+            'ₓ' -> 'x'
+            '₀' -> '0'
+            '₁' -> '1'
+            '₂' -> '2'
+            '₃' -> '3'
+            '₄' -> '4'
+            '₅' -> '5'
+            '₆' -> '6'
+            '₇' -> '7'
+            '₈' -> '8'
+            '₉' -> '9'
+            'ℂ' -> 'C'
+            'ℭ' -> 'C'
+            'ℌ' -> 'H'
+            'ℑ' -> 'I'
+            'ℜ' -> 'R'
+            'ℨ' -> 'Z'
+            'ℍ' -> 'H'
+            'ℕ' -> 'N'
+            'ℙ' -> 'P'
+            'ℚ' -> 'Q'
+            'ℝ' -> 'R'
+            'ℤ' -> 'Z'
             else -> ch
         }
     }
@@ -1308,13 +1497,59 @@ object GroupLogic {
     // before the single letters they
     // start with; about/FAKE12 and a
     // FAKE123 tail still stay.
+    // Round 57 Area B: the neighbouring
+    // route words rode whole the same
+    // way — invite(s), join-us /
+    // joinnow / join_now, sign-up /
+    // sign_up, login / log-in,
+    // onboarding, redeem, claim,
+    // activate, verify, confirm, enrol /
+    // enroll, admission, referral,
+    // refer, member(s), the plurals
+    // groups / rooms / chats / channels
+    // / communities / gates / entries /
+    // joins / joinings / invitations /
+    // registers / signups / welcomes /
+    // connects / shares / refs /
+    // memberships, and pass / secret /
+    // private / hidden / direct / magic
+    // / deep / security / activation /
+    // registration / enrolment /
+    // voucher / ticket / promo / dawat /
+    // halqa, host and bare alike. Long
+    // forms ride before the prefixes
+    // they start with; about/FAKE12, a
+    // bare lowercase token and a
+    // FAKE123 tail still stay.
     private val INVITE_ROUTE_BASE =
-        """(?:joining|membership|register""" +
-            """|signup|access|entry|gate|room""" +
-            """|chat|community|share|connect""" +
-            """|welcome|ref|invitation|group""" +
-            """|enter|""" + INVITE_JOIN_BASE +
-            """(?:[-_]group)?|g|i|r)"""
+        """(?:invitations|invitation""" +
+            """|invites|invite""" +
+            """|joinings|joins|joining""" +
+            """|memberships|membership""" +
+            """|registers|register""" +
+            """|signups|signup|sign[-_]up""" +
+            """|log[-]?in|onboarding|redeem""" +
+            """|claim|activation|activate""" +
+            """|verify|confirm""" +
+            """|enrolment|enrollment""" +
+            """|enrol|enroll|admission""" +
+            """|referral|refer""" +
+            """|members|member|groups|group""" +
+            """|rooms|room|chats|chat""" +
+            """|channels|channel""" +
+            """|communities|community""" +
+            """|gates|gate|entries|entry""" +
+            """|welcomes|welcome""" +
+            """|connects|connect""" +
+            """|shares|share|refs|ref""" +
+            """|access|pass|secret|private""" +
+            """|hidden|direct|magic|deep""" +
+            """|security|registration""" +
+            """|voucher|ticket|promo""" +
+            """|dawat|halqa|enter|""" +
+            INVITE_JOIN_BASE +
+            """(?:[-_](?:group|us)|now""" +
+            """|[-_]now)?|g|i|r)"""
 
     private val INVITE_ROUTE_EXT =
         """(?:\.[a-z][a-z0-9]*)?"""
@@ -1352,8 +1587,41 @@ object GroupLogic {
             // / accessory params and a
             // non-code / FAKE123 value
             // still stay.
-            """|token|key|id|group|ref""" +
-            """|access|pin""" +
+            // Round 57 Area B: the param
+            // name is also pass / password /
+            // secret / credential(s) /
+            // voucher / ticket / member /
+            // user / channel / room / chat /
+            // gate / entry / activation /
+            // auth / session / sid / t / k /
+            // v / g / i / r / joining /
+            // membership / register /
+            // signup / welcome / connect /
+            // share / community / magic /
+            // private / hidden / direct /
+            // deep / security / registration
+            // / enrolment / invite — the
+            // bare join?invite=fake12 rode
+            // whole, lowercase and all.
+            // Long names ride before the
+            // single letters they start
+            // with; a paramx= name, a
+            // non-code value and a FAKE123
+            // value still stay.
+            """|credentials|credential""" +
+            """|password|pass|secret""" +
+            """|voucher|ticket|member|user""" +
+            """|channel|room|chat|gate""" +
+            """|entry|activation|auth""" +
+            """|session|sid|joining""" +
+            """|membership|register|signup""" +
+            """|welcome|connect|share""" +
+            """|community|magic|private""" +
+            """|hidden|direct|deep""" +
+            """|security|registration""" +
+            """|enrolment|invite|token|key""" +
+            """|id|group|ref|access|pin""" +
+            """|t|k|v|g|i|r""" +
             """|(?:c|%63|%43|С|с))""" +
             """(?:=|%3d)(?:=|%3d)*"""
 
@@ -1575,10 +1843,35 @@ object GroupLogic {
             // (invite.evil.com/FAKE12);
             // about.evil.com, a non-code
             // tail and FAKE123 still stay.
-            """(?:invitation|invite|joining""" +
-            """|membership|access|""" +
+            // Round 57 Area B: chat / room /
+            // gate / entry / register /
+            // signup / welcome / connect /
+            // share / ref / g / i / r /
+            // community / channel / magic /
+            // private / hidden / direct /
+            // deep / security / activation /
+            // registration / enrolment /
+            // member / referral / redeem /
+            // claim / verify / onboarding /
+            // login / admission / voucher /
+            // ticket / pass / secret ride
+            // as the subdomain too, under
+            // the same guards.
+            """(?:registration|activation""" +
+            """|enrolment|onboarding""" +
+            """|community|referral""" +
+            """|admission|invitation""" +
+            """|invite|joining|membership""" +
+            """|access|welcome|connect""" +
+            """|channel|signup|register""" +
+            """|secret|ticket|voucher""" +
+            """|member|redeem|claim|verify""" +
+            """|login|share|chat|room|gate""" +
+            """|entry|magic|private|hidden""" +
+            """|direct|deep|security|pass""" +
+            """|ref|group|enter|""" +
             INVITE_JOIN_BASE +
-            """|group|enter)""" +
+            """|g|i|r)""" +
             """\.[a-z0-9-]+\.[a-z]{2,}\.?""" +
             """(?::\d+)?""" +
             """(?:""" + INVITE_SLASH_DOT +
@@ -1858,7 +2151,16 @@ object GroupLogic {
             """|\s+""" + INVITE_UPPER_CODE_TOKEN +
             """|\s+(?:ye|yeh|hai|is|below""" +
             """|neeche|raha|likho|daalo|dalo""" +
-            """|enter|mil|number|no)""" +
+            // Round 57 Area B: the new
+            // bridge heads judge an -e-
+            // qualifier whole too.
+            """|enter|mil|number|no|diya""" +
+            """|bhej|hazir|upar|note|copy""" +
+            """|check|dekh|parh|paste|use""" +
+            """|istemal|likh|daal|as""" +
+            """|follows|provided|given""" +
+            """|mentioned|written|above""" +
+            """|attached)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:[a-z]+[^\p{L}\p{N}]+)*""" +
             INVITE_LABEL_CODE_TOKEN + """)""" +
@@ -1986,14 +2288,41 @@ object GroupLogic {
             """(?:the[^\p{L}\p{N}]+)?group)?""" +
             """|join[^\p{L}\p{N}]+us""" +
             """[^\p{L}\p{N}]+link""" +
+            // Round 57 Area B: Join now /
+            // Join here / Click here rode
+            // whole (an optional link tail
+            // rides with them). Same guard:
+            // no token, a space-only
+            // lowercase token and a glued
+            // longer word (nowhere /
+            // hereabouts) stay.
+            """|join[^\p{L}\p{N}]+""" +
+            """(?:now|here)""" +
+            """(?:[^\p{L}\p{N}]+link)?""" +
+            """|click[^\p{L}\p{N}]+here""" +
+            """(?:[^\p{L}\p{N}]+link)?""" +
             """|(?:codes?|kod|pin|otp)""" +
             """[^\p{L}\p{N}]+(?:groups?|dawat)""" +
             """(?:[^\p{L}\p{N}]+code)?""" +
+            // Round 57 Area B: the Turkish
+            // phrases are written in FOLDED
+            // spelling now — the fold strips
+            // ğ/ş/ü to g/s/u, so the old
+            // bağlantısı / şifresi / giriş /
+            // üyelik literals never matched
+            // the folded view and davet
+            // bağlantısı / grup şifresi /
+            // grup bağlantısı rode whole.
+            // The ASCII-typed twins
+            // (baglantisi / sifresi / giris
+            // / uyelik) ride the same branch.
             """|(?:davet|grup""" +
             """|kat(?:ı|i)l(?:ı|i)m""" +
-            """|giriş|üyelik)""" +
+            """|giris|uyelik)""" +
             """[^\p{L}\p{N}]+""" +
-            """(?:kodu|bağlantısı|şifresi)""" +
+            """(?:kodu""" +
+            """|baglant(?:ı|i)s(?:ı|i)""" +
+            """|sifresi)""" +
             """|(?:kod|kode)[^\p{L}\p{N}]+""" +
             // Round 56 Area B F5: kode /
             // kod akses, pautan / tautan
@@ -2034,6 +2363,22 @@ object GroupLogic {
             // glued longer word (linkage /
             // secretary) and a ?label=
             // param all stay.
+            // Round 57 Area B: Guest /
+            // Visitor / VIP / Exclusive /
+            // Personal / Unique / One-time /
+            // Special / Official / New /
+            // Fresh / Latest / Updated /
+            // Changed / Welcome / Connect
+            // link rode whole, and voucher /
+            // ticket were no noun (Invite /
+            // Access / Group voucher, Entry
+            // / Join ticket). The prefixes
+            // and the voucher / ticket
+            // nouns join the one matrix.
+            // Same guard: no token, a
+            // space-only lowercase token, a
+            // glued longer word and a
+            // ?label= param all stay.
             """|(?:joining|invitation""" +
             """|membership|referral|invite""" +
             """|member|access|secret|share""" +
@@ -2042,13 +2387,19 @@ object GroupLogic {
             """|enrollment|community|channel""" +
             """|activation|security|private""" +
             """|direct|hidden|magic|deep""" +
-            """|gate|room|chat)""" +
+            """|gate|room|chat|guest|visitor""" +
+            """|vip|exclusive|personal""" +
+            """|unique|special|official""" +
+            """|new|fresh|latest|updated""" +
+            """|changed|welcome|connect""" +
+            """|one[^\p{L}\p{N}]*time)""" +
             """[^\p{L}\p{N}]*""" +
             """(?:pass[^\p{L}\p{N}]*code""" +
             """|pass[^\p{L}\p{N}]*key""" +
             """|password""" +
             """|pass[^\p{L}\p{N}]*phrase""" +
             """|credentials?|secrets?""" +
+            """|vouchers?|tickets?""" +
             """|links?|tokens?|keys?|urls?""" +
             """|pass(?:es)?|ids?""" +
             """|i\.d\.(?![\p{L}\p{N}])""" +
@@ -2098,8 +2449,11 @@ object GroupLogic {
             """|(?:معرف|رقم)[^\p{L}\p{N}]+""" +
             """(?:المجموعہ|الجروب|القروب""" +
             """|الدعوہ)""" +
-            """|(?:دعوت|انوائٹ|جوائن|گروپ""" +
-            """|جوائننگ|شمولیت|ممبرشپ)""" +
+            // Round 57 Area B: دعوتی لنک
+            // joins the Urdu link phrases.
+            """|(?:دعوتی|دعوت|انوائٹ|جوائن""" +
+            """|گروپ|جوائننگ|شمولیت""" +
+            """|ممبرشپ)""" +
             """[^\p{L}\p{N}]+لنک""" +
             """|(?:انوائٹ|جوائن|دعوت|گروپ)""" +
             """[^\p{L}\p{N}]+کا""" +
@@ -2135,6 +2489,44 @@ object GroupLogic {
             // Round 56 Area B F5: Tamil
             // குழு குறியீடு (group code).
             """|குழு[^\p{L}\p{N}]+குறியீடு""" +
+            // Round 57 Area B: Tamil குழு
+            // இணைப்பு / அழைப்பு குறியீடு,
+            // Spanish código de invitación
+            // and Portuguese código de
+            // convite (folded codigo de
+            // invitacion / convite — the
+            // fold strips ó to o), French
+            // code d'invitation, German
+            // Einladungscode / Gruppencode,
+            // Russian код приглашения /
+            // код группы (folded koд
+            // пpиглaшeния / гpuппы — the
+            // homoglyph fold maps к/о/р/у/
+            // а/е to k/o/p/u/a/e), Chinese
+            // 邀请码 / 群码, Japanese
+            // 招待コード and Korean 초대
+            // 코드 all rode whole. Same
+            // guard as every label.
+            """|குழு[^\p{L}\p{N}]+இணைப்பு""" +
+            """|அழைப்பு[^\p{L}\p{N}]+குறியீடு""" +
+            """|codigo[^\p{L}\p{N}]+de""" +
+            """[^\p{L}\p{N}]+""" +
+            """(?:invitacion|convite)""" +
+            """|code[^\p{L}\p{N}]+d""" +
+            """[^\p{L}\p{N}]+invitation""" +
+            """|einladungs[^\p{L}\p{N}]*code""" +
+            """|gruppen[^\p{L}\p{N}]*code""" +
+            // Case twins ride explicitly:
+            // (?i) folds ASCII only, so the
+            // Cyrillic letters that survive
+            // the fold need their upper /
+            // title forms named.
+            """|(?:koд|KOД)[^\p{L}\p{N}]+""" +
+            """(?:пpиглaшeния|Пpиглaшeния""" +
+            """|ПPИГЛAШEHИЯ|гpuппы|Гpuппы""" +
+            """|ГPУППЫ)""" +
+            """|邀请码|群码|招待コード""" +
+            """|초대[^\p{L}\p{N}]*코드""" +
             """|කෝඩ්|โค้ด)"""
 
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
@@ -2228,9 +2620,36 @@ object GroupLogic {
             // (is / ye / likho). Same
             // guard: a bridge with no code
             // token after it stays.
+            // Round 57 Area B bridges: Code
+            // as follows / follows /
+            // provided / given / mentioned /
+            // written / above (is optional,
+            // below optional after the
+            // participles), Kod diya hai /
+            // bhej raha hu / bhej diya / ye
+            // raha hai / hazir hai / upar
+            // hai / neeche diya hai / note
+            // kar lo / likh lena / copy kar
+            // lo / daal do / enter kar do /
+            // check karo / dekh lo / parh
+            // lo, Code copy / paste karo,
+            // use / istemal karna, and کوڈ
+            // کاپی کرو / دیکھ لو / بھیج دیا /
+            // یہ رہا ہے (folded دیکہ لو /
+            // بہیج دیا in the table). The
+            // multi-word bridges ride before
+            // their one-word heads (ye /
+            // neeche / raha / hai / is).
+            // Same guard: a bridge with no
+            // code token after it stays.
             """(?:یہ[^\p{L}\p{N}]+والا""" +
             """[^\p{L}\p{N}]+ہے""" +
-            """|یہ[^\p{L}\p{N}]+(?:رہا|ہے|لو)""" +
+            """|یہ[^\p{L}\p{N}]+""" +
+            """(?:رہا(?:[^\p{L}\p{N}]+ہے)?""" +
+            """|ہے|لو)""" +
+            """|کاپی[^\p{L}\p{N}]+کرو""" +
+            """|دیکہ[^\p{L}\p{N}]+لو""" +
+            """|بہیج[^\p{L}\p{N}]+دیا""" +
             """|نوٹ[^\p{L}\p{N}]+کرو""" +
             """|لکہ[^\p{L}\p{N}]+لو|ہے""" +
             """|نیچے[^\p{L}\p{N}]+ہے""" +
@@ -2240,15 +2659,55 @@ object GroupLogic {
             """|ये[^\p{L}\p{N}]+(?:है|रहा)|है""" +
             """|ਇਹ[^\p{L}\p{N}]+ਹੈ|এটি""" +
             """|(?:is(?![a-z0-9])""" +
-            """[^\p{L}\p{N}]+)?""" +
-            """(?:(?:given|mentioned|written)""" +
+            """[^\p{L}\p{N}]+)?as""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
-            """below|attached)""" +
+            """follows""" +
+            """(?![a-z0-9])|follows""" +
+            """(?![a-z0-9])""" +
+            """|(?:is(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+)?""" +
+            """(?:(?:given|mentioned|written""" +
+            """|provided)(?![a-z0-9])""" +
+            """(?:[^\p{L}\p{N}]+below)?""" +
+            """|attached|above)""" +
             """(?![a-z0-9])""" +
             """|is(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:here|this|below)""" +
             """(?![a-z0-9])""" +
-            """|(?:note|use|type|istemal|save)""" +
+            """|(?:diya|hazir|haazir|upar""" +
+            """|oopar)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
+            """|bhej(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+(?:raha""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """(?:hu|hun|hoon|hai)""" +
+            """(?![a-z0-9])|diya""" +
+            """(?![a-z0-9]))""" +
+            """|neeche(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+diya""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """hai(?![a-z0-9])""" +
+            """|(?:note|copy)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+kar""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """lo(?![a-z0-9])""" +
+            """|likh(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+lena""" +
+            """(?![a-z0-9])""" +
+            """|daal(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+do(?![a-z0-9])""" +
+            """|enter(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+kar""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """do(?![a-z0-9])""" +
+            """|(?:dekh|parh|padh)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """lo(?![a-z0-9])""" +
+            """|(?:use|istemal)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+karna""" +
+            """(?![a-z0-9])""" +
+            """|(?:note|use|type|istemal|save""" +
+            """|check|copy|paste)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """karo(?![a-z0-9])""" +
             """|likh(?![a-z0-9])""" +
@@ -2265,6 +2724,10 @@ object GroupLogic {
             """hai(?![a-z0-9])""" +
             """|no(?![a-z0-9])""" +
             """[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
+            """|(?:ye|yeh)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+raha""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """hai(?![a-z0-9])""" +
             """|(?:ye|yeh)(?![a-z0-9])""" +
             """[^\p{L}\p{N}]+(?:hai|raha|lo)""" +
             """(?![a-z0-9])""" +

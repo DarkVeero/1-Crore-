@@ -1682,6 +1682,22 @@ service cloud.firestore {
       // of their own group (a truly removed uid is not a
       // member; owner-remove drops membership and adds
       // revocation in the same write).
+      // OWNER-DECISION PENDING (Round 57 Area B,
+      // judged, behaviour kept): this get exposes
+      // inviteCode (and the member list) to any
+      // signed-in non-revoked uid who knows the
+      // group id — including a member who LEFT
+      // voluntarily (self-leave never revokes), who
+      // can read a regenerated code and rejoin.
+      // Rules cannot hide single fields, and a
+      // member-only get breaks join-by-code (the
+      // joiner resolves code -> groupId, then must
+      // read the doc to build the self-join write;
+      // there is no backend to join blind through).
+      // Closing it is a design change (split the
+      // code / member list out of the group doc, or
+      // a join-request flow) for the owner to
+      // decide; do not tighten this get alone.
       allow get: if isSignedIn() && isValidId(groupId) &&
                     ((resource.data.get('memberIds', []) is list &&
                       request.auth.uid in
@@ -1794,6 +1810,26 @@ service cloud.firestore {
              [request.auth.uid];
     }
 
+    // Round 57 Area B (DEPLOY PENDING note):
+    // days VALUES cannot be range-validated in
+    // rules — the language has no iteration /
+    // comprehension over a map's values
+    // (rules.Map.values() is a list with only
+    // hasAll/hasAny/hasOnly/join/removeAll, and
+    // hasOnly cannot name the 0..100000000
+    // range; index-checking the first entries
+    // would judge an arbitrary subset). The
+    // bound therefore stays client-side, where
+    // it already holds on every path:
+    // boundedHistoryDays (parse AND push) keeps
+    // only valid non-future date keys, integral
+    // counts coerced to 0..100000000, at most
+    // 4000 days, and sanitizeGroupMemberDays
+    // caps display at the members[] aggregates.
+    // A tampered self-written doc can store a
+    // corrupt value, but no reader sums or
+    // displays it unbounded. Rules keep the
+    // shape + 4000-entry cap below.
     function isValidMemberHistory(data, memberId) {
       return data.userId is string && data.userId == memberId &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -1936,11 +1972,26 @@ service cloud.firestore {
       // the dead doc could never be cleaned up. A
       // well-formed invite pointing at a LIVE group keeps
       // the current-creator-only rule below.
+      // Round 57 Area B (DEPLOY PENDING): a
+      // creator-gone stale invite stranded
+      // forever — the stored creator had left /
+      // been removed / never healed, so nobody
+      // held the delete right while the group
+      // lived. The invite PUBLISHER (effective
+      // creator or effective owner, the same
+      // authority that may create/heal the
+      // invite and regenerate the code) may now
+      // delete it too; that is no privilege
+      // gain, since regeneration already kills
+      // the old code. A plain member may NOT:
+      // any member deleting the live invite
+      // would sabotage joining for everyone.
       allow delete: if isSignedIn() &&
                        (!(code.size() == 6 && code.matches('^[A-Z0-9]{6}$')) ||
                         !isValidId(resource.data.get('groupId', '')) ||
                         !exists(/databases/$(database)/documents/groups/$(resource.data.groupId)) ||
-                        get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid);
+                        get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid ||
+                        isInvitePublisher(inviteGroupData(resource.data.groupId)));
     }
   }
 }

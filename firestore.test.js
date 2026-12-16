@@ -864,6 +864,69 @@ test("Group invites: malformed invite delete cleanup; live invite stays creator-
   );
 });
 
+// Round 57 Area B (DEPLOY PENDING): creator-gone stale
+// invite delete. The invite publisher (effective creator
+// or effective owner) may delete; a plain member may not.
+// Written, not run (per task instruction).
+test("Group invites R57: owner deletes creator-gone stale invite, plain member cannot", async () => {
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const seedInvite = async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().collection("group_invites").doc(INVITE_CODE).set({
+        groupId: GROUP_ID,
+        creatorUserId: "gone_uid_000",
+      });
+    });
+  };
+
+  // Creator gone (not a member), Bob is owner, Carol is a
+  // plain member: Carol cannot kill the invite, Bob can.
+  await seedGroup(validGroup({
+    creatorUserId: "gone_uid_000",
+    ownerUserIds: [BOB_UID],
+    memberIds: [BOB_UID, CAROL_UID],
+    members: [memberRow(BOB_UID), memberRow(CAROL_UID)],
+  }));
+  await seedInvite();
+  await assertFails(carolDb.collection("group_invites").doc(INVITE_CODE).delete());
+  await assertSucceeds(bobDb.collection("group_invites").doc(INVITE_CODE).delete());
+
+  // Creator alive (Alice), Bob a co-owner: publisher arm
+  // still lets Bob delete (regeneration already could);
+  // Carol the plain member still cannot.
+  await seedGroup(validGroup({
+    ownerUserIds: [ALICE_UID, BOB_UID],
+    memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+    members: [memberRow(ALICE_UID), memberRow(BOB_UID), memberRow(CAROL_UID)],
+  }));
+  await seedInvite();
+  await assertFails(carolDb.collection("group_invites").doc(INVITE_CODE).delete());
+  await assertSucceeds(bobDb.collection("group_invites").doc(INVITE_CODE).delete());
+});
+
+// Round 57 Area B: member_history days values are bounded
+// client-side (boundedHistoryDays: integral, 0..100000000,
+// valid non-future keys, at most 4000) because rules cannot
+// iterate a map's values; rules keep shape + entry cap.
+// The legit boundary writes; an over-cap map is denied.
+test("Member history R57: legit day bounds write, 4001 days denied", async () => {
+  await seedGroup(twoMemberGroup());
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const ref = aliceDb.collection("groups").doc(GROUP_ID)
+    .collection("member_history").doc(ALICE_UID);
+
+  await assertSucceeds(ref.set({
+    ...validHistory(ALICE_UID),
+    days: { "2026-12-14": 100000000, "2026-12-15": 0 },
+  }));
+  const tooMany = {};
+  for (let i = 0; i < 4001; i++) {
+    tooMany[`20${String(i).padStart(2, "0")}-01-01`] = 1;
+  }
+  await assertFails(ref.set({ ...validHistory(ALICE_UID), days: tooMany }));
+});
+
 test("Member history: members read, only self writes, no list, shape enforced", async () => {
   await seedGroup(twoMemberGroup());
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();

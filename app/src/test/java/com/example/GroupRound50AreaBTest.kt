@@ -278,7 +278,10 @@ class GroupRound50AreaBTest {
             "example.com/about?code=FAKE12",
             "example.com./about",
             "example.com/./about",
-            "example.com/join-us?code=FAKE-12",
+            // Round 57 Area B: join-us is a
+            // route segment now and strips
+            // (GroupRound57AreaBTest).
+            "example.com/about-us?code=FAKE-12",
             "Join https://example.com/about",
             "🔥 Halqa 🔥"
         )) {

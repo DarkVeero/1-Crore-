@@ -208,7 +208,10 @@ class GroupRound47AreaBTest {
             "Join Durood Group",
             "Join https://example.com/about",
             "example.com/about?code=FAKE12",
-            "example.com/join-us?code=FAKE12"
+            // Round 57 Area B: join-us is a
+            // route segment now and strips
+            // (GroupRound57AreaBTest).
+            "example.com/about-us?code=FAKE12"
         )) {
             assertEquals(
                 name,

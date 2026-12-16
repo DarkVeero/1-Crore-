@@ -121,7 +121,10 @@ class GroupRound51AreaBTest {
             "evil.com/join/%2e%2e%2e/FAKE12",
             "evil.com/join/%2e%2e%2e?code=FAKE12",
             "evil.com/join/FAKE123",
-            "example.com/join-us?code=FAKE-12",
+            // Round 57 Area B: join-us is a
+            // route segment now and strips
+            // (GroupRound57AreaBTest).
+            "example.com/about-us?code=FAKE-12",
             "Durood Code Circle",
             "Join Durood Group"
         )) {
