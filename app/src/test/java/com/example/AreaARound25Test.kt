@@ -242,7 +242,7 @@ class AreaARound25Test {
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},
                     onClearStatusMessage = {},
-                    onExportBackupJson = { "{}" },
+                    onExportBackupJson = { com.example.data.DuroodRepository.ExportOutcome("{}") },
                     onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = "amina@example.com",

@@ -3046,10 +3046,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val localDaysBeforeMerge = dailyDao.getAllDays(uid)
             // Round 46 Area A F2: an invalid-dateKey
             // day is quarantined — never pushed (the
-            // rules refuse its doc id), kept pending
-            // on the phone, warned once at the pending
-            // push below where every pending invalid
-            // day is counted together.
+            // rules refuse its doc id), kept on the
+            // phone, warned once below where every
+            // invalid day identity is counted together
+            // (Round 47 F2: pending or not).
             val manualEditDays = localDaysBeforeMerge.filter {
                 it.isManualEdit && it.pendingSync &&
                     it.dateKey !in malformedDayKeys &&
@@ -3166,11 +3166,24 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // converging.
             val pendingDaysRaw = dailyDao.getPendingDays(uid)
                 .filter { it.dateKey !in malformedDayKeys }
+            // Round 47 Area A F2: count EVERY invalid
+            // day identity, not only pending ones — a
+            // non-pending quarantined row (never
+            // pushed, left out of backups) synced with
+            // plain success and no warning. Bounded
+            // candidate query + exact re-judge.
             invalidIdentityWarning(
                 "day",
-                pendingDaysRaw.count {
-                    !BackupCodec.isValidDateKey(it.dateKey)
-                }
+                countInvalidDayIdentities(
+                    dailyDao.getInvalidDayKeyCandidates(
+                        uid,
+                        LocalDate.now().plusDays(
+                            BackupCodec
+                                .FUTURE_DATE_ALLOWANCE_DAYS
+                        ).toString(),
+                        BackupCodec.MAX_BACKUP_DAYS
+                    )
+                )
             )?.let { syncWarnings.add(it) }
             pushPendingDaysRaceSafeBatch(
                 uid,
@@ -3365,7 +3378,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             for (local in localCustomAll) {
                 // Round 46 Area A F2: an invalid-id
                 // active counter is quarantined (kept,
-                // warned at the pending push below);
+                // warned below, pending or not — Round
+                // 47 F2);
                 // its manual push would be refused by
                 // the rules' id judge every sync, and
                 // the deleted-elsewhere guard below
@@ -3733,11 +3747,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                         !it.isDeleted &&
                             it.id !in malformedCounterIds
                     }
+            // Round 47 Area A F2: every ACTIVE invalid
+            // counter identity counts, pending or not
+            // (day twin above) — bounded candidate
+            // query + exact re-judge.
             invalidIdentityWarning(
                 "counter",
-                pendingCountersRaw.count {
-                    !BackupCodec.isValidId(it.id)
-                }
+                countInvalidCounterIdentities(
+                    customDao
+                        .getInvalidCounterIdCandidates(
+                            uid,
+                            BackupCodec.MAX_BACKUP_DAYS
+                        )
+                )
             )?.let { syncWarnings.add(it) }
             val pendingCustom = pendingCountersRaw
                 .filter { BackupCodec.isValidId(it.id) }
@@ -10202,6 +10224,27 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 "uploaded or included in a backup yet — " +
                 "they stay on this phone. Please contact " +
                 "support if this keeps happening."
+        }
+
+        /**
+         * Round 47 Area A F2: exact invalid-identity
+         * counts over the bounded DAO candidate
+         * queries (pending or not). The SQL filter
+         * is only a superset pre-filter; these
+         * judges are the same ones push/export use,
+         * so a candidate the SQL over-selected
+         * never warns. Pure for tests.
+         */
+        internal fun countInvalidDayIdentities(
+            candidateKeys: List<String>
+        ): Int = candidateKeys.count {
+            !BackupCodec.isValidDateKey(it)
+        }
+
+        internal fun countInvalidCounterIdentities(
+            candidateIds: List<String>
+        ): Int = candidateIds.count {
+            !BackupCodec.isValidId(it)
         }
 
         /**

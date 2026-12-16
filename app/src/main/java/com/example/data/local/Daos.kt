@@ -541,6 +541,44 @@ interface DailyCountDao {
     @Query("SELECT * FROM daily_counts WHERE userId = :userId AND pendingSync = 1 ORDER BY dateKey ASC")
     suspend fun getPendingDays(userId: String): List<DailyCountEntity>
 
+    // Round 47 Area A F2: invalid-identity day
+    // candidates for the sync warning, pending or
+    // not — a non-pending quarantined row used to
+    // sync silently. Bounded: the SQL pre-filter is
+    // a superset of BackupCodec.isValidDateKey
+    // failures (length / shape / 2000-01-01..max
+    // range / month-day existence incl. leap
+    // years), only candidates return, each identity
+    // is substr-bounded (11 chars still judges
+    // invalid), and the caller re-judges every
+    // candidate with the exact Kotlin judge.
+    @Query(
+        "SELECT substr(dateKey, 1, 11) FROM daily_counts " +
+            "WHERE userId = :userId AND (" +
+            "length(dateKey) != 10 OR " +
+            "dateKey NOT GLOB " +
+            "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' OR " +
+            "dateKey < '2000-01-01' OR " +
+            "dateKey > :maxValidDateKey OR " +
+            "substr(dateKey, 6, 2) NOT BETWEEN '01' AND '12' OR " +
+            "substr(dateKey, 9, 2) NOT BETWEEN '01' AND '31' OR " +
+            "(substr(dateKey, 6, 2) IN ('04', '06', '09', '11') " +
+            "AND substr(dateKey, 9, 2) > '30') OR " +
+            "(substr(dateKey, 6, 2) = '02' AND " +
+            "substr(dateKey, 9, 2) > '29') OR " +
+            "(substr(dateKey, 6, 2) = '02' AND " +
+            "substr(dateKey, 9, 2) = '29' AND (" +
+            "CAST(substr(dateKey, 1, 4) AS INTEGER) % 4 != 0 OR " +
+            "(CAST(substr(dateKey, 1, 4) AS INTEGER) % 100 = 0 " +
+            "AND CAST(substr(dateKey, 1, 4) AS INTEGER) " +
+            "% 400 != 0)))) LIMIT :limit"
+    )
+    suspend fun getInvalidDayKeyCandidates(
+        userId: String,
+        maxValidDateKey: String,
+        limit: Int
+    ): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDay(entity: DailyCountEntity)
 
@@ -877,6 +915,27 @@ interface CustomCounterDao {
 
     @Query("SELECT * FROM custom_counters WHERE userId = :userId AND pendingSync = 1")
     suspend fun getPendingCounters(userId: String): List<CustomCounterEntity>
+
+    // Round 47 Area A F2: counter twin of
+    // DailyCountDao.getInvalidDayKeyCandidates —
+    // ACTIVE invalid-id candidates, pending or not
+    // (a deleted invalid row keeps its delete path
+    // and earns no warning, matching export). The
+    // SQL pre-filter is a superset of
+    // BackupCodec.isValidId failures (length
+    // 1..128, [a-zA-Z0-9_-] only); identities are
+    // substr-bounded (129 chars still judges
+    // invalid) and the caller re-judges exactly.
+    @Query(
+        "SELECT substr(id, 1, 129) FROM custom_counters " +
+            "WHERE userId = :userId AND isDeleted = 0 AND (" +
+            "length(id) NOT BETWEEN 1 AND 128 OR " +
+            "id GLOB '*[^a-zA-Z0-9_-]*') LIMIT :limit"
+    )
+    suspend fun getInvalidCounterIdCandidates(
+        userId: String,
+        limit: Int
+    ): List<String>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCounter(entity: CustomCounterEntity)

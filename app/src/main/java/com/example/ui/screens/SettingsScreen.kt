@@ -77,8 +77,11 @@ import androidx.core.content.ContextCompat
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.MAX_ERROR_DETAIL_CHARS
+import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
+import com.example.joinWarningsCapped
 import com.example.announcements.AnnouncementFrequencyStore
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementOwnerConfig
@@ -179,6 +182,45 @@ internal fun dismissSettingsBanner(
     }
 }
 
+/**
+ * Round 47 Area A F1: the export outcome notice
+ * shown when the picker RETURNS — base result
+ * ("Backup saved successfully." / failure / cancel
+ * has no base) joined with the quarantine
+ * warnings carried from generation. Whole
+ * warnings survive while they fit the banner cap;
+ * past it joinWarningsCapped summarizes the tail
+ * ("+N more warning(s)") instead of truncating
+ * mid-sentence or dropping it silently. Pure for
+ * tests.
+ */
+internal fun exportNoticeWithWarnings(
+    base: String?,
+    warnings: List<String>
+): String? = joinWarningsCapped(
+    listOfNotNull(base) + warnings
+)
+
+/**
+ * Round 47 Area A F1: cap for a composed export
+ * FAILURE base when warnings must still join it —
+ * the warnings' joined length (plus the joining
+ * space) is reserved out of the banner cap, so
+ * the cause detail absorbs the cut inside
+ * composeCappedWithSuffix and both the kept-vs-
+ * damaged suffix (Round 38 F2) and the warnings
+ * survive whole. No warnings = the full cap,
+ * byte-identical to before. Pure for tests.
+ */
+internal fun exportFailureBaseCap(
+    warnings: List<String>
+): Int {
+    val joined = joinWarningsCapped(warnings)
+        ?: return MAX_ERROR_DETAIL_CHARS
+    return (MAX_ERROR_DETAIL_CHARS - joined.length - 1)
+        .coerceAtLeast(0)
+}
+
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
@@ -187,7 +229,11 @@ fun SettingsScreen(
     onUpdateReminders: (Boolean, Int, Int, Int, Int) -> Unit,
     onSyncNow: () -> Unit,
     onClearStatusMessage: (Long) -> Unit,
-    onExportBackupJson: suspend () -> String,
+    // Round 47 Area A F1: the export OUTCOME (JSON
+    // + quarantine warnings), not bare JSON — the
+    // warnings join the picker-return notice.
+    onExportBackupJson:
+        suspend () -> DuroodRepository.ExportOutcome,
     // Round 31 Area A F9: returns whether the restore
     // was ACCEPTED — a refusal (sign-out/delete/claim)
     // must keep the picked file for retry.
@@ -349,18 +395,33 @@ fun SettingsScreen(
         // an existing file truncates it immediately, so a
         // generation failure/cancel after the pick used to
         // destroy the previous backup. Only the write remains.
-        val bytes = transfer.takeExportBytes()
+        // Round 47 Area A F1: bytes + quarantine
+        // warnings taken together; every return path
+        // below shows the warnings in its notice.
+        val payload = transfer.takeExportPayload()
+        val bytes = payload.bytes
+        val exportWarnings = payload.warnings
         if (uri == null) {
-            // User cancelled the picker — no file was chosen.
+            // User cancelled the picker — no file was
+            // chosen. Round 47 Area A F1: the
+            // quarantine warning still shows (it used
+            // to die with the pre-picker status);
+            // no warnings = the old silent cancel.
             transfer.finishExport()
-        } else if (bytes == null) {
+            exportNoticeWithWarnings(null, exportWarnings)
+                ?.let { setLocalNotice(it) }
+        } else if (bytes.isEmpty()) {
             // Round 10 Area A P3-2: a file WAS chosen (and
             // truncated by the picker) but the bytes are gone
             // (process death while the picker was open). Say so —
             // this used to leave an empty file with no error.
             transfer.finishExport()
             setLocalNotice(
-                "Backup export failed: the backup data was lost. Please export again."
+                exportNoticeWithWarnings(
+                    "Backup export failed: the backup " +
+                        "data was lost. Please export again.",
+                    exportWarnings
+                )
             )
         } else {
             settingsAppScope.launch {
@@ -387,7 +448,14 @@ fun SettingsScreen(
                                 }
                             )
                     }
+                    // Round 47 Area A F1: warnings
+                    // join the result notice; failure
+                    // bases compose under a reserved
+                    // cap so suffix + warnings survive.
+                    val failureBaseCap =
+                        exportFailureBaseCap(exportWarnings)
                     setLocalNotice(
+                        exportNoticeWithWarnings(
                         when (outcome) {
                             is com.example.data.BackupFileWriter
                                 .Outcome.Written ->
@@ -410,7 +478,8 @@ fun SettingsScreen(
                                     ),
                                     suffix = " Your previous " +
                                         "backup in that file " +
-                                        "was kept."
+                                        "was kept.",
+                                    maxChars = failureBaseCap
                                 )
                             is com.example.data.BackupFileWriter
                                 .Outcome.FailedPreviousLost ->
@@ -423,7 +492,8 @@ fun SettingsScreen(
                                     suffix = " The file you " +
                                         "chose may be damaged " +
                                         "— please export again " +
-                                        "to a new file."
+                                        "to a new file.",
+                                    maxChars = failureBaseCap
                                 )
                             // Round 16 Area A P2-4: previous
                             // backup unreadable, or the file
@@ -443,14 +513,31 @@ fun SettingsScreen(
                                         "could not be checked " +
                                         "and may not have been " +
                                         "kept — please export " +
-                                        "again to a new file."
+                                        "again to a new file.",
+                                    maxChars = failureBaseCap
                                 )
-                        }
+                        },
+                        exportWarnings
+                        )
                     )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    setLocalNotice("Backup export failed: ${settingsErrorDetail(e)}")
+                    // Round 47 Area A F1: cause detail
+                    // absorbs the reserved warning cap.
+                    val prefix = "Backup export failed: "
+                    val detailBudget =
+                        (exportFailureBaseCap(exportWarnings) -
+                            prefix.length).coerceAtLeast(0)
+                    setLocalNotice(
+                        exportNoticeWithWarnings(
+                            prefix + capErrorDetailText(
+                                settingsErrorDetail(e),
+                                detailBudget.coerceAtLeast(1)
+                            ),
+                            exportWarnings
+                        )
+                    )
                 } finally {
                     transfer.finishExport()
                 }
@@ -482,10 +569,18 @@ fun SettingsScreen(
                 // resolved the picker — the export claim (and
                 // the logout block on it) was stranded forever
                 // with the bytes held. Release + say so.
+                // Round 47 Area A F1: the quarantine
+                // warnings join this notice too.
+                val launchWarnings =
+                    transfer.takeExportPayload().warnings
                 transfer.finishExport()
                 setLocalNotice(
-                    "Backup export failed: could not open the " +
-                        "file picker. Please try again."
+                    exportNoticeWithWarnings(
+                        "Backup export failed: could not " +
+                            "open the file picker. Please " +
+                            "try again.",
+                        launchWarnings
+                    )
                 )
             }
         }
@@ -984,12 +1079,54 @@ fun SettingsScreen(
                                         // an existing file truncates
                                         // it, so generation must not
                                         // be able to fail after that.
-                                        val bytes = onExportBackupJson()
+                                        // Round 47 Area A F1:
+                                        // warnings stash WITH
+                                        // the bytes under the
+                                        // claim; they surface
+                                        // at picker return, not
+                                        // as a pre-picker status.
+                                        val exportOutcome =
+                                            onExportBackupJson()
+                                        val bytes = exportOutcome.json
                                             .toByteArray(Charsets.UTF_8)
-                                        require(bytes.isNotEmpty()) {
-                                            "Backup was empty."
+                                        if (bytes.isEmpty()) {
+                                            transfer.clearExport(
+                                                exportClaim
+                                            )
+                                            setLocalNotice(
+                                                exportNoticeWithWarnings(
+                                                    "Backup export " +
+                                                        "failed: " +
+                                                        "Backup was " +
+                                                        "empty.",
+                                                    exportOutcome
+                                                        .warnings
+                                                )
+                                            )
+                                        } else if (!transfer
+                                                .stashExportBytes(
+                                                    bytes,
+                                                    exportClaim,
+                                                    exportOutcome
+                                                        .warnings
+                                                )
+                                        ) {
+                                            // Stale claim: the
+                                            // bytes/warnings were
+                                            // not stashed — say
+                                            // so instead of a
+                                            // silent no-picker.
+                                            setLocalNotice(
+                                                exportNoticeWithWarnings(
+                                                    "Backup export " +
+                                                        "failed: " +
+                                                        "please try " +
+                                                        "again.",
+                                                    exportOutcome
+                                                        .warnings
+                                                )
+                                            )
                                         }
-                                        transfer.stashExportBytes(bytes, exportClaim)
                                     } catch (e: CancellationException) {
                                         transfer.clearExport(exportClaim)
                                         throw e

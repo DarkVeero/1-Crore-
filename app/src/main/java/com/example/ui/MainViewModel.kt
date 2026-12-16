@@ -1108,6 +1108,29 @@ class BackupTransferState {
     var pendingExportBytes: ByteArray? = null
         private set
 
+    // Round 47 Area A F1: quarantine warnings from
+    // the export generation (invalid-identity rows
+    // left out of the backup) ride WITH the bytes
+    // under the same claim, so Settings can join
+    // them into the notice shown when the picker
+    // returns. They used to be set as the status
+    // message BEFORE the picker launched: the
+    // Settings banner auto-cleared it in 4s while
+    // the picker was open, "Backup saved
+    // successfully." overwrote it on save, and a
+    // cancel lost it entirely — the warning was
+    // effectively invisible.
+    @Volatile
+    var pendingExportWarnings: List<String> = emptyList()
+        private set
+
+    /** Bytes + warnings taken together at picker
+     *  return — one claim, one outcome. */
+    data class ExportPayload(
+        val bytes: ByteArray,
+        val warnings: List<String>
+    )
+
     // Round 11 Area A P3-1: export claim token. A double-tap
     // used to launch two generations (the in-flight flow had
     // not recomposed yet) and the second one's clearExport()
@@ -1130,18 +1153,27 @@ class BackupTransferState {
                 return@synchronized null
             }
             exportInFlight.value = true
+            // Round 47 Area A F1: a new claim starts
+            // with no warnings — a previous export's
+            // warning can never ride into this one.
+            pendingExportWarnings = emptyList()
             val token = ++exportClaimGeneration
             activeExportClaim = token
             token
         }
     }
 
-    fun stashExportBytes(bytes: ByteArray, claim: Long? = null): Boolean =
+    fun stashExportBytes(
+        bytes: ByteArray,
+        claim: Long? = null,
+        warnings: List<String> = emptyList()
+    ): Boolean =
         synchronized(exportClaimLock) {
             if (claim != null && claim != activeExportClaim) {
                 return@synchronized false
             }
             pendingExportBytes = bytes
+            pendingExportWarnings = warnings
             exportPickerPending.value = true
             true
         }
@@ -1149,9 +1181,29 @@ class BackupTransferState {
     fun takeExportBytes(): ByteArray? = synchronized(exportClaimLock) {
         val bytes = pendingExportBytes
         pendingExportBytes = null
+        pendingExportWarnings = emptyList()
         exportPickerPending.value = false
         bytes
     }
+
+    /** Round 47 Area A F1: picker-return take —
+     *  bytes and their quarantine warnings leave
+     *  together, exactly once. Empty bytes = the
+     *  stash is gone (process death while the
+     *  picker was open takes the warnings with
+     *  it; generation requires non-empty bytes, so
+     *  empty unambiguously means lost). */
+    fun takeExportPayload(): ExportPayload =
+        synchronized(exportClaimLock) {
+            val payload = ExportPayload(
+                bytes = pendingExportBytes ?: ByteArray(0),
+                warnings = pendingExportWarnings
+            )
+            pendingExportBytes = null
+            pendingExportWarnings = emptyList()
+            exportPickerPending.value = false
+            payload
+        }
 
     /** Claim-safe clear: a stale claim clears nothing. */
     fun clearExport(claim: Long? = null): Boolean =
@@ -1160,6 +1212,7 @@ class BackupTransferState {
                 return@synchronized false
             }
             pendingExportBytes = null
+            pendingExportWarnings = emptyList()
             exportPickerPending.value = false
             exportInFlight.value = false
             activeExportClaim = null
@@ -3506,7 +3559,17 @@ class MainViewModel(
         }
     }
 
-    suspend fun exportBackupJson(): String {
+    /** Round 47 Area A F1: JSON-only delegate for
+     *  callers with no warning channel. The
+     *  Settings export uses [exportBackupWithWarnings]
+     *  so quarantine warnings reach the picker-
+     *  return notice instead of a pre-picker status
+     *  the banner auto-clears unseen. */
+    suspend fun exportBackupJson(): String =
+        exportBackupWithWarnings().json
+
+    suspend fun exportBackupWithWarnings(
+    ): DuroodRepository.ExportOutcome {
         // Round 10 Area A P2-1: no export during sign-out — the
         // snapshot would race the teardown and could hand back a
         // backup of an account already signed out.
@@ -3572,16 +3635,16 @@ class MainViewModel(
                 if (encodedBefore == encodedAfter &&
                     ledgerBefore == ledgerAfter
                 ) {
-                    // Round 46 Area A F2: quarantined
-                    // invalid-identity rows were left
-                    // out of the backup — tell the user
-                    // instead of a silent omission.
-                    if (outcome.warnings.isNotEmpty()) {
-                        statusMessageFlow.value =
-                            outcome.warnings
-                                .joinToString(" ")
-                    }
-                    return@withContext outcome.json
+                    // Round 46 Area A F2 + Round 47 F1:
+                    // quarantined invalid-identity rows
+                    // were left out of the backup — the
+                    // warnings ride the outcome to the
+                    // picker-return notice (save success
+                    // / cancel / failure), never a
+                    // pre-picker status the Settings
+                    // banner auto-clears in 4s while the
+                    // picker is open.
+                    return@withContext outcome
                 }
                 lastError = IllegalStateException(
                     "Counts changed during export — please try again."

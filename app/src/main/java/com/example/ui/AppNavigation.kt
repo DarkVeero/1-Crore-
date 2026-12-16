@@ -1460,7 +1460,7 @@ internal fun MainTabScaffold(
                             onUpdateReminders = viewModel::onUpdateReminders,
                             onSyncNow = { viewModel.triggerSync(silent = false) },
                             onClearStatusMessage = viewModel::clearStatusMessageIfCurrent,
-                            onExportBackupJson = viewModel::exportBackupJson,
+                            onExportBackupJson = viewModel::exportBackupWithWarnings,
                             onRestoreBackupJson = viewModel::restoreBackupJson,
                             onDeleteAccount = viewModel::deleteAccount,
                             backupTransferState = viewModel.backupTransferState,

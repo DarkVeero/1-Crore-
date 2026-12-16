@@ -2287,7 +2287,7 @@ class ExampleRobolectricTest {
                     onUpdateReminders = { enabled, _, _, _, _ -> permCheckEnabled = enabled },
                     onSyncNow = {},
                     onClearStatusMessage = {},
-                    onExportBackupJson = { "{}" },
+                    onExportBackupJson = { com.example.data.DuroodRepository.ExportOutcome("{}") },
                     onRestoreBackupJson = { true },
                     onDeleteAccount = {}
                 )
@@ -4057,7 +4057,7 @@ class ExampleRobolectricTest {
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},
                     onClearStatusMessage = {},
-                    onExportBackupJson = { "{}" },
+                    onExportBackupJson = { com.example.data.DuroodRepository.ExportOutcome("{}") },
                     onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = currentEmail,
@@ -4350,7 +4350,7 @@ class ExampleRobolectricTest {
                             onUpdateReminders = { _, _, _, _, _ -> },
                             onSyncNow = {},
                             onClearStatusMessage = {},
-                            onExportBackupJson = { "{}" },
+                            onExportBackupJson = { com.example.data.DuroodRepository.ExportOutcome("{}") },
                             onRestoreBackupJson = { true },
                             onDeleteAccount = {}
                         )
@@ -8576,7 +8576,7 @@ class ExampleRobolectricTest {
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},
                     onClearStatusMessage = {},
-                    onExportBackupJson = { "{}" },
+                    onExportBackupJson = { com.example.data.DuroodRepository.ExportOutcome("{}") },
                     onRestoreBackupJson = { true },
                     onDeleteAccount = {},
                     userEmail = "tester@example.com"
