@@ -193,14 +193,31 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
  * stored "english" / "urdu" / "arabic"
  * non-canonical. */
 internal fun canonicalLanguageCode(raw: String): String? {
-    val base = raw.trim().lowercase(Locale.ROOT)
-        .replace('_', '-').substringBefore('-')
+    // Round 48 Area C: the base is the first
+    // TOKEN, not the text before a hyphen --
+    // "English (US)" and "english/us" carried
+    // their region in parens / after a slash
+    // and dropped whole on config and stored
+    // non-canonical on import. Urdu-script
+    // names canonicalise too (\u0627\u0631\u062f\u0648 /
+    // \u0627\u0646\u06af\u0631\u06cc\u0632\u06cc /
+    // \u0639\u0631\u0628\u06cc), airaab folded
+    // like every other search-side judge.
+    val base = com.example.data.local
+        .stripArabicDiacritics(
+            raw.trim().lowercase(Locale.ROOT)
+        ).split(Regex("[^\\p{L}\\p{N}]+"))
+        .firstOrNull { it.isNotEmpty() } ?: return null
     return when (base) {
-        "ur", "urd", "urdu" -> "ur"
-        "en", "eng", "english" -> "en"
-        "ar", "ara", "arabic" -> "ar"
-        "ps", "pashto", "pushto" -> "ps"
-        "fa", "farsi", "persian" -> "fa"
+        "ur", "urd", "urdu", "\u0627\u0631\u062f\u0648" -> "ur"
+        "en", "eng", "english",
+        "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc" -> "en"
+        "ar", "ara", "arabic",
+        "\u0639\u0631\u0628\u06cc" -> "ar"
+        "ps", "pashto", "pushto",
+        "\u067e\u0634\u062a\u0648" -> "ps"
+        "fa", "farsi", "persian",
+        "\u0641\u0627\u0631\u0633\u06cc" -> "fa"
         else -> null
     }
 }

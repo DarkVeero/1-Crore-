@@ -17,6 +17,7 @@ import com.example.data.local.titleCombinedBookVolumeNumbers
 import com.example.data.local.MAX_BOOK_VOLUME
 import com.example.data.local.SEARCH_NUMBER_WORDS
 import com.example.data.local.boundedBookVolumeNumber
+import com.example.data.local.LocalBookEntity
 import com.example.data.local.buildAudienceDarjaQuery
 import com.example.data.local.buildTokenQuery
 import com.example.data.local.calendarYearKeywordParts
@@ -426,7 +427,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "only", "audience", "welcome", "are",
                 "is", "for", "to", "open", "public",
                 "gender", "genders", "the", "a", "an",
-                "of", "them"
+                "of", "them",
+                // Round 48 Area C: natural quantifier
+                // / conjunction forms beside the
+                // both-word — "both students and
+                // general", "every/each/any student",
+                // "sab/tamam students" read raw and
+                // filtered out whole. A content word
+                // still keeps the form unrecognised
+                // ("general knowledge and students").
+                "and", "every", "each", "any",
+                "sab", "tamam"
             )
             return when {
                 hasBoth && (boys || girls) ->
@@ -783,6 +794,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // the book, not just the top 10 — the Firestore limit is raised
         // for set requests only.
         private const val MAX_SET_RESULTS = 30
+        // Round 48 Area C: the audience-darja
+        // fetch bound. The DAO fetch is broader
+        // than the exact audience judge (see
+        // buildAudienceDarjaQuery), so its LIMIT
+        // must leave room for the false forms
+        // (general knowledge / student union /
+        // both volumes) the exact filter then
+        // drops: at the old LIMIT 30, thirty
+        // newest false forms filled the fetch
+        // whole and a genuine older row never
+        // reached matchesFilters. 1,000 covers
+        // the largest shipped darja (362 rows)
+        // whole with headroom; the caller
+        // filters first and only then limits to
+        // MAX_SET_RESULTS genuine rows.
+        internal const val AUDIENCE_DARJA_FETCH_LIMIT =
+            1_000
         // Round 38 Area C (NEW-5): first-N number words
         // (see firstNumberWordCount) — the shared
         // 1..10 table plus 11..20 in Roman/English/Urdu.
@@ -1888,6 +1916,32 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         return true
     }
 
+    // Round 48 Area C: filter-then-limit for
+    // the broader audience-darja fetch. Rows
+    // arrive newest-first; each converts and
+    // judges by the exact matchesFilters only
+    // until [limit] genuine rows collect, so a
+    // genuine row behind any number (within
+    // the fetch bound) of false forms reaches
+    // the scorer, and conversion cost stops
+    // at the genuine cap instead of paying
+    // for the whole over-fetch.
+    internal fun filterAudienceFetch(
+        entities: List<LocalBookEntity>,
+        filters: SmartFilters,
+        limit: Int = MAX_SET_RESULTS
+    ): List<BookEntry> {
+        val out = mutableListOf<BookEntry>()
+        for (entity in entities) {
+            if (out.size >= limit) break
+            val entry = entity.toBookEntry()
+            if (matchesFilters(entry, filters)) {
+                out += entry
+            }
+        }
+        return out
+    }
+
     /**
      * Finds stored books closest to [query], best match first.
      * Score = matched keywords; a keyword also counts when it starts with
@@ -2306,17 +2360,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                                         it.lowercase(Locale.ROOT)
                                     )
                                 }.distinct()
-                                bookDao.searchAudienceDarja(
-                                    buildAudienceDarjaQuery(
-                                        filters.darjaLabel,
-                                        if (filters.typeIsHard) {
-                                            filters.requestedType
-                                        } else null,
-                                        filters.audience,
-                                        synonyms,
-                                        MAX_SET_RESULTS
-                                    )
-                                ).map { it.toBookEntry() }
+                                // Round 48 Area C:
+                                // broader bounded fetch,
+                                // exact filter, then
+                                // limit -- false forms
+                                // (general knowledge /
+                                // student union / both
+                                // volumes) newest-first
+                                // no longer crowd the
+                                // genuine older row out.
+                                filterAudienceFetch(
+                                    bookDao.searchAudienceDarja(
+                                        buildAudienceDarjaQuery(
+                                            filters.darjaLabel,
+                                            if (filters.typeIsHard) {
+                                                filters.requestedType
+                                            } else null,
+                                            filters.audience,
+                                            synonyms,
+                                            AUDIENCE_DARJA_FETCH_LIMIT
+                                        )
+                                    ),
+                                    filters
+                                )
                             }.getOrDefault(emptyList())
                         }
                     (darjaEntries + audienceEntries +
@@ -2722,14 +2788,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 47 Area C: minus variants
             // (U+2212 etc., the parse range set)
             // strip like the hyphen.
+            // Round 48 Area C: '~' (the parse range
+            // separator) and U+2043 strip too --
+            // "part first~third" parsed {1,2,3}
+            // but stranded "~third" in the base.
             val ordinalSep =
-                "(?:\\s*(?:[,،.&/+\\-–—\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D:;۔]\\s*)+" +
+                "(?:\\s*(?:[,،.&/+\\-–—~\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D\\u2043:;۔\\uFF0C\\uFF1B\\uFF1A\\uFF0F\\uFF06\\uFF0B\\uFF5E\\u061B\\u3001\\u3002]\\s*)+" +
                     "(?:(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])" +
-                    "[\\s,،.&/+\\-–—\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D:;۔]*)?" +
+                    "[\\s,،.&/+\\-–—~\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D\\u2043:;۔\\uFF0C\\uFF1B\\uFF1A\\uFF0F\\uFF06\\uFF0B\\uFF5E\\u061B\\u3001\\u3002]*)?" +
                     "|\\s+(?:(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])" +
-                    "[\\s,،.&/+\\-–—\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D:;۔]*)?" +
+                    "[\\s,،.&/+\\-–—~\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D\\u2043:;۔\\uFF0C\\uFF1B\\uFF1A\\uFF0F\\uFF06\\uFF0B\\uFF5E\\u061B\\u3001\\u3002]*)?" +
                     "|\\s*(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])\\s*)"
             val ordinalList =
@@ -2748,9 +2818,18 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // nothing, dedup twin missed. The
             // closing bracket must match its
             // opener.
+            // Round 48 Area C: braces and
+            // fullwidth parens likewise --
+            // "part {first and second}" /
+            // "part \uFF08first and second\uFF09"
+            // parsed {1,2} but stripped nothing.
             val bracketedOrdinalList =
                 "(?:\\(\\s*$ordinalList\\s*\\)" +
                     "|\\[\\s*$ordinalList\\s*\\]" +
+                    "|\\{\\s*$ordinalList\\s*\\}" +
+                    "|\uFF08\\s*$ordinalList\\s*\uFF09" +
+                    "|\u3010\\s*$ordinalList\\s*\u3011" +
+                    "|\u00AB\\s*$ordinalList\\s*\u00BB" +
                     "|$ordinalList)"
             base = base.replace(
                 Regex(
@@ -2829,12 +2908,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // جلد 1 twin, the (اول) stranded in base.
             // Round 47 Area C: [ordinal] strips
             // like (ordinal), matching bracket.
+            // Round 48 Area C: {ordinal} and
+            // fullwidth-paren ordinal likewise.
             val bracketedOrdinal =
                 "(?:\\(\\s*" +
                     "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                     "\\s*\\)|\\[\\s*" +
                     "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                    "\\s*\\]|" +
+                    "\\s*\\]|\\{\\s*" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "\\s*\\}|\uFF08\\s*" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "\\s*\uFF09|\u3010\\s*" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "\\s*\u3011|\u00AB\\s*" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "\\s*\u00BB|" +
                     "(?:$BOOK_VOLUME_ORDINAL_PATTERN))"
             base = base.replace(
                 Regex(

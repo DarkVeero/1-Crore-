@@ -428,8 +428,14 @@ class AreaCRound47Test {
             ).map { it.id }.toSet()
         assertEquals(rows.map { it.first }.toSet(), girls)
 
-        val boys = db.localBookDao()
-            .searchAudienceDarja(
+        // Round 48 Area C: the DAO fetch is
+        // broader bounded (wildcard-sequence),
+        // so طالب over-fetches the طالبات row;
+        // the exact matchesFilters judge after
+        // the fetch is what excludes it. Judge
+        // the boys set end-to-end.
+        val boys = books().filterAudienceFetch(
+            db.localBookDao().searchAudienceDarja(
                 buildAudienceDarjaQuery(
                     "خاصہ اول", null, "boys",
                     listOf(
@@ -438,7 +444,13 @@ class AreaCRound47Test {
                     ),
                     50
                 )
-            ).map { it.id }.toSet()
+            ),
+            BookRepository.SmartFilters(
+                darjaLabel = "خاصہ اول",
+                audience = "boys"
+            ),
+            limit = 50
+        ).map { it.id }.toSet()
         for (id in listOf(
             "general_girls_space", "student_girls",
             "everybody_girls", "both_students_only",

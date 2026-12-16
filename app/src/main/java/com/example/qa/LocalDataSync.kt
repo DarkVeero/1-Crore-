@@ -263,9 +263,14 @@ object LocalDataSync {
         // import en/ur/ar, never the bare
         // language name. An unknown language
         // keeps its base form, as before.
+        // Round 48 Area C: an unknown language
+        // keeps its first token as the base
+        // ("spanish (es)" -> "spanish"), the
+        // same token judge the alias table uses.
         return canonicalLanguageCode(span)
-            ?: span.replace('_', '-')
-                .substringBefore('-')
+            ?: span.split(Regex("[^\\p{L}\\p{N}]+"))
+                .firstOrNull { it.isNotEmpty() }
+            ?: span
     }
 
     internal fun canonicalImportAudience(
@@ -1427,6 +1432,11 @@ object LocalDataSync {
                 c.code in 0x06DF..0x06E4 ||
                 c.code in 0x06E7..0x06E8 ||
                 c.code in 0x06EA..0x06ED ||
+                // Round 48 Area C: BMP variation
+                // selectors inside the label fold
+                // like airaab (see stripArabic-
+                // Diacritics FE00-FE0F).
+                c.code in 0xFE00..0xFE0F ||
                 isSpacing(c)
         // Match [word] at [from], letters with any
         // marks/format controls between them,
@@ -1475,16 +1485,34 @@ object LocalDataSync {
             }
             return j
         }
+        // Round 48 Area C: the Arabic comma
+        // (and its ASCII / fullwidth twins) is
+        // a separator like the Arabic
+        // semicolon -- "\u062d\u0648\u0627\u0644\u06c1\u060c value"
+        // kept the label whole. Fullwidth
+        // brackets and guillemets wrap like
+        // ()/[]/{} with matching closers.
         fun isSeparator(c: Char): Boolean =
             c == ':' || c == '：' || c == '﹕' ||
                 c == '۔' || c == '.' || c == '-' ||
                 c == '–' || c == '—' ||
-                c == '؛' || c == ';' || c == '；'
+                c == '؛' || c == ';' || c == '；' ||
+                c == '\u060C' || c == ',' ||
+                c == '\uFF0C'
         fun closingFor(open: Char): Char = when (open) {
             '(' -> ')'
             '[' -> ']'
+            '\uFF08' -> '\uFF09'
+            '\u3010' -> '\u3011'
+            '\u00AB' -> '\u00BB'
+            '\uFF3B' -> '\uFF3D'
+            '\uFF5B' -> '\uFF5D'
             else -> '}'
         }
+        fun isOpeningBracket(c: Char): Boolean =
+            c in "([{" || c == '\uFF08' ||
+                c == '\u3010' || c == '\u00AB' ||
+                c == '\uFF3B' || c == '\uFF5B'
         var valueStart = skipSpacing(0)
         val wrapping = mutableListOf<Char>()
         var labelsStripped = 0
@@ -1492,7 +1520,7 @@ object LocalDataSync {
             var i = skipSpacing(valueStart)
             val openedHere = mutableListOf<Char>()
             while (i < raw.length &&
-                raw[i] in "([{" &&
+                isOpeningBracket(raw[i]) &&
                 openedHere.size < 8
             ) {
                 openedHere.add(raw[i])
@@ -1586,13 +1614,19 @@ object LocalDataSync {
         // "((حوالہ: value))" — the matching
         // closers are the label's wrapping, not
         // the value's. A mismatched closer stays.
+        // Round 48 Area C: an EMPTY wrapped
+        // value ("\u3010\u062d\u0648\u0627\u0644\u06c1:\u3011",
+        // "\u00ab\u062d\u0648\u0627\u0644\u06c1:\u00bb") is "" --
+        // the lone closer is the wrapping, not
+        // a one-char value.
         while (wrapping.isNotEmpty() &&
-            valueLast > valueFirst &&
+            valueLast >= valueFirst &&
             raw[valueLast] ==
             closingFor(wrapping.last())
         ) {
             wrapping.removeAt(wrapping.lastIndex)
             valueLast--
+            if (valueLast < valueFirst) return ""
             trimValueEnd()
         }
         if (valueLast - valueFirst + 1 >

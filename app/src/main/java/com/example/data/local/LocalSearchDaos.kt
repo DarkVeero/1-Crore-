@@ -172,72 +172,98 @@ fun buildAudienceDarjaQuery(
         " AND LOWER(TRIM(type, $trimChars)) = ?"
     }
     args.add(audience)
-    // Round 47 Area C: the stored audience is
-    // judged as TOKENS here, like
-    // canonicalAudienceValue tokenises it —
-    // every separator folds to '/' and the
-    // value is slash-padded, so a whole-token
-    // LIKE reaches every canonical form:
-    // general girls / general-girls /
-    // general / girls / student/girls /
-    // everybody/girls (student and everybody
-    // compounds were missing whole), the
-    // natural both-forms (both students only,
-    // general audience, all students, everyone
-    // welcome), boys/girls compounds (the
-    // requested gender token is present), and
-    // a stored Urdu/Roman synonym audience
-    // (طالبات, talibat) via the synonym token
-    // patterns. The old clause knew only
-    // slash compounds of five both-words, so
-    // rows matchesFilters accepts for BOTH
-    // genders never reached this fetch.
-    // Over-fetch is bounded by the exact
-    // matchesFilters judge after the fetch.
-    var audienceNorm = "LOWER(audience)"
-    for (separator in listOf(
-        " ", "-", "_", "&", "+", ",", ";", ":",
-        "(", ")", "[", "]", "{", "}", ".", "|",
-        "؛", "،"
-    )) {
-        audienceNorm =
-            "REPLACE($audienceNorm, '$separator', '/')"
+    // Round 47 Area C: every canonical form
+    // matchesFilters accepts must reach this
+    // fetch — separator compounds (general
+    // girls / general-girls / general /
+    // girls / student/girls /
+    // everybody/girls), the natural both-forms
+    // (both students only, general audience,
+    // all students, everyone welcome),
+    // boys/girls compounds, and a stored
+    // Urdu/Roman synonym audience (طالبات,
+    // talibat).
+    // Round 48 Area C: the fetch is BROADER
+    // and bounded, judged exactly after. The
+    // old token norm folded a finite separator
+    // list in SQL and missed the backslash /
+    // quote / equals / tilde / fullwidth-
+    // solidus / em-space separators, and every
+    // mark stripArabicDiacritics folds inside
+    // a synonym (airaab طَالِبَات, ZWNJ
+    // طالب‌ات, supplementary tag chars,
+    // variation selectors) — canonical and
+    // matchesFilters accepted those rows, the
+    // DAO never fetched them. Folding the
+    // whole separator/mark class in SQL needs
+    // hundreds of nested REPLACE calls and
+    // SQLite's parser stack overflows long
+    // before that, so each both-word / gender
+    // / synonym instead fetches by a
+    // wildcard-SEQUENCE pattern (its letters
+    // in order, anything between): any
+    // separator or mark interleaving reaches
+    // the fetch, and the exact canonical
+    // judge after the fetch (the caller's
+    // filter-then-limit) decides. Over-fetch
+    // (general knowledge, طالب inside
+    // طالبات) is bounded by the caller's
+    // fetch limit and filtered out there,
+    // never shown. Urdu variant letters
+    // (ہ/ی/ک/ا and kin, folded by the shared
+    // judge) wildcard in the pattern so an
+    // Arabic-typed stored form reaches too;
+    // Latin words also fetch their fullwidth
+    // spelling.
+    fun sequencePatterns(word: String): List<String> {
+        val folded = stripArabicDiacritics(
+            word.lowercase(java.util.Locale.ROOT)
+        ).filter { it.isLetterOrDigit() }
+        if (folded.isEmpty()) return emptyList()
+        val variantLetters = "ہیےکاآأإٱئؤ"
+        val pattern = "%" + folded.map { c ->
+            if (c in variantLetters) "%" else c.toString()
+        }.joinToString("%") + "%"
+        val patterns = mutableListOf(pattern)
+        if (folded.all { it in 'a'..'z' }) {
+            patterns += "%" + folded.map { c ->
+                ('\uFF41' + (c - 'a')).toString()
+            }.joinToString("%") + "%"
+        }
+        return patterns
     }
-    for (code in listOf(9, 10, 13, 160)) {
-        audienceNorm =
-            "REPLACE($audienceNorm, char($code), '/')"
-    }
-    audienceNorm = "'/' || $audienceNorm || '/'"
-    val bothTokenClause = listOf(
-        "general", "students", "student", "all",
-        "everyone", "everybody", "both"
-    ).joinToString(" OR ") { word ->
-        "$audienceNorm LIKE '%/$word/%'"
-    }
-    args.add("%/$audience/%")
-    val synonymTokenClause = if (synonyms.isEmpty()) {
-        "1 = 0"
-    } else {
-        synonyms.joinToString(" OR ") { synonym ->
-            val token = synonym
-                .replace(Regex("[^\\p{L}\\p{N}]+"), "/")
-                .trim('/')
-                .replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_")
-            if (token.isEmpty()) {
-                "1 = 0"
-            } else {
-                args.add("%/$token/%")
-                "$audienceNorm LIKE ? ESCAPE '\\'"
+    fun sequenceClause(words: List<String>): String {
+        val clauses = mutableListOf<String>()
+        for (word in words) {
+            for (pattern in sequencePatterns(word)) {
+                args.add(pattern)
+                clauses += "LOWER(audience) LIKE ?"
             }
         }
+        return if (clauses.isEmpty()) {
+            "1 = 0"
+        } else {
+            clauses.joinToString(" OR ")
+        }
     }
-    val synonymClause = if (synonyms.isEmpty()) {
+    val bothClause = sequenceClause(
+        listOf(
+            "general", "students", "student", "all",
+            "everyone", "everybody", "both"
+        )
+    )
+    val genderClause = sequenceClause(listOf(audience))
+    val foldedSynonyms = synonyms.map {
+        stripArabicDiacritics(
+            it.lowercase(java.util.Locale.ROOT)
+        )
+    }.distinct()
+    val synonymClause = sequenceClause(foldedSynonyms)
+    val keywordClause = if (foldedSynonyms.isEmpty()) {
         "1 = 0"
     } else {
-        args.addAll(synonyms.map { "% $it %" })
-        synonyms.joinToString(" OR ") {
+        args.addAll(foldedSynonyms.map { "% $it %" })
+        foldedSynonyms.joinToString(" OR ") {
             "keywordsText LIKE ?"
         }
     }
@@ -249,16 +275,16 @@ fun buildAudienceDarjaQuery(
             "IN (?, 'students', 'general', 'all', " +
             "'everyone', 'everybody', 'both', " +
             "'student') OR " +
-            bothTokenClause + " OR " +
-            "$audienceNorm LIKE ? OR " +
-            synonymTokenClause + " OR " +
+            bothClause + " OR " +
+            genderClause + " OR " +
+            synonymClause + " OR " +
             // Round 43 Area C: import stores a blank
             // audience as NULL, and TRIM(NULL) = ''
             // is never true in SQLite — blank rows
             // never reached this stage at all.
             "((audience IS NULL OR " +
             "TRIM(audience, $trimChars) = '') AND " +
-            "($synonymClause))) " +
+            "($keywordClause))) " +
             "ORDER BY CASE WHEN createdAtMillis " +
             "BETWEEN 946684800000 AND 4102444800000 " +
             "THEN createdAtMillis ELSE 0 END DESC " +

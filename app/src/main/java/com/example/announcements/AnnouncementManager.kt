@@ -221,6 +221,280 @@ internal object OrderedIdListStore {
             .toTypedArray()
     )
 
+    // Round 47 Area C: leading zeros are not
+    // significant digits. A stamp written
+    // 000...0<millis> (32+ zeros, numeric or
+    // string) read 0 here while optLong in
+    // the real parse read the millis, so a
+    // fresh slot/record ranked stale whole.
+    // The judge streams decoded chars, skips
+    // leading zeros in the integer and
+    // exponent parts, and bounds only the
+    // SIGNIFICANT digits (32 integer / 32
+    // fraction / 10 exponent) — a mega zero
+    // run inside the scan limit never copies
+    // and never rejects on length alone.
+    internal fun parseBoundedStampChars(
+        next: () -> Char?
+    ): Long? {
+        var state = 0
+        var negative = false
+        var intDigits = 0
+        val intSignificant = StringBuilder()
+        var intOverflow = false
+        var fracDigits = 0
+        val frac = StringBuilder()
+        // Round 48 Area C: fraction leading
+        // zeros are not significant either --
+        // 0.<40 zeros>1767225600000e53 judged 0
+        // (the 32-char fraction cap filled with
+        // zeros) while optLong read the millis.
+        // Skipped like integer/exponent leading
+        // zeros, counted for the exponent shift
+        // below; only when the integer part is
+        // zero/absent, so 1.000...176 keeps its
+        // exact fraction. Significant fraction
+        // digits stay bounded at 32.
+        var fracLeadingZeros = 0
+        var expNegative = false
+        var expDigits = 0
+        val expSignificant = StringBuilder()
+        var expOverflow = false
+        fun intDigit(c: Char) {
+            intDigits++
+            if (intSignificant.isEmpty() &&
+                c == '0'
+            ) {
+                return
+            }
+            if (intSignificant.length < 32) {
+                intSignificant.append(c)
+            } else {
+                intOverflow = true
+            }
+        }
+        fun expDigit(c: Char) {
+            expDigits++
+            if (expSignificant.isEmpty() &&
+                c == '0'
+            ) {
+                return
+            }
+            if (expSignificant.length < 10) {
+                expSignificant.append(c)
+            } else {
+                expOverflow = true
+            }
+        }
+        while (true) {
+            val c = next() ?: break
+            when (state) {
+                0 -> when {
+                    c.isWhitespace() -> Unit
+                    c == '+' -> state = 1
+                    c == '-' -> {
+                        negative = true
+                        state = 1
+                    }
+                    c in '0'..'9' -> {
+                        intDigit(c)
+                        state = 2
+                    }
+                    c == '.' -> state = 3
+                    else -> return null
+                }
+                1 -> when {
+                    c in '0'..'9' -> {
+                        intDigit(c)
+                        state = 2
+                    }
+                    c == '.' -> state = 3
+                    else -> return null
+                }
+                2 -> when {
+                    c in '0'..'9' -> intDigit(c)
+                    c == '.' -> state = 3
+                    c == 'e' || c == 'E' -> state = 4
+                    c.isWhitespace() -> state = 7
+                    else -> return null
+                }
+                3 -> when {
+                    c in '0'..'9' -> {
+                        fracDigits++
+                        if (frac.isEmpty() &&
+                            intSignificant.isEmpty() &&
+                            c == '0'
+                        ) {
+                            fracLeadingZeros++
+                        } else if (frac.length < 32) {
+                            frac.append(c)
+                        }
+                    }
+                    (c == 'e' || c == 'E') &&
+                        intDigits + fracDigits > 0 ->
+                        state = 4
+                    c.isWhitespace() &&
+                        intDigits + fracDigits > 0 ->
+                        state = 7
+                    else -> return null
+                }
+                4 -> when {
+                    c == '+' -> state = 5
+                    c == '-' -> {
+                        expNegative = true
+                        state = 5
+                    }
+                    c in '0'..'9' -> {
+                        expDigit(c)
+                        state = 6
+                    }
+                    else -> return null
+                }
+                5 -> when {
+                    c in '0'..'9' -> {
+                        expDigit(c)
+                        state = 6
+                    }
+                    else -> return null
+                }
+                6 -> when {
+                    c in '0'..'9' -> expDigit(c)
+                    c.isWhitespace() -> state = 7
+                    else -> return null
+                }
+                else -> if (!c.isWhitespace()) {
+                    return null
+                }
+            }
+        }
+        if (state !in setOf(2, 3, 6, 7) ||
+            intDigits + fracDigits == 0 ||
+            intOverflow || expOverflow
+        ) {
+            return null
+        }
+        val normalized = buildString {
+            if (negative) append('-')
+            append(
+                intSignificant.ifEmpty { "0" }
+            )
+            val fracTrimmed =
+                frac.toString().trimEnd('0')
+            if (fracTrimmed.isNotEmpty()) {
+                append('.')
+                append(fracTrimmed)
+            }
+            if (expDigits > 0 ||
+                (fracLeadingZeros > 0 &&
+                    fracTrimmed.isNotEmpty())
+            ) {
+                // Each skipped fraction leading
+                // zero scaled the value by 10;
+                // the exponent shifts back.
+                val expValue =
+                    (expSignificant.toString()
+                        .toLongOrNull() ?: 0L) *
+                        (if (expNegative) -1L else 1L)
+                val effectiveExp = expValue -
+                    if (fracTrimmed.isNotEmpty()) {
+                        fracLeadingZeros.toLong()
+                    } else {
+                        0L
+                    }
+                append('e')
+                append(effectiveExp)
+            }
+        }
+        return normalized.toLongOrNull()
+            ?: normalized.toDoubleOrNull()
+                ?.takeIf { it.isFinite() }
+                ?.let { value ->
+                    when {
+                        value >=
+                            Long.MAX_VALUE.toDouble() ->
+                            Long.MAX_VALUE
+                        value <=
+                            Long.MIN_VALUE.toDouble() ->
+                            Long.MIN_VALUE
+                        else -> value.toLong()
+                    }
+                }
+    }
+    internal fun parseBoundedStampText(text: String): Long? {
+        var index = 0
+        return parseBoundedStampChars {
+            if (index < text.length) {
+                text[index++]
+            } else {
+                null
+            }
+        }
+    }
+    // Stamp value in raw[start, end) without
+    // copying it — a string stamp past the
+    // 64-char token cap (65+ leading zeros)
+    // judges in place, JSON escapes decoded
+    // on the fly like the real parse.
+    internal fun parseBoundedStampSpan(
+        raw: String,
+        start: Int,
+        end: Int,
+        decodeEscapes: Boolean
+    ): Long? {
+        var index = start
+        return parseBoundedStampChars {
+            if (index >= end) {
+                null
+            } else if (decodeEscapes &&
+                raw[index] == '\\' &&
+                index + 1 < end
+            ) {
+                val e = raw[index + 1]
+                when (e) {
+                    'u' -> {
+                        val code =
+                            if (index + 5 < end) {
+                                raw.substring(
+                                    index + 2,
+                                    index + 6
+                                ).toIntOrNull(16)
+                            } else {
+                                null
+                            }
+                        index += 6
+                        code?.toChar() ?: '\u0000'
+                    }
+                    'n' -> {
+                        index += 2
+                        '\n'
+                    }
+                    't' -> {
+                        index += 2
+                        '\t'
+                    }
+                    'r' -> {
+                        index += 2
+                        '\r'
+                    }
+                    'b' -> {
+                        index += 2
+                        '\b'
+                    }
+                    'f' -> {
+                        index += 2
+                        '\u000C'
+                    }
+                    else -> {
+                        index += 2
+                        e
+                    }
+                }
+            } else {
+                raw[index++]
+            }
+        }
+    }
+
     // Round 45 Area C: structural bounded stamp scan
     // of a JSON raw — field-name tokens at exactly
     // [fieldDepth] only, string contents consumed
@@ -269,248 +543,15 @@ internal object OrderedIdListStore {
         var parentSeq = 0
         fun currentParent(): Int =
             bracketStack.lastOrNull { it > 0 } ?: 0
-        // Round 47 Area C: leading zeros are not
-        // significant digits. A stamp written
-        // 000...0<millis> (32+ zeros, numeric or
-        // string) read 0 here while optLong in
-        // the real parse read the millis, so a
-        // fresh slot/record ranked stale whole.
-        // The judge streams decoded chars, skips
-        // leading zeros in the integer and
-        // exponent parts, and bounds only the
-        // SIGNIFICANT digits (32 integer / 32
-        // fraction / 10 exponent) — a mega zero
-        // run inside the scan limit never copies
-        // and never rejects on length alone.
-        fun parseStampChars(
-            next: () -> Char?
-        ): Long? {
-            var state = 0
-            var negative = false
-            var intDigits = 0
-            val intSignificant = StringBuilder()
-            var intOverflow = false
-            var fracDigits = 0
-            val frac = StringBuilder()
-            var expNegative = false
-            var expDigits = 0
-            val expSignificant = StringBuilder()
-            var expOverflow = false
-            fun intDigit(c: Char) {
-                intDigits++
-                if (intSignificant.isEmpty() &&
-                    c == '0'
-                ) {
-                    return
-                }
-                if (intSignificant.length < 32) {
-                    intSignificant.append(c)
-                } else {
-                    intOverflow = true
-                }
-            }
-            fun expDigit(c: Char) {
-                expDigits++
-                if (expSignificant.isEmpty() &&
-                    c == '0'
-                ) {
-                    return
-                }
-                if (expSignificant.length < 10) {
-                    expSignificant.append(c)
-                } else {
-                    expOverflow = true
-                }
-            }
-            while (true) {
-                val c = next() ?: break
-                when (state) {
-                    0 -> when {
-                        c.isWhitespace() -> Unit
-                        c == '+' -> state = 1
-                        c == '-' -> {
-                            negative = true
-                            state = 1
-                        }
-                        c in '0'..'9' -> {
-                            intDigit(c)
-                            state = 2
-                        }
-                        c == '.' -> state = 3
-                        else -> return null
-                    }
-                    1 -> when {
-                        c in '0'..'9' -> {
-                            intDigit(c)
-                            state = 2
-                        }
-                        c == '.' -> state = 3
-                        else -> return null
-                    }
-                    2 -> when {
-                        c in '0'..'9' -> intDigit(c)
-                        c == '.' -> state = 3
-                        c == 'e' || c == 'E' -> state = 4
-                        c.isWhitespace() -> state = 7
-                        else -> return null
-                    }
-                    3 -> when {
-                        c in '0'..'9' -> {
-                            fracDigits++
-                            if (frac.length < 32) {
-                                frac.append(c)
-                            }
-                        }
-                        (c == 'e' || c == 'E') &&
-                            intDigits + fracDigits > 0 ->
-                            state = 4
-                        c.isWhitespace() &&
-                            intDigits + fracDigits > 0 ->
-                            state = 7
-                        else -> return null
-                    }
-                    4 -> when {
-                        c == '+' -> state = 5
-                        c == '-' -> {
-                            expNegative = true
-                            state = 5
-                        }
-                        c in '0'..'9' -> {
-                            expDigit(c)
-                            state = 6
-                        }
-                        else -> return null
-                    }
-                    5 -> when {
-                        c in '0'..'9' -> {
-                            expDigit(c)
-                            state = 6
-                        }
-                        else -> return null
-                    }
-                    6 -> when {
-                        c in '0'..'9' -> expDigit(c)
-                        c.isWhitespace() -> state = 7
-                        else -> return null
-                    }
-                    else -> if (!c.isWhitespace()) {
-                        return null
-                    }
-                }
-            }
-            if (state !in setOf(2, 3, 6, 7) ||
-                intDigits + fracDigits == 0 ||
-                intOverflow || expOverflow
-            ) {
-                return null
-            }
-            val normalized = buildString {
-                if (negative) append('-')
-                append(
-                    intSignificant.ifEmpty { "0" }
-                )
-                val fracTrimmed =
-                    frac.toString().trimEnd('0')
-                if (fracTrimmed.isNotEmpty()) {
-                    append('.')
-                    append(fracTrimmed)
-                }
-                if (expDigits > 0) {
-                    append('e')
-                    if (expNegative) append('-')
-                    append(
-                        expSignificant.ifEmpty { "0" }
-                    )
-                }
-            }
-            return normalized.toLongOrNull()
-                ?: normalized.toDoubleOrNull()
-                    ?.takeIf { it.isFinite() }
-                    ?.let { value ->
-                        when {
-                            value >=
-                                Long.MAX_VALUE.toDouble() ->
-                                Long.MAX_VALUE
-                            value <=
-                                Long.MIN_VALUE.toDouble() ->
-                                Long.MIN_VALUE
-                            else -> value.toLong()
-                        }
-                    }
-        }
-        fun parseAsciiStamp(text: String): Long? {
-            var index = 0
-            return parseStampChars {
-                if (index < text.length) {
-                    text[index++]
-                } else {
-                    null
-                }
-            }
-        }
-        // Stamp value in raw[start, end) without
-        // copying it — a string stamp past the
-        // 64-char token cap (65+ leading zeros)
-        // judges in place, JSON escapes decoded
-        // on the fly like the real parse.
+        fun parseAsciiStamp(text: String): Long? =
+            parseBoundedStampText(text)
         fun parseStampSpan(
             start: Int,
             end: Int,
             decodeEscapes: Boolean
-        ): Long? {
-            var index = start
-            return parseStampChars {
-                if (index >= end) {
-                    null
-                } else if (decodeEscapes &&
-                    raw[index] == '\\' &&
-                    index + 1 < end
-                ) {
-                    val e = raw[index + 1]
-                    when (e) {
-                        'u' -> {
-                            val code =
-                                if (index + 5 < end) {
-                                    raw.substring(
-                                        index + 2,
-                                        index + 6
-                                    ).toIntOrNull(16)
-                                } else {
-                                    null
-                                }
-                            index += 6
-                            code?.toChar() ?: '\u0000'
-                        }
-                        'n' -> {
-                            index += 2
-                            '\n'
-                        }
-                        't' -> {
-                            index += 2
-                            '\t'
-                        }
-                        'r' -> {
-                            index += 2
-                            '\r'
-                        }
-                        'b' -> {
-                            index += 2
-                            '\b'
-                        }
-                        'f' -> {
-                            index += 2
-                            '\u000C'
-                        }
-                        else -> {
-                            index += 2
-                            e
-                        }
-                    }
-                } else {
-                    raw[index++]
-                }
-            }
-        }
+        ): Long? = parseBoundedStampSpan(
+            raw, start, end, decodeEscapes
+        )
         // String token at [start] (a quote): decoded
         // content (null past 64 chars) to end index.
         // Round 46 Area C: cheaper — scan to the
@@ -3371,6 +3412,30 @@ object AnnouncementParser {
         else -> value.coerceIn(MIN_TIMESTAMP_MILLIS, MAX_TIMESTAMP_MILLIS)
     }
 
+    // Firestore Timestamp map shape
+    // {seconds, nanoseconds} (or the
+    // _seconds/_nanoseconds export twins),
+    // shared by the Map and JSONObject forms.
+    // Bound seconds BEFORE multiplying
+    // (overflow) and nanoseconds to a real
+    // sub-second part. Null = no usable
+    // seconds; the caller takes its default.
+    private fun firestoreSecondsMillis(
+        secondsRaw: Long?,
+        nanosRaw: Long
+    ): Long? {
+        if (secondsRaw == null || secondsRaw <= 0L) {
+            return null
+        }
+        val seconds = secondsRaw.coerceIn(
+            MIN_TIMESTAMP_MILLIS / 1000L,
+            MAX_TIMESTAMP_MILLIS / 1000L
+        )
+        return seconds * 1000L +
+            (nanosRaw.coerceIn(0L, 999_999_999L) /
+                1_000_000L)
+    }
+
     internal fun parseTimestampMillis(
         raw: Any?,
         defaultMillis: Long,
@@ -3402,19 +3467,46 @@ object AnnouncementParser {
                 }
             }
             is Map<*, *> -> {
-                val secondsRaw = (raw["seconds"] as? Number)?.toLong()
-                    ?: (raw["_seconds"] as? Number)?.toLong()
-                if (secondsRaw != null && secondsRaw > 0L) {
-                    // Bound seconds BEFORE multiplying (overflow)
-                    // and nanoseconds to a real sub-second part.
-                    val seconds = secondsRaw.coerceIn(
-                        MIN_TIMESTAMP_MILLIS / 1000L, MAX_TIMESTAMP_MILLIS / 1000L
-                    )
-                    val nanosRaw = (raw["nanoseconds"] as? Number)?.toLong()
-                        ?: (raw["_nanoseconds"] as? Number)?.toLong()
+                val parsedMap = firestoreSecondsMillis(
+                    (raw["seconds"] as? Number)?.toLong()
+                        ?: (raw["_seconds"] as? Number)
+                            ?.toLong(),
+                    (raw["nanoseconds"] as? Number)
+                        ?.toLong()
+                        ?: (raw["_nanoseconds"] as? Number)
+                            ?.toLong()
                         ?: 0L
-                    seconds * 1000L +
-                        (nanosRaw.coerceIn(0L, 999_999_999L) / 1_000_000L)
+                )
+                if (parsedMap != null) {
+                    parsedMap
+                } else {
+                    usedDefault = true
+                    defaultMillis
+                }
+            }
+            // Round 48 Area C: the Firestore-map
+            // shape inside stored JSON is a
+            // JSONObject, not a Map -- endsAt
+            // {"seconds":<future>} reloaded
+            // EXPIRED (fail-closed default 0) and
+            // startsAt {"seconds":<future>} read
+            // start 0, though the same shape as a
+            // cloud Map parsed whole. Same
+            // seconds/nanoseconds judge.
+            is JSONObject -> {
+                val parsedObject = firestoreSecondsMillis(
+                    (raw.opt("seconds") as? Number)
+                        ?.toLong()
+                        ?: (raw.opt("_seconds") as? Number)
+                            ?.toLong(),
+                    (raw.opt("nanoseconds") as? Number)
+                        ?.toLong()
+                        ?: (raw.opt("_nanoseconds")
+                            as? Number)?.toLong()
+                        ?: 0L
+                )
+                if (parsedObject != null) {
+                    parsedObject
                 } else {
                     usedDefault = true
                     defaultMillis

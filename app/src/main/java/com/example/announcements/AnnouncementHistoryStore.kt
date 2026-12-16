@@ -275,22 +275,359 @@ object AnnouncementHistoryStore {
     // nested announcement field did), read a string
     // stamp as 0 though optLong coerces it in the
     // real parse, and overflowed on non-ASCII
-    // digits. Depth-2 field tokens only, ASCII
-    // digits, string stamps coerced, scan bounded
-    // by [maxScanChars] (see boundedJsonFieldStampMax).
+    // digits. ASCII digits, string stamps coerced,
+    // scan bounded by [maxScanChars].
+    // Round 48 Area C: the stamp's OWN entry must
+    // cheap-gate valid (storable canonical id +
+    // a non-blank title or body, the
+    // cheapCandidateAnnouncementId judge) before
+    // its stamp ranks the slot — a fresh stamp on
+    // an unstorable-id / blank entry ranked the
+    // slot fresh whole, and 500 such slots (each
+    // carrying stale valid ids) filled the 5,000
+    // allKnown cap before a genuine fresh slot
+    // behind them was ever processed. The scan
+    // associates each recordedAtMillis with its
+    // entry's announcement object, streaming
+    // (mega title/body/id strings never copy:
+    // title/body judge non-blank in place, the
+    // id collects trimmed and bounded), last
+    // duplicate key wins like org.json, and a
+    // scan truncated inside an entry still
+    // counts the fields already proven.
     internal fun cheapHistorySlotRecency(
         raw: String,
         nowMillis: Long,
         maxScanChars: Int = raw.length
     ): Long {
         if (raw.length > 4_000_000) return 0L
-        val stamp = OrderedIdListStore
-            .boundedJsonFieldStampMax(
-                raw, setOf("recordedAtMillis"),
-                fieldDepth = 2,
-                maxScanChars = maxScanChars
-            )["recordedAtMillis"] ?: return 0L
-        return boundedRecordedAtMillis(stamp, nowMillis)
+        val limit = minOf(
+            raw.length, maxScanChars.coerceAtLeast(0)
+        )
+        var index = 0
+        var best = 0L
+
+        class EntryState {
+            var stamp: Long? = null
+            var id: String? = null
+            var titleNonBlank = false
+            var bodyNonBlank = false
+        }
+
+        fun skipWs() {
+            while (index < limit &&
+                raw[index].isWhitespace()
+            ) {
+                index++
+            }
+        }
+
+        // String token at index (a quote): decoded
+        // chars stream to [onChar]; true when the
+        // closing quote was reached inside the
+        // scan limit.
+        fun scanString(
+            onChar: (Char) -> Unit
+        ): Boolean {
+            index++ // opening quote
+            while (index < limit) {
+                val c = raw[index]
+                when {
+                    c == '"' -> {
+                        index++
+                        return true
+                    }
+                    c == '\\' -> {
+                        if (index + 1 >= limit) {
+                            index = limit
+                            return false
+                        }
+                        val e = raw[index + 1]
+                        if (e == 'u') {
+                            if (index + 6 > limit) {
+                                index = limit
+                                return false
+                            }
+                            val code = raw.substring(
+                                index + 2, index + 6
+                            ).toIntOrNull(16)
+                            onChar(
+                                code?.toChar() ?: '\u0000'
+                            )
+                            index += 6
+                        } else {
+                            onChar(
+                                when (e) {
+                                    'n' -> '\n'
+                                    't' -> '\t'
+                                    'r' -> '\r'
+                                    'b' -> '\b'
+                                    'f' -> '\u000C'
+                                    else -> e
+                                }
+                            )
+                            index += 2
+                        }
+                    }
+                    else -> {
+                        onChar(c)
+                        index++
+                    }
+                }
+            }
+            return false
+        }
+
+        fun scanKey(): String? {
+            if (index >= limit || raw[index] != '"') {
+                return null
+            }
+            val sb = StringBuilder()
+            var tooLong = false
+            scanString { c ->
+                if (sb.length < 64) {
+                    sb.append(c)
+                } else {
+                    tooLong = true
+                }
+            }
+            return if (tooLong) null else sb.toString()
+        }
+
+        // Skip one JSON value structurally.
+        fun skipValue() {
+            skipWs()
+            if (index >= limit) return
+            when (raw[index]) {
+                '"' -> scanString { }
+                '{', '[' -> {
+                    var depth = 0
+                    while (index < limit) {
+                        when (raw[index]) {
+                            '"' -> scanString { }
+                            '{', '[' -> {
+                                depth++
+                                index++
+                            }
+                            '}', ']' -> {
+                                depth--
+                                index++
+                                if (depth == 0) return
+                            }
+                            else -> index++
+                        }
+                    }
+                }
+                else -> {
+                    while (index < limit &&
+                        raw[index] !in ",}]" &&
+                        !raw[index].isWhitespace()
+                    ) {
+                        index++
+                    }
+                }
+            }
+        }
+
+        // recordedAtMillis value: numeric or
+        // string-numeric, judged by the shared
+        // bounded stamp parser in place; a
+        // non-scalar is 0, like optLong.
+        fun parseStampValue(): Long {
+            skipWs()
+            if (index >= limit) return 0L
+            return when {
+                raw[index] == '"' -> {
+                    val contentStart = index + 1
+                    val complete = scanString { }
+                    val contentEnd = if (complete) {
+                        index - 1
+                    } else {
+                        limit
+                    }
+                    OrderedIdListStore
+                        .parseBoundedStampSpan(
+                            raw, contentStart,
+                            contentEnd, true
+                        ) ?: 0L
+                }
+                raw[index] in "+-.0123456789" -> {
+                    val start = index
+                    while (index < limit &&
+                        raw[index] !in ",}]" &&
+                        !raw[index].isWhitespace()
+                    ) {
+                        index++
+                    }
+                    OrderedIdListStore
+                        .parseBoundedStampSpan(
+                            raw, start, index, false
+                        ) ?: 0L
+                }
+                else -> {
+                    skipValue()
+                    0L
+                }
+            }
+        }
+
+        // Trimmed id, collected bounded: a mega
+        // padded id never copies whole, and an
+        // id past the storable bound (or cut by
+        // the scan limit) is no id at all.
+        fun parseIdValue(): String? {
+            skipWs()
+            if (index >= limit || raw[index] != '"') {
+                skipValue()
+                return null
+            }
+            val sb = StringBuilder()
+            var started = false
+            var pendingWs = 0
+            var overlong = false
+            val complete = scanString { c ->
+                when {
+                    !started -> if (!c.isWhitespace()) {
+                        started = true
+                        sb.append(c)
+                    }
+                    c.isWhitespace() -> pendingWs++
+                    sb.length + pendingWs + 1 > 1_600 ->
+                        overlong = true
+                    else -> {
+                        repeat(pendingWs) {
+                            sb.append(' ')
+                        }
+                        pendingWs = 0
+                        sb.append(c)
+                    }
+                }
+            }
+            return if (!complete || overlong) {
+                null
+            } else {
+                sb.toString()
+            }
+        }
+
+        fun parseNonBlankValue(): Boolean {
+            skipWs()
+            if (index >= limit || raw[index] != '"') {
+                skipValue()
+                return false
+            }
+            var nonBlank = false
+            scanString { c ->
+                if (!c.isWhitespace()) nonBlank = true
+            }
+            return nonBlank
+        }
+
+        // Object body loop shared by the entry
+        // and announcement objects: [onField]
+        // consumes each value.
+        fun scanObjectFields(
+            onField: (String?) -> Unit
+        ) {
+            index++ // '{'
+            while (index < limit) {
+                skipWs()
+                if (index >= limit) return
+                when (raw[index]) {
+                    '}' -> {
+                        index++
+                        return
+                    }
+                    ',' -> index++
+                    '"' -> {
+                        val key = scanKey()
+                        skipWs()
+                        if (index < limit &&
+                            raw[index] == ':'
+                        ) {
+                            index++
+                        }
+                        onField(key)
+                    }
+                    else -> index++
+                }
+            }
+        }
+
+        fun parseEntry(): EntryState {
+            val entry = EntryState()
+            scanObjectFields { key ->
+                when (key) {
+                    "announcement" -> {
+                        // Last announcement wins.
+                        entry.id = null
+                        entry.titleNonBlank = false
+                        entry.bodyNonBlank = false
+                        skipWs()
+                        if (index < limit &&
+                            raw[index] == '{'
+                        ) {
+                            scanObjectFields { inner ->
+                                when (inner) {
+                                    "id" -> entry.id =
+                                        parseIdValue()
+                                    "title" ->
+                                        entry.titleNonBlank =
+                                            parseNonBlankValue()
+                                    "body" ->
+                                        entry.bodyNonBlank =
+                                            parseNonBlankValue()
+                                    else -> skipValue()
+                                }
+                            }
+                        } else {
+                            skipValue()
+                        }
+                    }
+                    "recordedAtMillis" ->
+                        entry.stamp = parseStampValue()
+                    else -> skipValue()
+                }
+            }
+            return entry
+        }
+
+        fun evaluate(entry: EntryState) {
+            val stamp = entry.stamp ?: return
+            if (stamp <= best) return
+            val rawId = entry.id ?: return
+            if (rawId.isEmpty()) return
+            val id = MilestoneAnnouncementManager
+                .canonicalMilestoneId(rawId) ?: rawId
+            if (!OrderedIdListStore
+                    .isStorableAnnouncementId(id)
+            ) {
+                return
+            }
+            if (!entry.titleNonBlank &&
+                !entry.bodyNonBlank
+            ) {
+                return
+            }
+            best = stamp
+        }
+
+        skipWs()
+        if (index >= limit || raw[index] != '[') {
+            return 0L
+        }
+        index++
+        while (index < limit) {
+            skipWs()
+            if (index >= limit) break
+            when (raw[index]) {
+                ']' -> break
+                ',' -> index++
+                '{' -> evaluate(parseEntry())
+                else -> skipValue()
+            }
+        }
+        return boundedRecordedAtMillis(best, nowMillis)
     }
 
     // Round 46 Area C: fair per-slot scan

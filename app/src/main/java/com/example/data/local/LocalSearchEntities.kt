@@ -285,7 +285,13 @@ internal fun stripArabicDiacritics(text: String): String =
                     ch.code == 0x200E || ch.code == 0x200F ||
                     ch.code in 0x202A..0x202E ||
                     ch.code in 0x2066..0x2069 ||
-                    ch.code == 0xFE0E || ch.code == 0xFE0F ||
+                    // Round 48 Area C: the WHOLE BMP
+                    // variation-selector block drops,
+                    // not only FE0E/FE0F — طالب\uFE00ہ
+                    // read boys (طالب alone), م\uFE00حل
+                    // missed guide and ش\uFE00رح
+                    // imported non-canonical.
+                    ch.code in 0xFE00..0xFE0F ||
                     ch.code == 0x0621 || // ء bare hamza
                     // Round 31 Area C (P4): high hamza ٴ
                     // drops like ء; Latin combining marks
@@ -1045,7 +1051,11 @@ internal fun ordinalPairBookVolumeNumbers(
                                     it == '\u2012' ||
                                     it == '\u2015' ||
                                     it == '\uFE63' ||
-                                    it == '\uFF0D'
+                                    it == '\uFF0D' ||
+                                    // Round 48 Area C:
+                                    // U+2043 hyphen bullet
+                                    // is a range too.
+                                    it == '\u2043'
                             }
                     if ((rangePending || hyphenRange) &&
                         values.isNotEmpty()
