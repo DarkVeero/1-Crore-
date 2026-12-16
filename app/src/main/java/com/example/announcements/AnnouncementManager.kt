@@ -7532,7 +7532,7 @@ object AnnouncementScheduleStore {
     private fun canonicalGuardId(announcementId: String): String =
         MilestoneAnnouncementManager.canonicalMilestoneId(announcementId) ?: announcementId
 
-    fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = false) {
+    fun markPushDispatched(context: Context, announcementId: String, versionMillis: Long = 0L, syncCommit: Boolean = true) {
         AnnouncementStoreLock.withLock {
         // Round 37 Area C (F4): the dispatched set had
         // no length bound at all — an over-bound id
@@ -8089,6 +8089,111 @@ object AnnouncementScheduleStore {
 }
 
 /**
+ * Owner rule (16 Dec 2026): the weekly risala (booklet)
+ * announcement shows at most ONCE per PKT day, only on the
+ * launch day (Jumma) and the three days after it (Hafta,
+ * Itwaar, Somwaar) — from Mangal it never shows again, online
+ * or offline. The risala job writes TWO docs for one booklet
+ * (`weekly_risala_<slug>` on launch day and
+ * `weekly_risala_<slug>_reminder` a day later, each with a
+ * 7-day window and no showOnce/cap fields), so the two docs
+ * are one family here: impressions and acted-on are judged
+ * across both, or the reminder repeats the same day the main
+ * doc already showed. Pure logic — no Android state — so the
+ * window/cap rules are unit-testable as-is.
+ */
+internal object RisalaAnnouncementPolicy {
+    private const val RISALA_ID_PREFIX = "weekly_risala_"
+    private const val REMINDER_SUFFIX = "_reminder"
+    private const val RISALA_TITLE = "Weekly Booklet Announced"
+
+    /** Launch day + the 3 days after it; day +4 (Mangal) is band. */
+    const val WINDOW_DAYS_AFTER_LAUNCH = 3L
+
+    fun isRisalaAnnouncement(announcement: AnnouncementItem): Boolean =
+        announcement.id.startsWith(RISALA_ID_PREFIX) ||
+            announcement.title.trim().equals(RISALA_TITLE, ignoreCase = true)
+
+    /** Main doc id for a risala family (reminder -> main). */
+    fun familyId(announcementId: String): String =
+        announcementId.removeSuffix(REMINDER_SUFFIX)
+
+    /** The OTHER doc of the family (main -> reminder and back). */
+    fun siblingId(announcementId: String): String =
+        if (announcementId.endsWith(REMINDER_SUFFIX)) {
+            familyId(announcementId)
+        } else {
+            announcementId + REMINDER_SUFFIX
+        }
+
+    /**
+     * Launch instant of the booklet this doc belongs to. The
+     * reminder doc starts 24h after launch, so its start is
+     * shifted back a day; the main doc starts at launch.
+     * 0 = unknown (legacy/manual doc without a start).
+     */
+    fun launchDayMillis(announcement: AnnouncementItem): Long {
+        val start = announcement.effectiveStartAtMillis
+        if (start <= 0L) return 0L
+        return if (announcement.id.endsWith(REMINDER_SUFFIX)) {
+            start - AnnouncementItem.ONE_DAY_MILLIS
+        } else {
+            start
+        }
+    }
+
+    private fun pktDate(epochMillis: Long): LocalDate {
+        val safe = epochMillis.coerceIn(
+            AnnouncementParser.MIN_TIMESTAMP_MILLIS,
+            AnnouncementParser.MAX_TIMESTAMP_MILLIS
+        )
+        return Instant.ofEpochMilli(safe)
+            .atZone(ZoneId.of("Asia/Karachi")).toLocalDate()
+    }
+
+    /**
+     * True only inside the launch window AND not yet shown
+     * today (PKT). [familyImpressionTimestamps] are the shows
+     * of BOTH docs of the family (popup + push + direct).
+     * Unknown launch (no start on the doc): the window anchors
+     * on the first day it was actually shown, or today when it
+     * has never shown — so it still dies 3 days after its
+     * first show instead of living out a 7-day doc window.
+     */
+    fun isEligibleDay(
+        announcement: AnnouncementItem,
+        nowMillis: Long,
+        familyImpressionTimestamps: List<Long>
+    ): Boolean {
+        val today = pktDate(nowMillis)
+        val launchMillis = launchDayMillis(announcement)
+        val anchor = when {
+            launchMillis > 0L -> pktDate(launchMillis)
+            familyImpressionTimestamps.isNotEmpty() ->
+                pktDate(familyImpressionTimestamps.minOrNull() ?: nowMillis)
+            else -> today
+        }
+        if (today.isBefore(anchor) ||
+            today.isAfter(anchor.plusDays(WINDOW_DAYS_AFTER_LAUNCH))
+        ) {
+            return false
+        }
+        return familyImpressionTimestamps.none { pktDate(it) == today }
+    }
+
+    /** Window over (Mangal onwards) — for the tray-tap refusal. */
+    fun isWindowExpired(
+        announcement: AnnouncementItem,
+        nowMillis: Long
+    ): Boolean {
+        val launchMillis = launchDayMillis(announcement)
+        if (launchMillis <= 0L) return false
+        return pktDate(nowMillis)
+            .isAfter(pktDate(launchMillis).plusDays(WINDOW_DAYS_AFTER_LAUNCH))
+    }
+}
+
+/**
  * Enforces app-open-only announcement frequency limits per user across ALL announcements
  * as well as per-announcement history, scheduled time windows, and audience targeting:
  * - Only inside [effectiveStartAtMillis, endAtMillis] window (never before scheduledAtMillis).
@@ -8245,12 +8350,33 @@ object AnnouncementFrequencyStore {
         userId: String,
         announcement: AnnouncementItem
     ): Boolean {
-        if (!announcement.showOnce) return false
+        // Owner rule (16 Dec 2026): show-once is pakka for EVERY
+        // announcement, not only showOnce docs — a tray tap after
+        // the popup already showed must not pop it up again. The
+        // risala family is exempt: its cap is once-a-day for 3
+        // days, and tapping its tray notification to reach the
+        // Download button is the user asking, not a repeat.
+        if (RisalaAnnouncementPolicy.isRisalaAnnouncement(announcement)) {
+            return false
+        }
         val record = readRecord(context, userId, announcement.id)
+        // A showOnce doc keeps the old promise: a push post is
+        // its one show, the tap does not re-pop it. Every other
+        // announcement: the tap opens the popup once (the user
+        // asking, button reachable) and is refused only after
+        // that popup already showed — a push stamp alone
+        // (lastSeenVersionMillis) must not refuse it.
+        if (announcement.showOnce) {
+            return if (announcement.updatedAtMillis > 0L) {
+                record.lastSeenVersionMillis >= announcement.updatedAtMillis
+            } else {
+                record.impressionTimestamps.isNotEmpty()
+            }
+        }
         return if (announcement.updatedAtMillis > 0L) {
-            record.lastSeenVersionMillis >= announcement.updatedAtMillis
+            record.popupSeenVersionMillis >= announcement.updatedAtMillis
         } else {
-            record.impressionTimestamps.isNotEmpty()
+            record.popupShownAtMillis > 0L
         }
     }
 
@@ -8264,7 +8390,12 @@ object AnnouncementFrequencyStore {
     // Messages History. Audience is checked here too: the tap path
     // used to pop up targeted announcements for anyone who tapped.
     enum class DirectTapRefusal {
-        NONE, PAUSED, FUTURE, EXPIRED, ALREADY_SHOWN, WRONG_AUDIENCE
+        NONE, PAUSED, FUTURE, EXPIRED, ALREADY_SHOWN, WRONG_AUDIENCE,
+        // Risala window closed (Mangal onwards): refuse the
+        // popup, but do NOT tombstone — EXPIRED would also purge
+        // the Messages History entry, and the booklet archive
+        // row is not the owner's "band" to delete.
+        WINDOW_CLOSED
     }
 
     fun directTapRefusal(
@@ -8280,6 +8411,11 @@ object AnnouncementFrequencyStore {
             DirectTapRefusal.FUTURE
         !announcement.active -> DirectTapRefusal.PAUSED
         isShowOnceExpired(announcement, nowMillis) -> DirectTapRefusal.EXPIRED
+        // Owner rule (16 Dec 2026): a risala tray tap from Mangal
+        // onwards must not resurrect the booklet popup.
+        RisalaAnnouncementPolicy.isRisalaAnnouncement(announcement) &&
+            RisalaAnnouncementPolicy.isWindowExpired(announcement, nowMillis) ->
+            DirectTapRefusal.WINDOW_CLOSED
         hasShownVersion -> DirectTapRefusal.ALREADY_SHOWN
         !isAudienceEligible(announcement, audienceContext, nowMillis, zoneId) ->
             DirectTapRefusal.WRONG_AUDIENCE
@@ -8295,7 +8431,9 @@ object AnnouncementFrequencyStore {
         announcement: AnnouncementItem
     ) {
         AnnouncementStoreLock.withLock {
-        if (!announcement.showOnce) return
+        // Owner rule (16 Dec 2026): every announcement's seen
+        // state is stamped on a direct show, not only showOnce
+        // docs — this stamp is what stops the repeat.
         val current = readRecord(context, userId, announcement.id)
         val nowMillis = System.currentTimeMillis()
         // Stamped docs: the version stamp alone is the proof of show.
@@ -8303,7 +8441,12 @@ object AnnouncementFrequencyStore {
         // record one impression instead — the same fallback the
         // show-once gate in isEligibleToShow uses. No global record
         // is touched either way: the shared budget is unaffected.
-        val updatedTimestamps = if (announcement.updatedAtMillis > 0L) {
+        // A risala direct show must also land an impression:
+        // the once-a-day cap reads impressions, so a tray-tap
+        // show without one let the popup repeat the same day.
+        val updatedTimestamps = if (announcement.updatedAtMillis > 0L &&
+            !RisalaAnnouncementPolicy.isRisalaAnnouncement(announcement)
+        ) {
             current.impressionTimestamps
         } else {
             (current.impressionTimestamps + nowMillis).filter { it >= nowMillis - SEVEN_DAYS_MILLIS }
@@ -8322,7 +8465,13 @@ object AnnouncementFrequencyStore {
                 // then broke and the announcement showed again.
                 lastShownAtMillis = maxOf(current.lastShownAtMillis, nowMillis),
                 lastShownAtElapsedRealtime = SystemClock.elapsedRealtime(),
-                lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, announcement.updatedAtMillis)
+                lastSeenVersionMillis = maxOf(current.lastSeenVersionMillis, announcement.updatedAtMillis),
+                // The popup itself showed (direct tray-tap show):
+                // the next tap is the repeat that must refuse.
+                popupSeenVersionMillis = maxOf(
+                    current.popupSeenVersionMillis, announcement.updatedAtMillis
+                ),
+                popupShownAtMillis = maxOf(current.popupShownAtMillis, nowMillis)
             )
         )
         }
@@ -8633,6 +8782,54 @@ object AnnouncementFrequencyStore {
             return false
         }
 
+        // Owner rule (16 Dec 2026): koi announcement bar bar nahi.
+        // The weekly risala is the one exception with its own
+        // rhythm — once per PKT day, launch day + 3 days only
+        // (Jumma -> Hafta/Itwaar/Somwaar, Mangal se band), judged
+        // across the main + reminder docs as one family, offline
+        // included (this gate reads only local state). Every
+        // other announcement is show-once per version: after one
+        // show (popup or push, either stamps the version) it
+        // never shows again until an edit mints a new version —
+        // the Fix 109 correction path. Dismissing no longer
+        // re-arms it after 10 minutes.
+        val isRisala = RisalaAnnouncementPolicy
+            .isRisalaAnnouncement(announcement)
+        if (isRisala) {
+            // BOTH docs of the family, whichever one is being
+            // judged: reading only the main record here meant a
+            // reminder push/show earlier today (or a Download
+            // tap on the reminder) never blocked the main doc,
+            // so the same booklet showed twice in one day.
+            val siblingRecord = readRecord(
+                context, userId,
+                RisalaAnnouncementPolicy.siblingId(announcement.id)
+            )
+            // Download tap on either doc ends the family.
+            if (record.actedOn || siblingRecord.actedOn) {
+                return false
+            }
+            if (!RisalaAnnouncementPolicy.isEligibleDay(
+                    announcement = announcement,
+                    nowMillis = nowMillis,
+                    familyImpressionTimestamps =
+                        record.impressionTimestamps +
+                            siblingRecord.impressionTimestamps
+                )
+            ) {
+                return false
+            }
+        } else {
+            val shownThisVersion = if (announcement.updatedAtMillis > 0L) {
+                record.lastSeenVersionMillis >= announcement.updatedAtMillis
+            } else {
+                record.impressionTimestamps.isNotEmpty()
+            }
+            if (shownThisVersion) {
+                return false
+            }
+        }
+
         // Fix 297 (owner order 4 Dec 2026: "sirf ek martaba" option):
         // a show-once announcement is eligible only on its start day,
         // and only until this version has been shown once. After one
@@ -8641,7 +8838,7 @@ object AnnouncementFrequencyStore {
         // included. isEligibleForPush delegates here, so the gate
         // covers both the popup and the push. The start day is the
         // PKT calendar day (Fix 298), not UTC.
-        if (announcement.showOnce) {
+        if (announcement.showOnce && !isRisala) {
             // Round 3 Area C: unknown start (<= 0) is consistent
             // with isShowOnceExpired / the direct-tap path — it
             // never blocks on the day check (the version/impression
@@ -9045,7 +9242,13 @@ object AnnouncementFrequencyStore {
                 // Fix 109: this version has now been seen — later checks
                 // treat it as the current version (caps + actedOn apply
                 // again until the next edit stamps a newer one).
-                lastSeenVersionMillis = maxOf(currentDoc.lastSeenVersionMillis, announcement.updatedAtMillis)
+                lastSeenVersionMillis = maxOf(currentDoc.lastSeenVersionMillis, announcement.updatedAtMillis),
+                // The auto popup showed: a tray tap after this is
+                // the repeat that must refuse (hasShownVersion).
+                popupSeenVersionMillis = maxOf(
+                    currentDoc.popupSeenVersionMillis, announcement.updatedAtMillis
+                ),
+                popupShownAtMillis = maxOf(currentDoc.popupShownAtMillis, nowMillis)
             )
         )
         if (announcement.isUrgent) {
@@ -9234,7 +9437,16 @@ object AnnouncementFrequencyStore {
         // the refresh clear needs the acted-on version separately. 0 =
         // acted on an unstamped/unknown version: any stamped version counts
         // as not-yet-acted-on.
-        val actedOnVersionMillis: Long = 0L
+        val actedOnVersionMillis: Long = 0L,
+        // Owner rule (16 Dec 2026): the highest version shown as
+        // a POPUP (auto popup or tray-tap direct show), and when.
+        // lastSeenVersionMillis also stamps on a PUSH post, so
+        // judging the tray tap by it refused every tap on a
+        // pushed announcement — the popup (and its button) was
+        // unreachable from the notification. The tap is refused
+        // only after the popup itself already showed.
+        val popupSeenVersionMillis: Long = 0L,
+        val popupShownAtMillis: Long = 0L
     )
 
     private data class GlobalStoredRecord(
@@ -9322,6 +9534,7 @@ object AnnouncementFrequencyStore {
             "lastShownAtMillis", "dismissedAtMillis",
             "lastSeenVersionMillis",
             "actedOnVersionMillis",
+            "popupSeenVersionMillis", "popupShownAtMillis",
             "lastShownElapsedRealtime",
             "dismissedAtElapsedRealtime"
         )) {
@@ -9510,6 +9723,16 @@ object AnnouncementFrequencyStore {
                     obj.opt("actedOnVersionMillis")
                 ), nowMillis
             ),
+            popupSeenVersionMillis = boundedVersionStamp(
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("popupSeenVersionMillis")
+                ), nowMillis
+            ),
+            popupShownAtMillis = boundedArrivalStamp(
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("popupShownAtMillis")
+                ), nowMillis
+            ),
             lastShownAtElapsedRealtime = boundedElapsedStamp(
                 OrderedIdListStore.stampValueOrZero(
                     obj.opt("lastShownElapsedRealtime")
@@ -9548,12 +9771,20 @@ object AnnouncementFrequencyStore {
             put("dismissedAtMillis", record.dismissedAtMillis)
             put("lastSeenVersionMillis", record.lastSeenVersionMillis)
             put("actedOnVersionMillis", record.actedOnVersionMillis)
+            put("popupSeenVersionMillis", record.popupSeenVersionMillis)
+            put("popupShownAtMillis", record.popupShownAtMillis)
             put("lastShownElapsedRealtime", record.lastShownAtElapsedRealtime)
             put("dismissedAtElapsedRealtime", record.dismissedAtElapsedRealtime)
         }
+        // Owner rule (16 Dec 2026): seen state persists FORAN.
+        // apply() is an async disk write — process death, force
+        // stop or reboot before the flush lost the show stamp
+        // and the announcement repeated on the next open.
+        // commit() is synchronous; these writes are one small
+        // record per show/dismiss/action, never a hot loop.
         prefs.edit()
             .putString(stateKey(userId, announcementId), obj.toString())
-            .apply()
+            .commit()
         pruneFrequencyRecords(context, userId)
     }
 
@@ -9821,9 +10052,10 @@ object AnnouncementFrequencyStore {
             put("lastShownAtMillis", record.lastShownAtMillis)
             put("lastShownElapsedRealtime", record.lastShownAtElapsedRealtime)
         }
+        // Synchronous like writeRecord — see there.
         prefs.edit()
             .putString(globalStateKey(userId), obj.toString())
-            .apply()
+            .commit()
     }
 
     private fun readPushGlobalRecord(context: Context, userId: String): GlobalStoredRecord {
@@ -9870,8 +10102,9 @@ object AnnouncementFrequencyStore {
             put("lastShownAtMillis", record.lastShownAtMillis)
             put("lastShownElapsedRealtime", record.lastShownAtElapsedRealtime)
         }
+        // Synchronous like writeRecord — see there.
         prefs.edit()
             .putString(pushGlobalStateKey(userId), obj.toString())
-            .apply()
+            .commit()
     }
 }

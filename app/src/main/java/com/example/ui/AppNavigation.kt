@@ -94,8 +94,10 @@ import com.example.announcements.AnnouncementOwnerConfig
 import com.example.data.DuroodRepository
 import com.example.data.local.DailyCountEntity
 import com.example.floating.FloatingCounterManager
+import com.example.groups.GroupRepository
 import com.example.groups.InviteLink
 import com.example.groups.PendingInviteStore
+import com.example.groups.isInviteCodeForJoinedGroup
 import com.example.groups.freshMemberHistoryDays
 import com.example.groups.freshPeriodHistories
 import com.example.groups.memberHistoryRosterValid
@@ -1043,6 +1045,26 @@ internal fun MainTabScaffold(
         if (PendingInviteStore.peek(context, userId = joinUid) != code) {
             return@LaunchedEffect
         }
+        // Owner rule (16 Dec 2026): already a member of this
+        // code's group — handled for good. Clear the pending
+        // invite and persist handled instead of re-joining /
+        // re-prompting on every app open. An explicit manual
+        // code entry still joins if they later leave. The tap
+        // itself still opens the group — a silent no-op read
+        // as a dead link.
+        val joinedGroup = runCatching {
+            GroupRepository.getGroupsForUser(context, joinUid)
+                .firstOrNull { isInviteCodeForJoinedGroup(code, listOf(it.inviteCode)) }
+        }.getOrNull()
+        if (joinedGroup != null) {
+            settledInviteCode = code
+            PendingInviteStore.clear(context, code, userId = joinUid)
+            PendingInviteStore.markInviteHandled(context, code, userId = joinUid)
+            navController.navigate("group_detail/${joinedGroup.id}") {
+                launchSingleTop = true
+            }
+            return@LaunchedEffect
+        }
         pendingInviteJoinInFlight = true
         viewModel.onJoinGroupByCode(
             code,
@@ -1050,6 +1072,9 @@ internal fun MainTabScaffold(
                 pendingInviteJoinInFlight = false
                 settledInviteCode = code
                 PendingInviteStore.clear(context, code, userId = joinUid)
+                // Handled once = never prompt again for this
+                // code (the clipboard may still hold the link).
+                PendingInviteStore.markInviteHandled(context, code, userId = joinUid)
                 // Round 17 Area B P3-2: launchSingleTop —
                 // a duplicate join callback (link tap +
                 // clipboard prompt / recomposition) stacked
@@ -1064,6 +1089,7 @@ internal fun MainTabScaffold(
                 if (shouldClearPendingInvite(err)) {
                     settledInviteCode = code
                     PendingInviteStore.clear(context, code, userId = joinUid)
+                    PendingInviteStore.markInviteHandled(context, code, userId = joinUid)
                 }
             }
         )
@@ -1104,10 +1130,31 @@ internal fun MainTabScaffold(
         // Round 6 P3: dismissal is per account with expiry.
         val clipboardUid = runCatching { Firebase.auth.currentUser?.uid }
             .getOrNull().orEmpty()
-        if (code != null && code != settledInviteCode &&
-            !PendingInviteStore.isClipboardDismissed(context, code, userId = clipboardUid)
-        ) {
-            clipboardInviteCode = code
+        if (code != null && code != settledInviteCode) {
+            // Owner rule (16 Dec 2026): prompt ONCE per code,
+            // ever. Already handled (joined / dismissed /
+            // already member on an earlier open), dismissed
+            // before this rule existed, or already a member
+            // of this code's group (e.g. the link was copied
+            // to share it) — persist handled and never prompt
+            // again. Membership is read from the local group
+            // registry, not uiState, which may not be loaded
+            // yet on cold start.
+            val alreadyMember = runCatching {
+                isInviteCodeForJoinedGroup(
+                    code,
+                    GroupRepository.getGroupsForUser(context, clipboardUid)
+                        .map { it.inviteCode }
+                )
+            }.getOrDefault(false)
+            if (alreadyMember ||
+                PendingInviteStore.isInviteHandled(context, code, userId = clipboardUid) ||
+                PendingInviteStore.isClipboardDismissed(context, code, userId = clipboardUid)
+            ) {
+                PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
+            } else {
+                clipboardInviteCode = code
+            }
         }
     }
     clipboardInviteCode?.let { code ->
@@ -1116,6 +1163,7 @@ internal fun MainTabScaffold(
         AlertDialog(
             onDismissRequest = {
                 PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
+                PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                 clipboardInviteCode = null
             },
             title = { Text("Join group?") },
@@ -1131,6 +1179,7 @@ internal fun MainTabScaffold(
                             // actually lands (or proves invalid below),
                             // so a transient failure can ask again.
                             PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
+                            PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                             navController.navigate("group_detail/${joined.id}") {
                                 launchSingleTop = true
                             }
@@ -1138,6 +1187,7 @@ internal fun MainTabScaffold(
                         onJoinFailed = { err ->
                             if (shouldClearPendingInvite(err)) {
                                 PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
+                                PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                             }
                         }
                     )
@@ -1146,6 +1196,7 @@ internal fun MainTabScaffold(
             dismissButton = {
                 TextButton(onClick = {
                     PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
+                    PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                     clipboardInviteCode = null
                 }) { Text("Not now") }
             }

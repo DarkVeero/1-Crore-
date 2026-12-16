@@ -5478,6 +5478,11 @@ class MainViewModel(
                             AnnouncementScheduledDispatcher.scheduleRetryAlarm(
                                 appContext, item.id, item.updatedAtMillis
                             )
+                        // Risala window closed (Mangal onwards):
+                        // drop the tray copy so it cannot be tapped
+                        // again, but keep the stored/history copy.
+                        AnnouncementFrequencyStore.DirectTapRefusal.WINDOW_CLOSED ->
+                            cancelTrayNotification(item.id)
                         else -> Unit
                     }
                 }
@@ -8638,6 +8643,11 @@ class MainViewModel(
                                 PendingInviteStore.clearKeptInviteNotice(
                                     appContext, request.code, request.userId
                                 )
+                                // Owner rule (16 Dec 2026): joined once = handled;
+                                // the clipboard prompt never repeats for this code.
+                                PendingInviteStore.markInviteHandled(
+                                    appContext, request.code, request.userId
+                                )
                             }
                             fireJoinCallbacks(
                                 request, joined = null,
@@ -8652,6 +8662,11 @@ class MainViewModel(
                                 // Round 14 P3-4: manual join
                                 // resolves the kept notice.
                                 PendingInviteStore.clearKeptInviteNotice(
+                                    appContext, request.code, request.userId
+                                )
+                                // Owner rule (16 Dec 2026): joined once = handled;
+                                // the clipboard prompt never repeats for this code.
+                                PendingInviteStore.markInviteHandled(
                                     appContext, request.code, request.userId
                                 )
                                 reloadUserGroupsAndCelebrations()

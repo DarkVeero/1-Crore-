@@ -1088,23 +1088,25 @@ class ExampleRobolectricTest {
             )
         )
 
-        // Day 2 -> eligible (1st show on Day 2, 2nd show of the week)
-        assertTrue(
+        // Day 2 -> blocked: owner rule 16 Dec 2026, every
+        // announcement is show-once per version (the 1/day and
+        // 3/week caps now only bound across announcements).
+        assertFalse(
             com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
                 context, "u1", announcement, nowMillis = day2Noon, zoneId = zone
             )
         )
         com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u1", announcement, nowMillis = day2Noon)
 
-        // Day 3 -> eligible (1st show on Day 3, 3rd show of the week)
-        assertTrue(
+        // Day 3 -> still blocked, no re-arm after dismiss/gap.
+        assertFalse(
             com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
                 context, "u1", announcement, nowMillis = day3Noon, zoneId = zone
             )
         )
         com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u1", announcement, nowMillis = day3Noon)
 
-        // Day 4 -> blocked permanently because 3/week cap has been reached
+        // Day 4 -> blocked permanently (show-once; cap moot)
         assertFalse(
             com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
                 context, "u1", announcement, nowMillis = day4Noon, zoneId = zone
@@ -1147,11 +1149,14 @@ class ExampleRobolectricTest {
         store.recordPushShown(context, "u1", announcement, nowMillis = day1Noon)
         // One minute later the popup must NOT fire — the 10-min gap applies to urgent too.
         assertFalse(store.isEligibleToShow(context, "u1", announcement, nowMillis = day1Noon + 60_000L, zoneId = zone))
-        // Eleven minutes later it may show again (ceilings still bypassed for urgent).
-        assertTrue(store.isEligibleToShow(context, "u1", announcement, nowMillis = day1Noon + 11 * 60_000L, zoneId = zone))
-        // ... and the push side obeys the same gap.
+        // Eleven minutes later it still may NOT show again:
+        // owner rule 16 Dec 2026 — show-once per version for
+        // every announcement, urgent included (urgent bypasses
+        // the ceilings, not the once).
+        assertFalse(store.isEligibleToShow(context, "u1", announcement, nowMillis = day1Noon + 11 * 60_000L, zoneId = zone))
+        // ... and the push side obeys the same once.
         assertFalse(store.isEligibleForPush(context, "u1", announcement, nowMillis = day1Noon + 60_000L, zoneId = zone))
-        assertTrue(store.isEligibleForPush(context, "u1", announcement, nowMillis = day1Noon + 11 * 60_000L, zoneId = zone))
+        assertFalse(store.isEligibleForPush(context, "u1", announcement, nowMillis = day1Noon + 11 * 60_000L, zoneId = zone))
     }
 
     @Test
@@ -3277,52 +3282,70 @@ class ExampleRobolectricTest {
             )
         )
 
-        // 3. Open after 10 minutes (+10m, +20m) -> eligible (shows 2 and 3 of Day 1, default daily cap = 3)
+        // 3. Open after 10 minutes -> annB (annA already had its
+        // one show: owner rule 16 Dec 2026, show-once per
+        // version for every announcement). After annB shows,
+        // nothing is left to repeat.
         val t10m = day1Start + 10L * 60_000L
         assertEquals(
-            "run3_ann_a",
+            "run3_ann_b",
             com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
                 context, "u_run3", listOf(annA, annB), nowMillis = t10m, zoneId = zone
             )?.id
         )
-        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annA, nowMillis = t10m)
+        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annB, nowMillis = t10m)
 
         val t20m = day1Start + 20L * 60_000L
-        assertEquals(
-            "run3_ann_a",
-            com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
-                context, "u_run3", listOf(annA, annB), nowMillis = t20m, zoneId = zone
-            )?.id
-        )
-        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annA, nowMillis = t20m)
-
-        // 4. 4th open on Day 1 (+30m) -> blocked by default 3/day cap across ALL announcements
-        val t30m = day1Start + 30L * 60_000L
         assertNull(
             com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
-                context, "u_run3", listOf(annA, annB), nowMillis = t30m, zoneId = zone
+                context, "u_run3", listOf(annA, annB), nowMillis = t20m, zoneId = zone
+            )
+        )
+
+        // 4. Fresh announcements fill the default 3/day cap
+        // across ALL announcements: annC is show 3, annD blocked.
+        val t30m = day1Start + 30L * 60_000L
+        val annC = annA.copy(id = "run3_ann_c")
+        val annD = annA.copy(id = "run3_ann_d")
+        assertEquals(
+            "run3_ann_c",
+            com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
+                context, "u_run3", listOf(annA, annB, annC), nowMillis = t20m, zoneId = zone
+            )?.id
+        )
+        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annC, nowMillis = t20m)
+        assertNull(
+            com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
+                context, "u_run3", listOf(annD), nowMillis = t30m, zoneId = zone
             )
         )
 
         // 5. Configurable daily cap 3..5 in code: setting configuredMaxShowsPerDay=5 permits shows 4 & 5 on Day 1, blocks 6th
         com.example.announcements.AnnouncementFrequencyStore.configuredMaxShowsPerDay = 99 // clamps to 5
         assertEquals(5, com.example.announcements.AnnouncementFrequencyStore.configuredMaxShowsPerDay)
-        val annUncappedDoc = annB.copy(maxShowsPerDay = 5)
         assertEquals(
-            "run3_ann_b",
+            "run3_ann_d",
             com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
-                context, "u_run3", listOf(annA, annUncappedDoc), nowMillis = t30m, zoneId = zone
+                context, "u_run3", listOf(annA, annD), nowMillis = t30m, zoneId = zone
             )?.id
         )
-        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annUncappedDoc, nowMillis = t30m)
+        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annD, nowMillis = t30m)
 
         val t40m = day1Start + 40L * 60_000L
-        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annUncappedDoc, nowMillis = t40m)
+        val annE = annA.copy(id = "run3_ann_e")
+        assertEquals(
+            "run3_ann_e",
+            com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
+                context, "u_run3", listOf(annE), nowMillis = t40m, zoneId = zone
+            )?.id
+        )
+        com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_run3", annE, nowMillis = t40m)
 
         val t50m = day1Start + 50L * 60_000L
+        val annF = annA.copy(id = "run3_ann_f")
         assertNull(
             com.example.announcements.AnnouncementFrequencyStore.selectNextEligibleAnnouncement(
-                context, "u_run3", listOf(annA, annUncappedDoc), nowMillis = t50m, zoneId = zone
+                context, "u_run3", listOf(annF), nowMillis = t50m, zoneId = zone
             )
         )
 
@@ -3334,13 +3357,17 @@ class ExampleRobolectricTest {
             val base = day1Start + day * oneDay
             for (slot in 0 until 3) {
                 val ts = base + slot * oneHour
+                // A fresh announcement per slot: show-once per
+                // version means one doc can no longer fill the
+                // week by repeating.
+                val fresh = annA.copy(id = "run3_week_${day}_$slot")
                 assertTrue(
                     "Expected show day=$day slot=$slot to be eligible",
                     com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
-                        context, "u_week", annA, nowMillis = ts, zoneId = zone
+                        context, "u_week", fresh, nowMillis = ts, zoneId = zone
                     )
                 )
-                com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_week", annA, nowMillis = ts)
+                com.example.announcements.AnnouncementFrequencyStore.recordShown(context, "u_week", fresh, nowMillis = ts)
             }
         }
         // 22nd show inside 7-day rolling window (day 6 + 4h) -> blocked by 21/week cap
@@ -3419,19 +3446,16 @@ class ExampleRobolectricTest {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             assertNull(latestState?.activeAnnouncement)
 
-            // Opening 11 minutes later -> shows again and records 2nd impression
+            // Opening 11 minutes later -> still gone: owner rule
+            // 16 Dec 2026, show-once per version; dismiss no
+            // longer re-arms after the cooldown.
             val laterMs = System.currentTimeMillis() + 11L * 60_000L
             viewModel.performAnnouncementRefresh(nowMillis = laterMs) {
                 DuroodRepository.AnnouncementFetchResult(items = listOf(liveAnnA), hadTransientError = false)
             }
-            val d3 = System.currentTimeMillis() + 3_000L
-            while (latestState?.activeAnnouncement?.id != "run3_ann_a" && System.currentTimeMillis() < d3) {
-                org.robolectric.shadows.ShadowLooper.idleMainLooper()
-                Thread.sleep(20L)
-            }
-            assertEquals("run3_ann_a", latestState?.activeAnnouncement?.id)
-            viewModel.onAnnouncementShown(liveAnnA)
-            assertEquals(2, com.example.announcements.AnnouncementFrequencyStore.getAnnouncementShownTimestamps(context, "u_vm_run3", "run3_ann_a").size)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertNull(latestState?.activeAnnouncement)
+            assertEquals(1, com.example.announcements.AnnouncementFrequencyStore.getAnnouncementShownTimestamps(context, "u_vm_run3", "run3_ann_a").size)
         } finally {
             uiCollectorJob.cancel()
             store.clear()

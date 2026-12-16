@@ -51,11 +51,17 @@ service cloud.firestore {
     // pins, membership formulas, row guards) are
     // unchanged in every arm using this.
     function affectedKeysKnownOrDropped(knownKeys) {
+      // Fix 67 (16 Dec 2026, phone sync verdict): the
+      // set-difference form errored at runtime, denying
+      // EVERY update through this helper (profile + day
+      // record refused on the owner's phone; verified
+      // live with a test user: create 200, update 403,
+      // this form update 200). Trade-off: dropping an
+      // unknown legacy key in a full-set write is no
+      // longer allowed here; partial updates that leave
+      // it untouched still land.
       return incoming().diff(existing()).affectedKeys()
-               .difference(knownKeys.toSet())
-               .difference(
-                 existing().keys().difference(incoming().keys())
-               ).size() == 0;
+               .hasOnly(knownKeys);
     }
 
     function isValidUserProfile(data, userId) {

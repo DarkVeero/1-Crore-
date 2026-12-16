@@ -2024,11 +2024,15 @@ test("Groups R22 P2: manufactured duplicate fill cannot drop a member's only row
   );
 });
 
-// Round 39 Area B N2: extra-key poison must not brick
-// updates. Dropping an unknown existing key heals;
+// Round 39 Area B N2, revised Fix 67 (16 Dec 2026): the
+// set-difference form of affectedKeysKnownOrDropped errored
+// at runtime live (every profile/day update denied), so the
+// deployed helper is hasOnly(knownKeys). Trade-off: a
+// full-set write DROPPING an unknown legacy key now denies
+// (extra-key docs need a partial update or an admin clean);
 // adding/modifying one still denies; a partial update
 // preserving it untouched still lands.
-test("Round39 N2: extra key drop heals, add/modify denies, partial preserve lands", async () => {
+test("Round39 N2/Fix67: extra key partial preserve lands, drop/add/modify deny", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const groupRef = aliceDb.collection("groups").doc(GROUP_ID);
@@ -2044,17 +2048,18 @@ test("Round39 N2: extra key drop heals, add/modify denies, partial preserve land
     })
   );
 
-  // Full-set leave dropping the extra key (was bricked).
+  // Full-set leave dropping the extra key: DENIED under the
+  // deployed hasOnly form (Fix 67 trade-off above).
   await seedGroup(twoMemberGroup({ legacyNote: "x" }));
-  await assertSucceeds(
+  await assertFails(
     bobGroupRef.set(
       validGroup({ updatedAtMillis: 2000 })
     )
   );
 
-  // Owner full-set update dropping the extra key.
+  // Owner full-set update dropping the extra key: denied too.
   await seedGroup(twoMemberGroup({ legacyNote: "x" }));
-  await assertSucceeds(
+  await assertFails(
     groupRef.set(twoMemberGroup({ name: "Renamed", updatedAtMillis: 2000 }))
   );
 
@@ -2070,13 +2075,13 @@ test("Round39 N2: extra key drop heals, add/modify denies, partial preserve land
     groupRef.set(twoMemberGroup({ legacyNote: "y", updatedAtMillis: 2000 }))
   );
 
-  // Sibling arm (profile): full-set drop heals, add denies.
+  // Sibling arm (profile): full-set drop denies (Fix 67), add denies.
   const seededProfile = { ...validProfile(ALICE_UID), legacyNote: "x" };
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().collection("users").doc(ALICE_UID).set(seededProfile);
   });
   const { legacyNote, ...cleanProfile } = seededProfile;
-  await assertSucceeds(
+  await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).set(cleanProfile)
   );
   await assertFails(

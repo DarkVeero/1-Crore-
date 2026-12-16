@@ -8,6 +8,9 @@ import com.example.groups.GroupMemberProgress
 import com.example.groups.GroupRepository
 import com.example.groups.GroupType
 import com.example.groups.InviteLink
+import com.example.groups.isHandledInviteActive
+import com.example.groups.isInviteCodeForJoinedGroup
+import com.example.groups.prunedHandledInviteEntries
 import com.example.groups.shouldClearPendingInvite
 import com.example.notifications.top3EligibleGroups
 import org.junit.Assert.assertEquals
@@ -235,5 +238,54 @@ class InviteLinkTest {
                 "https://gen-lang-client-0318050933.firebaseapp.com/join/GV2HH8"
             )
         )
+    }
+
+    // Owner rule (16 Dec 2026): a handled invite (joined /
+    // dismissed / already member) never prompts again —
+    // no TTL expiry, unlike the clipboard dismissal.
+    @Test
+    fun handledInvite_neverExpires_andIsPerAccount() {
+        val entries = setOf("GV2HH8|user_1|1000")
+        assertTrue(isHandledInviteActive(entries, "GV2HH8", "user_1"))
+        assertTrue(isHandledInviteActive(entries, " gv2hh8 ", "user_1"))
+        // A different real account is not suppressed.
+        assertFalse(isHandledInviteActive(entries, "GV2HH8", "user_2"))
+        // Blank actor (auth not restored yet) still suppresses.
+        assertTrue(isHandledInviteActive(entries, "GV2HH8", ""))
+        // Handled signed-out suppresses after sign-in.
+        assertTrue(
+            isHandledInviteActive(setOf("GV2HH8||1000"), "GV2HH8", "user_1")
+        )
+        // Other code / corrupt entries never match.
+        assertFalse(isHandledInviteActive(entries, "ABC234", "user_1"))
+        assertFalse(
+            isHandledInviteActive(setOf("GV2HH8|user_1|junk"), "GV2HH8", "user_1")
+        )
+        assertFalse(isHandledInviteActive(entries, "bad!", "user_1"))
+    }
+
+    @Test
+    fun prunedHandledInviteEntries_keepsOldestHandled_dedupesAndCaps() {
+        val pruned = prunedHandledInviteEntries(
+            setOf(
+                "gv2hh8|user_1|1000",
+                "GV2HH8|user_1|2000",
+                "ABC234|user_1|500",
+                "junk",
+                "XYZ789|bad uid|3000"
+            )
+        )
+        assertEquals(setOf("GV2HH8|user_1|2000", "ABC234|user_1|500"), pruned)
+        val many = (0 until 300).map { "A%05d|user_1|${1000 + it}".format(it) }.toSet()
+        assertEquals(256, prunedHandledInviteEntries(many).size)
+    }
+
+    @Test
+    fun inviteCodeForJoinedGroup_canonicalMatchOnly() {
+        assertTrue(isInviteCodeForJoinedGroup("GV2HH8", listOf("ABC234", "gv2hh8")))
+        assertTrue(isInviteCodeForJoinedGroup(" gv2hh8 ", listOf("GV2HH8")))
+        assertFalse(isInviteCodeForJoinedGroup("GV2HH8", listOf("ABC234")))
+        assertFalse(isInviteCodeForJoinedGroup("GV2HH8", emptyList()))
+        assertFalse(isInviteCodeForJoinedGroup("bad!", listOf("bad!")))
     }
 }

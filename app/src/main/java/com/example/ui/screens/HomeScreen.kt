@@ -1992,7 +1992,9 @@ private fun AkQurbatBrandCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             BlackPillButton(
-                text = "Order Now \u00b7 0327-7375491",
+                // Owner 16 Dec 2026: button par sirf "Order Now"
+                // show ho, number peeche rahe (tap = WhatsApp).
+                text = "Order Now",
                 onClick = {
                     // Round 17 Area C (P3): no WhatsApp/browser
                     // used to fail silently — the tap looked

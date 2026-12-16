@@ -625,6 +625,103 @@ fun isClipboardDismissalActive(
 }
 
 /**
+ * Owner rule (16 Dec 2026): an invite link handled ONCE —
+ * joined, dismissed, or already a member — must never raise
+ * the join prompt again on later app opens. The clipboard
+ * dismissal above expires after the pending-invite TTL and
+ * was only ever marked by the clipboard prompt itself, so a
+ * link joined via deep link / manual code (or copied to
+ * share, leaving it on the clipboard) re-prompted on every
+ * cold start for a group already joined. Handled entries
+ * ("CODE|userId|handledAtMillis") therefore persist with NO
+ * expiry and are marked on every settle path. They only
+ * suppress AUTOMATIC prompts: an explicit fresh link tap or
+ * manual code entry still joins (e.g. rejoining after
+ * leaving), because those never consult this store.
+ * Pure for tests.
+ */
+fun isHandledInviteActive(
+    entries: Set<String>,
+    code: String,
+    userId: String
+): Boolean {
+    val normalized = boundedPendingCodeKey(code) ?: return false
+    val uid = boundedPendingActorUid(userId)
+    if (!boundedActorIsSignedOut(userId) && uid.isEmpty()) {
+        return false
+    }
+    var examined = 0
+    for (entry in entries) {
+        if (++examined > MAX_DISMISSAL_EXAMINED) break
+        if (entry.length > 256) continue
+        val parts = entry.split("|")
+        if (parts.size != 3) continue
+        if (parts[2].toLongOrNull() == null) continue
+        val entryUid = boundedStoredUidOrNull(parts[1]) ?: continue
+        // A handled mark made signed-out (blank uid) or
+        // checked before auth restores (blank actor) still
+        // suppresses — that timing gap re-prompted forever.
+        // Two different real accounts never suppress each
+        // other.
+        if (boundedPendingCodeKey(parts[0]) == normalized &&
+            (entryUid.isEmpty() || uid.isEmpty() || entryUid == uid)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * Well-shaped handled entries only, deduped per (code, uid)
+ * keeping the newest, capped newest-first. NO expiry prune:
+ * handled means handled for good (owner rule above).
+ * Pure for tests.
+ */
+internal fun prunedHandledInviteEntries(
+    entries: Set<String>,
+    cap: Int = PendingInviteStore.MAX_CLIPBOARD_DISMISSALS
+): Set<String> {
+    val newestByKey =
+        LinkedHashMap<Pair<String, String>, Pair<String, Long>>()
+    var examined = 0
+    for (entry in entries) {
+        if (++examined > MAX_DISMISSAL_EXAMINED) break
+        if (entry.length > 256) continue
+        val parts = entry.split("|")
+        if (parts.size != 3) continue
+        val canonicalCode = boundedPendingCodeKey(parts[0]) ?: continue
+        val owner = boundedStoredUidOrNull(parts[1]) ?: continue
+        val at = parts[2].toLongOrNull() ?: continue
+        val key = canonicalCode to owner
+        val existing = newestByKey[key]
+        if (existing == null || at > existing.second) {
+            newestByKey[key] = "$canonicalCode|$owner|$at" to at
+        }
+    }
+    return newestByKey.values
+        .sortedByDescending { it.second }
+        .take(cap)
+        .mapTo(mutableSetOf()) { it.first }
+}
+
+/**
+ * True when [code] is the invite code of a group the user
+ * already belongs to — the prompt must never show for it.
+ * Both sides canonicalize the bounded way, so a lowercase /
+ * padded stored group code still matches. Pure for tests.
+ */
+fun isInviteCodeForJoinedGroup(
+    code: String,
+    joinedInviteCodes: Collection<String>
+): Boolean {
+    val normalized = boundedPendingCodeKey(code) ?: return false
+    return joinedInviteCodes.any {
+        boundedPendingCodeKey(it) == normalized
+    }
+}
+
+/**
  * Persists a pending invite code across sign-in / setup / process
  * death: a link tapped while signed out (or before setup finishes)
  * must still join once the user reaches Home. Cleared only after the
@@ -960,6 +1057,11 @@ object PendingInviteStore {
     // isClipboardDismissalActive). The legacy single-code key
     // above is dropped on first use — its owner is unknown.
     private const val KEY_DISMISSED_CLIPBOARD_ENTRIES = "dismissed_clipboard_entries"
+    // Owner rule (16 Dec 2026): handled invite codes
+    // ("CODE|userId|handledAtMillis"), no expiry — see
+    // isHandledInviteActive. Marked on join / dismiss /
+    // already-member so the prompt never repeats per code.
+    private const val KEY_HANDLED_INVITE_ENTRIES = "handled_invite_entries"
 
     // Round 4 Area B P3: a persisted invite EXPIRES and is
     // ACCOUNT-BOUND. Before, a link tapped once (signed out, or
@@ -1573,5 +1675,62 @@ object PendingInviteStore {
             entries
         }
         return isClipboardDismissalActive(bounded, code, userId, nowMillis)
+    }
+
+    /**
+     * Owner rule (16 Dec 2026): persist that this invite
+     * code was handled (joined / dismissed / already a
+     * member) so no automatic join prompt ever repeats for
+     * it on later app opens. Commit, never apply — it must
+     * survive process death exactly like the dismissal.
+     */
+    // Synchronized: the join processor thread and the UI
+    // clipboard path can mark two codes at once; an unlocked
+    // read-modify-write lost one mark and the prompt repeated.
+    @Synchronized
+    fun markInviteHandled(
+        context: Context,
+        code: String,
+        userId: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        if (!InviteLink.isValidInviteCode(code)) return
+        val normalized = boundedTrimmedOrNull(
+            code, InviteLink.MAX_PADDED_CODE_CHARS
+        ).orEmpty().uppercase(java.util.Locale.US)
+        val uid = boundedPendingActorUid(userId)
+        if (!boundedActorIsSignedOut(userId) && uid.isEmpty()) {
+            return
+        }
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val kept = prunedHandledInviteEntries(
+            prefs.safeGetStringSetPreserving(KEY_HANDLED_INVITE_ENTRIES)
+        ).filterNot { entry ->
+            val parts = entry.split("|")
+            parts.size == 3 &&
+                boundedPendingCodeKey(parts[0]) == normalized &&
+                boundedStoredUidOrNull(parts[1]) == uid
+        }.toMutableSet()
+        kept.add("$normalized|$uid|$nowMillis")
+        prefs.edit()
+            .putStringSet(
+                KEY_HANDLED_INVITE_ENTRIES,
+                prunedHandledInviteEntries(kept)
+            )
+            .commit()
+    }
+
+    fun isInviteHandled(
+        context: Context,
+        code: String,
+        userId: String = ""
+    ): Boolean {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return isHandledInviteActive(
+            prefs.safeGetStringSetPreserving(KEY_HANDLED_INVITE_ENTRIES),
+            code, userId
+        )
     }
 }
