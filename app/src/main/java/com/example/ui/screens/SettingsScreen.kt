@@ -2605,17 +2605,27 @@ internal fun acceptNameInput(
     // BEFORE trim() — growth past the raw cap is
     // refused on length alone, without scanning /
     // copying an unbounded whitespace paste just to
-    // learn its trimmed length is tiny. The trim
+    // learn its trimmed length is tiny. The judge
     // below only ever runs on a candidate at/under
     // the raw cap, or a same-length edit of a value
-    // already held in state. Accept/refuse outcomes
-    // are unchanged for every input.
+    // already held in state (bounded strip window).
     if (candidate.length > MAX_NAME_INPUT_CHARS &&
         candidate.length > current.length
     ) {
         return false
     }
-    return candidate.trim().length <= maxTrimmedLength
+    // Round 57 Area A F2: judge the CLEANED length,
+    // not the trimmed length — 61 RLOs + "Noor"
+    // trimmed to 65 and the paste was refused
+    // whole (Noor lost) although the name the
+    // dialog would save is 4 chars. Embedded
+    // invisibles do not count; an invisible-only
+    // candidate cleans to empty and is accepted
+    // so the dialog shows its blank error with
+    // the input kept, like every other judge.
+    val cleanedLength =
+        boundedStrippedNameCore(candidate)?.length ?: 0
+    return cleanedLength <= maxTrimmedLength
 }
 
 /**

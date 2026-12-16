@@ -12,6 +12,7 @@ import com.example.R
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.boundedCleanedNameOrNull
+import com.example.saturatingAddLong
 import com.example.joinWarningsCapped
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
@@ -9838,9 +9839,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         ): Boolean {
             val millis = (raw as? Timestamp)
                 ?.toDate()?.time ?: return true
-            return millis >
-                nowMillis +
+            return millis > saturatingAddLong(
+                nowMillis,
                 CLOUD_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
+            )
         }
 
         /** Repair value for a millis stamp field, or
@@ -9858,8 +9860,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                     salvageCloudLong(raw) ?: 0L, nowMillis
                 )
             return if (value < 0L ||
-                value > nowMillis +
-                BackupCodec.FUTURE_MILLIS_ALLOWANCE
+                value > saturatingAddLong(
+                    nowMillis,
+                    BackupCodec.FUTURE_MILLIS_ALLOWANCE
+                )
             ) {
                 boundedCloudMillis(value, nowMillis)
             } else {
@@ -10456,7 +10460,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // the future (clock skew allowance) is poison, not a time.
             if (millis <= 0L) return 0L
             if (millis < 946_684_800_000L) return 0L
-            return minOf(millis, nowMillis + 7L * 24L * 60L * 60L * 1000L)
+            // Round 57 Area A F7: saturating
+            // bound (now near Long.MAX wrapped).
+            return minOf(
+                millis,
+                saturatingAddLong(
+                    nowMillis,
+                    7L * 24L * 60L * 60L * 1000L
+                )
+            )
         }
 
         /**

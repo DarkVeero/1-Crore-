@@ -200,7 +200,15 @@ internal fun isInvisibleNameCodePoint(cp: Int): Boolean {
         type == Character.CONTROL.toInt() ||
         cp == 0x034F || cp == 0x115F || cp == 0x1160 ||
         cp == 0x3164 || cp == 0xFFA0 || cp == 0x2065 ||
-        cp in 0x180B..0x180D ||
+        // Round 57 Area A F1: Mongolian FVS4
+        // U+180F and Khmer inherent vowels
+        // U+17B4/U+17B5 are Mn like the FVS
+        // kin — embedded in a real name they
+        // rendered as nothing and rode through
+        // both this strip and the announcement
+        // label strip. ONE class, both judges.
+        cp in 0x180B..0x180D || cp == 0x180F ||
+        cp in 0x17B4..0x17B5 ||
         cp in 0x0610..0x0615 ||
         cp in 0xFE00..0xFE0F ||
         cp in 0xFFF0..0xFFFC ||

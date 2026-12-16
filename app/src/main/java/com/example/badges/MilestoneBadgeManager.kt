@@ -1,6 +1,7 @@
 package com.example.badges
 
 import com.example.boundedDisplayTotal
+import com.example.saturatingAddLong
 
 import com.example.safeGetInt
 import com.example.safeGetString
@@ -94,7 +95,8 @@ object MilestoneBadgeManager {
         mainDuroodTotalCount: Long,
         persistedHighestEarnedTier: Int = 0,
         persistedCelebratedTier: Int = 0,
-        earnedTimestamps: Map<Int, Long> = emptyMap()
+        earnedTimestamps: Map<Int, Long> = emptyMap(),
+        nowMillis: Long = System.currentTimeMillis()
     ): MilestoneBadgeProgress {
         // Round 56 Area A F6: clamp the raw total to
         // the display bound — a corrupt Long.MAX rode
@@ -124,7 +126,16 @@ object MilestoneBadgeManager {
             nextBadge = nextBadge,
             remainingToNext = remaining,
             progressToNextFraction = fraction,
-            earnedTimestamps = earnedTimestamps.filterKeys { it in 1..liveTier }
+            // Round 57 Area A F6: implausible
+            // earned stamps (ancient / far-future
+            // / Long.MAX) never reach the UI.
+            earnedTimestamps = earnedTimestamps.filter {
+                (tier, millis) ->
+                tier in 1..liveTier &&
+                    isPlausibleBadgeTimestamp(
+                        millis, nowMillis
+                    )
+            }
         )
     }
 
@@ -142,7 +153,53 @@ object MilestoneBadgeManager {
     // heals it bounded via encodeTimestamps.
     internal const val MAX_RAW_TIMESTAMPS_CHARS = 4_400
 
-    internal fun parseTimestamps(raw: String?): MutableMap<Int, Long> {
+    // Round 57 Area A F6: a badge earned stamp
+    // is plausible only in 2000-01-01..now+7d
+    // (the ONE stamp range every other judge
+    // uses). The old parse kept any millis > 0
+    // — 1, a far-future stamp and Long.MAX all
+    // rode into the badge UI and were re-saved
+    // forever. Implausible entries reject at
+    // parse; sync heals an earned tier's
+    // missing stamp to now and writes the
+    // cleaned map back once.
+    internal const val MIN_BADGE_TIMESTAMP_MILLIS =
+        946_684_800_000L
+    internal const val BADGE_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS =
+        7L * 24L * 60L * 60L * 1000L
+
+    internal fun isPlausibleBadgeTimestamp(
+        millis: Long,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean =
+        millis >= MIN_BADGE_TIMESTAMP_MILLIS &&
+            millis <= saturatingAddLong(
+                nowMillis,
+                BADGE_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
+            )
+
+    /** The stamp a heal lands: a legit caller
+     *  [nowMillis] passes through; a corrupt one
+     *  heals to the wall clock (never fabricated
+     *  past the plausible range). Pure. */
+    internal fun healedBadgeTimestamp(
+        nowMillis: Long,
+        wallMillis: Long = System.currentTimeMillis()
+    ): Long = if (isPlausibleBadgeTimestamp(
+            nowMillis, wallMillis
+        )
+    ) {
+        nowMillis
+    } else {
+        wallMillis.coerceAtLeast(
+            MIN_BADGE_TIMESTAMP_MILLIS
+        )
+    }
+
+    internal fun parseTimestamps(
+        raw: String?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): MutableMap<Int, Long> {
         val result = mutableMapOf<Int, Long>()
         if (raw.isNullOrEmpty() ||
             raw.length > MAX_RAW_TIMESTAMPS_CHARS
@@ -155,7 +212,13 @@ object MilestoneBadgeManager {
             if (parts.size == 2) {
                 val tier = parts[0].toIntOrNull()
                 val millis = parts[1].toLongOrNull()
-                if (tier != null && tier in 1..TOTAL_BADGES && millis != null && millis > 0L) {
+                if (tier != null &&
+                    tier in 1..TOTAL_BADGES &&
+                    millis != null &&
+                    isPlausibleBadgeTimestamp(
+                        millis, nowMillis
+                    )
+                ) {
                     result[tier] = millis
                 }
             }
@@ -183,21 +246,32 @@ object MilestoneBadgeManager {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val storedEarned = prefs.safeGetInt(earnedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
         val storedCelebrated = prefs.safeGetInt(celebratedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
-        val timestamps = parseTimestamps(prefs.safeGetString(timestampsKey(userId), null))
+        val rawTimestamps =
+            prefs.safeGetString(timestampsKey(userId), null)
+        val timestamps = parseTimestamps(
+            rawTimestamps, nowMillis
+        )
 
         val liveTier = tierForCount(
             boundedDisplayTotal(mainDuroodTotalCount)
         )
-        val removedLockedTimestamps = timestamps.keys.removeAll { it > liveTier }
-        if (liveTier > storedEarned) {
-            for (tier in (storedEarned + 1)..liveTier) {
-                timestamps.putIfAbsent(tier, nowMillis)
-            }
+        timestamps.keys.removeAll { it > liveTier }
+        // F6 heal: every earned tier carries a
+        // plausible stamp — a tier whose stored
+        // stamp rejected at parse (or was never
+        // written) heals to now, not only tiers
+        // crossed since the stored earned count.
+        val healMillis = healedBadgeTimestamp(nowMillis)
+        for (tier in 1..liveTier) {
+            timestamps.putIfAbsent(tier, healMillis)
         }
-        if (liveTier != storedEarned || removedLockedTimestamps) {
+        val encoded = encodeTimestamps(timestamps)
+        if (liveTier != storedEarned ||
+            encoded != (rawTimestamps ?: "")
+        ) {
             prefs.edit()
                 .putInt(earnedTierKey(userId), liveTier)
-                .putString(timestampsKey(userId), encodeTimestamps(timestamps))
+                .putString(timestampsKey(userId), encoded)
                 .apply()
             _badgeUpdates.tryEmit(userId)
         }
@@ -206,7 +280,8 @@ object MilestoneBadgeManager {
             mainDuroodTotalCount = mainDuroodTotalCount,
             persistedHighestEarnedTier = liveTier,
             persistedCelebratedTier = storedCelebrated,
-            earnedTimestamps = timestamps.toMap()
+            earnedTimestamps = timestamps.toMap(),
+            nowMillis = nowMillis
         )
     }
 

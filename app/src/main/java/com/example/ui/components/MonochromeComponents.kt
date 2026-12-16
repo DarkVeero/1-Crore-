@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.example.boundedDisplayCount
 import com.example.boundedDisplayCustomTarget
 import com.example.boundedDisplayTotal
+import com.example.saturatingAddLong
 import com.example.ui.theme.AppThemeColors
 import com.example.ui.theme.CharcoalDivider
 import java.text.NumberFormat
@@ -148,7 +149,9 @@ internal fun isPlausibleSyncMillis(
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean =
     millis >= 946_684_800_000L &&
-        millis <= nowMillis + 7L * 24L * 60L * 60L * 1000L
+        millis <= saturatingAddLong(
+            nowMillis, 7L * 24L * 60L * 60L * 1000L
+        )
 
 fun formatSyncTime(
     millis: Long,

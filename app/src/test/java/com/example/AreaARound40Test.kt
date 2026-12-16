@@ -143,8 +143,11 @@ class AreaARound40Test {
     fun badgeTimestampsRawCappedBeforeSplit() {
         assertEquals(
             mapOf(1 to 1_700_000_000_000L, 200 to 1_800_000_000_000L),
+            // Round 57 F6: plausible-range judge
+            // — judged at the later stamp's time.
             MilestoneBadgeManager.parseTimestamps(
-                "1:1700000000000;200:1800000000000"
+                "1:1700000000000;200:1800000000000",
+                nowMillis = 1_800_000_000_000L
             )
         )
         assertTrue(

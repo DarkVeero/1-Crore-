@@ -119,7 +119,6 @@ import com.example.groups.periodDeferredNote
 import com.example.groups.periodTargetKindLabel
 import com.example.groups.periodTotals
 import com.example.groups.targetPeriodRange
-import com.example.qa.truncateSurrogateSafe
 import com.example.ui.components.BlackPillButton
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.WhiteBorderPillButton
@@ -2249,7 +2248,16 @@ fun GroupDetailScreen(
             text = {
                 OutlinedTextField(
                     value = renameInput,
-                    onValueChange = { renameInput = it.truncateSurrogateSafe(60) },
+                    // Round 57 Area A F2: cleaned-length
+                    // judge (acceptNameInput) — the old
+                    // truncate(60) cut BEFORE the strip,
+                    // so 61 RLOs + "Noor" kept only RLOs
+                    // and Noor was lost.
+                    onValueChange = {
+                        if (acceptNameInput(it, renameInput, 60)) {
+                            renameInput = it
+                        }
+                    },
                     label = { Text("Group Name") },
                     isError = renameInput.isNotBlank() &&
                         trimmedRename.isEmpty(),
@@ -2881,7 +2889,14 @@ fun CreateGroupDialog(
             ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it.truncateSurrogateSafe(60) },
+                    // Round 57 Area A F2: cleaned-length
+                    // judge, never truncate-before-strip
+                    // (61 RLOs + "Noor" keeps Noor).
+                    onValueChange = {
+                        if (acceptNameInput(it, name, 60)) {
+                            name = it
+                        }
+                    },
                     label = { Text("Group name") },
                     isError = name.isNotBlank() &&
                         cleanGroupName.isEmpty(),
@@ -3050,7 +3065,13 @@ fun CreateGroupDialog(
                 if (selectedType == GroupType.CUSTOM_ZIKR) {
                     OutlinedTextField(
                         value = zikrName,
-                        onValueChange = { zikrName = it.truncateSurrogateSafe(60) },
+                        // Round 57 Area A F2: cleaned-length
+                        // judge, never truncate-before-strip.
+                        onValueChange = {
+                            if (acceptNameInput(it, zikrName, 60)) {
+                                zikrName = it
+                            }
+                        },
                         label = { Text("Zikr name (e.g. سُبْحَانَ اللَّهِ)") },
                         isError = zikrName.isNotBlank() &&
                             cleanZikrName.isEmpty(),

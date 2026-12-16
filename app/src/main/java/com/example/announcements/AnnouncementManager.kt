@@ -2181,7 +2181,13 @@ internal fun isInvisibleFormatCodePoint(
         cp == 0x034F || cp == 0x115F ||
         cp == 0x1160 || cp == 0x3164 ||
         cp == 0xFFA0 || cp == 0x2065 ||
-        cp in 0x180B..0x180D ||
+        // Round 57 Area A F1: Mongolian FVS4
+        // U+180F + Khmer inherent vowels
+        // U+17B4/U+17B5 (Mn) embedded in a
+        // label/URL rode through — same ONE
+        // class as the name predicate.
+        cp in 0x180B..0x180D || cp == 0x180F ||
+        cp in 0x17B4..0x17B5 ||
         cp in 0x0610..0x0615 ||
         cp in 0xFE00..0xFE0F ||
         cp in 0xFFF0..0xFFFC ||

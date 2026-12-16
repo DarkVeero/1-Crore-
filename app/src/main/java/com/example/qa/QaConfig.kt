@@ -170,7 +170,11 @@ internal fun isCacheFresh(cachedAtMillis: Long, nowMillis: Long, ttlMillis: Long
 internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
     // Round 42 Area C (F5): ai_enabled read too,
     // first present (canonical first) wins.
-    for (key in listOf("aiEnabled", "ai_enabled")) {
+    // Round 57: the kebab twin ai-enabled too,
+    // like every other key (parseQaConfigData).
+    for (key in listOf(
+        "aiEnabled", "ai_enabled", "ai-enabled"
+    )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
         }
@@ -491,19 +495,61 @@ internal fun canonicalConfigLanguage(raw: String): String? =
     }
 
 /**
- * Absent/empty list = defaults; a NON-EMPTY list
+ * Absent/empty = defaults; a NON-EMPTY value
  * with no recognised language fails closed
  * (empty), never re-enables all three.
+ * Round 57: a STRING value is parsed, not
+ * dropped to defaults — "urdu" reads [ur]
+ * and "ur,en" reads [ur, en] (the console
+ * habit of typing the list as text silently
+ * re-enabled all three before). The
+ * supported_languages / supportedLanguages /
+ * supported-languages / language keys read
+ * too, first present wins like every other
+ * key; a present-but-unrecognised value
+ * fails closed and never falls through to
+ * an alias behind it or to the defaults.
  */
 internal fun parseConfigLanguages(
     data: Map<String, Any?>
 ): List<String> {
-    // Round 56 Area C (F15): languages has
-    // no snake_case twin (same spelling);
-    // every other key reads its snake_case
-    // alias in parseQaConfigData below.
-    val raw = data["languages"] as? List<*>
-        ?: return listOf("ur", "en", "ar")
+    var raw: Any? = null
+    var present = false
+    for (key in listOf(
+        "languages",
+        "supportedLanguages",
+        "supported_languages",
+        "supported-languages",
+        "language"
+    )) {
+        if (data.containsKey(key) && data[key] != null) {
+            raw = data[key]
+            present = true
+            break
+        }
+    }
+    if (!present) return listOf("ur", "en", "ar")
+    val entries: List<*> = when (raw) {
+        is List<*> -> raw
+        is String -> {
+            // Bounded before any split copy: 20
+            // entries of 64 chars plus separators
+            // fit far inside this; a mega string
+            // is malformed and fails closed.
+            if (raw.length > MAX_CONFIG_LANGUAGES_RAW_CHARS) {
+                return emptyList()
+            }
+            if (raw.isBlank()) {
+                return listOf("ur", "en", "ar")
+            }
+            raw.split(Regex("[,;|/\\s]+"))
+                .filter { it.isNotEmpty() }
+        }
+        // Present but neither list nor string
+        // (a number / map / Boolean typo):
+        // fail closed, never the defaults.
+        else -> return emptyList()
+    }
     // Round 49 Area A F3: the span cap was 16, but
     // the first-token alias judge (Round 48) made
     // full region names valid config values —
@@ -519,7 +565,7 @@ internal fun parseConfigLanguages(
     // trim/lowercase/split copy, and a sole
     // over-cap / unrecognised entry still fails
     // closed (empty), never re-enables all three.
-    val strings = raw.asSequence()
+    val strings = entries.asSequence()
         .take(MAX_CONFIG_LANGUAGES)
         .mapNotNull { it as? String }
         .mapNotNull {
@@ -528,7 +574,7 @@ internal fun parseConfigLanguages(
             )
         }.toList()
     if (strings.isEmpty()) {
-        return if (raw.isEmpty()) {
+        return if (entries.isEmpty()) {
             listOf("ur", "en", "ar")
         } else emptyList()
     }
@@ -684,6 +730,11 @@ internal const val MAX_CONFIG_DISPLAY_LENGTH = 500
 internal const val MAX_CONFIG_LABEL_LENGTH = 100
 internal const val MAX_CONFIG_URL_LENGTH = 2_048
 internal const val MAX_CONFIG_LANGUAGES = 20
+// Round 57: raw-length cap for a languages
+// STRING ("ur,en,...") before it is split —
+// 20 entries at the 64-char span cap plus
+// separators fit well inside 2,048.
+internal const val MAX_CONFIG_LANGUAGES_RAW_CHARS = 2_048
 // Round 49 Area A F3: 16 -> 64 (see
 // parseConfigLanguages) — full region names
 // like "English (United States)" are 23 chars.
@@ -722,6 +773,10 @@ internal fun boundedConfigUrl(raw: String?, default: String): String =
  * present-but-malformed canonical still
  * takes its default, never the alias
  * behind it (the owner wrote that key).
+ * Round 57: kebab twins for every key and
+ * the languages string / supported_* /
+ * language keys join the same rule
+ * (parseConfigLanguages).
  */
 internal fun parseQaConfigData(
     data: Map<String, Any?>
@@ -730,7 +785,13 @@ internal fun parseQaConfigData(
         canonical: String,
         snake: String
     ): String? {
-        for (key in listOf(canonical, snake)) {
+        // Round 57: the kebab twin of every key
+        // too (ai-book-instruction /
+        // empty-state-text / website-url — the
+        // other console habit), derived from the
+        // snake form so no key can miss its twin.
+        val kebab = snake.replace('_', '-')
+        for (key in listOf(canonical, snake, kebab)) {
             if (data.containsKey(key) &&
                 data[key] != null
             ) {

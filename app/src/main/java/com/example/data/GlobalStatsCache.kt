@@ -3,6 +3,7 @@ package com.example.data
 import com.example.safeGetBoolean
 import com.example.safeGetLong
 import com.example.safeGetString
+import com.example.saturatingAddLong
 
 import android.content.Context
 import java.text.NumberFormat
@@ -83,25 +84,36 @@ object GlobalStatsCache {
     // (clock nudged mid-fetch) is plausible.
     internal const val MAX_FETCHED_AT_AHEAD_MILLIS = 5L * 60L * 1000L
 
+    // Round 57 Area A F7: plausible-bound adds
+    // saturate — now/fetchedAt near Long.MAX
+    // wrapped the bound negative and every real
+    // stamp read future/implausible.
     internal fun isPlausibleFetchedAt(
         millis: Long,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean =
         millis >= MIN_PLAUSIBLE_FETCHED_AT_MILLIS &&
-            millis <= nowMillis + MAX_FETCHED_AT_AHEAD_MILLIS
+            millis <= saturatingAddLong(
+                nowMillis, MAX_FETCHED_AT_AHEAD_MILLIS
+            )
 
     /** A fetchedAt beyond the skew bound: clock-poisoned. */
     internal fun isFutureFetchedAt(
         millis: Long,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean =
-        millis > nowMillis + MAX_FETCHED_AT_AHEAD_MILLIS
+        millis > saturatingAddLong(
+            nowMillis, MAX_FETCHED_AT_AHEAD_MILLIS
+        )
 
     internal fun boundedServerUpdatedAtMillis(
         rawMillis: Long,
         fetchedAtMillis: Long
     ): Long = rawMillis.takeIf {
-        it > 0L && it <= fetchedAtMillis + MAX_SERVER_UPDATED_AHEAD_MILLIS
+        it > 0L && it <= saturatingAddLong(
+            fetchedAtMillis,
+            MAX_SERVER_UPDATED_AHEAD_MILLIS
+        )
     } ?: 0L
 
     fun shouldFetchFromServer(
@@ -150,24 +162,158 @@ object GlobalStatsCache {
                 .map { it.key }
             else -> emptyList<Any?>()
         }
-        return items.mapNotNull { entry ->
-            parseNonNegativeLong(
-                when (entry) {
-                    // F2: judge the raw entry length
-                    // before trim/removePrefix/replace —
-                    // an over-cap entry is dropped, never
-                    // copied whole. (The numeric parse
-                    // re-judges its own input too.)
-                    is String -> entry.takeIf {
+        return items.flatMap { entry ->
+            when (entry) {
+                // F2: judge the raw entry length
+                // before trim/removePrefix/replace —
+                // an over-cap entry is dropped, never
+                // copied whole. (The numeric parse
+                // re-judges its own input too.)
+                is String -> {
+                    val bounded = entry.takeIf {
                         it.length <= MAX_RAW_NUMERIC_CHARS
                     }?.trim()
                         ?.removePrefix("milestone_")
-                        ?.replace(",", "")
-                    else -> entry
-                },
-                MAX_GLOBAL_TOTAL_COUNT
-            )?.takeIf { it > 0L }
+                    if (bounded == null) {
+                        emptyList()
+                    } else {
+                        // Round 57 Area A F5: a comma
+                        // entry is judged for the
+                        // thousands-list ambiguity
+                        // ("50,000,100,000" is two
+                        // milestones, not 50000100000).
+                        parseMilestoneCommaList(bounded)
+                            ?: listOfNotNull(
+                                parseNonNegativeLong(
+                                    bounded.replace(",", ""),
+                                    MAX_GLOBAL_TOTAL_COUNT
+                                )?.takeIf { it > 0L }
+                            )
+                    }
+                }
+                else -> listOfNotNull(
+                    parseNonNegativeLong(
+                        entry, MAX_GLOBAL_TOTAL_COUNT
+                    )?.takeIf { it > 0L }
+                )
+            }
         }.distinct().sorted().take(MAX_SENT_MILESTONES)
+    }
+
+    /**
+     * Round 57 Area A F5: comma ambiguity judge.
+     * "50,000,100,000" matched the thousands
+     * regex whole and read as ONE milestone
+     * 50000100000; it is a LIST of two
+     * thousands-formatted milestones. Segments
+     * partition into plain numbers and/or
+     * thousands-grouped numbers (first group
+     * 1-3 digits, no leading zero, then 3-digit
+     * groups); the partition with the most
+     * thousands-formatted numbers wins, then
+     * the most numbers — so "1,000,000" stays
+     * one milestone (no valid two-number
+     * partition), "100,200" stays 100200, and
+     * "50,000,100,000" reads [50000, 100000].
+     * Null when the text is not comma-separated
+     * digit segments at all (caller keeps its
+     * existing fallback). Bounded: callers cap
+     * the raw length first, a thousands number
+     * spans at most 5 segments (13 digits).
+     * Pure for tests.
+     */
+    internal fun parseMilestoneCommaList(
+        text: String
+    ): List<Long>? {
+        if (!text.contains(",")) return null
+        val segments = text.split(",").map { it.trim() }
+        if (segments.size < 2 ||
+            segments.any { segment ->
+                segment.isEmpty() ||
+                    segment.length > 13 ||
+                    !segment.all { it.isDigit() }
+            }
+        ) {
+            return null
+        }
+        val n = segments.size
+        // best[i] = (thousandsCount, totalCount,
+        // firstValue, nextIndex) for segments[i..],
+        // or null when no valid partition exists.
+        val bestThousands = IntArray(n + 1) { -1 }
+        val bestTotal = IntArray(n + 1)
+        val bestValue = LongArray(n + 1)
+        val bestNext = IntArray(n + 1) { n }
+        bestThousands[n] = 0
+        for (i in n - 1 downTo 0) {
+            val segment = segments[i]
+            var chosenThousands = -1
+            var chosenTotal = -1
+            var chosenValue = 0L
+            var chosenNext = n
+            fun consider(
+                thousands: Int,
+                value: Long,
+                next: Int
+            ) {
+                if (bestThousands[next] < 0) return
+                val totalThousands =
+                    thousands + bestThousands[next]
+                val total = 1 + bestTotal[next]
+                if (totalThousands > chosenThousands ||
+                    (totalThousands == chosenThousands &&
+                        total > chosenTotal)
+                ) {
+                    chosenThousands = totalThousands
+                    chosenTotal = total
+                    chosenValue = value
+                    chosenNext = next
+                }
+            }
+            // Plain single-segment number (a
+            // leading-zero segment is a thousands
+            // group, never a plain value).
+            if (segment.length == 1 ||
+                segment[0] != '0'
+            ) {
+                val value = segment.toLong()
+                if (value in 1L..MAX_GLOBAL_TOTAL_COUNT) {
+                    consider(0, value, i + 1)
+                }
+            }
+            // Thousands-grouped number.
+            if (segment.length in 1..3 &&
+                segment[0] != '0'
+            ) {
+                var digits = segment
+                var groups = 0
+                while (i + groups + 1 < n &&
+                    segments[i + groups + 1].length == 3 &&
+                    digits.length + 3 <= 13
+                ) {
+                    groups++
+                    digits += segments[i + groups]
+                    val value = digits.toLong()
+                    if (value in
+                        1L..MAX_GLOBAL_TOTAL_COUNT
+                    ) {
+                        consider(1, value, i + groups + 1)
+                    }
+                }
+            }
+            bestThousands[i] = chosenThousands
+            bestTotal[i] = maxOf(chosenTotal, 0)
+            bestValue[i] = chosenValue
+            bestNext[i] = chosenNext
+        }
+        if (bestThousands[0] < 0) return null
+        val values = mutableListOf<Long>()
+        var index = 0
+        while (index < n) {
+            values += bestValue[index]
+            index = bestNext[index]
+        }
+        return values
     }
 
     /**
@@ -192,16 +338,76 @@ object GlobalStatsCache {
      *  the string forms. The old judge excluded
      *  only Boolean false / null, so {"100000": 0}
      *  or {"100000": "false"} read as SENT. A true /
-     *  timestamp / other value still counts sent. */
+     *  timestamp / other value still counts sent.
+     *  Round 57 Area A F3: NaN/Infinity (number or
+     *  string) is not sent either, every zero
+     *  string form ("0.0" / "00" / "-0") is false,
+     *  and a mega string is judged on a bounded
+     *  span window — the old trim().lowercase()
+     *  copied/scanned it whole. */
     internal fun isExplicitFalseMilestoneValue(
         value: Any?
     ): Boolean = when (value) {
         null -> true
         is Boolean -> !value
-        is Number -> value.toDouble() == 0.0
-        is String -> value.trim().lowercase() in
-            setOf("", "false", "0", "no")
+        is Number -> {
+            val asDouble = value.toDouble()
+            !asDouble.isFinite() || asDouble == 0.0
+        }
+        is String -> {
+            val span = boundedFalseValueSpan(value)
+            if (span == null) {
+                // Over the span cap / padding past
+                // the window: not an EXPLICIT false
+                // form, judged without scanning or
+                // copying the mega value.
+                false
+            } else {
+                val normalized = span.lowercase()
+                normalized in setOf(
+                    "", "false", "no", "nan",
+                    "inf", "+inf", "-inf",
+                    "infinity", "+infinity",
+                    "-infinity"
+                ) || normalized.toDoubleOrNull()
+                    ?.let {
+                        !it.isFinite() || it == 0.0
+                    } == true
+            }
+        }
         else -> false
+    }
+
+    /** Trimmed span of a false-form candidate,
+     *  bounded: padding is crossed only inside a
+     *  4,096-char window at each end and the span
+     *  itself caps at [MAX_RAW_NUMERIC_CHARS].
+     *  Null = no explicit false form here. Pure. */
+    private fun boundedFalseValueSpan(
+        raw: String
+    ): String? {
+        val window = 4_096
+        var first = 0
+        val firstLimit = minOf(raw.length, window)
+        while (first < firstLimit &&
+            raw[first].isWhitespace()
+        ) {
+            first++
+        }
+        if (first >= raw.length) return ""
+        if (first >= firstLimit) return null
+        var last = raw.length - 1
+        val lastLimit = maxOf(first, raw.length - window)
+        while (last > lastLimit &&
+            raw[last].isWhitespace()
+        ) {
+            last--
+        }
+        if (raw[last].isWhitespace()) return null
+        if (last - first + 1 > MAX_RAW_NUMERIC_CHARS) {
+            return null
+        }
+        return raw.substring(first, last + 1)
     }
 
     internal fun parseMilestoneAliases(
@@ -222,39 +428,64 @@ object GlobalStatsCache {
                 if (parsed.isNotEmpty()) return parsed
                 continue
             }
-            val isCollection = raw is Iterable<*> ||
-                raw is Array<*> || raw is Map<*, *>
-            if (!isCollection) continue
-            val parsed = parseMilestoneList(raw)
-            if (parsed.isNotEmpty()) return parsed
-            // Legit empty wins over a stale alias:
-            // empty collection/array/map, an empty
-            // non-Collection Iterable (the old judge
-            // only knew Collection emptiness and fell
-            // through), or a map whose every value is
-            // explicit-false ({"100000": false} is a
-            // deliberate "none sent", not malformed).
-            val rawEmpty = when (raw) {
-                is Collection<*> -> raw.isEmpty()
-                is Array<*> -> raw.isEmpty()
-                is Map<*, *> -> raw.isEmpty() ||
-                    raw.values.all {
-                        isExplicitFalseMilestoneValue(it)
-                    }
-                is Iterable<*> ->
-                    !raw.iterator().hasNext()
-                else -> false
+            // Round 57 Area A F3: ONE bounded pass
+            // per shape. The old judge parsed the
+            // value, then judged emptiness with a
+            // SECOND iterator() (a one-shot
+            // Iterable threw, or read exhausted and
+            // a junk-only iterable shadowed the
+            // alias as legit-empty) and scanned
+            // EVERY value of an unbounded map for
+            // the all-false check. Legit empty
+            // still wins over a stale alias; a
+            // non-empty shape with zero valid
+            // entries is malformed and falls
+            // through.
+            val parsed: List<Long>
+            val rawEmpty: Boolean
+            when (raw) {
+                is Map<*, *> -> {
+                    parsed = parseMilestoneList(raw)
+                    rawEmpty = raw.isEmpty() ||
+                        (raw.size <=
+                            MAX_RAW_MILESTONE_ENTRIES &&
+                            raw.values.all {
+                                isExplicitFalseMilestoneValue(
+                                    it
+                                )
+                            })
+                }
+                is Array<*> -> {
+                    parsed = parseMilestoneList(raw)
+                    rawEmpty = raw.isEmpty()
+                }
+                is Collection<*> -> {
+                    parsed = parseMilestoneList(raw)
+                    rawEmpty = raw.isEmpty()
+                }
+                is Iterable<*> -> {
+                    // Materialise the bounded head
+                    // ONCE; parse and emptiness both
+                    // judge this list.
+                    val items = raw.take(
+                        MAX_RAW_MILESTONE_ENTRIES + 1
+                    )
+                    parsed = parseMilestoneList(items)
+                    rawEmpty = items.isEmpty()
+                }
+                else -> continue
             }
+            if (parsed.isNotEmpty()) return parsed
             if (rawEmpty) return emptyList()
-            // Non-empty collection, zero valid entries:
-            // malformed — fall through to the next alias.
         }
         return emptyList()
     }
 
     /** Scalar canonical milestone judge (F7). Bounded
-     *  raw length first; comma list reuses the cached
-     *  judge, single value the list-entry judge. */
+     *  raw length first; a comma value goes through
+     *  the ambiguity judge (F5) with the cached
+     *  plain-list judge as fallback, a single value
+     *  through the list-entry judge. */
     internal fun parseMilestoneScalar(
         raw: Any?
     ): List<Long> = when (raw) {
@@ -268,15 +499,11 @@ object GlobalStatsCache {
             } else {
                 val trimmed = raw.trim()
                     .removePrefix("milestone_")
-                if (trimmed.contains(",") &&
-                    !trimmed.matches(
-                        Regex("\\d{1,3}(,\\d{3})+")
-                    )
-                ) {
-                    // Comma LIST ("100000,200000"); a
-                    // thousands form ("1,000,000") is
-                    // one milestone, judged below.
-                    parseCachedMilestones(trimmed)
+                if (trimmed.contains(",")) {
+                    (parseMilestoneCommaList(trimmed)
+                        ?: parseCachedMilestones(trimmed))
+                        .distinct().sorted()
+                        .take(MAX_SENT_MILESTONES)
                 } else {
                     parseMilestoneList(listOf(trimmed))
                 }

@@ -588,7 +588,9 @@ internal fun plausibleDisplayMillis(
     nowMillis: Long = System.currentTimeMillis()
 ): Long? = millis.takeIf {
     it >= 946_684_800_000L &&
-        it <= nowMillis + 7L * 24L * 60L * 60L * 1000L
+        it <= saturatingAddLong(
+            nowMillis, 7L * 24L * 60L * 60L * 1000L
+        )
 }
 
 internal fun computeStartDateFormatted(

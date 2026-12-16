@@ -7,6 +7,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import com.example.data.BackupCodec
 import com.example.boundedCleanedNameOrNull
+import com.example.saturatingAddLong
 import com.example.stripInvisibleNameChars
 import kotlinx.coroutines.flow.Flow
 
@@ -89,7 +90,9 @@ internal fun stampNeedsHeal(
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean = stamp != 0L &&
     stamp !in HEAL_MIN_MILLIS..
-        (nowMillis + HEAL_FUTURE_ALLOWANCE_MILLIS)
+        (saturatingAddLong(
+            nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
+        ))
 
 /** The stamp a heal/write lands: a legit
  *  [nowMillis] passes through byte-identically;
@@ -100,7 +103,9 @@ internal fun healedWriteStamp(
     nowMillis: Long,
     wallMillis: Long = System.currentTimeMillis()
 ): Long = if (nowMillis in HEAL_MIN_MILLIS..
-        (wallMillis + HEAL_FUTURE_ALLOWANCE_MILLIS)
+        (saturatingAddLong(
+            wallMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
+        ))
 ) {
     nowMillis
 } else {
@@ -118,7 +123,9 @@ internal fun healedBoundedMillis(
 ): Long = when {
     stamp < HEAL_MIN_MILLIS -> 0L
     else -> minOf(
-        stamp, nowMillis + HEAL_FUTURE_ALLOWANCE_MILLIS
+        stamp, saturatingAddLong(
+            nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
+        )
     )
 }
 

@@ -3,6 +3,7 @@ package com.example.data
 import com.example.MAX_NAME_STRIP_WINDOW_CHARS
 import com.example.boundedStrippedNameCore
 import com.example.capErrorDetailText
+import com.example.saturatingAddLong
 import com.example.firstSpeakableNameIndex
 import com.example.hasSpeakableNameFrom
 import com.example.data.local.CustomCounterEntity
@@ -110,7 +111,12 @@ object BackupCodec {
     const val FUTURE_DATE_ALLOWANCE_DAYS = 2L
 
     internal fun maxAllowedMillis(nowMillis: Long = System.currentTimeMillis()): Long =
-        nowMillis + FUTURE_MILLIS_ALLOWANCE
+        // Round 57 Area A F7: saturate — a
+        // now near Long.MAX wrapped the bound
+        // negative and refused every stamp.
+        saturatingAddLong(
+            nowMillis, FUTURE_MILLIS_ALLOWANCE
+        )
 
     internal fun isAllowedMillis(millis: Long, nowMillis: Long = System.currentTimeMillis()): Boolean =
         millis in MIN_MILLIS..maxAllowedMillis(nowMillis)
