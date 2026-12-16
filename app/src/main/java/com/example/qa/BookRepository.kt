@@ -195,7 +195,18 @@ private val BOOK_WORDS = setOf(
     // route like their stems.
     "shurooh", "shuroo", "کتب",
     "kitaabein", "kitabon",
-    "e_book", "سوالنامہ"
+    "e_book", "سوالنامہ",
+    // Round 64 Area C (F9):
+    // BOOK_WORDS parity —
+    // kitaabain / kitaabcha /
+    // risalaat / رسالات /
+    // hashiyaat / sawaalnama
+    // route like their stems
+    // (bare kitaab hard-filter
+    // owner-decision untouched).
+    "kitaabain", "kitaabcha",
+    "risalaat", "رسالات",
+    "hashiyaat", "sawaalnama"
 )
 
 // Words that mean "this is a question, give me the answer".
@@ -695,6 +706,35 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
         BookTypeSynonym(
             "book", "majmuaat",
             allowPlural = true
+        ),
+        // Round 64 Area C (F9):
+        // kitaabain / kitaabcha /
+        // risalaat / رسالات name the
+        // book type, hashiyaat the
+        // sharh type, sawaalnama the
+        // past-paper type (canonical
+        // + token; bare kitaab still
+        // asks no hard filter).
+        BookTypeSynonym(
+            "book", "kitaabain",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "book", "kitaabcha",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "book", "risalaat",
+            allowPlural = true
+        ),
+        BookTypeSynonym("book", "رسالات"),
+        BookTypeSynonym(
+            "sharh", "hashiyaat",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "past_paper", "sawaalnama",
+            allowPlural = true
         )
     )
 
@@ -1134,7 +1174,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // khawateen / men / women
             // stay OUT — owner
             // decision.
-            "bachcho"
+            "bachcho",
+            // Round 64 Area C (F9):
+            // bacha / bachchay are
+            // boys. Roman khawateen /
+            // men / women stay OUT —
+            // owner decision.
+            "bacha", "bachchay"
         )
         internal val GIRLS_AUDIENCE_WORDS = listOf(
             "girls", "girl", "female", "لڑکیوں",
@@ -1199,7 +1245,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // girls.
             "bachchi", "bachchiyan",
             "bachchion", "bachiyaan",
-            "larkion", "ladkion"
+            "larkion", "ladkion",
+            // Round 64 Area C (F9):
+            // bachi / bachchiyaan /
+            // banaatein are girls.
+            "bachi", "bachchiyaan",
+            "banaatein"
         )
 
         // Round 43 Area C: audience words match
@@ -1722,7 +1773,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // pehla darja names the year
                 // like pehla saal.
                 "pehla darja", "pehle darja",
-                "pehli darja", "pehlay darja"),
+                "pehli darja", "pehlay darja",
+                // Round 64 Area C (F8):
+                // پہلا / پہلے / پہلی درجہ.
+                "پہلا درجہ", "پہلے درجہ",
+                "پہلی درجہ"),
             "عامہ دوم" to listOf("عامہ دوم", "aama doum", "aama dom", "درجہ ثانیہ", "سال دوم", "دوسرے سال", "دوسرا سال",
                 "dusra saal", "dusre saal",
                 "doosra saal", "doosre saal",
@@ -1738,7 +1793,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "dusra darja", "dusre darja",
                 "doosra darja",
                 "doosray darja", "dusri darja",
-                "doosri darja"),
+                "doosri darja",
+                // Round 64 Area C (F8):
+                // doosre darja, دوسرا /
+                // دوسرے / دوسری درجہ.
+                "doosre darja",
+                "دوسرا درجہ", "دوسرے درجہ",
+                "دوسری درجہ"),
             "خاصہ اول" to listOf("خاصہ اول", "khasa awwal", "khasa awal", "درجہ ثالثہ", "ثالثہ", "salisa", "سال سوم", "تیسرے سال", "تیسرا سال", "teesre saal", "teesra saal",
                 "saal soum", "saal soom",
                 "teesri saal", "تیسری سال",
@@ -1756,7 +1817,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "teesra darja", "teesre darja",
                 "teesray darja",
                 "teesri darja", "tisra darja",
-                "tisri darja"),
+                "tisri darja",
+                // Round 64 Area C (F8):
+                // tisre darja, تیسرا /
+                // تیسرے / تیسری درجہ.
+                "tisre darja",
+                "تیسرا درجہ", "تیسرے درجہ",
+                "تیسری درجہ"),
             "خاصہ دوم" to listOf("خاصہ دوم", "khasa doum", "khasa dom", "درجہ رابعہ", "سال چہارم", "چوتھے سال", "چوتھا سال",
                 "chautha saal", "chauthe saal",
                 "saal chaharam", "saal chaharum",
@@ -1825,7 +1892,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "paanchvi darja",
                 "paanchwan darja",
                 "panchway darja",
-                "panchvin darja"),
+                "panchvin darja",
+                // Round 64 Area C (F8):
+                // paanchveen saal / darja.
+                "paanchveen saal",
+                "paanchveen darja"),
             "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم", "چھٹے سال", "چھٹا سال",
                 "chhata saal", "chhate saal",
                 "chhatay saal", "saal shasham",
@@ -1853,7 +1924,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // chhathwa / chhathwaan
                 // darja.
                 "chhathwa darja",
-                "chhathwaan darja"),
+                "chhathwaan darja",
+                // Round 64 Area C (F8):
+                // chhatay / chhatvin /
+                // chhathvin darja.
+                "chhatay darja",
+                "chhatvin darja",
+                "chhathvin darja"),
             "عالمیہ اول" to listOf("عالمیہ اول", "aalmiya awwal", "aalmiya awal", "درجہ سابعہ", "سابعہ", "sabia", "سال ہفتم", "ساتویں سال", "ساتواں سال",
                 "satwa saal", "satwe saal",
                 "saatwa saal", "saal haftum",
@@ -1888,7 +1965,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "saatway darja",
                 "saatvi darja",
                 "saatvin darja",
-                "saatwaan darja"),
+                "saatwaan darja",
+                // Round 64 Area C (F8):
+                // satwaan / satvin darja.
+                "satwaan darja",
+                "satvin darja"),
             "عالمیہ دوم" to listOf("عالمیہ دوم", "aalmiya doum", "aalmiya dom", "درجہ ثامنہ", "سال ہشتم", "آٹھویں سال", "آٹھواں سال",
                 "aathwa saal", "aathwe saal",
                 "saal hashtum", "aathvi saal",

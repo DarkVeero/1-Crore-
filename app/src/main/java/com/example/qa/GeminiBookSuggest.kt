@@ -566,6 +566,133 @@ object GeminiBookSuggest {
                 c == '(' && i + 1 < reply.length &&
                     reply[i + 1] == '*' ->
                     nestedBlockEnd("(*", "*)", i)
+                // Round 64 Area C (F7):
+                // Go template {{/* */}},
+                // Liquid {% comment %}
+                // {% endcomment %} and
+                // Scheme #; datum comments
+                // blank like /* */ — a
+                // shell inside one
+                // shadowed the real reply.
+                // Before the {{! / # line
+                // forms below, which would
+                // eat their openers.
+                c == '{' &&
+                    reply.startsWith(
+                        "{{/*", i
+                    ) -> {
+                    val closeAt = reply.indexOf(
+                        "*/}}", i + 4
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 4
+                    }
+                }
+                c == '{' &&
+                    (reply.startsWith(
+                        "{% comment %}", i
+                    ) || reply.startsWith(
+                        "{%comment%}", i
+                    )) -> {
+                    val closeA = reply.indexOf(
+                        "{% endcomment %}", i + 4
+                    )
+                    val closeB = reply.indexOf(
+                        "{%endcomment%}", i + 4
+                    )
+                    val closeAt = when {
+                        closeA < 0 -> closeB
+                        closeB < 0 -> closeA
+                        else -> minOf(
+                            closeA, closeB
+                        )
+                    }
+                    if (closeAt < 0) {
+                        reply.length
+                    } else if (
+                        reply.startsWith(
+                            "{% endcomment %}",
+                            closeAt
+                        )
+                    ) {
+                        closeAt + 16
+                    } else {
+                        closeAt + 14
+                    }
+                }
+                c == '#' &&
+                    reply.startsWith("#;", i) -> {
+                    // Scheme datum comment:
+                    // #; blanks the NEXT
+                    // datum (a balanced
+                    // bracket form, a string,
+                    // or one token), never
+                    // the reply behind it.
+                    var j = i + 2
+                    while (j < reply.length &&
+                        reply[j] <= ' '
+                    ) j++
+                    if (j >= reply.length) {
+                        reply.length
+                    } else if (
+                        reply[j] in "{[("
+                    ) {
+                        var depth = 0
+                        var inString = false
+                        var k = j
+                        while (k < reply.length) {
+                            val ch = reply[k]
+                            if (inString) {
+                                if (ch == '\\') {
+                                    k++
+                                } else if (
+                                    ch == '"'
+                                ) {
+                                    inString = false
+                                }
+                            } else if (ch == '"') {
+                                inString = true
+                            } else if (
+                                ch in "{[("
+                            ) {
+                                depth++
+                            } else if (
+                                ch in "}])"
+                            ) {
+                                depth--
+                                if (depth == 0) {
+                                    k++
+                                    break
+                                }
+                            }
+                            k++
+                        }
+                        k
+                    } else if (reply[j] == '"') {
+                        var k = j + 1
+                        while (k < reply.length) {
+                            if (reply[k] == '\\') {
+                                k++
+                            } else if (
+                                reply[k] == '"'
+                            ) {
+                                k++
+                                break
+                            }
+                            k++
+                        }
+                        k
+                    } else {
+                        var k = j
+                        while (k < reply.length &&
+                            reply[k] > ' ' &&
+                            reply[k] !in "{}[](),"
+                        ) k++
+                        k
+                    }
+                }
                 // Round 63 Area C (F8):
                 // ERB/EJS <%# %>, Razor
                 // @* *@, Velocity #* *#,
@@ -950,7 +1077,18 @@ object GeminiBookSuggest {
         "query-terms",
         "query-keywords",
         "search-phrases",
-        "key-terms"
+        "key-terms",
+        // Round 64 Area C (F7):
+        // keyWords / queryWords /
+        // relevantKeywords /
+        // termList / keywordList name
+        // the terms (snake/kebab
+        // twins too).
+        "keyWords", "key_words", "key-words",
+        "queryWords", "query_words", "query-words",
+        "relevantKeywords", "relevant_keywords", "relevant-keywords",
+        "termList", "term_list", "term-list",
+        "keywordList", "keyword_list", "keyword-list"
     )
     private val GEMINI_ID_KEYS = listOf(
         "ids", "id", "itemIds", "item_ids",
@@ -1050,7 +1188,29 @@ object GeminiBookSuggest {
         "relevant-ids",
         "relevant-titles",
         "matching-ids", "final-ids",
-        "output-ids"
+        "output-ids",
+        // Round 64 Area C (F7):
+        // topTitles / finalTitles /
+        // outputTitles /
+        // matchedTitles /
+        // resultTitles /
+        // candidateIds /
+        // candidateTitles /
+        // foundTitles / pickedTitles
+        // / itemTitles / bookNames
+        // name the ids (snake/kebab
+        // twins too).
+        "topTitles", "top_titles", "top-titles",
+        "finalTitles", "final_titles", "final-titles",
+        "outputTitles", "output_titles", "output-titles",
+        "matchedTitles", "matched_titles", "matched-titles",
+        "resultTitles", "result_titles", "result-titles",
+        "candidateIds", "candidate_ids", "candidate-ids",
+        "candidateTitles", "candidate_titles", "candidate-titles",
+        "foundTitles", "found_titles", "found-titles",
+        "pickedTitles", "picked_titles", "picked-titles",
+        "itemTitles", "item_titles", "item-titles",
+        "bookNames", "book_names", "book-names"
     )
 
     private fun geminiValuesFor(
@@ -1116,7 +1276,30 @@ object GeminiBookSuggest {
                             "\uFF5E\uFF3E" +
                             "\uFF3C<>`" +
                             "\u2023\u30FB" +
-                            "\u2026]+"
+                            "\u2026" +
+                            // Round 64 Area C
+                            // (F7): fullwidth
+                            // brackets, small
+                            // forms FE59-FE5E,
+                            // angle/corner
+                            // brackets 3008-3011,
+                            // curly quotes,
+                            // daggers, primes
+                            // 2030-2037 and
+                            // hyphen bullet
+                            // separate too. The
+                            // ASCII dot stays
+                            // OUT.
+                            "\uFF08\uFF09" +
+                            "\uFF3B\uFF3D" +
+                            "\uFF5B\uFF5D" +
+                            "\uFE59-\uFE5E" +
+                            "\u3008-\u3011" +
+                            "\u201C\u201D" +
+                            "\u2018\u2019" +
+                            "\u2020\u2021" +
+                            "\u2030-\u2037" +
+                            "\u2043]+"
                     )
                 )
             } else {

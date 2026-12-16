@@ -325,7 +325,23 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "ai-suspended", "aiPaused",
         "ai_paused", "ai-paused",
         "aiStopped", "ai_stopped",
-        "ai-stopped"
+        "ai-stopped",
+        // Round 64 Area C (F6):
+        // isAiDisabled /
+        // isGeminiDisabled /
+        // aiInactive / geminiInactive
+        // / noGemini inverse twins
+        // (disableAi / disableGemini
+        // / noAi already read):
+        // true is OFF, false is ON,
+        // malformed fails closed;
+        // canonical positive above
+        // still wins.
+        "isAiDisabled", "is_ai_disabled", "is-ai-disabled",
+        "isGeminiDisabled", "is_gemini_disabled", "is-gemini-disabled",
+        "aiInactive", "ai_inactive", "ai-inactive",
+        "geminiInactive", "gemini_inactive", "gemini-inactive",
+        "noGemini", "no_gemini", "no-gemini"
     )) {
         if (data.containsKey(key) &&
             data[key] != null
@@ -848,6 +864,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // pukhtu / pakhtu / pushtoo.
         "pukhtu", "pakhtu",
         "pushtoo",
+        // Round 64 Area C (F6):
+        // pushtu.
+        "pushtu",
         // Round 50 Area C (F5): pakhto/pukhto
         // spellings and پختو beside پشتو
         // (Urdu spelling) / پښتو (own script).
@@ -1062,7 +1081,22 @@ internal fun parseConfigLanguages(
         "language-choices", "localeList",
         "locale_list", "locale-list",
         "enabledLocale", "enabled_locale",
-        "enabled-locale"
+        "enabled-locale",
+        // Round 64 Area C (F6):
+        // displayLocales /
+        // interfaceLocales /
+        // appLocales / uiLocales /
+        // visibleLocales /
+        // pickerLocales read too
+        // (twins too, first present
+        // wins, unrecognised fails
+        // closed).
+        "displayLocales", "display_locales", "display-locales",
+        "interfaceLocales", "interface_locales", "interface-locales",
+        "appLocales", "app_locales", "app-locales",
+        "uiLocales", "ui_locales", "ui-locales",
+        "visibleLocales", "visible_locales", "visible-locales",
+        "pickerLocales", "picker_locales", "picker-locales"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -1165,7 +1199,15 @@ internal fun parseConfigLanguages(
             "\\u2023\\u2043\\u0387" +
             "\\u2024\\uFE52\\uFF07" +
             "\\u201C\\u201D\\u02D0" +
-            "\\u00A6\\u2016]+"
+            "\\u00A6\\u2016" +
+            // Round 64 Area C (F6):
+            // line/paragraph separators,
+            // ideographic full stop,
+            // fullwidth ! ? %, and
+            // ellipsis separate too.
+            "\\u2028\\u2029\\u3002" +
+            "\\uFF01\\uFF1F\\uFF05" +
+            "\\u2026]+"
     )
     val entries: List<*> = when (raw) {
         is List<*> -> raw

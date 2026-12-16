@@ -361,7 +361,14 @@ internal val SHARED_BRACKET_PAIRS:
         '\u275B' to '\u275C',
         '\u275B' to '\u275F',
         '\u275D' to '\u275E',
-        '\u275D' to '\u2760'
+        '\u275D' to '\u2760',
+        // Round 64 Area C (F1): the
+        // Tibetan brackets ༺༻ (0F3A/B)
+        // and ༼༽ (0F3C/D) wrap like
+        // the rest (linkify stops
+        // there, validator rejects).
+        '\u0F3A' to '\u0F3B',
+        '\u0F3C' to '\u0F3D'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -476,7 +483,12 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // separate like the colon
         // family.
         "\u2035\u2036\u2037" +
-        "\u070A\u070B\u070C\u070D"
+        "\u070A\u070B\u070C\u070D" +
+        // Round 64 Area C (F10):
+        // \u2038 \u0700 \u070F
+        // separate like the colon
+        // family.
+        "\u2038\u0700\u070F"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1978,7 +1990,31 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     codePoint == 0x212F ||
                     codePoint == 0x2147 ||
                     codePoint == 0xFF45 ||
-                    codePoint == 0xFF25 ->
+                    codePoint == 0xFF25 ||
+                    // Round 64 Area C (F11):
+                    // the mathematical small
+                    // e forms (1D41E/1D452/
+                    // 1D486/1D4BA/1D4EE/
+                    // 1D522/1D556/1D58A/
+                    // 1D5BE/1D5F2/1D626/
+                    // 1D65A/1D68E) read as
+                    // e — caps/manifest
+                    // parity too. \u24E0 /
+                    // \u1D4A stay NOT e
+                    // (owner guards).
+                    codePoint == 0x1D41E ||
+                    codePoint == 0x1D452 ||
+                    codePoint == 0x1D486 ||
+                    codePoint == 0x1D4BA ||
+                    codePoint == 0x1D4EE ||
+                    codePoint == 0x1D522 ||
+                    codePoint == 0x1D556 ||
+                    codePoint == 0x1D58A ||
+                    codePoint == 0x1D5BE ||
+                    codePoint == 0x1D5F2 ||
+                    codePoint == 0x1D626 ||
+                    codePoint == 0x1D65A ||
+                    codePoint == 0x1D68E ->
                     append('e')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -2177,6 +2213,13 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // se le kar (digit must still
         // follow).
         "se-lai-kr|lai-kr|lai-ker|" +
+        // Round 64 Area C (F11):
+        // se-lai-ker / se-lai-kar and
+        // the spaced se lai ker range
+        // like se le kar (digit must
+        // still follow).
+        "se-lai-ker|se-lai-kar|" +
+        "se\\s+lai\\s+ker|" +
         "se\\s+lai\\s+ke|lai\\s+ke|" +
         "se\\s+laikar|se\\s+laike|" +
         "se\\s+laikr|laikar|laike|" +
@@ -2215,6 +2258,17 @@ internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
         "\\uFE64|\\uFE65|\\uFF01|" +
         "\\uFF1F|\\uFF04|\\uFF05|" +
         "\\u2021|" +
+        // Round 64 Area C (F11):
+        // fullwidth ＊＃＠＝＼＞＿
+        // (FF0A/FF03/FF20/FF1D/
+        // FF3C/FF3E/FF3F) list
+        // exactly their numbers.
+        // ~ stays a RANGE and the
+        // ASCII comma stays unsafe,
+        // as before.
+        "\\uFF0A|\\uFF03|\\uFF20|" +
+        "\\uFF1D|\\uFF3C|\\uFF3E|" +
+        "\\uFF3F|" +
         // Round 58 Area C (F13): | and :
         // list exactly their numbers
         // (jild 3 | 4 / jild 3: 4), and

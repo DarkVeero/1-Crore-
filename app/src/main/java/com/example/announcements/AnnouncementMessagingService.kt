@@ -179,6 +179,24 @@ internal fun normalizeFcmTypeForm(
     .replace('\u2026', '_')
     .replace('\u061F', '_')
     .replace('\u060C', '_')
+    // Round 64 Area C (F2): the
+    // remaining fullwidth twins
+    // ＄％＞＆＊＋＝＠［］｛｝～｀
+    // are the same separator.
+    .replace('\uFF04', '_')
+    .replace('\uFF05', '_')
+    .replace('\uFF3E', '_')
+    .replace('\uFF06', '_')
+    .replace('\uFF0A', '_')
+    .replace('\uFF0B', '_')
+    .replace('\uFF1D', '_')
+    .replace('\uFF20', '_')
+    .replace('\uFF3B', '_')
+    .replace('\uFF3D', '_')
+    .replace('\uFF5B', '_')
+    .replace('\uFF5D', '_')
+    .replace('\uFF5E', '_')
+    .replace('\uFF40', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -227,7 +245,17 @@ internal fun fcmRetractKind(
         "operation_type", "operationType",
         "instruction_type",
         "instructionType", "task_type",
-        "taskType"
+        "taskType",
+        // Round 64 Area C (F2):
+        // job_type / event_kind /
+        // message_kind / action_name /
+        // command_name carry the form
+        // too (camel twins).
+        "job_type", "jobType",
+        "event_kind", "eventKind",
+        "message_kind", "messageKind",
+        "action_name", "actionName",
+        "command_name", "commandName"
     )
         .mapNotNull { data[it] }
         .map { normalizeFcmTypeForm(it) }
@@ -425,7 +453,17 @@ internal fun fcmRetractKind(
                 "pulverize", "pulverized", "announcement_pulverized",
                 "announcement_pulverize", "pulverize_announcement", "atomize",
                 "atomized", "announcement_atomized", "announcement_atomize",
-                "atomize_announcement"
+                "atomize_announcement",
+                // Round 64 Area C (F2):
+                // pulverise / atomise
+                // (British) forms delete,
+                // announcement twins too.
+                // deactivate stays OUT —
+                // owner decision.
+                "pulverise", "pulverised", "announcement_pulverised",
+                "announcement_pulverise", "pulverise_announcement", "atomise",
+                "atomised", "announcement_atomised", "announcement_atomise",
+                "atomise_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -584,7 +622,17 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "operation_type", "operationType",
         "instruction_type",
         "instructionType", "task_type",
-        "taskType"
+        "taskType",
+        // Round 64 Area C (F2):
+        // job_type / event_kind /
+        // message_kind / action_name /
+        // command_name carry the form
+        // too (camel twins).
+        "job_type", "jobType",
+        "event_kind", "eventKind",
+        "message_kind", "messageKind",
+        "action_name", "actionName",
+        "command_name", "commandName"
     )
         .mapNotNull { data[it] }
         .any {
@@ -662,7 +710,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 // sync.
                 "pull_data", "update_data",
                 "fetch_data",
-                "download_data"
+                "download_data",
+                // Round 64 Area C (F2):
+                // get_data / load_data /
+                // data_pull wake a sync
+                // (fetch / update /
+                // download already do).
+                "get_data", "load_data",
+                "data_pull"
             )
         } ||
     listOf(
@@ -727,7 +782,12 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "pull_data", "pullData",
         "update_data", "updateData",
         "fetch_data", "fetchData",
-        "download_data", "downloadData"
+        "download_data", "downloadData",
+        // Round 64 Area C (F2): the flag
+        // keys beside the type forms.
+        "get_data", "getData",
+        "load_data", "loadData",
+        "data_pull", "dataPull"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in
@@ -758,7 +818,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                     // immediately / urgent /
                     // force flag values.
                     "immediately", "urgent",
-                    "force"
+                    "force",
+                    // Round 64 Area C (F2):
+                    // instantly / right_now /
+                    // at_once flag values.
+                    "instantly", "right_now",
+                    "right now", "at_once",
+                    "at once"
                 )
         }
 
