@@ -2696,8 +2696,31 @@ object GroupLogic {
     // page / site / help / info routes, a
     // bare lowercase token and a FAKE123
     // tail still stay.
+    // Round 64 Area B: the singular
+    // community / religious words
+    // Society .. Tester ride the
+    // route whole, host and bare
+    // (plurals out of scope). Bare
+    // label strip / extract stays
+    // owner-decision separate — not
+    // added there. about / home /
+    // page / site / help / info
+    // routes, a bare lowercase token
+    // and a FAKE123 tail still stay.
     private val INVITE_ROUTE_BASE =
-        """(?:confirmations|subscriptions|verifications""" +
+        """(?:association|foundation""" +
+            """|committee|madrasah|movement""" +
+            """|anjuman|council|khanqah|madrasa""" +
+            """|maulana|mission|muazzin|muezzin""" +
+            """|murshid|network|society|allama""" +
+            """|astana|buzurg|darbar|dargah""" +
+            """|khadim|khatib|khwaja|masjid""" +
+            """|molana|mosque|shaykh|sheikh""" +
+            """|tester|ameer|forum|hafiz|jamia""" +
+            """|mazar|mufti|nazim|trust|union""" +
+            """|ustad|amir|baba|club|haji|imam""" +
+            """|qari|syed|wali|pir""" +
+            """|confirmations|subscriptions|verifications""" +
             """|certificates|contributors|coordinators""" +
             """|participants|benefactors|enrollments""" +
             """|lieutenants|passphrases|permissions""" +
@@ -3111,6 +3134,25 @@ object GroupLogic {
             // Heads .. Passphrases plurals and
             // Admiral .. Scholar ride here too,
             // under the same guards.
+            // Round 64 Area B: Society ..
+            // Tester (singular only, plurals
+            // out of scope) ride as the param
+            // name too, under the same
+            // guards: a paramx= name, an
+            // about value and a FAKE123
+            // value still stay. Bare strip /
+            // extract unchanged.
+            """|association|foundation|committee""" +
+            """|madrasah|movement|anjuman|council""" +
+            """|khanqah|madrasa|maulana|mission""" +
+            """|muazzin|muezzin|murshid|network""" +
+            """|society|allama|astana|buzurg""" +
+            """|darbar|dargah|khadim|khatib""" +
+            """|khwaja|masjid|molana|mosque""" +
+            """|shaykh|sheikh|tester|ameer|forum""" +
+            """|hafiz|jamia|mazar|mufti|nazim""" +
+            """|trust|union|ustad|amir|baba|club""" +
+            """|haji|imam|qari|syed|wali|pir""" +
             """|confirmations|subscriptions|verifications""" +
             """|certificates|contributors|coordinators""" +
             """|participants|benefactors|enrollments""" +
@@ -3592,6 +3634,26 @@ object GroupLogic {
             // Heads .. Passphrases plurals and
             // Admiral .. Scholar ride here too,
             // under the same guards.
+            // Round 64 Area B: Society ..
+            // Tester (singular only, plurals
+            // out of scope) ride as the
+            // subdomain too, under the same
+            // guards: about / home / page /
+            // site / help / info subdomains,
+            // a non-code tail and FAKE123
+            // stay. Bare strip / extract
+            // unchanged.
+            """|association|foundation|committee""" +
+            """|madrasah|movement|anjuman|council""" +
+            """|khanqah|madrasa|maulana|mission""" +
+            """|muazzin|muezzin|murshid|network""" +
+            """|society|allama|astana|buzurg""" +
+            """|darbar|dargah|khadim|khatib""" +
+            """|khwaja|masjid|molana|mosque""" +
+            """|shaykh|sheikh|tester|ameer|forum""" +
+            """|hafiz|jamia|mazar|mufti|nazim""" +
+            """|trust|union|ustad|amir|baba|club""" +
+            """|haji|imam|qari|syed|wali|pir""" +
             """|confirmations|subscriptions|verifications""" +
             """|certificates|contributors|coordinators""" +
             """|participants|benefactors|enrollments""" +
