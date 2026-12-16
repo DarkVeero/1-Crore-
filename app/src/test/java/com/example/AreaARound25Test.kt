@@ -237,7 +237,7 @@ class AreaARound25Test {
                         statusMessage = "Backup saved.",
                         statusMessageGeneration = 9L
                     ),
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},

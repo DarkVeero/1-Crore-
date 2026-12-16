@@ -33,6 +33,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.boundedStrippedNameCore
 import com.example.data.DuroodRepository
 import com.example.groups.GroupLogic
 import com.example.ui.components.BlackPillButton
@@ -246,8 +247,13 @@ fun SetupScreen(
     // P3-2: which errors are visible yet (touched-only).
     // Years already is: yearsEditInvalid only ever sets
     // from a typed years edit.
+    // Round 56 Area A F2: judge the CLEANED name —
+    // invisible-only is blank (error shown, Start
+    // disabled, input kept, no false setup).
+    val cleanName = boundedStrippedNameCore(nameInput)
+        .orEmpty()
     val showNameError = showFieldError(
-        nameInput.isBlank() || nameInput.trim().length > 60,
+        cleanName.isEmpty() || cleanName.length > 60,
         nameTouched, submitAttempted
     )
     val showDailyError = showFieldError(
@@ -260,8 +266,8 @@ fun SetupScreen(
     // and a computed formatted years must never block.
     val startEnabled = parsedDaily > 0 && !dailyOverMax &&
         !yearsEditInvalid &&
-        nameInput.isNotBlank() &&
-        nameInput.trim().length <= 60
+        cleanName.isNotEmpty() &&
+        cleanName.length <= 60
 
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
@@ -348,13 +354,13 @@ fun SetupScreen(
                             !showNameError -> null
                             // P3-7: blank name explains
                             // the disabled Start.
-                            nameInput.isBlank() -> {
+                            cleanName.isEmpty() -> {
                                 { Text("Enter your name.") }
                             }
-                            nameInput.trim().length > 60 -> {
+                            cleanName.length > 60 -> {
                                 {
                                     Text(
-                                        "Name is ${nameInput.trim().length} characters — " +
+                                        "Name is ${cleanName.length} characters — " +
                                             "please shorten it to 60 or less."
                                     )
                                 }
@@ -613,7 +619,7 @@ fun SetupScreen(
                     visualDisabled = !startEnabled,
                     onClick = {
                         if (startEnabled) {
-                            onCompleteSetup(nameInput.trim(), parsedDaily)
+                            onCompleteSetup(cleanName, parsedDaily)
                         } else {
                             submitAttempted = true
                         }

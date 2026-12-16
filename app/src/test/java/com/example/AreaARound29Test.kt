@@ -194,7 +194,7 @@ class AreaARound29Test {
             MaterialTheme {
                 SettingsScreen(
                     uiState = uiState,
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},
@@ -243,7 +243,7 @@ class AreaARound29Test {
                     uiState = settingsUiState(
                         isDeletingAccount = deleting.value
                     ),
-                    onUpdateDisplayName = { savedNames++ },
+                    onUpdateDisplayName = { savedNames++; true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},
@@ -284,7 +284,7 @@ class AreaARound29Test {
                     uiState = settingsUiState(
                         isSyncing = syncing.value
                     ),
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},

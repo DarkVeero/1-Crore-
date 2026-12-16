@@ -96,6 +96,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.boundedIdForTag
+import com.example.boundedCleanedNameOrNull
 import com.example.boundedNameForDisplay
 import com.example.floating.FloatingCounterManager
 import com.example.floating.SmallOneCroreLogoGlyph
@@ -2224,7 +2225,11 @@ fun GroupDetailScreen(
     }
 
     if (showRenameDialog && group != null) {
-        val trimmedRename = renameInput.trim()
+        // Round 56 Area A F1: cleaned rename judge —
+        // invisible-only cannot save, error shown.
+        val trimmedRename =
+            boundedCleanedNameOrNull(renameInput, 60)
+                .orEmpty()
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
             containerColor = palette.cardSurface,
@@ -2246,6 +2251,16 @@ fun GroupDetailScreen(
                     value = renameInput,
                     onValueChange = { renameInput = it.truncateSurrogateSafe(60) },
                     label = { Text("Group Name") },
+                    isError = renameInput.isNotBlank() &&
+                        trimmedRename.isEmpty(),
+                    supportingText = if (
+                        renameInput.isNotBlank() &&
+                        trimmedRename.isEmpty()
+                    ) {
+                        { Text("Enter a group name.") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier
@@ -2831,9 +2846,16 @@ fun CreateGroupDialog(
     val weeklyValid = selectedType == GroupType.CUSTOM_ZIKR ||
         (parsedWeeklyTarget in 1L..100_000_000L &&
             (selectedPeriodKind != GroupPeriodKind.CUSTOM || !customStart.isAfter(customEnd)))
-    val canSubmit = name.trim().isNotEmpty() &&
+    // Round 56 Area A F1: judge the CLEANED names —
+    // invisible-only group/zikr names cannot submit
+    // (error shown below, input kept).
+    val cleanGroupName = boundedCleanedNameOrNull(name, 60)
+        .orEmpty()
+    val cleanZikrName = boundedCleanedNameOrNull(zikrName, 60)
+        .orEmpty()
+    val canSubmit = cleanGroupName.isNotEmpty() &&
         parsedTarget in 1L..100_000_000L &&
-        (selectedType == GroupType.MAIN_DUROOD || zikrName.trim().isNotEmpty()) &&
+        (selectedType == GroupType.MAIN_DUROOD || cleanZikrName.isNotEmpty()) &&
         weeklyValid
 
     AlertDialog(
@@ -2861,6 +2883,15 @@ fun CreateGroupDialog(
                     value = name,
                     onValueChange = { name = it.truncateSurrogateSafe(60) },
                     label = { Text("Group name") },
+                    isError = name.isNotBlank() &&
+                        cleanGroupName.isEmpty(),
+                    supportingText = if (name.isNotBlank() &&
+                        cleanGroupName.isEmpty()
+                    ) {
+                        { Text("Enter a group name.") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     colors = appOutlinedTextFieldColors(),
                     modifier = Modifier
@@ -3021,6 +3052,16 @@ fun CreateGroupDialog(
                         value = zikrName,
                         onValueChange = { zikrName = it.truncateSurrogateSafe(60) },
                         label = { Text("Zikr name (e.g. سُبْحَانَ اللَّهِ)") },
+                        isError = zikrName.isNotBlank() &&
+                            cleanZikrName.isEmpty(),
+                        supportingText = if (
+                            zikrName.isNotBlank() &&
+                            cleanZikrName.isEmpty()
+                        ) {
+                            { Text("Enter the zikr name.") }
+                        } else {
+                            null
+                        },
                         singleLine = true,
                         colors = appOutlinedTextFieldColors(),
                         modifier = Modifier
@@ -3044,9 +3085,9 @@ fun CreateGroupDialog(
                         null
                     }
                     onCreate(
-                        name.trim(),
+                        cleanGroupName,
                         selectedType,
-                        if (selectedType == GroupType.CUSTOM_ZIKR) zikrName.trim() else null,
+                        if (selectedType == GroupType.CUSTOM_ZIKR) cleanZikrName else null,
                         target,
                         weeklyTarget,
                         selectedPeriodKind,

@@ -68,6 +68,7 @@ import com.example.boundedDisplayCount
 import com.example.boundedDisplayCustomTarget
 import com.example.boundedIdForTag
 import com.example.boundedNameForDisplay
+import com.example.boundedStrippedNameCore
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.counterRowNeedsHeal
 import com.example.groups.GroupLogic
@@ -816,7 +817,11 @@ private fun CreateOrEditCustomCounterDialog(
     var targetInput by remember(initialTarget) { mutableStateOf(initialTarget) }
     var countInput by remember(initialCount) { mutableStateOf(initialCount?.toString().orEmpty()) }
 
-    val cleanName = nameInput.trim()
+    // Round 56 Area A F2: judge the CLEANED name —
+    // invisible-only is blank (error shown, Save
+    // disabled, typed input kept).
+    val cleanName = boundedStrippedNameCore(nameInput)
+        .orEmpty()
     val parsedTarget = targetInput.toLongOrNull()?.takeIf { it in 1L..100_000_000L }
     val parsedCount = if (initialCount != null) {
         countInput.toLongOrNull()?.takeIf { it in 0L..100_000_000L }

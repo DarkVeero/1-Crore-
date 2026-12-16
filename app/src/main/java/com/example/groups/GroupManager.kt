@@ -6,6 +6,7 @@ import android.util.Log
 import com.example.MAX_PADDED_ID_CHARS
 import com.example.MAX_PADDED_NAME_CHARS
 import com.example.R
+import com.example.boundedCleanedNameOrNull
 import com.example.boundedIsBlank
 import com.example.boundedNameForDisplay
 import com.example.boundedNonBlankOrNull
@@ -3625,7 +3626,10 @@ object GroupRepository {
         ).orEmpty()
         if (clean.isEmpty() || clean.length > 80) return null
         if (clean.any { it.isISOControl() }) return null
-        return clean
+        // Round 56 Area A F1: an invisible-only stored
+        // rename is corrupt, never replayed over the
+        // cloud name; embedded invisibles strip.
+        return boundedCleanedNameOrNull(clean, 80)
     }
 
     /**
@@ -4004,8 +4008,9 @@ object GroupRepository {
         return GroupMemberProgress(
             userId = userId,
             displayName = if (parts.size >= 9) {
-                parts.drop(8).joinToString("|").trim()
-                    .truncateSurrogateSafe(80).trim()
+                canonicalGroupName(
+                    parts.drop(8).joinToString("|"), ""
+                )
             } else {
                 ""
             },
@@ -5718,12 +5723,17 @@ object GroupRepository {
         // Round 17 P3-3: surrogate-safe name truncation
         // at every group/zikr/member name site (plain
         // take() split emoji pairs into lone surrogates).
-        val cleanName = name.take(MAX_PADDED_NAME_CHARS).trim().truncateSurrogateSafe(60)
+        // Round 56 Area A F1: judge the CLEANED name —
+        // an invisible-only group/zikr name rejects
+        // honestly instead of creating a nameless
+        // group; embedded invisibles strip, then cap.
+        val cleanName = boundedCleanedNameOrNull(name, 60)
+            .orEmpty()
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
         }
         val cleanZikr = if (type == GroupType.CUSTOM_ZIKR) {
-            zikrName?.take(MAX_PADDED_NAME_CHARS)?.trim()?.let { it.truncateSurrogateSafe(60) }.orEmpty()
+            boundedCleanedNameOrNull(zikrName, 60).orEmpty()
         } else {
             null
         }
@@ -6657,7 +6667,8 @@ object GroupRepository {
         if (!actorStillSignedIn(userId)) {
             return Result.failure(accountChangedFailure())
         }
-        val cleanName = newName.take(MAX_PADDED_NAME_CHARS).trim().truncateSurrogateSafe(60)
+        val cleanName = boundedCleanedNameOrNull(newName, 60)
+            .orEmpty()
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter a group name."))
         }
@@ -8715,7 +8726,8 @@ object GroupRepository {
                     DuroodRepository(context.applicationContext)
                         .getProfileOnce(userId)
                 }.getOrNull()?.displayName
-                    ?.takeIf { it.isNotBlank() && it != "Friend" }
+                    ?.let { boundedNonBlankOrNull(it) }
+                    ?.takeIf { it != "Friend" }
                 if (profileName != null) {
                     storedMember.copy(displayName = profileName)
                 } else {
@@ -9106,9 +9118,9 @@ object GroupRepository {
                         docRef,
                         mapOf(
                             "userId" to userId,
-                            "displayName" to displayName.trim()
-                                .ifBlank { "Friend" }
-                                .truncateSurrogateSafe(80),
+                            "displayName" to canonicalGroupName(
+                                displayName, "Friend"
+                            ),
                             "dailyTarget" to
                                 dailyTarget.coerceIn(1, 10_000_000),
                             "days" to (daysMap + preservedDays),
@@ -17016,23 +17028,15 @@ object GroupRepository {
      * denied on the actor's own row / group name).
      */
     internal fun canonicalGroupName(raw: String?, fallback: String): String {
-        // Round 42 Area B N1: raw length first. At or
-        // under the padded bound the old trim /
-        // truncate(80) / trim runs verbatim (legit
-        // <=80 and padded-short names unchanged).
-        // A mega name is judged on a bounded PREFIX
-        // only — the heal (first 80 trimmed chars)
-        // survives for mega text, a blank mega reads
-        // as the fallback, and text buried past mega
-        // padding is never scanned for.
-        if (raw == null) return fallback
-        val judged = if (raw.length <= MAX_PADDED_NAME_CHARS) {
-            raw
-        } else {
-            raw.take(MAX_PADDED_NAME_CHARS)
-        }
-        return judged.trim().truncateSurrogateSafe(80).trim()
-            .ifBlank { fallback }
+        // Round 56 Area A F1/F4: ONE name predicate —
+        // strip the bounded larger window first, then
+        // cap 80. An invisible/mark/filler-only name
+        // (group, member, zikr — cloud parse, backup
+        // decode, every writer) reads as the fallback
+        // instead of rendering/spoking as nothing and
+        // shadowing it; embedded RLO/Cn/Cf/VS strip,
+        // internal Urdu ZWNJ/ZWJ and legit airaab stay.
+        return boundedCleanedNameOrNull(raw) ?: fallback
     }
 
     /** Canonical members[] row map for [member] (actor row). */
@@ -17716,7 +17720,10 @@ object GroupRepository {
             membersArr.put(
                 JSONObject().apply {
                     put("userId", m.userId)
-                    put("displayName", m.displayName)
+                    put(
+                        "displayName",
+                        canonicalGroupName(m.displayName, "Friend")
+                    )
                     put("todayCount", m.todayCount)
                     put("todayDateKey", m.todayDateKey)
                     put("lifetimeTotalCount", m.lifetimeTotalCount)
@@ -17742,10 +17749,21 @@ object GroupRepository {
         }
         return JSONObject().apply {
             put("id", group.id)
-            put("name", group.name)
+            // Round 56 Area A F1: local/backup encode
+            // canonicalizes names through the ONE
+            // predicate — an invisible-only stored
+            // name heals to the fallback on write
+            // instead of riding verbatim into a
+            // backup restore would drop.
+            put(
+                "name",
+                canonicalGroupName(group.name, "1 Crore Group")
+            )
             put("inviteCode", group.inviteCode)
             put("type", group.type.wireValue)
-            if (group.zikrName != null) put("zikrName", group.zikrName)
+            canonicalGroupName(group.zikrName, "")
+                .takeIf { it.isNotEmpty() }
+                ?.let { put("zikrName", it) }
             put("targetCount", group.targetCount)
             // Fix 314: only written when set — old clients keep working.
             if (group.weeklyTargetCount != null) put("weeklyTargetCount", group.weeklyTargetCount)

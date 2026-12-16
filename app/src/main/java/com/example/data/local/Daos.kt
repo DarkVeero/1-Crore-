@@ -6,8 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import com.example.data.BackupCodec
-import com.example.firstSpeakableNameIndex
-import com.example.qa.truncateSurrogateSafe
+import com.example.boundedCleanedNameOrNull
 import com.example.stripInvisibleNameChars
 import kotlinx.coroutines.flow.Flow
 
@@ -146,14 +145,11 @@ internal fun healedName(
     fallback: String
 ): String {
     if (!nameNeedsHeal(name)) return name
-    val first = firstSpeakableNameIndex(name)
-    if (first < 0) return fallback
-    val window = name.substring(
-        first, minOf(name.length, first + 80)
-    ).truncateSurrogateSafe(80)
-    return stripInvisibleNameChars(
-        stripInvisibleNameChars(window).trimEnd()
-    ).ifBlank { fallback }
+    // Round 56 Area A F4: strip the larger bounded
+    // window first, then cap 80 — embedded
+    // invisibles no longer eat the heal window and
+    // truncate the real name behind them.
+    return boundedCleanedNameOrNull(name) ?: fallback
 }
 
 internal fun healedCounterName(name: String): String =
@@ -172,14 +168,8 @@ internal fun cleanCounterNameInput(
     // Round 55 Area A F2: invisible-only input is
     // blank input (keeps the existing name healed);
     // embedded invisibles strip from a real rename.
-    val first = firstSpeakableNameIndex(input)
-    if (first < 0) return healedCounterName(existingName)
-    val window = input.substring(
-        first, minOf(input.length, first + 80)
-    ).truncateSurrogateSafe(80)
-    return stripInvisibleNameChars(
-        stripInvisibleNameChars(window).trimEnd()
-    ).ifBlank { healedCounterName(existingName) }
+    return boundedCleanedNameOrNull(input)
+        ?: healedCounterName(existingName)
 }
 
 /** Round 44 Area A F1 + Round 45 F3: corrupt day

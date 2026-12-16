@@ -1,7 +1,10 @@
 package com.example.data
 
+import com.example.MAX_NAME_STRIP_WINDOW_CHARS
+import com.example.boundedStrippedNameCore
 import com.example.capErrorDetailText
-import com.example.stripInvisibleNameChars
+import com.example.firstSpeakableNameIndex
+import com.example.hasSpeakableNameFrom
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
 import com.example.data.local.UserProfileEntity
@@ -92,7 +95,8 @@ object BackupCodec {
     // Round 2 Area A P3-9: ancient dates (year 0001 etc.) poisoned
     // started-date/streak maths. Nothing in this app predates 2000.
     private val MIN_DATE: LocalDate = LocalDate.of(2000, 1, 1)
-    private const val MIN_MILLIS = 946_684_800_000L // 2000-01-01T00:00Z
+    internal const val MIN_DATE_KEY = "2000-01-01"
+    internal const val MIN_MILLIS = 946_684_800_000L // 2000-01-01T00:00Z
     // Round 4 Area A P2: future-timestamp allowance aligned with the
     // cloud bound (DuroodRepository.boundedCloudMillis, +7 days). A
     // row stamped by a clock-ahead device (or pulled from cloud with
@@ -210,10 +214,35 @@ object BackupCodec {
      */
     internal fun boundedBackupNameSpan(
         raw: String
-    ): String? =
-        boundedTrimmedSpan(raw, MAX_DISPLAY_NAME_LENGTH)
-            ?.let { stripInvisibleNameChars(it).trim() }
-            ?.takeIf { it.isNotEmpty() }
+    ): String? {
+        // Round 56 Area A F4: strip the bounded
+        // larger window FIRST, then judge the 80
+        // cap on the stripped core — the old
+        // span-first judge refused/dropped a real
+        // short name carrying >80 chars of embedded
+        // invisibles. Over-cap stripped core still
+        // reads null (dropped/refused, never
+        // truncated into an alias), and a window
+        // cut with more speakable text past it
+        // reads null too instead of silently
+        // keeping the truncated prefix.
+        val first = firstSpeakableNameIndex(
+            raw, MAX_NAME_STRIP_WINDOW_CHARS
+        )
+        if (first < 0) return null
+        val core = boundedStrippedNameCore(raw)
+            ?: return null
+        if (core.length > MAX_DISPLAY_NAME_LENGTH) {
+            return null
+        }
+        val windowEnd = first + MAX_NAME_STRIP_WINDOW_CHARS
+        if (windowEnd < raw.length &&
+            hasSpeakableNameFrom(raw, windowEnd)
+        ) {
+            return null
+        }
+        return core.takeIf { it.isNotEmpty() }
+    }
 
     // F5: numeric-string span cap — sign + 19 digits
     // is the longest real value; 32 leaves room for
@@ -518,7 +547,22 @@ object BackupCodec {
         }
     }
 
-    internal fun isValidDateKey(dateKey: String): Boolean {
+    /** Round 56 Area A F5: ONE valid dateKey range
+     *  for DAO / display / backup — 2000-01-01 ..
+     *  today + [FUTURE_DATE_ALLOWANCE_DAYS], judged
+     *  as a DATE against an explicit [today] (the
+     *  caller's zone), never as epoch millis whose
+     *  bound shifts with timezone. The DAO bound
+     *  and every Kotlin re-judge derive from here. */
+    internal fun maxValidDateKey(
+        today: LocalDate = LocalDate.now()
+    ): String = today
+        .plusDays(FUTURE_DATE_ALLOWANCE_DAYS).toString()
+
+    internal fun isValidDateKey(
+        dateKey: String,
+        today: LocalDate = LocalDate.now()
+    ): Boolean {
         // F5: length judge before the regex — a mega
         // ledger key was regex-scanned whole.
         if (dateKey.length != 10) return false
@@ -528,7 +572,7 @@ object BackupCodec {
             // sit in History/streak maths as a day that has not happened.
             // Ancient days likewise (P3-9).
             val parsed = LocalDate.parse(dateKey)
-            !parsed.isAfter(LocalDate.now().plusDays(FUTURE_DATE_ALLOWANCE_DAYS)) &&
+            !parsed.isAfter(today.plusDays(FUTURE_DATE_ALLOWANCE_DAYS)) &&
                 !parsed.isBefore(MIN_DATE)
         } catch (_: DateTimeParseException) {
             false
@@ -697,6 +741,23 @@ object BackupCodec {
                 .orEmpty()
             require(isValidId(gid)) { "Cannot export backup: a group has an invalid id." }
             require(seenGroupIdsEncode.add(gid)) { "Cannot export backup: duplicate group." }
+            // Round 56 Area A F1: group names route
+            // through the ONE name predicate at the
+            // backup boundary too — an invisible-only
+            // group name refuses encode loudly (like
+            // a counter name) instead of writing a
+            // group restore would silently drop.
+            // Embedded invisibles strip at the
+            // group decode (canonicalGroupName).
+            val groupNameSpeakable =
+                (group.opt("name") as? String)?.let {
+                    firstSpeakableNameIndex(
+                        it, MAX_NAME_STRIP_WINDOW_CHARS
+                    ) >= 0
+                } == true
+            require(groupNameSpeakable) {
+                "Cannot export backup: a group name is invalid."
+            }
         }
         for ((gid, daysMap) in groupDailyLedger) {
             require(isValidId(gid)) { "Cannot export backup: a group history has an invalid id." }
@@ -1089,7 +1150,19 @@ object BackupCodec {
             val gid = (item?.opt("id") as? String)
                 ?.let { boundedTrimmedSpan(it, MAX_ID_LENGTH) }
                 .orEmpty()
-            if (item != null && isValidId(gid) &&
+            // Round 56 Area A F1: an invisible-only
+            // group name drops+counts here — the old
+            // shape-only check let it win the
+            // duplicate-newest race, then the group
+            // decode dropped it uncounted and the
+            // older valid copy was already gone.
+            val groupNameOk = item != null &&
+                (item.opt("name") as? String)?.let {
+                    firstSpeakableNameIndex(
+                        it, MAX_NAME_STRIP_WINDOW_CHARS
+                    ) >= 0
+                } == true
+            if (item != null && isValidId(gid) && groupNameOk &&
                 !hasFractionalLongField(item, "updatedAtMillis")
             ) {
                 // Duplicate group ids collapse to the newest

@@ -1,5 +1,7 @@
 package com.example.badges
 
+import com.example.boundedDisplayTotal
+
 import com.example.safeGetInt
 import com.example.safeGetString
 
@@ -94,7 +96,10 @@ object MilestoneBadgeManager {
         persistedCelebratedTier: Int = 0,
         earnedTimestamps: Map<Int, Long> = emptyMap()
     ): MilestoneBadgeProgress {
-        val safeTotal = mainDuroodTotalCount.coerceAtLeast(0L)
+        // Round 56 Area A F6: clamp the raw total to
+        // the display bound — a corrupt Long.MAX rode
+        // raw into currentTotalCount / badge UI.
+        val safeTotal = boundedDisplayTotal(mainDuroodTotalCount)
         val liveTier = tierForCount(safeTotal)
         val latestBadge = badgeForTier(liveTier)
         val nextBadge = badgeForTier(liveTier + 1)
@@ -180,7 +185,9 @@ object MilestoneBadgeManager {
         val storedCelebrated = prefs.safeGetInt(celebratedTierKey(userId), 0).coerceIn(0, TOTAL_BADGES)
         val timestamps = parseTimestamps(prefs.safeGetString(timestampsKey(userId), null))
 
-        val liveTier = tierForCount(mainDuroodTotalCount)
+        val liveTier = tierForCount(
+            boundedDisplayTotal(mainDuroodTotalCount)
+        )
         val removedLockedTimestamps = timestamps.keys.removeAll { it > liveTier }
         if (liveTier > storedEarned) {
             for (tier in (storedEarned + 1)..liveTier) {

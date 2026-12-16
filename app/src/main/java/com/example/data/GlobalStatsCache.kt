@@ -146,7 +146,8 @@ object GlobalStatsCache {
             is Iterable<*> -> raw.take(MAX_RAW_MILESTONE_ENTRIES)
             is Array<*> -> raw.take(MAX_RAW_MILESTONE_ENTRIES)
             is Map<*, *> -> raw.entries.take(MAX_RAW_MILESTONE_ENTRIES)
-                .filter { (_, v) -> v != false && v != null }.map { it.key }
+                .filter { (_, v) -> !isExplicitFalseMilestoneValue(v) }
+                .map { it.key }
             else -> emptyList<Any?>()
         }
         return items.mapNotNull { entry ->
@@ -186,6 +187,23 @@ object GlobalStatsCache {
      * ambiguous, and the canonical field is the
      * newer writer's word). Pure for tests.
      */
+    /** Round 56 Area A F7: an explicit "not sent"
+     *  map value — Boolean false, numeric zero, or
+     *  the string forms. The old judge excluded
+     *  only Boolean false / null, so {"100000": 0}
+     *  or {"100000": "false"} read as SENT. A true /
+     *  timestamp / other value still counts sent. */
+    internal fun isExplicitFalseMilestoneValue(
+        value: Any?
+    ): Boolean = when (value) {
+        null -> true
+        is Boolean -> !value
+        is Number -> value.toDouble() == 0.0
+        is String -> value.trim().lowercase() in
+            setOf("", "false", "0", "no")
+        else -> false
+    }
+
     internal fun parseMilestoneAliases(
         data: Map<String, Any?>
     ): List<Long> {
@@ -193,15 +211,38 @@ object GlobalStatsCache {
             "sentMilestones", "milestonesSent", "milestones"
         )) {
             val raw = data[key] ?: continue
+            // Round 56 Area A F7: a string/number
+            // canonical value is JUDGED, not skipped
+            // sight-unseen — "100000" / 100000 /
+            // "milestone_100000" / "100000,200000" is
+            // a real sent set and wins; junk falls
+            // through to the next alias like before.
+            if (raw is String || raw is Number) {
+                val parsed = parseMilestoneScalar(raw)
+                if (parsed.isNotEmpty()) return parsed
+                continue
+            }
             val isCollection = raw is Iterable<*> ||
                 raw is Array<*> || raw is Map<*, *>
             if (!isCollection) continue
             val parsed = parseMilestoneList(raw)
             if (parsed.isNotEmpty()) return parsed
+            // Legit empty wins over a stale alias:
+            // empty collection/array/map, an empty
+            // non-Collection Iterable (the old judge
+            // only knew Collection emptiness and fell
+            // through), or a map whose every value is
+            // explicit-false ({"100000": false} is a
+            // deliberate "none sent", not malformed).
             val rawEmpty = when (raw) {
                 is Collection<*> -> raw.isEmpty()
                 is Array<*> -> raw.isEmpty()
-                is Map<*, *> -> raw.isEmpty()
+                is Map<*, *> -> raw.isEmpty() ||
+                    raw.values.all {
+                        isExplicitFalseMilestoneValue(it)
+                    }
+                is Iterable<*> ->
+                    !raw.iterator().hasNext()
                 else -> false
             }
             if (rawEmpty) return emptyList()
@@ -209,6 +250,39 @@ object GlobalStatsCache {
             // malformed — fall through to the next alias.
         }
         return emptyList()
+    }
+
+    /** Scalar canonical milestone judge (F7). Bounded
+     *  raw length first; comma list reuses the cached
+     *  judge, single value the list-entry judge. */
+    internal fun parseMilestoneScalar(
+        raw: Any?
+    ): List<Long> = when (raw) {
+        is Number -> parseNonNegativeLong(
+            raw, MAX_GLOBAL_TOTAL_COUNT
+        )?.takeIf { it > 0L }?.let { listOf(it) }
+            ?: emptyList()
+        is String -> {
+            if (raw.length > MAX_CACHED_MILESTONES_RAW_CHARS) {
+                emptyList()
+            } else {
+                val trimmed = raw.trim()
+                    .removePrefix("milestone_")
+                if (trimmed.contains(",") &&
+                    !trimmed.matches(
+                        Regex("\\d{1,3}(,\\d{3})+")
+                    )
+                ) {
+                    // Comma LIST ("100000,200000"); a
+                    // thousands form ("1,000,000") is
+                    // one milestone, judged below.
+                    parseCachedMilestones(trimmed)
+                } else {
+                    parseMilestoneList(listOf(trimmed))
+                }
+            }
+        }
+        else -> emptyList()
     }
 
     fun parseGlobalStatsDocument(

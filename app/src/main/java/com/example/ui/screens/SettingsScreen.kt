@@ -78,6 +78,7 @@ import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.MAX_ERROR_DETAIL_CHARS
+import com.example.boundedStrippedNameCore
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
@@ -224,7 +225,7 @@ internal fun exportFailureBaseCap(
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
-    onUpdateDisplayName: (String) -> Unit,
+    onUpdateDisplayName: (String) -> Boolean,
     onUpdatePlan: (Int) -> Unit,
     onUpdateReminders: (Boolean, Int, Int, Int, Int) -> Unit,
     onSyncNow: () -> Unit,
@@ -1532,8 +1533,10 @@ fun SettingsScreen(
                 // closing as if saved.
                 if (saveBlocked) {
                     setLocalNotice(saveBlockedMessage)
-                } else {
-                    onUpdateDisplayName(it)
+                } else if (onUpdateDisplayName(it)) {
+                    // Round 56 Area A F2: close only on
+                    // accepted save — a refused name
+                    // keeps the dialog + typed input.
                     showNameDialog = false
                 }
             }
@@ -2409,6 +2412,11 @@ private fun EditNameDialog(
 ) {
     val palette = AppThemeColors.palette
     var name by remember { mutableStateOf(initialName) }
+    // Round 56 Area A F2: judge the CLEANED name —
+    // an invisible-only name is blank here (error
+    // shown, Save disabled, input kept), embedded
+    // invisibles strip and do not count to 60.
+    val cleanName = boundedStrippedNameCore(name).orEmpty()
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.cardSurface,
@@ -2430,18 +2438,16 @@ private fun EditNameDialog(
                 singleLine = true,
                 // Round 6 Area A: warn instead of silently
                 // truncating / saving an over-60 stored name.
-                isError = name.isBlank() ||
-                    name.trim().length > 60,
+                isError = cleanName.isEmpty() ||
+                    cleanName.length > 60,
                 supportingText = when {
-                    // P3-7: blank name explains the
-                    // disabled Save instead of silence.
-                    name.isBlank() -> {
+                    cleanName.isEmpty() -> {
                         { Text("Enter your name.") }
                     }
-                    name.trim().length > 60 -> {
+                    cleanName.length > 60 -> {
                         {
                             Text(
-                                "Name is ${name.trim().length} characters — " +
+                                "Name is ${cleanName.length} characters — " +
                                     "please shorten it to 60 or less."
                             )
                         }
@@ -2460,9 +2466,9 @@ private fun EditNameDialog(
                 BlackPillButton(
                     text = "Save",
                     enabled = saveEnabled &&
-                        name.isNotBlank() &&
-                        name.trim().length <= 60,
-                    onClick = { onSave(name.trim()) }
+                        cleanName.isNotEmpty() &&
+                        cleanName.length <= 60,
+                    onClick = { onSave(cleanName) }
                 )
             }
         }

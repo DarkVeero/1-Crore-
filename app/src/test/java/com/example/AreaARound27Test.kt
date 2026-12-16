@@ -216,7 +216,7 @@ class AreaARound27Test {
                             setupCompleted = true
                         )
                     ),
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},

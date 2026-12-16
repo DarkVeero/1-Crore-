@@ -477,7 +477,7 @@ class AreaARound32Test {
             MaterialTheme {
                 SettingsScreen(
                     uiState = uiState,
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},

@@ -1,6 +1,9 @@
 package com.example.groups
 
+import com.example.MAX_NAME_STRIP_WINDOW_CHARS
 import com.example.MAX_PADDED_WIRE_CHARS
+import com.example.firstSpeakableNameIndex
+import com.example.stripInvisibleNameChars
 import com.example.boundedNameForDisplay
 import com.example.boundedTrimmedOrNull
 import com.example.capErrorDetailText
@@ -2050,21 +2053,32 @@ object GroupLogic {
      * never scanned for. Pure for tests.
      */
     fun sanitizeNameForMessage(name: String, fallback: String): String {
-        if (name.length <= MAX_MESSAGE_NAME_CHARS) {
-            return collapseNameForMessage(name)
-                .ifBlank { fallback }
-        }
-        var prefix = name.take(MAX_MESSAGE_NAME_PREFIX_CHARS)
-        // Never split a surrogate pair at the prefix
-        // cut — a lone high surrogate could survive
-        // the collapse when whitespace shrinks the
-        // result under the cap.
-        if (prefix.isNotEmpty() &&
-            prefix.last().isHighSurrogate()
+        // Round 56 Area A F1/F4: route through the ONE
+        // name predicate on the bounded larger
+        // window — an invisible/mark/filler-only name
+        // reads as the fallback (the old collapse
+        // kept Cn/Cf/VS and returned them as a
+        // "name"), embedded invisibles strip, and
+        // they no longer eat a 160-char prefix window
+        // and truncate the real name behind them.
+        // Collapse first so newline/control separators
+        // become spaces, then strip invisibles.
+        val first = firstSpeakableNameIndex(
+            name, MAX_NAME_STRIP_WINDOW_CHARS
+        )
+        if (first < 0) return fallback
+        var window = name.substring(
+            first,
+            minOf(name.length, first + MAX_NAME_STRIP_WINDOW_CHARS)
+        )
+        if (window.isNotEmpty() &&
+            window.last().isHighSurrogate()
         ) {
-            prefix = prefix.dropLast(1)
+            window = window.dropLast(1)
         }
-        val clean = collapseNameForMessage(prefix)
+        val clean = stripInvisibleNameChars(
+            collapseNameForMessage(window)
+        ).trim()
         if (clean.isEmpty()) return fallback
         return capErrorDetailText(clean, MAX_MESSAGE_NAME_CHARS)
     }

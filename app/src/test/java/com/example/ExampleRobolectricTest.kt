@@ -2282,7 +2282,7 @@ class ExampleRobolectricTest {
                             remindersEnabled = permCheckEnabled
                         )
                     ),
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { enabled, _, _, _, _ -> permCheckEnabled = enabled },
                     onSyncNow = {},
@@ -4052,7 +4052,7 @@ class ExampleRobolectricTest {
             OneCroreTheme {
                 com.example.ui.screens.SettingsScreen(
                     uiState = MainUiState(isLoading = false),
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},
@@ -4345,7 +4345,7 @@ class ExampleRobolectricTest {
                     showSettingsScreen -> {
                         com.example.ui.screens.SettingsScreen(
                             uiState = MainUiState(isLoading = false, announcementHistory = historyNewestFirst),
-                            onUpdateDisplayName = {},
+                            onUpdateDisplayName = { true },
                             onUpdatePlan = {},
                             onUpdateReminders = { _, _, _, _, _ -> },
                             onSyncNow = {},
@@ -8571,7 +8571,7 @@ class ExampleRobolectricTest {
                 observedPalette = com.example.ui.theme.AppThemeColors.palette
                 com.example.ui.screens.SettingsScreen(
                     uiState = MainUiState(isLoading = false, themeMode = com.example.ui.theme.AppThemeMode.BLACK_AND_WHITE),
-                    onUpdateDisplayName = {},
+                    onUpdateDisplayName = { true },
                     onUpdatePlan = {},
                     onUpdateReminders = { _, _, _, _, _ -> },
                     onSyncNow = {},

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import com.example.safeGetString
+import com.example.boundedCleanedNameOrNull
 import com.example.boundedDisplayCount
 import com.example.boundedDisplayDailyTarget
 import com.example.boundedDisplayTotal
@@ -12,6 +13,8 @@ import com.example.capErrorDetailTextOrNull
 import com.example.composeCappedWithSuffix
 import com.example.MAX_ERROR_DETAIL_CHARS
 import com.example.joinWarningsCapped
+import com.example.saturatingAddLong
+import com.example.data.BackupCodec
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -602,38 +605,51 @@ internal fun computeStartDateFormatted(
     // rejected it and the Started line hid despite
     // a real history. Length judged before parse
     // (F7: real keys are exactly 10 chars).
-    val earliestDayMillis = days.mapNotNull { day ->
+    // Round 56 Area A F5: ONE valid range with DAO /
+    // backup (2000-01-01 .. today+2 in this zone),
+    // judged as a DATE — the old plausible-millis
+    // judge allowed today+7 here while DAO/backup
+    // refused past today+2, and rejected
+    // 2000-01-01 east of UTC (its start-of-day
+    // millis sit before the 2000-01-01T00:00Z floor).
+    val zoneId = ZoneId.systemDefault()
+    val today = try {
+        Instant.ofEpochMilli(nowMillis)
+            .atZone(zoneId).toLocalDate()
+    } catch (_: Exception) {
+        LocalDate.now(zoneId)
+    }
+    val earliestDay = days.mapNotNull { day ->
         val key = day.dateKey
-        if (key.length != 10) {
-            null
-        } else {
+        if (BackupCodec.isValidDateKey(key, today)) {
             try {
                 LocalDate.parse(key)
-                    .atStartOfDay(ZoneId.systemDefault())
-                    .toInstant()
-                    .toEpochMilli()
-                    .let { plausibleDisplayMillis(it, nowMillis) }
             } catch (_: Exception) {
                 null
             }
+        } else {
+            null
         }
     }.minOrNull()
     // C-P3-8: the fallback used to end at profile.updatedAtMillis, which
     // changes on EVERY profile edit (name, target...) — Home then showed
     // the last edit date as the start date. No date is better than a
     // wrong one: with no real start known, the "Started ..." line hides.
+    // Started precedence untouched (owner decision):
+    // profile startedAt, then account creation, then
+    // the earliest valid day.
     val millis = profile?.startedAtMillis
         ?.let { plausibleDisplayMillis(it, nowMillis) }
         ?: plausibleDisplayMillis(
             accountCreatedAtMillis, nowMillis
         )
-        ?: earliestDayMillis
-            ?.let { plausibleDisplayMillis(it, nowMillis) }
-    if (millis == null) return null
-    return Instant.ofEpochMilli(millis)
-        .atZone(ZoneId.systemDefault())
-        .toLocalDate()
-        .format(START_DATE_FORMATTER)
+    if (millis != null) {
+        return Instant.ofEpochMilli(millis)
+            .atZone(zoneId)
+            .toLocalDate()
+            .format(START_DATE_FORMATTER)
+    }
+    return earliestDay?.format(START_DATE_FORMATTER)
 }
 
 // Fix 122 (Round 7 U-P3-6): the "dd MMM yyyy" formatter was created on
@@ -1765,7 +1781,7 @@ class MainViewModel(
         // above stay untouched for sync logic.
         val shownTotal = boundedDisplayTotal(
             if (optimisticDelta > 0 && optimisticBaseTotal != null) {
-                maxOf(total, optimisticBaseTotal + optimisticDelta)
+                maxOf(total, saturatingAddLong(optimisticBaseTotal, optimisticDelta))
             } else {
                 total
             }
@@ -1777,7 +1793,7 @@ class MainViewModel(
             // 99,999,999 + a queued second tap showed
             // 100,000,001 for a frame). Total is not
             // clamped — it sums many days.
-                maxOf(todayPair.second, optimisticBaseToday + optimisticDelta)
+                maxOf(todayPair.second, saturatingAddLong(optimisticBaseToday, optimisticDelta))
                     .coerceAtMost(DuroodRepository.MAX_COUNT)
             } else {
                 todayPair.second
@@ -1833,7 +1849,11 @@ class MainViewModel(
             badgeProgress = MilestoneBadgeManager.syncAndGetProgress(
                 context = appContext,
                 userId = currentUserId,
-                mainDuroodTotalCount = total
+                // Round 56 Area A F6: clamp the raw DAO
+                // total like every other display choke
+                // (corrupt Long.MAX/negative rode raw
+                // into badge progress).
+                mainDuroodTotalCount = boundedDisplayTotal(total)
             ),
             pendingMilestoneBadge = pendingBadge,
             userGroups = groupState.userGroups,
@@ -2853,8 +2873,18 @@ class MainViewModel(
         targetCount: Long,
         onCreated: (String) -> Unit = {}
     ): Boolean {
-        val cleanName = name.trim()
-        if (cleanName.isEmpty() || targetCount <= 0L) return false
+        // Round 56 Area A F2: invisible-only name
+        // refuses synchronously (dialog stays open
+        // with its input); embedded invisibles strip.
+        val cleanName = boundedCleanedNameOrNull(name)
+            .orEmpty()
+        if (cleanName.isEmpty() || targetCount <= 0L) {
+            if (cleanName.isEmpty()) {
+                statusMessageFlow.value =
+                    "Enter a counter name."
+            }
+            return false
+        }
         // Round 33 Area A F5: the 1,000-counter cap
         // refuses SYNCHRONOUSLY — entry used to accept,
         // the dialog closed, and the repository's async
@@ -2989,6 +3019,12 @@ class MainViewModel(
         currentCount: Long,
         countAtDialogOpen: Long = currentCount
     ): Boolean {
+        val cleanName = boundedCleanedNameOrNull(name)
+            ?: run {
+                statusMessageFlow.value =
+                    "Enter a counter name."
+                return false
+            }
         return launchSafe {
             // R3-P2-35: the edit dialog snapshots its count at open; a tap
             // made while it was open must not be overwritten by that stale
@@ -3010,7 +3046,7 @@ class MainViewModel(
             repository.updateCustomCounterMeta(
                 userId = currentUserId,
                 counterId = counterId,
-                name = name,
+                name = cleanName,
                 targetCount = targetCount
             )
             SyncWorker.enqueueWhenOnline(appContext)
@@ -3040,12 +3076,20 @@ class MainViewModel(
         // the authority then).
         val reminderGenerationAtSetup = reminderEditGeneration.get()
         launchSafe {
-            repository.completeSetup(
+            val completed = repository.completeSetup(
                 userId = currentUserId,
                 displayName = displayName,
                 dailyTarget = dailyTarget,
                 fallbackStartedAtMillis = accountCreatedAtMillis
             )
+            if (!completed) {
+                // Round 56 Area A F2: invisible-only
+                // name — setup did not complete; no
+                // signup clear / reminder arm / sync
+                // behind a false success.
+                statusMessageFlow.value = "Enter your name."
+                return@launchSafe
+            }
             AuthFlowStore.clearNewEmailSignup(appContext, currentUserId)
             initialLoadOfflineErrorFlow.value = false
             // Round 14 Area A P2-2: arm via the generation-
@@ -3094,9 +3138,23 @@ class MainViewModel(
         }
     }
 
-    fun onUpdateDisplayName(displayName: String) {
-        launchSafe {
-            repository.updateDisplayName(currentUserId, displayName)
+    /** Round 56 Area A F2: false = refused at entry
+     *  (invisible-only name / delete-sign-out fence)
+     *  so the dialog stays open with its input;
+     *  "Name updated" only when the save landed. */
+    fun onUpdateDisplayName(displayName: String): Boolean {
+        if (boundedCleanedNameOrNull(displayName) == null) {
+            statusMessageFlow.value = "Enter your name."
+            return false
+        }
+        return launchSafe {
+            val saved = repository.updateDisplayName(
+                currentUserId, displayName
+            )
+            if (!saved) {
+                statusMessageFlow.value = "Enter your name."
+                return@launchSafe
+            }
             statusMessageFlow.value = "Name updated"
             SyncWorker.enqueueWhenOnline(appContext)
             if (NetworkMonitor.isCurrentlyOnline(appContext)) {

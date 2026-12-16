@@ -11,9 +11,8 @@ import androidx.room.withTransaction
 import com.example.R
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
-import com.example.firstSpeakableNameIndex
+import com.example.boundedCleanedNameOrNull
 import com.example.joinWarningsCapped
-import com.example.stripInvisibleNameChars
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
 import com.example.announcements.MilestoneAnnouncementManager
@@ -37,7 +36,6 @@ import com.example.data.remote.FirestoreUserProfile
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.example.qa.runCatchingCancellable
-import com.example.qa.truncateSurrogateSafe
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -975,20 +973,27 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         }
     }
 
+    /** Round 56 Area A F2: false when neither the
+     *  entered name nor an existing profile name is
+     *  speakable — setup does NOT complete behind an
+     *  invisible-only name (no fabricated "Friend",
+     *  no false success); the dialog keeps the input
+     *  and shows the name error. */
     suspend fun completeSetup(
         userId: String,
         displayName: String,
         dailyTarget: Int,
         fallbackStartedAtMillis: Long = 0L
-    ) {
+    ): Boolean {
         checkNotDeleting(userId)
         // Round 5 Area A P2: read + upsert in one transaction
         // (see ensureExistingAccountSetupCompleted).
-        localDb.withTransaction {
+        return localDb.withTransaction {
         val existing = profileDao.getProfile(userId)
-        val cleanName = cleanProfileName(
-            displayName.trim().ifBlank { existing?.displayName.orEmpty() }
-        )
+        val cleanName = boundedCleanNameOrNull(displayName)
+            ?: existing?.displayName
+                ?.let { boundedCleanNameOrNull(it) }
+            ?: return@withTransaction false
         val clampedTarget = dailyTarget.coerceIn(1, ONE_CRORE.toInt())
         val earliestDayMillis = getEarliestLocalDayMillis(userId)
         val now = System.currentTimeMillis()
@@ -1016,6 +1021,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 existing?.themeUpdatedAtMillis ?: 0L
         )
         profileDao.upsertProfile(updated)
+        true
         }
     }
 
@@ -1028,9 +1034,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // shadow the real earliest day.
             dailyDao.getEarliestDateKey(
                 userId,
-                LocalDate.now().plusDays(
-                    BackupCodec.FUTURE_DATE_ALLOWANCE_DAYS
-                ).toString()
+                BackupCodec.maxValidDateKey()
             )
         )
 
@@ -1043,13 +1047,20 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         )
     }
 
-    suspend fun updateDisplayName(userId: String, displayName: String) {
+    /** Round 56 Area A F2: true only when a real
+     *  (speakable) name was saved — an invisible-only
+     *  name saves nothing and the caller must not
+     *  report "Name updated" for it. */
+    suspend fun updateDisplayName(
+        userId: String,
+        displayName: String
+    ): Boolean {
         checkNotDeleting(userId)
-        // Round 41 Area A F1: bounded name extraction —
-        // a mega seed never trim-copies whole.
         val cleanName = boundedCleanNameOrNull(displayName)
-            ?: return
-        profileDao.updateDisplayNameField(userId, cleanName, System.currentTimeMillis())
+            ?: return false
+        return profileDao.updateDisplayNameField(
+            userId, cleanName, System.currentTimeMillis()
+        ) > 0
     }
 
     suspend fun updateReminders(
@@ -3189,10 +3200,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 countInvalidDayIdentities(
                     dailyDao.getInvalidDayKeyCandidates(
                         uid,
-                        LocalDate.now().plusDays(
-                            BackupCodec
-                                .FUTURE_DATE_ALLOWANCE_DAYS
-                        ).toString(),
+                        BackupCodec.maxValidDateKey(),
                         BackupCodec.MAX_BACKUP_DAYS
                     )
                 )
@@ -10526,19 +10534,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         internal fun boundedCleanNameOrNull(
             raw: String
         ): String? {
-            // Round 55 Area A F2: leading padding AND
-            // invisibles are skipped to the first
-            // speakable char; an invisible-only name
-            // reads absent (null), embedded RLO/Cn/Cf
-            // strip, internal Urdu ZWNJ/ZWJ stay.
-            val first = firstSpeakableNameIndex(raw)
-            if (first < 0) return null
-            val window = raw.substring(
-                first, minOf(raw.length, first + 80)
-            ).truncateSurrogateSafe(80)
-            return stripInvisibleNameChars(
-                stripInvisibleNameChars(window).trimEnd()
-            ).ifBlank { null }
+            // Round 55 Area A F2 + Round 56 F4: ONE
+            // strip-then-cap judge — leading padding /
+            // invisibles skipped inside the bounded
+            // larger window, embedded invisibles strip
+            // BEFORE the 80 cap (they no longer eat an
+            // 80-char window and truncate the real
+            // name), invisible-only reads absent,
+            // internal Urdu ZWNJ/ZWJ stay.
+            return boundedCleanedNameOrNull(raw)
         }
 
         /**
@@ -10551,19 +10555,33 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         internal fun parseEarliestDateKeyMillis(
             key: String?,
             zoneId: java.time.ZoneId =
-                java.time.ZoneId.systemDefault()
+                java.time.ZoneId.systemDefault(),
+            today: LocalDate = LocalDate.now(zoneId)
         ): Long? {
             if (key == null || key.length != 10) return null
-            // Round 55 Area A F1: plausible too — an
-            // ancient/far-future key that parses is
-            // still not a real earliest day (the DAO
-            // already filters; this is the re-judge).
-            if (!BackupCodec.isValidDateKey(key)) return null
+            // Round 55 Area A F1 + Round 56 F5: the ONE
+            // valid range (BackupCodec.isValidDateKey
+            // against the same today the DAO bound
+            // used) — an ancient/far-future key that
+            // parses is still not a real earliest day.
+            if (!BackupCodec.isValidDateKey(key, today)) {
+                return null
+            }
             return try {
-                LocalDate.parse(key)
-                    .atStartOfDay(zoneId)
-                    .toInstant()
-                    .toEpochMilli()
+                // Timezone-safe floor: 2000-01-01 east
+                // of UTC starts before MIN_MILLIS, and
+                // that startedAt then failed backup
+                // encode's isAllowedMillis. Clamping to
+                // MIN_MILLIS still lands on 2000-01-01
+                // local in every eastern zone, and
+                // western zones start after it already.
+                maxOf(
+                    LocalDate.parse(key)
+                        .atStartOfDay(zoneId)
+                        .toInstant()
+                        .toEpochMilli(),
+                    BackupCodec.MIN_MILLIS
+                )
             } catch (_: Exception) {
                 null
             }
