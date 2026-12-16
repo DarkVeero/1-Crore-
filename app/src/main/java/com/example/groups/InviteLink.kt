@@ -281,7 +281,31 @@ internal fun boundedPendingActorUid(raw: String): String {
     // Round 46 Area B F1: a NUL-carrying actor is no
     // account — it reads blank and can never equal a
     // sentinel bound/owner.
-    return if ('\u0000' in trimmed) "" else trimmed
+    // Round 47 Area B F2: the judge stopped there —
+    // a 129..256-char actor, or one carrying the
+    // entry separator ("a|b", a newline), passed as
+    // a real account at every gate the kept-write /
+    // dismissal writers already refused it at: it
+    // consumed/cleared an UNBOUND kept notice (not
+    // the signed-out claimer), claimed and bound a
+    // pending invite to itself, and a save stored
+    // it as the binding. The actor shape is now
+    // the stored shape — trimmed span <= 128, no
+    // separator / NUL — judged in this one place,
+    // so peek claim/bind, save binding, kept
+    // consume/clear and dismissal all agree. A
+    // non-blank actor reading blank here is invalid,
+    // never signed out (the Round 46 gate checks).
+    return if (trimmed.length > 128 ||
+        trimmed.any {
+            it == '|' || it == '\n' || it == '\r' ||
+                it == '\u0000'
+        }
+    ) {
+        ""
+    } else {
+        trimmed
+    }
 }
 
 /**
@@ -505,12 +529,17 @@ fun isClipboardDismissalActive(
     // a mega uid is not a real account. The set
     // scan is examined-bounded — a dismissal past
     // the bound simply re-asks, never erases.
-    if (normalized.isEmpty() ||
-        userId.length > MAX_PADDED_ID_CHARS
-    ) {
+    // Round 47 Area B F2: the actor is judged by
+    // the one actor judge (<= 128 trimmed, no
+    // separator/NUL) — an invalid non-blank actor
+    // matches nothing, not even an unbound (blank
+    // owner) dismissal its blank reading would
+    // otherwise equal.
+    if (normalized.isEmpty()) return false
+    val uid = boundedPendingActorUid(userId)
+    if (userId.isNotBlank() && uid.isEmpty()) {
         return false
     }
-    val uid = userId.trim()
     var examined = 0
     for (entry in entries) {
         if (++examined > MAX_DISMISSAL_EXAMINED) break
@@ -965,8 +994,15 @@ object PendingInviteStore {
             // enter the code manually. Never silent.
             // Per-account: replace only this account's own
             // notice; other accounts' notices survive.
+            // Round 47 Area B F2: an invalid actor reads
+            // blank at the judge but is not the signed-out
+            // owner — its blank must not replace (erase)
+            // the unbound notices either.
             val notices = readKeptNotices(prefs, nowMillis)
-            notices.removeAll { it.owner == actorUid }
+            notices.removeAll {
+                it.owner == actorUid &&
+                    (actorUid.isNotEmpty() || userId.isBlank())
+            }
             // Round 44 Area B audit: an actor uid past
             // the real-uid bound (128 trimmed) can
             // never be read back as a notice owner
@@ -999,9 +1035,14 @@ object PendingInviteStore {
         // Round 14 P3-4: a successful save clears only the
         // saver's own (or an unbound) notice for THIS code —
         // never another account's notice.
+        // Round 47 Area B F2: an invalid actor (blank at
+        // the judge, non-blank raw) clears neither its
+        // "own" nor the unbound notice — only a real
+        // account or a truly signed-out save does.
         val notices = readKeptNotices(prefs, nowMillis)
         notices.removeAll {
             it.code == normalized &&
+                (actorUid.isNotEmpty() || userId.isBlank()) &&
                 (it.owner == actorUid || it.owner.isEmpty())
         }
         writeKeptNotices(

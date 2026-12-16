@@ -99,12 +99,28 @@ object FloatingCounterManager {
      * every resume. Over-cap / blank reads absent;
      * a within-cap id is kept verbatim (identity).
      * Pure for tests.
+     * Round 47 Area B F3: length + non-blank was
+     * not the id shape — a separator id ("a|b") or
+     * a padded id (" grp ") within the cap
+     * persisted at start/arm, the pill ran on a
+     * corrupt group, and its tap counted into a
+     * group whose pending-dirty entry the segment
+     * judge refuses — the sync owed for those taps
+     * was never stored and was lost. The judge is
+     * now the Firestore id shape itself
+     * ([GroupRepository.isValidFirestoreId]:
+     * 1..128 of [A-Za-z0-9_-]), so start / arm /
+     * request / pending / restore / tap all refuse
+     * a non-id at this one gate; a real id is kept
+     * verbatim, byte-identical to before.
      */
     internal fun boundedFloatingGroupIdOrNull(
         raw: String?
     ): String? {
         if (raw == null || raw.length > 128) return null
-        return raw.takeIf { it.isNotBlank() }
+        return raw.takeIf {
+            GroupRepository.isValidFirestoreId(it)
+        }
     }
 
     private val groupSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

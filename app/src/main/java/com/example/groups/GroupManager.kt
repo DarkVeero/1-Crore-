@@ -2893,12 +2893,33 @@ object GroupRepository {
     }
 
     /**
+     * Round 47 Area B F4: the one raw-length cap
+     * both sides of the owner-intent encoding
+     * judge by — encode refuses past it, parse
+     * reads past it as corrupt. Shared so the two
+     * can never drift apart again.
+     */
+    internal const val MAX_PENDING_OWNER_INTENT_CHARS =
+        4_096
+
+    /**
      * Round 46 Area B F2: owner-intent encode judge
      * — the exact inverse of [parsePendingOwnerIntent]:
      * every uid a possible id, each list inside the
      * parse caps, or no encoding at all. A valid
      * intent encodes byte-identically to before.
      * Pure for tests.
+     * Round 47 Area B F4: the per-list caps alone
+     * were NOT the inverse — 20 entries of 128-char
+     * uids in EACH list (distinct inside its cap)
+     * encoded to ~5.1k chars, past the parse raw
+     * cap, so the stored intent read back Corrupt
+     * and the retry cleared it: the owed owner
+     * change was lost. The encoded length is now
+     * judged against the same cap; past it the
+     * whole encode refuses (null), and the caller
+     * stores nothing, a prior owed intent staying
+     * untouched.
      */
     internal fun encodePendingOwnerIntentOrNull(
         intentBase: List<String>,
@@ -2913,8 +2934,11 @@ object GroupRepository {
         ) {
             return null
         }
-        return intentBase.joinToString(",") + ">" +
-            intentProposed.joinToString(",")
+        val encoded = intentBase.joinToString(",") +
+            ">" + intentProposed.joinToString(",")
+        return encoded.takeIf {
+            it.length <= MAX_PENDING_OWNER_INTENT_CHARS
+        }
     }
 
     /**
@@ -2934,7 +2958,11 @@ object GroupRepository {
     ): Pair<List<String>, List<String>>? {
         // 2 lists x 5 uids x 128 chars + separators,
         // with generous headroom for legacy forms.
-        if (raw.length > 4_096) return null
+        // Round 47 Area B F4: the same cap the
+        // encode judges by (one shared constant).
+        if (raw.length > MAX_PENDING_OWNER_INTENT_CHARS) {
+            return null
+        }
         val parts = raw.split(">", limit = 2)
         if (parts.size != 2) return null
         fun parse(csv: String): List<String>? {

@@ -737,6 +737,17 @@ object GroupLogic {
     // /join/CODE (path or ?code= form), with an
     // optional "Join:" label glued in front. The
     // whole token goes: WhatsApp linkifies it whole.
+    // Round 47 Area B F1: the query form escaped
+    // on a BARE host ("evil.com/join?code=FAKE12",
+    // "www.evil.com/join/?code=FAKE12" — the bare
+    // alternative knew only /join/CODE) and on the
+    // custom scheme ("onecrore://join?code=FAKE12"
+    // — the lookbehind knew only join/CODE); the
+    // scheme form also missed /join/?code=. Every
+    // host/scheme form now takes path AND query
+    // (/join?code=, /join/?code=, code among other
+    // params), so no fake invite rides the name
+    // line above the real Join line.
     private val INVITE_URL_IN_NAME = Regex(
         """(?i)(?:\bjoin\s*:?\s*)?(?:https?://|onecrore://)?""" +
             """(?:[a-z0-9-]+\.)*""" +
@@ -745,10 +756,14 @@ object GroupLogic {
             """|(?:\bjoin\s*:?\s*)?""" +
             """(?:https?://|onecrore://)\S*?""" +
             """(?:/join/[a-z0-9]{6}(?:\S*)?""" +
-            """|/join\?code=[a-z0-9]{6}(?:\S*)?""" +
-            """|(?<=onecrore://)join/[a-z0-9]{6}(?:\S*)?)""" +
+            """|/join/?\?(?:\S*?&)?code=[a-z0-9]{6}(?:\S*)?""" +
+            """|(?<=onecrore://)join/[a-z0-9]{6}(?:\S*)?""" +
+            """|(?<=onecrore://)join/?\?(?:\S*?&)?""" +
+            """code=[a-z0-9]{6}(?:\S*)?)""" +
             """|(?:\bjoin\s*:?\s*)?\S+\.[a-z]{2,}""" +
-            """/join/[a-z0-9]{6}(?:\S*)?"""
+            """(?::\d+)?""" +
+            """(?:/join/[a-z0-9]{6}(?:\S*)?""" +
+            """|/join/?\?(?:\S*?&)?code=[a-z0-9]{6}(?:\S*)?)"""
     )
 
     // Round 46 Area B F4: an "Invite Code" label
@@ -757,10 +772,25 @@ object GroupLogic {
     // with one. A label with no code-shaped token
     // ("Invite Code Study Circle") is a legit name
     // and stays.
+    // Round 47 Area B F1: a hyphen-split code
+    // ("Invite Code: FAKE-12") read as a plain
+    // word and stayed visible above the real code
+    // line. The label now also takes a token of
+    // exactly six alphanumerics split by one
+    // hyphen (any split point), never a longer
+    // hyphenated word ("Invite Code: well-known"
+    // is no code shape and stays).
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
         """(?i)\b(?:invite|join)[\s\-_]*code\s*[:：]?\s*""" +
-            """[a-z0-9]{6}\b""" +
-            """|\bcode\s*[:：]\s*[a-z0-9]{6}\b"""
+            """(?:[a-z0-9]{6}\b|""" +
+            """(?:[a-z0-9]-[a-z0-9]{5}|[a-z0-9]{2}-[a-z0-9]{4}|""" +
+            """[a-z0-9]{3}-[a-z0-9]{3}|[a-z0-9]{4}-[a-z0-9]{2}|""" +
+            """[a-z0-9]{5}-[a-z0-9])(?![a-z0-9-]))""" +
+            """|\bcode\s*[:：]\s*""" +
+            """(?:[a-z0-9]{6}\b|""" +
+            """(?:[a-z0-9]-[a-z0-9]{5}|[a-z0-9]{2}-[a-z0-9]{4}|""" +
+            """[a-z0-9]{3}-[a-z0-9]{3}|[a-z0-9]{4}-[a-z0-9]{2}|""" +
+            """[a-z0-9]{5}-[a-z0-9])(?![a-z0-9-]))"""
     )
 
     /**
