@@ -72,6 +72,11 @@ internal fun normalizeFcmTypeForm(
     // "announcement:deleted" names the
     // same event as the snake_case form.
     .replace(':', '_')
+    // Round 56 Area C (F14): | # ; are
+    // the same separator
+    // ("announcement|deleted").
+    .replace('|', '_').replace('#', '_')
+    .replace(';', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -105,7 +110,18 @@ internal fun fcmRetractKind(
                 // Round 55 Area C (F14).
                 "announcement_removal", "withdraw",
                 "unpublish_announcement",
-                "announcement_unpublish"
+                "announcement_unpublish",
+                // Round 56 Area C (F14):
+                // cancel / recall forms delete.
+                "cancel", "cancelled", "canceled",
+                "announcement_cancelled",
+                "announcement_canceled",
+                "announcement_cancel",
+                "cancel_announcement",
+                "recall", "recalled",
+                "announcement_recalled",
+                "announcement_recall",
+                "recall_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -114,7 +130,17 @@ internal fun fcmRetractKind(
                 "announcement_pause", "pause_announcement",
                 "paused", "pause",
                 // Round 54 Area C (F15).
-                "paused_announcement"
+                "paused_announcement",
+                // Round 56 Area C (F14):
+                // hide / suspend forms pause.
+                "hide", "hidden",
+                "announcement_hidden",
+                "announcement_hide",
+                "hide_announcement",
+                "suspend", "suspended",
+                "announcement_suspended",
+                "announcement_suspend",
+                "suspend_announcement"
             )
         } -> "paused"
         else -> null
@@ -141,7 +167,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 // request_sync / force_sync /
                 // sync-request forms.
                 "request_sync", "force_sync",
-                "sync_request"
+                "sync_request",
+                // Round 56 Area C (F14):
+                // trigger_sync / resync /
+                // start_sync (syncRequest
+                // already normalises to
+                // sync_request above).
+                "trigger_sync", "resync",
+                "start_sync"
             )
         } ||
     listOf(
@@ -149,7 +182,12 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "sync_now", "sync_requested", "syncNow",
         // Round 55 Area C (F14).
         "request_sync", "force_sync",
-        "forceSync", "sync_request"
+        "forceSync", "sync_request",
+        // Round 56 Area C (F14): the flag
+        // keys beside the type forms.
+        "syncRequest", "trigger_sync",
+        "triggerSync", "resync",
+        "start_sync", "startSync"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in

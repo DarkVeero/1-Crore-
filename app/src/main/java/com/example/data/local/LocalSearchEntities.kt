@@ -267,7 +267,13 @@ internal val SHARED_BRACKET_PAIRS:
         '\u276E' to '\u276F',
         '\u2770' to '\u2771',
         '\u2772' to '\u2773',
-        '\u2774' to '\u2775'
+        '\u2774' to '\u2775',
+        // Round 56 Area C (F7): ⦗⦘ (U+2987/8),
+        // ⸢⸣ (U+2E22/3) and ⸨⸩ (U+2E28/9)
+        // wrap like the rest.
+        '\u2987' to '\u2988',
+        '\u2E22' to '\u2E23',
+        '\u2E28' to '\u2E29'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -324,7 +330,11 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // Round 55 Area C (F7): ﹤﹥﹩
         // (U+FE64/FE65/FE69) separate like
         // their full-size twins.
-        "\uFE64\uFE65\uFE69"
+        "\uFE64\uFE65\uFE69" +
+        // Round 56 Area C (F7): $ < > (and
+        // fullwidth twins) separate like
+        // their small-form kin above.
+        "$<>\uFF04\uFF1C\uFF1E"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1386,7 +1396,10 @@ internal fun ordinalPairBookVolumeNumbers(
                     "lekar", "لیکر", "leke",
                     // Round 55 Area C (F1):
                     // se lekr / سے لیکے.
-                    "lekr", "لیکے"
+                    "lekr", "لیکے",
+                    // Round 56 Area C (F1):
+                    // laykr / لےکے glued forms.
+                    "laykr", "لےکے"
                 ) &&
                     values.isNotEmpty() -> {
                     rangePending = true
@@ -1533,6 +1546,24 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // volume, never volume 2.
                     codePoint == 0xFE63 ||
                     codePoint == 0x2013 ||
+                    // Round 56 Area C (F3): the
+                    // rest of the minus family —
+                    // hyphen U+2010, non-breaking
+                    // hyphen U+2011, figure dash
+                    // U+2012, em dash U+2014,
+                    // horizontal bar U+2015,
+                    // small em dash U+FE58 and
+                    // hyphen bullet U+2043 sign
+                    // like '-' spaced (jild — 2
+                    // is no volume) and range
+                    // like it glued (3—5).
+                    codePoint == 0x2010 ||
+                    codePoint == 0x2011 ||
+                    codePoint == 0x2012 ||
+                    codePoint == 0x2014 ||
+                    codePoint == 0x2015 ||
+                    codePoint == 0xFE58 ||
+                    codePoint == 0x2043 ||
                     // Round 53 Area C (F9): the
                     // superscript/subscript minus
                     // signs like '-' in every
@@ -1565,7 +1596,16 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // in volume context too.
                     codePoint == 0x2027 ||
                     codePoint == 0xFF65 ||
-                    codePoint == 0x2E31 ->
+                    codePoint == 0x2E31 ||
+                    // Round 56 Area C (F3):
+                    // ⋅ (U+22C5), ∙ (U+2219) and
+                    // ⸳ (U+2E33) are decimal dots
+                    // in volume context too
+                    // (٫ U+066B already folds in
+                    // normalizeUrduDigits).
+                    codePoint == 0x22C5 ||
+                    codePoint == 0x2219 ||
+                    codePoint == 0x2E33 ->
                     append('.')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -1664,6 +1704,9 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "سے\\s+لیکر|سے\\s+لے\\s+کے|" +
         // Round 55 Area C (F1): سے لیکے.
         "سے\\s+لیکے|لیکے|" +
+        // Round 56 Area C (F1): سے لےکے /
+        // bare لےکے glued forms.
+        "سے\\s+لےکے|لےکے|" +
         "لے\\s*کر|لے\\s+کے|لیکر|تا|سے|تک|" +
         // Round 52 Area C (F1): Arabic إلى/حتى
         // (raw + folded الى/حتی spellings) and
@@ -1685,8 +1728,13 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "se\\s+le\\s+kr|se\\s+le\\s+ke|" +
         "se\\s+lay\\s+kar|se\\s+lay\\s+kr|" +
         "se\\s+lekr|" +
+        // Round 56 Area C (F1): se lay ke /
+        // se-lay-kr, and bare lay ke /
+        // le-kar / le-ke / lay-kr / laykr.
+        "se\\s+lay\\s+ke|se[\\s-]+lay[\\s-]+kr|" +
         "le\\s*kar|leke|le\\s+kr|le\\s+ke|" +
-        "lay\\s+kar|lekar|lekr|" +
+        "le-kar|le-ke|lay-kr|laykr|" +
+        "lay\\s+kar|lay\\s+ke|lekar|lekr|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =

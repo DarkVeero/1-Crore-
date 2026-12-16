@@ -1359,18 +1359,89 @@ internal object OrderedIdListStore {
                                                 arrayDepth ==
                                                     1 &&
                                                     raw[k] in
-                                                    ";=/" &&
-                                                    (k - 1 downTo
-                                                        j + 1)
-                                                        .firstOrNull {
-                                                            raw[it] >
-                                                                ' '
-                                                        }?.let {
-                                                            raw[it] ==
-                                                                '[' ||
-                                                                raw[it] ==
-                                                                ','
-                                                        } != false -> {
+                                                    // Round 56
+                                                    // Area C
+                                                    // (F2):
+                                                    // ':' and
+                                                    // '\\'
+                                                    // where an
+                                                    // element
+                                                    // belongs
+                                                    // ([:<now>]
+                                                    // / [\\<now>]
+                                                    // / [<now>,
+                                                    // :<now>])
+                                                    // are
+                                                    // malformed
+                                                    // too, and
+                                                    // a comment
+                                                    // before
+                                                    // the
+                                                    // delimiter
+                                                    // ([/*x*/;
+                                                    // <now>])
+                                                    // does not
+                                                    // hide the
+                                                    // '[' behind
+                                                    // it — the
+                                                    // backward
+                                                    // scan
+                                                    // skips
+                                                    // comment
+                                                    // spans.
+                                                    ";=/:" +
+                                                    "\\" &&
+                                                    run {
+                                                        var b =
+                                                            k - 1
+                                                        var prev:
+                                                            Char? =
+                                                            null
+                                                        while (b >
+                                                            j
+                                                        ) {
+                                                            val bc =
+                                                                raw[b]
+                                                            when {
+                                                                bc <=
+                                                                    ' ' ->
+                                                                    b--
+                                                                bc ==
+                                                                    '/' &&
+                                                                    b >
+                                                                    j +
+                                                                    1 &&
+                                                                    raw[b - 1] ==
+                                                                    '*' -> {
+                                                                    val open =
+                                                                        raw.lastIndexOf(
+                                                                            "/*",
+                                                                            b - 2
+                                                                        )
+                                                                    if (open <
+                                                                        j
+                                                                    ) {
+                                                                        prev =
+                                                                            bc
+                                                                        break
+                                                                    }
+                                                                    b = open -
+                                                                        1
+                                                                }
+                                                                else -> {
+                                                                    prev =
+                                                                        bc
+                                                                    break
+                                                                }
+                                                            }
+                                                        }
+                                                        prev ==
+                                                            null ||
+                                                            prev ==
+                                                            '[' ||
+                                                            prev ==
+                                                            ','
+                                                    } -> {
                                                     arrayMalformed =
                                                         true
                                                     k++
@@ -2160,7 +2231,12 @@ internal fun containsUrlBidiControl(url: String): Boolean {
             // reject in a URL like Co — they
             // are display wrapping, never a
             // destination character.
-            cp in 0x2768..0x2775
+            cp in 0x2768..0x2775 ||
+            // Round 56 Area C (F9): ⦗
+            // (U+2987), ⸢ (U+2E22) and ⸨
+            // (U+2E28) reject the same way.
+            cp == 0x2987 || cp == 0x2E22 ||
+            cp == 0x2E28
         ) {
             return true
         }
@@ -4113,7 +4189,13 @@ object AnnouncementParser {
             listOf(
                 data["maxShowsPerDay"],
                 data["max_shows_per_day"],
-                data["dailyCap"], data["maxPerDay"]
+                data["dailyCap"], data["maxPerDay"],
+                // Round 56 Area C (F12):
+                // dailyLimit / maxDailyShows /
+                // showsPerDay name the same cap.
+                data["dailyLimit"],
+                data["maxDailyShows"],
+                data["showsPerDay"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
@@ -4128,7 +4210,12 @@ object AnnouncementParser {
             listOf(
                 data["maxShowsPerWeek"],
                 data["max_shows_per_week"],
-                data["weeklyCap"], data["maxPerWeek"]
+                data["weeklyCap"], data["maxPerWeek"],
+                // Round 56 Area C (F12): the
+                // weekly twins.
+                data["weeklyLimit"],
+                data["maxWeeklyShows"],
+                data["showsPerWeek"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
@@ -4764,12 +4851,20 @@ object AnnouncementParser {
                 // fold like their ASCII twins
                 // — "2e﹢0" / "2﹒0" / "⁻2"
                 // took the default.
-                cp == 0xFF0B || cp == 0xFE62 -> '+'
+                // Round 56 Area C (F12):
+                // superscript plus ⁺ (U+207A),
+                // en/em dash as minus, and
+                // halfwidth ｡ (U+FF61) as dot
+                // fold like their twins.
+                cp == 0xFF0B || cp == 0xFE62 ||
+                    cp == 0x207A -> '+'
                 cp == 0xFF0D || cp == 0x2212 ||
                     cp == 0x207B || cp == 0x208B ||
-                    cp == 0xFE63 -> '-'
+                    cp == 0xFE63 || cp == 0x2013 ||
+                    cp == 0x2014 -> '-'
                 cp == 0xFF0E || cp == 0x066B ||
-                    cp == 0xFE52 -> '.'
+                    cp == 0xFE52 || cp == 0xFF61 ->
+                    '.'
                 cp == 0xFF45 -> 'e'
                 cp == 0xFF25 -> 'E'
                 cp > 0xFFFF -> '\u0000'

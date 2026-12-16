@@ -1660,7 +1660,13 @@ object LocalDataSync {
                     // Round 55 Area C (F11):
                     // bare مرجع: beside المرجع:.
                     "المرجع", "مرجع", "reference",
-                    "ref", "source", "hawala"
+                    "ref", "source", "hawala",
+                    // Round 56 Area C (F7):
+                    // Citation: / ماخذ: / مصدر:
+                    // labels strip like the rest
+                    // (separator required, bare
+                    // content keeps whole).
+                    "citation", "ماخذ", "مصدر"
                 ).firstOrNull { label ->
                     matchWord(i, label) >= 0
                 }
@@ -1696,12 +1702,15 @@ object LocalDataSync {
                     // Round 55 Area C (F11):
                     // المرجع نمبر / مرجع نمبر,
                     // and Source number.
-                    "المرجع", "مرجع" -> listOf(
+                    "المرجع", "مرجع",
+                    // Round 56 Area C (F7):
+                    // ماخذ نمبر / مصدر رقم too.
+                    "ماخذ", "مصدر" -> listOf(
                         listOf("رقم"),
                         listOf("نمبر")
                     )
                     "reference", "ref", "hawala",
-                    "source" ->
+                    "source", "citation" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1721,7 +1730,8 @@ object LocalDataSync {
                     labelWord != null &&
                     labelWord in setOf(
                         "reference", "ref",
-                        "source", "hawala"
+                        "source", "hawala",
+                        "citation"
                     )
                 ) {
                     at = skipMarks(at + 1)
@@ -2121,7 +2131,63 @@ object LocalDataSync {
                 }
             }
             is String -> {
-                val d = value.trim().toDoubleOrNull()
+                // Round 56 Area C (F15): the
+                // manifest string folds like
+                // the caps string — every Nd
+                // digit, fullwidth ＋－．ｅＥ,
+                // ٫ and the small/superscript
+                // sign/dot forms — "۱۲" /
+                // "１２" / "12٫0" rejected the
+                // manifest whole while the
+                // caps twin read 12.
+                val folded = buildString(
+                    value.length
+                ) {
+                    var index = 0
+                    val clean = value.trim()
+                    while (index < clean.length) {
+                        val cp = Character
+                            .codePointAt(clean, index)
+                        index += Character
+                            .charCount(cp)
+                        when {
+                            Character.getType(cp) ==
+                                Character
+                                    .DECIMAL_DIGIT_NUMBER
+                                    .toInt() ->
+                                append(
+                                    '0' + Character
+                                        .digit(cp, 10)
+                                )
+                            cp == 0xFF0B ||
+                                cp == 0xFE62 ||
+                                cp == 0x207A ->
+                                append('+')
+                            cp == 0xFF0D ||
+                                cp == 0x2212 ||
+                                cp == 0x207B ||
+                                cp == 0x208B ||
+                                cp == 0xFE63 ||
+                                cp == 0x2013 ||
+                                cp == 0x2014 ->
+                                append('-')
+                            cp == 0xFF0E ||
+                                cp == 0x066B ||
+                                cp == 0xFE52 ||
+                                cp == 0xFF61 ->
+                                append('.')
+                            cp == 0xFF45 ->
+                                append('e')
+                            cp == 0xFF25 ->
+                                append('E')
+                            cp > 0xFFFF ->
+                                appendCodePoint(cp)
+                            else ->
+                                append(cp.toChar())
+                        }
+                    }
+                }
+                val d = folded.toDoubleOrNull()
                 when {
                     d == null -> default
                     d.isFinite() &&
@@ -3035,11 +3101,27 @@ object LocalDataSync {
                 return clampBookCreatedAtMillis(millis)
             }
             if (raw is JSONObject) {
+                // Round 56 Area C (F4): a
+                // seconds/nanos value may
+                // itself be a REST wrapper
+                // ({seconds: {integerValue:
+                // "..."}} inside mapValue
+                // fields) — unwrap one level.
+                fun wrappedNumeric(
+                    value: Any?
+                ): Long? = numericValue(value)
+                    ?: (value as? JSONObject)?.let {
+                        numericValue(
+                            it.opt("integerValue")
+                        ) ?: numericValue(
+                            it.opt("doubleValue")
+                        )
+                    }
                 val nanos = listOf(
                     "nanoseconds", "_nanoseconds",
                     "nanos"
                 ).firstNotNullOfOrNull { key ->
-                    numericValue(raw.opt(key))
+                    wrappedNumeric(raw.opt(key))
                         ?.takeIf {
                             it in 0L..999_999_999L
                         }
@@ -3048,10 +3130,30 @@ object LocalDataSync {
                     "seconds", "_seconds"
                 )) {
                     val parsed = secondsMillis(
-                        numericValue(raw.opt(key)),
+                        wrappedNumeric(raw.opt(key)),
                         nanos
                     )
                     if (parsed > 0L) return parsed
+                }
+                // Round 56 Area C (F4): the
+                // Firestore REST mapValue
+                // shape — {mapValue: {fields:
+                // {seconds: {integerValue:
+                // "..."}}}} reads like the
+                // plain {seconds: ...}.
+                if (depth < 2) {
+                    val fields = raw
+                        .optJSONObject("mapValue")
+                        ?.optJSONObject("fields")
+                    if (fields != null) {
+                        val parsed = valueMillis(
+                            fields, millisByName,
+                            depth + 1
+                        )
+                        if (parsed > 0L) {
+                            return parsed
+                        }
+                    }
                 }
                 // Round 55 Area C (F4): the
                 // Firestore REST wrappers
@@ -3061,7 +3163,13 @@ object LocalDataSync {
                 if (depth < 2) {
                     for (wrapper in listOf(
                         "timestampValue",
-                        "integerValue", "stringValue"
+                        "integerValue", "stringValue",
+                        // Round 56 Area C (F4):
+                        // {doubleValue: ...} and
+                        // the Mongo {$date: ...}
+                        // wrappers unwrap too.
+                        "doubleValue", "\$date",
+                        "\$numberLong"
                     )) {
                         if (raw.has(wrapper) &&
                             !raw.isNull(wrapper)
@@ -3113,10 +3221,19 @@ object LocalDataSync {
         }
         for ((key, millisByName) in listOf(
             "createdAtMillis" to true,
+            // Round 56 Area C (F4):
+            // created_at_millis / epochMillis
+            // are millis by name;
+            // creationTime / $date judge by
+            // magnitude like createdAt.
+            "created_at_millis" to true,
+            "epochMillis" to true,
             "createdAt" to false,
             // Round 55 Area C (F4): the
             // snake_case top-level alias.
-            "created_at" to false
+            "created_at" to false,
+            "creationTime" to false,
+            "\$date" to false
         )) {
             if (obj.has(key) && !obj.isNull(key)) {
                 val parsed = valueMillis(

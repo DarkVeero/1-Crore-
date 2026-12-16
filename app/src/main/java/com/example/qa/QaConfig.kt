@@ -309,9 +309,27 @@ internal fun canonicalLanguageCode(raw: String): String? {
                         tokens[1] == "medium")) ||
                 (tokens[0] == "teaching" &&
                     tokens[1] == "medium") ||
+                // Round 56 Area C (F6):
+                // instructional language /
+                // instructional medium.
+                (tokens[0] == "instructional" &&
+                    (tokens[1] == "language" ||
+                        tokens[1] == "medium")) ||
                 (tokens[0] == "zariya" &&
                     tokens[1] == "taleem")) ->
             tokens.drop(2)
+        // Round 56 Area C (F6):
+        // zariya-e-taleem <language> — the
+        // izafat e rides between, exact
+        // shape only (roman urdu tail too).
+        (tokens.size == 4 ||
+            (tokens.size == 5 &&
+                tokens[3] == "roman" &&
+                tokens[4] == "urdu")) &&
+            tokens[0] == "zariya" &&
+            tokens[1] == "e" &&
+            tokens[2] == "taleem" ->
+            tokens.drop(3)
         // Round 55 Area C (F6): the
         // Urdu/Arabic prefix before رومن
         // اردو (four tokens) drops too —
@@ -327,6 +345,20 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 "\u0630\u0631\u06cc\u0639\u06c1" &&
                 tokens[1] ==
                 "\u062a\u0639\u0644\u06cc\u0645") ||
+                // Round 56 Area C (F6):
+                // ذریعہء تعلیم (hamza form,
+                // folded or not) and
+                // لغة التدريس (folded
+                // لغہ التدریس) name the
+                // language the same way.
+                (tokens[0] ==
+                    "\u0630\u0631\u06cc\u0639\u06c1\u0621" &&
+                    tokens[1] ==
+                    "\u062a\u0639\u0644\u06cc\u0645") ||
+                (tokens[0] ==
+                    "\u0644\u063a\u06c1" &&
+                    tokens[1] ==
+                    "\u0627\u0644\u062a\u062f\u0631\u06cc\u0633") ||
                 (tokens[0] ==
                     "\u0644\u063a\u06c1" &&
                     tokens[1] ==
@@ -466,6 +498,10 @@ internal fun canonicalConfigLanguage(raw: String): String? =
 internal fun parseConfigLanguages(
     data: Map<String, Any?>
 ): List<String> {
+    // Round 56 Area C (F15): languages has
+    // no snake_case twin (same spelling);
+    // every other key reads its snake_case
+    // alias in parseQaConfigData below.
     val raw = data["languages"] as? List<*>
         ?: return listOf("ur", "en", "ar")
     // Round 49 Area A F3: the span cap was 16, but
@@ -675,6 +711,104 @@ internal fun boundedConfigUrl(raw: String?, default: String): String =
     boundedConfigSpanOrNull(raw, MAX_CONFIG_URL_LENGTH)
         ?: default
 
+/**
+ * Round 56 Area C (F15): snake_case aliases
+ * for EVERY qa_config key — a doc written
+ * ai_book_instruction / empty_state_text /
+ * website_url (the Firestore console habit)
+ * read defaults whole while ai_enabled
+ * alone was honoured. Canonical first
+ * present wins, like parseAiEnabled; a
+ * present-but-malformed canonical still
+ * takes its default, never the alias
+ * behind it (the owner wrote that key).
+ */
+internal fun parseQaConfigData(
+    data: Map<String, Any?>
+): QaConfig {
+    fun stringValue(
+        canonical: String,
+        snake: String
+    ): String? {
+        for (key in listOf(canonical, snake)) {
+            if (data.containsKey(key) &&
+                data[key] != null
+            ) {
+                return data[key] as? String
+            }
+        }
+        return null
+    }
+    return QaConfig(
+        aiEnabled = parseAiEnabled(data),
+        aiBookInstruction = boundedConfigString(
+            stringValue(
+                "aiBookInstruction",
+                "ai_book_instruction"
+            ),
+            DEFAULT_AI_BOOK_INSTRUCTION,
+            MAX_CONFIG_INSTRUCTION_LENGTH
+        ),
+        aiBookRerankInstruction =
+            boundedConfigString(
+                stringValue(
+                    "aiBookRerankInstruction",
+                    "ai_book_rerank_instruction"
+                ),
+                DEFAULT_AI_BOOK_RERANK_INSTRUCTION,
+                MAX_CONFIG_INSTRUCTION_LENGTH
+            ),
+        aiTopicInstruction = boundedConfigString(
+            stringValue(
+                "aiTopicInstruction",
+                "ai_topic_instruction"
+            ),
+            DEFAULT_AI_TOPIC_INSTRUCTION,
+            MAX_CONFIG_INSTRUCTION_LENGTH
+        ),
+        aiAskFindInstruction =
+            boundedConfigString(
+                stringValue(
+                    "aiAskFindInstruction",
+                    "ai_ask_find_instruction"
+                ),
+                DEFAULT_AI_ASK_FIND_INSTRUCTION,
+                MAX_CONFIG_INSTRUCTION_LENGTH
+            ),
+        aiBookTopicInstruction =
+            boundedConfigString(
+                stringValue(
+                    "aiBookTopicInstruction",
+                    "ai_book_topic_instruction"
+                ),
+                DEFAULT_AI_BOOK_TOPIC_INSTRUCTION,
+                MAX_CONFIG_INSTRUCTION_LENGTH
+            ),
+        emptyStateText = boundedConfigString(
+            stringValue(
+                "emptyStateText", "empty_state_text"
+            ),
+            DEFAULT_EMPTY_STATE_TEXT,
+            MAX_CONFIG_DISPLAY_LENGTH
+        ),
+        shareLabel = boundedShareLabel(
+            stringValue("shareLabel", "share_label")
+        ),
+        languages = parseConfigLanguages(data),
+        websiteButtonText =
+            boundedWebsiteButtonText(
+                stringValue(
+                    "websiteButtonText",
+                    "website_button_text"
+                )
+            ),
+        websiteUrl = boundedConfigUrl(
+            stringValue("websiteUrl", "website_url"),
+            DEFAULT_WEBSITE_URL
+        )
+    )
+}
+
 object QaConfigStore {
     private const val CONFIG_DOC_ID = "main"
     private const val CACHE_TTL_MILLIS = 60L * 60L * 1000L // 1 hour
@@ -738,43 +872,10 @@ object QaConfigStore {
                 if (data == null) {
                     QaConfig()
                 } else {
-                    QaConfig(
-                        aiEnabled = parseAiEnabled(data),
-                        aiBookInstruction = boundedConfigString(
-                            data["aiBookInstruction"] as? String,
-                            DEFAULT_AI_BOOK_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
-                        ),
-                        aiBookRerankInstruction = boundedConfigString(
-                            data["aiBookRerankInstruction"] as? String,
-                            DEFAULT_AI_BOOK_RERANK_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
-                        ),
-                        aiTopicInstruction = boundedConfigString(
-                            data["aiTopicInstruction"] as? String,
-                            DEFAULT_AI_TOPIC_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
-                        ),
-                        aiAskFindInstruction = boundedConfigString(
-                            data["aiAskFindInstruction"] as? String,
-                            DEFAULT_AI_ASK_FIND_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
-                        ),
-                        aiBookTopicInstruction = boundedConfigString(
-                            data["aiBookTopicInstruction"] as? String,
-                            DEFAULT_AI_BOOK_TOPIC_INSTRUCTION, MAX_CONFIG_INSTRUCTION_LENGTH
-                        ),
-                        emptyStateText = boundedConfigString(
-                            data["emptyStateText"] as? String,
-                            DEFAULT_EMPTY_STATE_TEXT, MAX_CONFIG_DISPLAY_LENGTH
-                        ),
-                        shareLabel = boundedShareLabel(
-                            data["shareLabel"] as? String
-                        ),
-                        languages = parseConfigLanguages(data),
-                        websiteButtonText = boundedWebsiteButtonText(
-                            data["websiteButtonText"] as? String
-                        ),
-                        websiteUrl = boundedConfigUrl(
-                            data["websiteUrl"] as? String, DEFAULT_WEBSITE_URL
-                        )
-                    )
+                    // Round 56 Area C (F15): one
+                    // parse, snake_case aliases
+                    // for every key.
+                    parseQaConfigData(data)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // Round 6 Area C (P3): cancellation is not a failed

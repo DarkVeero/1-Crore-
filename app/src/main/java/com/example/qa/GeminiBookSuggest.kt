@@ -292,6 +292,35 @@ object GeminiBookSuggest {
                         }
                     }
                 } else when {
+                    // Round 56 Area C (F13): an
+                    // org.json comment before a
+                    // quoted element ([/*x*/
+                    // "item_1"]) is skipped whole
+                    // — its '/' hid the string
+                    // open and a ']' inside the
+                    // comment closed the span.
+                    c == '/' && i + 1 < reply.length &&
+                        reply[i + 1] == '*' -> {
+                        val close = reply.indexOf(
+                            "*/", i + 2
+                        )
+                        i = if (close < 0) {
+                            reply.length - 1
+                        } else {
+                            close + 1
+                        }
+                    }
+                    (c == '#' ||
+                        (c == '/' &&
+                            i + 1 < reply.length &&
+                            reply[i + 1] == '/')) -> {
+                        var j = i
+                        while (j < reply.length &&
+                            reply[j] != '\n' &&
+                            reply[j] != '\r'
+                        ) j++
+                        i = j - 1
+                    }
                     // A quote opens a string only
                     // where a key/value can start —
                     // an apostrophe inside an
@@ -344,6 +373,38 @@ object GeminiBookSuggest {
         return firstValid
     }
 
+    // Round 56 Area C (F13): a Co-only
+    // (private-use) or Cc-only (control)
+    // value is no more real than the
+    // Cn-only one Round 55 handled — it
+    // strips to a glyph nobody can read
+    // and shadowed the real array/object
+    // behind it. Preference judges real
+    // text; a sole such reply still reads
+    // as before.
+    private fun hasRealGeminiText(
+        raw: String
+    ): Boolean {
+        val clean = com.example.announcements
+            .stripUrlFormatControls(
+                raw.truncateSurrogateSafe(512)
+            )
+        var i = 0
+        while (i < clean.length) {
+            val cp = Character.codePointAt(clean, i)
+            val type = Character.getType(cp)
+            if (type !=
+                Character.PRIVATE_USE.toInt() &&
+                type != Character.CONTROL.toInt() &&
+                !Character.isWhitespace(cp)
+            ) {
+                return true
+            }
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
     // Pulls the {"terms": [...], "ids": [...]} object out of Gemini's
     // reply (it sometimes adds fences or a short line around it). Ids are
     // filtered to the given items — an invented id never survives.
@@ -375,6 +436,24 @@ object GeminiBookSuggest {
                 fun cleanValues(
                     key: String
                 ): List<String> {
+                    // Round 56 Area C (F13):
+                    // a bare string terms/ids
+                    // ({"terms": "wuzu"}) reads
+                    // like its one-element
+                    // array twin.
+                    val single = obj.opt(key)
+                        as? String
+                    if (single != null) {
+                        return listOf(
+                            com.example.announcements
+                                .stripUrlFormatControls(
+                                    single
+                                        .truncateSurrogateSafe(
+                                            256
+                                        )
+                                ).trim()
+                        )
+                    }
                     val array =
                         obj.optJSONArray(key)
                             ?: return emptyList()
@@ -391,7 +470,7 @@ object GeminiBookSuggest {
                         }
                 }
                 cleanValues("terms").any {
-                    it.isNotEmpty()
+                    hasRealGeminiText(it)
                 } || cleanValues("ids").any {
                     it in knownIds
                 }
@@ -404,29 +483,37 @@ object GeminiBookSuggest {
             // Round 3 Area C: JSON null elements read as the
             // literal "null" via optString — skip them, and cap
             // term length.
-            val terms = obj.optJSONArray("terms")?.let { array ->
-                (0 until minOf(array.length(), 100))
-                    .filter { !array.isNull(it) }
-                    .mapNotNull {
-                        com.example.announcements
-                            .stripUrlFormatControls(
-                                array.optString(it)
-                                    .truncateSurrogateSafe(256)
-                            ).trim().truncateSurrogateSafe(80)
-                            .takeIf { t -> t.isNotEmpty() }
-                    }
-            }.orEmpty()
-            val ids = obj.optJSONArray("ids")?.let { array ->
-                (0 until minOf(array.length(), 100))
-                    .filter { !array.isNull(it) }
-                    .mapNotNull {
-                        com.example.announcements
-                            .stripUrlFormatControls(
-                                array.optString(it)
-                                    .truncateSurrogateSafe(256)
-                            ).trim().takeIf { t -> t.isNotEmpty() }
-                    }
-            }.orEmpty()
+            // Round 56 Area C (F13): string
+            // terms/ids read like the array.
+            fun stringValues(
+                key: String
+            ): List<String> {
+                val single = obj.opt(key) as? String
+                if (single != null) {
+                    return listOf(single)
+                }
+                val array = obj.optJSONArray(key)
+                    ?: return emptyList()
+                return (0 until minOf(
+                    array.length(), 100
+                )).filter { !array.isNull(it) }
+                    .map { array.optString(it) }
+            }
+            val terms = stringValues("terms").let { values ->
+                values.mapNotNull {
+                    com.example.announcements
+                        .stripUrlFormatControls(
+                            it.truncateSurrogateSafe(256)
+                        ).trim().truncateSurrogateSafe(80)
+                        .takeIf { t -> t.isNotEmpty() }
+                }
+            }
+            val ids = stringValues("ids").mapNotNull {
+                com.example.announcements
+                    .stripUrlFormatControls(
+                        it.truncateSurrogateSafe(256)
+                    ).trim().takeIf { t -> t.isNotEmpty() }
+            }
             UnderstoodQuery(
                 terms = terms.distinct().take(8),
                 ids = ids.filter { it in knownIds }.distinct()
@@ -580,8 +667,16 @@ object GeminiBookSuggest {
             // ([don't]) is not a quote —
             // the quote must open an
             // element, after [ , or ;.
+            // Round 56 Area C (F13): a
+            // comment before the quoted
+            // element ([/*x*/"item_1"] /
+            // [//x\n'item_1']) still opens
+            // a quoted array.
             val quotedElement = Regex(
-                "(?:^|[\\[,;]\\s*)[\"']"
+                "(?:^|[\\[,;]\\s*" +
+                    "(?:/\\*[\\s\\S]*?\\*/\\s*|" +
+                    "//[^\\n]*\\n\\s*|" +
+                    "#[^\\n]*\\n\\s*)*)[\"']"
             ).containsMatchIn(candidate)
             if (!quotedElement) {
                 false
@@ -591,13 +686,12 @@ object GeminiBookSuggest {
                         org.json.JSONArray(candidate)
                     (0 until array.length()).any {
                         !array.isNull(it) &&
-                            com.example.announcements
-                                .stripUrlFormatControls(
-                                    array.optString(it)
-                                        .truncateSurrogateSafe(
-                                            512
-                                        )
-                                ).trim().isNotEmpty()
+                            // Round 56 Area C
+                            // (F13): Co/Cc-only
+                            // does not win either.
+                            hasRealGeminiText(
+                                array.optString(it)
+                            )
                     }
                 } catch (e: Exception) {
                     false
