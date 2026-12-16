@@ -227,7 +227,24 @@ internal const val MAX_KEYWORD_FOLD_CHARS = 512
  */
 internal fun stripArabicDiacritics(text: String): String =
     buildString(text.length) {
-        for (ch in text) {
+        // Round 47 Area C: CODE-POINT loop — a
+        // supplementary-plane Cf (tag characters
+        // U+E0001 / U+E0020-U+E007F, e.g. U+E0061)
+        // is a surrogate PAIR, and the old Char
+        // loop judged each half Cs, never Cf, so
+        // both halves survived and split the
+        // segment (م<tag>حل read guide,
+        // م<tag>طالبہ girls, ش<tag>رح imported
+        // non-canonical). Supplementary non-Cf
+        // (emoji etc.) appends whole below;
+        // supplementary variation selectors
+        // U+E0100-U+E01EF drop like U+FE0E/F.
+        var index = 0
+        while (index < text.length) {
+            val codePoint =
+                Character.codePointAt(text, index)
+            val ch = text[index]
+            index += Character.charCount(codePoint)
             when {
                 // Round 46 Area C: the FULL Unicode
                 // format-control class (Cf) drops —
@@ -237,8 +254,9 @@ internal fun stripArabicDiacritics(text: String): String =
                 // segment exactly like ZWNJ did
                 // (م\u200Bحل read guide, م\u200Bطالبہ
                 // girls, طالب\u200Bان boys).
-                Character.getType(ch) ==
+                Character.getType(codePoint) ==
                     Character.FORMAT.toInt() ||
+                    codePoint in 0xE0100..0xE01EF ||
                     ch.code == 0x180E ||
                     ch.code == 0x034F ||
                 ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
@@ -335,6 +353,8 @@ internal fun stripArabicDiacritics(text: String): String =
                     ch == '\u0678' ->
                     append('\u0627') // آ/أ/إ/ٱ/ئ/ٸ -> ا (ئ: Round 28)
                 ch == '\u0624' -> append('\u0648') // ؤ -> و (Round 28)
+                codePoint > 0xFFFF ->
+                    appendCodePoint(codePoint)
                 else -> append(ch)
             }
         }
@@ -1006,13 +1026,26 @@ internal fun ordinalPairBookVolumeNumbers(
                     words[i - 1] in DARJA_STAGE_WORDS ->
                     break
                 ordinal != null -> {
+                    // Round 47 Area C: minus
+                    // VARIANTS are ranges too —
+                    // U+2212 (first\u2212third read
+                    // {1,3}), U+2010/U+2011/U+2012/
+                    // U+2015 hyphens, U+FE63 and
+                    // fullwidth U+FF0D.
                     val hyphenRange =
                         previousOrdinalIndex >= 0 &&
                             separatorBetween(
                                 previousOrdinalIndex, i
                             ).any {
                                 it == '-' || it == '–' ||
-                                    it == '—' || it == '~'
+                                    it == '—' || it == '~' ||
+                                    it == '\u2212' ||
+                                    it == '\u2010' ||
+                                    it == '\u2011' ||
+                                    it == '\u2012' ||
+                                    it == '\u2015' ||
+                                    it == '\uFE63' ||
+                                    it == '\uFF0D'
                             }
                     if ((rangePending || hyphenRange) &&
                         values.isNotEmpty()

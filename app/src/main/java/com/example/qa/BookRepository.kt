@@ -295,7 +295,14 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
             "past_paper", "past_paper",
             allowPlural = true
         ),
-        BookTypeSynonym("past_paper", "pastpaper"),
+        BookTypeSynonym(
+            "past_paper", "pastpaper",
+            // Round 47 Area C: glued plural
+            // pastpapers imported non-canonical
+            // (and a pastpapers query asked no
+            // type) while past papers canonicalised.
+            allowPlural = true
+        ),
         BookTypeSynonym("guide", "گائیڈ"),
         BookTypeSynonym("guide", "حل"),
         BookTypeSynonym("guide", "hal"),
@@ -402,15 +409,41 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             val girls = audienceWordsMatch(
                 raw, GIRLS_AUDIENCE_WORDS
             )
+            // Round 47 Area C: natural both-forms
+            // carry filler beside the both-word —
+            // "both students only", "general
+            // audience", "all students", "everyone
+            // welcome" read raw and filtered out
+            // whole (all students canonicalised
+            // here but never fetched, see the DAO
+            // token clause). Filler is a closed
+            // list: a content word beside the
+            // both-word ("students and teachers",
+            // "general knowledge") stays
+            // unrecognised, never both-audiences
+            // by accident.
+            val fillerWords = setOf(
+                "only", "audience", "welcome", "are",
+                "is", "for", "to", "open", "public",
+                "gender", "genders", "the", "a", "an",
+                "of", "them"
+            )
             return when {
                 hasBoth && (boys || girls) ->
                     "students"
                 boys && girls -> "students"
                 boys -> "boys"
                 girls -> "girls"
-                tokens.isNotEmpty() &&
-                    tokens.all { it in bothWords } ->
-                    if (tokens.all { it == "general" }) {
+                hasBoth &&
+                    tokens.all {
+                        it in bothWords ||
+                            it in fillerWords
+                    } ->
+                    if (tokens.none {
+                            it in bothWords &&
+                                it != "general"
+                        }
+                    ) {
                         "general"
                     } else {
                         "students"
@@ -2686,14 +2719,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // ordinal separators like ',' — "part
             // first. second" / حصہ اول۔ دوم parsed
             // {1,2} but stripped only the first.
+            // Round 47 Area C: minus variants
+            // (U+2212 etc., the parse range set)
+            // strip like the hyphen.
             val ordinalSep =
-                "(?:\\s*(?:[,،.&/+\\-–—:;۔]\\s*)+" +
+                "(?:\\s*(?:[,،.&/+\\-–—\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D:;۔]\\s*)+" +
                     "(?:(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])" +
-                    "[\\s,،.&/+\\-–—:;۔]*)?" +
+                    "[\\s,،.&/+\\-–—\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D:;۔]*)?" +
                     "|\\s+(?:(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])" +
-                    "[\\s,،.&/+\\-–—:;۔]*)?" +
+                    "[\\s,،.&/+\\-–—\\u2212\\u2010\\u2011\\u2012\\u2015\\uFE63\\uFF0D:;۔]*)?" +
                     "|\\s*(?:و|تا|wa|and|ta|to)" +
                     "(?![a-z\\u0600-\\u06FF])\\s*)"
             val ordinalList =
@@ -2705,17 +2741,28 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // "part (first and second)" /
             // "(first and second) part" stranded
             // the tail in the dedup base.
+            // Round 47 Area C: square brackets
+            // likewise — "part [first and
+            // second]" / "[first and second]
+            // part" parsed {1,2} but stripped
+            // nothing, dedup twin missed. The
+            // closing bracket must match its
+            // opener.
+            val bracketedOrdinalList =
+                "(?:\\(\\s*$ordinalList\\s*\\)" +
+                    "|\\[\\s*$ordinalList\\s*\\]" +
+                    "|$ordinalList)"
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "[\\s\\-_:,،.۔]*\\(?\\s*" +
-                        "$ordinalList\\s*\\)?"
+                        "[\\s\\-_:,،.۔]*" +
+                        bracketedOrdinalList
                 ),
                 ""
             ).replace(
                 Regex(
-                    "(?i)\\(?\\s*$ordinalList" +
-                        "\\s*\\)?[\\s\\-_:,،.۔]+" +
+                    "(?i)" + bracketedOrdinalList +
+                        "[\\s\\-_:,،.۔]+" +
                         "($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
@@ -2780,19 +2827,25 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // ordinal strips too — shipped مقدمہ تفسیر
             // میزان الادیان جلد (اول) never met its
             // جلد 1 twin, the (اول) stranded in base.
+            // Round 47 Area C: [ordinal] strips
+            // like (ordinal), matching bracket.
+            val bracketedOrdinal =
+                "(?:\\(\\s*" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "\\s*\\)|\\[\\s*" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
+                    "\\s*\\]|" +
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN))"
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "[\\s\\-_:,،]*(?:\\(\\s*" +
-                        "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                        "\\s*\\)|(?:$BOOK_VOLUME_ORDINAL_PATTERN))"
+                        "[\\s\\-_:,،]*" +
+                        bracketedOrdinal
                 ),
                 ""
             ).replace(
                 Regex(
-                    "(?i)(?:\\(\\s*" +
-                        "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
-                        "\\s*\\)|(?:$BOOK_VOLUME_ORDINAL_PATTERN))" +
+                    "(?i)" + bracketedOrdinal +
                         "[\\s\\-_:,،]+($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""

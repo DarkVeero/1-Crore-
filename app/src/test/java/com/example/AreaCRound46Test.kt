@@ -188,7 +188,8 @@ class AreaCRound46Test {
                 "tomb1", "unknown2", "tomb2", "stale"
             ),
             AnnouncementHistoryStore.allKnownSlotOrder(
-                listOf("recent"), listOf("partial"),
+                listOf("recent" to 200L),
+                listOf("partial" to 100L),
                 listOf("unknown1", "unknown2"),
                 listOf("tomb1", "tomb2"),
                 listOf("stale")

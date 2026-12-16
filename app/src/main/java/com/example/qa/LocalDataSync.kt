@@ -256,16 +256,16 @@ object LocalDataSync {
             .boundedTrimmedSpan(
                 raw, MAX_IMPORT_SHORT_FIELD_CHARS
             )?.lowercase(Locale.ROOT) ?: return "ur"
-        return when (span) {
-            "urdu", "urd", "ur-pk", "ur_pk" -> "ur"
-            "english", "eng", "en-us", "en-gb" -> "en"
-            "arabic", "ara", "ar-sa" -> "ar"
-            "pashto", "pushto", "ps" -> "ps"
-            "farsi", "persian", "fa" -> "fa"
-            "" -> "ur"
-            else -> span.substringBefore('-')
-                .substringBefore('_')
-        }
+        if (span.isEmpty()) return "ur"
+        // Round 47 Area C: the shared
+        // region-strip alias judge (QaConfig) —
+        // english-us / urdu-pk / arabic-sa
+        // import en/ur/ar, never the bare
+        // language name. An unknown language
+        // keeps its base form, as before.
+        return canonicalLanguageCode(span)
+            ?: span.replace('_', '-')
+                .substringBefore('-')
     }
 
     internal fun canonicalImportAudience(
@@ -1361,16 +1361,65 @@ object LocalDataSync {
         // (the old strip stranded "جات: value");
         // (حوالہ: value), حوالہ۔ value and
         // حوالہ - value strip; a repeated label
-        // (حوالہ: حوالہ: value) strips both,
-        // at most 3. Content is never eaten:
-        // حوالہ کی کتاب (possessive phrase) and
-        // حوالہ جات کی کتاب keep whole, a glued
-        // حوالہجات with no separator is content.
+        // (حوالہ: حوالہ: value) strips both.
+        // Content is never eaten: حوالہ کی کتاب
+        // (possessive phrase) and حوالہ جات کی
+        // کتاب keep whole, a glued حوالہجات with
+        // no separator is content.
+        // Round 47 Area C: bracket grammar is
+        // complete — [حوالہ: value] and doubled
+        // ((حوالہ: value)) strip with MATCHING
+        // closers (a mismatched closer is value
+        // content), حوالہ؛ value (Arabic
+        // semicolon, and ; / fullwidth) is a
+        // separator, and the repeated-label bound
+        // rises 3 -> 8: four labels before a
+        // max-length value rejected the row
+        // whole. The bound stays honest — each
+        // label is still 256-bounded and bracket
+        // nesting caps at 8 per label; past that
+        // the text is content, judged by the
+        // value cap like any other hawala.
         fun isSpacing(c: Char): Boolean =
             c.isWhitespace() || c.code == 0x00A0 ||
                 Character.getType(c) ==
                 Character.FORMAT.toInt() ||
                 c.code == 0x180E
+        // Supplementary-plane Cf (tag chars) is
+        // a surrogate pair — spacing/mark scans
+        // skip it whole, like stripArabic-
+        // Diacritics' code-point loop.
+        fun supplementaryCfWidth(at: Int): Int {
+            if (at + 1 >= raw.length ||
+                !raw[at].isHighSurrogate()
+            ) {
+                return 0
+            }
+            val codePoint =
+                Character.codePointAt(raw, at)
+            return if (codePoint > 0xFFFF &&
+                Character.getType(codePoint) ==
+                Character.FORMAT.toInt()
+            ) {
+                2
+            } else {
+                0
+            }
+        }
+        fun skipSpacing(from: Int): Int {
+            var j = from
+            while (j < raw.length) {
+                val width = supplementaryCfWidth(j)
+                if (width > 0) {
+                    j += width
+                } else if (isSpacing(raw[j])) {
+                    j++
+                } else {
+                    break
+                }
+            }
+            return j
+        }
         fun isLabelMark(c: Char): Boolean =
             c.code in 0x064B..0x065F ||
                 c.code == 0x0670 || c.code == 0x0640 ||
@@ -1389,6 +1438,11 @@ object LocalDataSync {
             while (matched < word.length &&
                 i < raw.length && i - from <= 256
             ) {
+                val width = supplementaryCfWidth(i)
+                if (width > 0) {
+                    i += width
+                    continue
+                }
                 val c = raw[i]
                 when {
                     isLabelMark(c) -> i++
@@ -1408,34 +1462,41 @@ object LocalDataSync {
         fun skipMarks(from: Int): Int {
             var j = from
             while (j < raw.length &&
-                j - from <= 256 &&
-                isLabelMark(raw[j])
-            ) j++
+                j - from <= 256
+            ) {
+                val width = supplementaryCfWidth(j)
+                if (width > 0) {
+                    j += width
+                } else if (isLabelMark(raw[j])) {
+                    j++
+                } else {
+                    break
+                }
+            }
             return j
         }
         fun isSeparator(c: Char): Boolean =
             c == ':' || c == '：' || c == '﹕' ||
                 c == '۔' || c == '.' || c == '-' ||
-                c == '–' || c == '—'
-        var first = 0
-        while (first < raw.length &&
-            isSpacing(raw[first])
-        ) first++
-        var valueStart = first
-        var openedParen = false
+                c == '–' || c == '—' ||
+                c == '؛' || c == ';' || c == '；'
+        fun closingFor(open: Char): Char = when (open) {
+            '(' -> ')'
+            '[' -> ']'
+            else -> '}'
+        }
+        var valueStart = skipSpacing(0)
+        val wrapping = mutableListOf<Char>()
         var labelsStripped = 0
-        while (labelsStripped < 3) {
-            var i = valueStart
+        while (labelsStripped < 8) {
+            var i = skipSpacing(valueStart)
+            val openedHere = mutableListOf<Char>()
             while (i < raw.length &&
-                isSpacing(raw[i])
-            ) i++
-            var parenHere = false
-            if (i < raw.length && raw[i] == '(') {
-                parenHere = true
-                i++
-                while (i < raw.length &&
-                    isSpacing(raw[i])
-                ) i++
+                raw[i] in "([{" &&
+                openedHere.size < 8
+            ) {
+                openedHere.add(raw[i])
+                i = skipSpacing(i + 1)
             }
             val labelEnd = matchWord(i, "حوالہ")
             if (labelEnd < 0) break
@@ -1449,8 +1510,9 @@ object LocalDataSync {
                 val afterJaat = skipMarks(jaatEnd)
                 if (afterJaat >= raw.length ||
                     isSeparator(raw[afterJaat]) ||
-                    (parenHere &&
-                        raw[afterJaat] == ')')
+                    (openedHere.isNotEmpty() &&
+                        raw[afterJaat] ==
+                        closingFor(openedHere.last()))
                 ) {
                     hasJaat = true
                     j = afterJaat
@@ -1459,13 +1521,20 @@ object LocalDataSync {
             when {
                 j < raw.length && isSeparator(raw[j]) -> {
                     valueStart = j + 1
-                    openedParen = openedParen || parenHere
+                    wrapping.addAll(openedHere)
                     labelsStripped++
                 }
-                parenHere && j < raw.length &&
-                    raw[j] == ')' -> {
-                    // "(حوالہ) value"
+                openedHere.isNotEmpty() &&
+                    j < raw.length &&
+                    raw[j] ==
+                    closingFor(openedHere.last()) -> {
+                    // "(حوالہ) value" / "[حوالہ]
+                    // value" — outer brackets, if
+                    // any, still wrap the value.
                     valueStart = j + 1
+                    wrapping.addAll(
+                        openedHere.dropLast(1)
+                    )
                     labelsStripped++
                 }
                 j >= raw.length -> {
@@ -1487,30 +1556,44 @@ object LocalDataSync {
                             jaatEnd > 0
                     if (possessive) break
                     valueStart = j
-                    openedParen = openedParen || parenHere
+                    wrapping.addAll(openedHere)
                     labelsStripped++
                 }
                 else -> break
             }
         }
-        var valueFirst = valueStart
-        while (valueFirst < raw.length &&
-            isSpacing(raw[valueFirst])
-        ) valueFirst++
+        val valueFirst = skipSpacing(valueStart)
         if (valueFirst >= raw.length) return ""
         var valueLast = raw.length - 1
-        while (valueLast > valueFirst &&
-            isSpacing(raw[valueLast])
-        ) valueLast--
-        // "(حوالہ: value)" — the closing paren is
-        // the label's wrapping, not the value's.
-        if (openedParen && valueLast > valueFirst &&
-            raw[valueLast] == ')'
+        fun trimValueEnd() {
+            while (valueLast > valueFirst) {
+                if (isSpacing(raw[valueLast])) {
+                    valueLast--
+                } else if (valueLast - 1 >=
+                    valueFirst &&
+                    supplementaryCfWidth(
+                        valueLast - 1
+                    ) == 2
+                ) {
+                    valueLast -= 2
+                } else {
+                    break
+                }
+            }
+        }
+        trimValueEnd()
+        // "(حوالہ: value)" / "[حوالہ: value]" /
+        // "((حوالہ: value))" — the matching
+        // closers are the label's wrapping, not
+        // the value's. A mismatched closer stays.
+        while (wrapping.isNotEmpty() &&
+            valueLast > valueFirst &&
+            raw[valueLast] ==
+            closingFor(wrapping.last())
         ) {
+            wrapping.removeAt(wrapping.lastIndex)
             valueLast--
-            while (valueLast > valueFirst &&
-                isSpacing(raw[valueLast])
-            ) valueLast--
+            trimValueEnd()
         }
         if (valueLast - valueFirst + 1 >
             MAX_IMPORT_REFERENCE_CHARS

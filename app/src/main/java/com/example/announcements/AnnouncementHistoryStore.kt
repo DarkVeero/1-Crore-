@@ -333,11 +333,12 @@ object AnnouncementHistoryStore {
     }
 
     // Round 46 Area C: slot priority — known
-    // recent history first (newest first), then
-    // PARTIAL-recent (allowance truncated the
-    // scan but a real stamp was found inside it:
-    // the larger recent slot behind thousands of
-    // small stale ones), then UNKNOWN history
+    // recent and PARTIAL-recent history (the
+    // latter's allowance truncated the scan but
+    // a real stamp was found inside it: the
+    // larger recent slot behind thousands of
+    // small stale ones) ranked together by
+    // stamp (Round 47), then UNKNOWN history
     // (truncated, no stamp found: it may still
     // be recent) interleaved 1:1 with
     // tombstones, then known-stale history.
@@ -346,20 +347,40 @@ object AnnouncementHistoryStore {
     // every tombstone; tombstones whole before
     // unknown (the Round 45 order) lost the
     // unscanned recent slot. Interleave bounds
-    // both losses. A partial stamp ranks below
-    // every complete-scan recent slot: a later
-    // duplicate past the allowance could still
-    // lower it, so it never outranks proof.
+    // both losses. Round 47 Area C: a partial
+    // stamp ranks BY ITS STAMP against the
+    // complete stamps, not below every complete
+    // slot — 2_500 complete stale slots (2 ids
+    // each) filled the 5_000-id cap whole and a
+    // mega partial slot carrying a FRESH stamp
+    // inside its allowance was never processed.
+    // A later duplicate past the allowance
+    // could still lower a partial stamp, so on
+    // an exact tie the complete proof ranks
+    // first; a genuinely fresher partial stamp
+    // is evidence enough to outrank stale
+    // complete slots.
     internal fun allKnownSlotOrder(
-        knownRecent: List<String>,
-        partialRecent: List<String>,
+        knownRecent: List<Pair<String, Long>>,
+        partialRecent: List<Pair<String, Long>>,
         unknown: List<String>,
         tombstones: List<String>,
         knownStale: List<String>
     ): List<String> {
         val out = mutableListOf<String>()
-        out += knownRecent
-        out += partialRecent
+        out += (
+            knownRecent.map {
+                Triple(it.first, it.second, true)
+            } + partialRecent.map {
+                Triple(it.first, it.second, false)
+            }
+            ).sortedWith(
+                compareByDescending<
+                    Triple<String, Long, Boolean>
+                    > { it.second }
+                    .thenByDescending { it.third }
+                    .thenBy { it.first }
+            ).map { it.first }
         var i = 0
         while (i < unknown.size ||
             i < tombstones.size
@@ -456,20 +477,10 @@ object AnnouncementHistoryStore {
             }
         val knownRecent = rankedHistory
             .filter { it.third && it.second > 0L }
-            .sortedWith(
-                compareByDescending<
-                    Triple<String, Long, Boolean>
-                    > { it.second }.thenBy { it.first }
-            )
-            .map { it.first }
+            .map { it.first to it.second }
         val partialRecent = rankedHistory
             .filter { !it.third && it.second > 0L }
-            .sortedWith(
-                compareByDescending<
-                    Triple<String, Long, Boolean>
-                    > { it.second }.thenBy { it.first }
-            )
-            .map { it.first }
+            .map { it.first to it.second }
         val unknown = rankedHistory
             .filter { !it.third && it.second <= 0L }
             .map { it.first }

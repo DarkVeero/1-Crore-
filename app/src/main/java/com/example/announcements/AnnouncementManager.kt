@@ -269,16 +269,162 @@ internal object OrderedIdListStore {
         var parentSeq = 0
         fun currentParent(): Int =
             bracketStack.lastOrNull { it > 0 } ?: 0
-        fun parseAsciiStamp(text: String): Long? {
-            if (text.isEmpty() || text.length > 32) {
+        // Round 47 Area C: leading zeros are not
+        // significant digits. A stamp written
+        // 000...0<millis> (32+ zeros, numeric or
+        // string) read 0 here while optLong in
+        // the real parse read the millis, so a
+        // fresh slot/record ranked stale whole.
+        // The judge streams decoded chars, skips
+        // leading zeros in the integer and
+        // exponent parts, and bounds only the
+        // SIGNIFICANT digits (32 integer / 32
+        // fraction / 10 exponent) — a mega zero
+        // run inside the scan limit never copies
+        // and never rejects on length alone.
+        fun parseStampChars(
+            next: () -> Char?
+        ): Long? {
+            var state = 0
+            var negative = false
+            var intDigits = 0
+            val intSignificant = StringBuilder()
+            var intOverflow = false
+            var fracDigits = 0
+            val frac = StringBuilder()
+            var expNegative = false
+            var expDigits = 0
+            val expSignificant = StringBuilder()
+            var expOverflow = false
+            fun intDigit(c: Char) {
+                intDigits++
+                if (intSignificant.isEmpty() &&
+                    c == '0'
+                ) {
+                    return
+                }
+                if (intSignificant.length < 32) {
+                    intSignificant.append(c)
+                } else {
+                    intOverflow = true
+                }
+            }
+            fun expDigit(c: Char) {
+                expDigits++
+                if (expSignificant.isEmpty() &&
+                    c == '0'
+                ) {
+                    return
+                }
+                if (expSignificant.length < 10) {
+                    expSignificant.append(c)
+                } else {
+                    expOverflow = true
+                }
+            }
+            while (true) {
+                val c = next() ?: break
+                when (state) {
+                    0 -> when {
+                        c.isWhitespace() -> Unit
+                        c == '+' -> state = 1
+                        c == '-' -> {
+                            negative = true
+                            state = 1
+                        }
+                        c in '0'..'9' -> {
+                            intDigit(c)
+                            state = 2
+                        }
+                        c == '.' -> state = 3
+                        else -> return null
+                    }
+                    1 -> when {
+                        c in '0'..'9' -> {
+                            intDigit(c)
+                            state = 2
+                        }
+                        c == '.' -> state = 3
+                        else -> return null
+                    }
+                    2 -> when {
+                        c in '0'..'9' -> intDigit(c)
+                        c == '.' -> state = 3
+                        c == 'e' || c == 'E' -> state = 4
+                        c.isWhitespace() -> state = 7
+                        else -> return null
+                    }
+                    3 -> when {
+                        c in '0'..'9' -> {
+                            fracDigits++
+                            if (frac.length < 32) {
+                                frac.append(c)
+                            }
+                        }
+                        (c == 'e' || c == 'E') &&
+                            intDigits + fracDigits > 0 ->
+                            state = 4
+                        c.isWhitespace() &&
+                            intDigits + fracDigits > 0 ->
+                            state = 7
+                        else -> return null
+                    }
+                    4 -> when {
+                        c == '+' -> state = 5
+                        c == '-' -> {
+                            expNegative = true
+                            state = 5
+                        }
+                        c in '0'..'9' -> {
+                            expDigit(c)
+                            state = 6
+                        }
+                        else -> return null
+                    }
+                    5 -> when {
+                        c in '0'..'9' -> {
+                            expDigit(c)
+                            state = 6
+                        }
+                        else -> return null
+                    }
+                    6 -> when {
+                        c in '0'..'9' -> expDigit(c)
+                        c.isWhitespace() -> state = 7
+                        else -> return null
+                    }
+                    else -> if (!c.isWhitespace()) {
+                        return null
+                    }
+                }
+            }
+            if (state !in setOf(2, 3, 6, 7) ||
+                intDigits + fracDigits == 0 ||
+                intOverflow || expOverflow
+            ) {
                 return null
             }
-            if (!text.all {
-                    it in '0'..'9' || it in "+-.eE"
+            val normalized = buildString {
+                if (negative) append('-')
+                append(
+                    intSignificant.ifEmpty { "0" }
+                )
+                val fracTrimmed =
+                    frac.toString().trimEnd('0')
+                if (fracTrimmed.isNotEmpty()) {
+                    append('.')
+                    append(fracTrimmed)
                 }
-            ) return null
-            return text.toLongOrNull()
-                ?: text.toDoubleOrNull()
+                if (expDigits > 0) {
+                    append('e')
+                    if (expNegative) append('-')
+                    append(
+                        expSignificant.ifEmpty { "0" }
+                    )
+                }
+            }
+            return normalized.toLongOrNull()
+                ?: normalized.toDoubleOrNull()
                     ?.takeIf { it.isFinite() }
                     ?.let { value ->
                         when {
@@ -292,6 +438,79 @@ internal object OrderedIdListStore {
                         }
                     }
         }
+        fun parseAsciiStamp(text: String): Long? {
+            var index = 0
+            return parseStampChars {
+                if (index < text.length) {
+                    text[index++]
+                } else {
+                    null
+                }
+            }
+        }
+        // Stamp value in raw[start, end) without
+        // copying it — a string stamp past the
+        // 64-char token cap (65+ leading zeros)
+        // judges in place, JSON escapes decoded
+        // on the fly like the real parse.
+        fun parseStampSpan(
+            start: Int,
+            end: Int,
+            decodeEscapes: Boolean
+        ): Long? {
+            var index = start
+            return parseStampChars {
+                if (index >= end) {
+                    null
+                } else if (decodeEscapes &&
+                    raw[index] == '\\' &&
+                    index + 1 < end
+                ) {
+                    val e = raw[index + 1]
+                    when (e) {
+                        'u' -> {
+                            val code =
+                                if (index + 5 < end) {
+                                    raw.substring(
+                                        index + 2,
+                                        index + 6
+                                    ).toIntOrNull(16)
+                                } else {
+                                    null
+                                }
+                            index += 6
+                            code?.toChar() ?: '\u0000'
+                        }
+                        'n' -> {
+                            index += 2
+                            '\n'
+                        }
+                        't' -> {
+                            index += 2
+                            '\t'
+                        }
+                        'r' -> {
+                            index += 2
+                            '\r'
+                        }
+                        'b' -> {
+                            index += 2
+                            '\b'
+                        }
+                        'f' -> {
+                            index += 2
+                            '\u000C'
+                        }
+                        else -> {
+                            index += 2
+                            e
+                        }
+                    }
+                } else {
+                    raw[index++]
+                }
+            }
+        }
         // String token at [start] (a quote): decoded
         // content (null past 64 chars) to end index.
         // Round 46 Area C: cheaper — scan to the
@@ -300,7 +519,9 @@ internal object OrderedIdListStore {
         // walks past); only a short escaped token
         // pays the decode loop. The scan never
         // passes [limit].
-        fun stringToken(start: Int): Pair<String?, Int> {
+        fun stringToken(
+            start: Int
+        ): Triple<String?, Int, Boolean> {
             var i = start + 1
             var hasEscape = false
             while (i < limit) {
@@ -313,16 +534,20 @@ internal object OrderedIdListStore {
                 if (c == '"') break
                 i++
             }
-            if (i >= limit) return null to limit
+            if (i >= limit) {
+                return Triple(null, limit, false)
+            }
             val end = i + 1
             if (!hasEscape) {
-                return (
+                return Triple(
                     if (i - start - 1 <= 64) {
                         raw.substring(start + 1, i)
                     } else {
                         null
-                    }
-                    ) to end
+                    },
+                    end,
+                    true
+                )
             }
             val sb = StringBuilder()
             var tooLong = false
@@ -366,9 +591,11 @@ internal object OrderedIdListStore {
                     j++
                 }
             }
-            return (
-                if (tooLong) null else sb.toString()
-                ) to end
+            return Triple(
+                if (tooLong) null else sb.toString(),
+                end,
+                true
+            )
         }
         fun record(field: String, stamp: Long?) {
             // Last occurrence in this parent wins;
@@ -384,7 +611,7 @@ internal object OrderedIdListStore {
             val c = raw[i]
             when {
                 c == '"' -> {
-                    val (token, end) = stringToken(i)
+                    val (token, end, _) = stringToken(i)
                     i = end
                     if (token != null && token in fields &&
                         depth == fieldDepth
@@ -401,21 +628,34 @@ internal object OrderedIdListStore {
                             if (j < limit) {
                                 when {
                                     raw[j] == '"' -> {
-                                        val (value, vEnd) =
+                                        val (value, vEnd,
+                                            closed) =
                                             stringToken(j)
                                         record(
                                             token,
-                                            if (token in
-                                                arrayStampFields
-                                            ) {
-                                                null
-                                            } else {
-                                                value?.trim()
-                                                    ?.let {
-                                                        parseAsciiStamp(
-                                                            it
-                                                        )
-                                                    }
+                                            when {
+                                                token in
+                                                    arrayStampFields ->
+                                                    null
+                                                value != null ->
+                                                    parseAsciiStamp(
+                                                        value
+                                                    )
+                                                // Past the
+                                                // 64-char
+                                                // token cap:
+                                                // judge the
+                                                // span in
+                                                // place
+                                                // (leading
+                                                // zeros).
+                                                closed ->
+                                                    parseStampSpan(
+                                                        j + 1,
+                                                        vEnd - 1,
+                                                        true
+                                                    )
+                                                else -> null
                                             }
                                         )
                                         i = vEnd
@@ -432,18 +672,25 @@ internal object OrderedIdListStore {
                                         ) {
                                             when {
                                                 raw[k] == '"' -> {
-                                                    val (v, vEnd) =
+                                                    val (v, vEnd,
+                                                        closed) =
                                                         stringToken(k)
                                                     if (arrayDepth ==
                                                         1
                                                     ) {
-                                                        v?.trim()
-                                                            ?.let {
-                                                                parseAsciiStamp(
-                                                                    it
-                                                                )
-                                                            }
-                                                            ?.let {
+                                                        (v?.let {
+                                                            parseAsciiStamp(
+                                                                it
+                                                            )
+                                                        } ?: if (closed) {
+                                                            parseStampSpan(
+                                                                k + 1,
+                                                                vEnd - 1,
+                                                                true
+                                                            )
+                                                        } else {
+                                                            null
+                                                        })?.let {
                                                                 arrayBest =
                                                                     maxOf(
                                                                         arrayBest
@@ -475,17 +722,13 @@ internal object OrderedIdListStore {
                                                     var e = k
                                                     while (e <
                                                         limit &&
-                                                        e - k <
-                                                        32 &&
                                                         (raw[e] in
                                                             '0'..'9' ||
                                                             raw[e] in
                                                             "+-.eE")
                                                     ) e++
-                                                    parseAsciiStamp(
-                                                        raw.substring(
-                                                            k, e
-                                                        )
+                                                    parseStampSpan(
+                                                        k, e, false
                                                     )?.let {
                                                         arrayBest =
                                                             maxOf(
@@ -508,14 +751,13 @@ internal object OrderedIdListStore {
                                         arrayStampFields -> {
                                         var e = j
                                         while (e < limit &&
-                                            e - j < 32 &&
                                             (raw[e] in '0'..'9' ||
                                                 raw[e] in "+-.eE")
                                         ) e++
                                         record(
                                             token,
-                                            parseAsciiStamp(
-                                                raw.substring(j, e)
+                                            parseStampSpan(
+                                                j, e, false
                                             )
                                         )
                                         i = e
@@ -2401,13 +2643,17 @@ data class AnnouncementItem(
                 // is present-but-malformed and expires
                 // (fail closed), never open-ended.
                 "startAtMillis" to obj.opt("startAtMillis"),
-                "endAtMillis" to if (obj.has("endAtMillis")) {
-                    obj.opt("endAtMillis")
-                        ?.takeUnless { obj.isNull("endAtMillis") }
-                        ?: 0L
-                } else {
-                    Long.MAX_VALUE
-                },
+                // Round 47 Area C: NO synthetic
+                // endAtMillis here — the MAX
+                // open-ended sentinel inserted
+                // before the alias loop below sat
+                // second in END precedence and
+                // shadowed a real endsAt / end_at
+                // in the past, reloading an expired
+                // stored copy open-ended forever.
+                // The sentinel lands after the
+                // alias loop, only when no end
+                // alias is present at all.
                 // Round 14 Area C (P3-3): raw values to the
                 // parser, which bounds them — optInt saturated
                 // a mega value to Int.MAX and the parser then
@@ -2466,6 +2712,17 @@ data class AnnouncementItem(
                             obj.opt(key)
                         }
                 }
+            }
+            // Open-ended only when the stored copy
+            // carries no end alias whatsoever; a
+            // present alias (even malformed/null,
+            // judged fail-closed by the parser)
+            // is never shadowed by the sentinel.
+            if (AnnouncementParser
+                    .END_TIMESTAMP_ALIASES
+                    .none { obj.has(it) }
+            ) {
+                dataMap["endAtMillis"] = Long.MAX_VALUE
             }
             val item = AnnouncementParser.parseAnnouncementDocument(
                 id = id,

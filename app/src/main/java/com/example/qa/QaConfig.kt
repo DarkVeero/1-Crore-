@@ -181,21 +181,33 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
 /** Round 42 Area C (F5): language alias table.
  * Round 46 Area C: Locale.ROOT — a Turkish
  * default locale lowercased ENGLISH/ARABIC to
- * englısh/arabıc and the language dropped. */
+ * englısh/arabıc and the language dropped.
+ * Round 47 Area C: ONE region-strip alias
+ * judge for config and import — the region /
+ * script suffix strips FIRST, then the base
+ * alias canonicalises, so english-us /
+ * urdu-pk / arabic-sa (and underscore twins)
+ * read en/ur/ar on both sides. Before, the
+ * config side dropped english-us whole (base
+ * "english" was no code) and the import side
+ * stored "english" / "urdu" / "arabic"
+ * non-canonical. */
+internal fun canonicalLanguageCode(raw: String): String? {
+    val base = raw.trim().lowercase(Locale.ROOT)
+        .replace('_', '-').substringBefore('-')
+    return when (base) {
+        "ur", "urd", "urdu" -> "ur"
+        "en", "eng", "english" -> "en"
+        "ar", "ara", "arabic" -> "ar"
+        "ps", "pashto", "pushto" -> "ps"
+        "fa", "farsi", "persian" -> "fa"
+        else -> null
+    }
+}
+
 internal fun canonicalConfigLanguage(raw: String): String? =
-    when (raw.trim().lowercase(Locale.ROOT)
-        .replace('_', '-')) {
-        "ur", "urd", "urdu", "ur-pk" -> "ur"
-        "en", "eng", "english", "en-us", "en-gb" -> "en"
-        "ar", "ara", "arabic", "ar-sa", "ar-eg" -> "ar"
-        else -> {
-            val base = raw.trim().lowercase(Locale.ROOT)
-                .replace('_', '-').substringBefore('-')
-            when (base) {
-                "ur", "en", "ar" -> base
-                else -> null
-            }
-        }
+    canonicalLanguageCode(raw)?.takeIf {
+        it in setOf("ur", "en", "ar")
     }
 
 /**

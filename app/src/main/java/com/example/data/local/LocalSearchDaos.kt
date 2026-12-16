@@ -172,6 +172,67 @@ fun buildAudienceDarjaQuery(
         " AND LOWER(TRIM(type, $trimChars)) = ?"
     }
     args.add(audience)
+    // Round 47 Area C: the stored audience is
+    // judged as TOKENS here, like
+    // canonicalAudienceValue tokenises it —
+    // every separator folds to '/' and the
+    // value is slash-padded, so a whole-token
+    // LIKE reaches every canonical form:
+    // general girls / general-girls /
+    // general / girls / student/girls /
+    // everybody/girls (student and everybody
+    // compounds were missing whole), the
+    // natural both-forms (both students only,
+    // general audience, all students, everyone
+    // welcome), boys/girls compounds (the
+    // requested gender token is present), and
+    // a stored Urdu/Roman synonym audience
+    // (طالبات, talibat) via the synonym token
+    // patterns. The old clause knew only
+    // slash compounds of five both-words, so
+    // rows matchesFilters accepts for BOTH
+    // genders never reached this fetch.
+    // Over-fetch is bounded by the exact
+    // matchesFilters judge after the fetch.
+    var audienceNorm = "LOWER(audience)"
+    for (separator in listOf(
+        " ", "-", "_", "&", "+", ",", ";", ":",
+        "(", ")", "[", "]", "{", "}", ".", "|",
+        "؛", "،"
+    )) {
+        audienceNorm =
+            "REPLACE($audienceNorm, '$separator', '/')"
+    }
+    for (code in listOf(9, 10, 13, 160)) {
+        audienceNorm =
+            "REPLACE($audienceNorm, char($code), '/')"
+    }
+    audienceNorm = "'/' || $audienceNorm || '/'"
+    val bothTokenClause = listOf(
+        "general", "students", "student", "all",
+        "everyone", "everybody", "both"
+    ).joinToString(" OR ") { word ->
+        "$audienceNorm LIKE '%/$word/%'"
+    }
+    args.add("%/$audience/%")
+    val synonymTokenClause = if (synonyms.isEmpty()) {
+        "1 = 0"
+    } else {
+        synonyms.joinToString(" OR ") { synonym ->
+            val token = synonym
+                .replace(Regex("[^\\p{L}\\p{N}]+"), "/")
+                .trim('/')
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            if (token.isEmpty()) {
+                "1 = 0"
+            } else {
+                args.add("%/$token/%")
+                "$audienceNorm LIKE ? ESCAPE '\\'"
+            }
+        }
+    }
     val synonymClause = if (synonyms.isEmpty()) {
         "1 = 0"
     } else {
@@ -184,36 +245,13 @@ fun buildAudienceDarjaQuery(
     return SimpleSQLiteQuery(
         "SELECT * FROM local_books WHERE " +
             "TRIM(darja, $trimChars) = ?" + typeClause +
-            // Round 46 Area C: stored both-forms
-            // (all/everyone/both/student and
-            // separator compounds general/girls,
-            // all/boys...) reach this stage too —
-            // matchesFilters judges them both-
-            // audiences; exact IN missed them.
             " AND (LOWER(TRIM(audience, $trimChars)) " +
             "IN (?, 'students', 'general', 'all', " +
             "'everyone', 'everybody', 'both', " +
             "'student') OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE 'general/%' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE '%/general' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE 'all/%' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE '%/all' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE 'both/%' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE '%/both' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE 'everyone/%' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE '%/everyone' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE 'students/%' OR " +
-            "LOWER(TRIM(audience, $trimChars)) " +
-            "LIKE '%/students' OR " +
+            bothTokenClause + " OR " +
+            "$audienceNorm LIKE ? OR " +
+            synonymTokenClause + " OR " +
             // Round 43 Area C: import stores a blank
             // audience as NULL, and TRIM(NULL) = ''
             // is never true in SQLite — blank rows
