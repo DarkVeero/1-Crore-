@@ -714,16 +714,31 @@ object GroupLogic {
         val clean = sanitizeNameForMessage(
             name, "1 Crore Group"
         )
+        // Round 52 Area B F1: the label match
+        // runs on a folded VIEW of the name
+        // (airaab / tatweel / ZWNJ / ZWSP
+        // dropped, fullwidth folded to ASCII,
+        // Arabic-script letter variants folded
+        // to one spelling), and the matched
+        // spans are cut from the ORIGINAL text
+        // — a label disguised with airaab,
+        // tatweel, ZWNJ, fullwidth letters or
+        // a ZWSP inside the word reads as
+        // the plain label it is, while every
+        // untouched character of a legit name
+        // stays byte-identical.
+        val urlStripped =
+            clean.replace(INVITE_URL_IN_NAME, " ")
+        val labelStripped =
+            stripInviteCodeLabels(urlStripped)
         // No fake pattern: the legit name is
         // byte-identical to before.
-        if (!INVITE_URL_IN_NAME.containsMatchIn(clean) &&
-            !INVITE_CODE_LABEL_IN_NAME.containsMatchIn(clean)
+        if (urlStripped == clean &&
+            labelStripped == null
         ) {
             return clean
         }
-        val stripped = clean
-            .replace(INVITE_URL_IN_NAME, " ")
-            .replace(INVITE_CODE_LABEL_IN_NAME, " ")
+        val stripped = (labelStripped ?: urlStripped)
             .replace(Regex(" +"), " ")
             // Leftover edge punctuation from the
             // stripped pattern ("#code: …",
@@ -733,6 +748,128 @@ object GroupLogic {
             // never reaches here.
             .trim { !it.isLetterOrDigit() }
         return stripped.ifBlank { "1 Crore Group" }
+    }
+
+    /**
+     * Round 52 Area B F1: cut every invite-code
+     * label match from [text], matching on the
+     * folded view (see [foldInviteLabelChar])
+     * and mapping each match span back to the
+     * original characters, so disguised labels
+     * (airaab, tatweel, ZWNJ/ZWSP inside the
+     * label word, fullwidth letters, Arabic /
+     * Pashto / Sindhi letter variants) strip
+     * whole while the rest of the name is
+     * untouched. Null when no label matches —
+     * the caller then keeps the name verbatim.
+     */
+    private fun stripInviteCodeLabels(
+        text: String
+    ): String? {
+        val folded = StringBuilder(text.length)
+        // Origin index of each folded char; the
+        // fold maps every char to at most one
+        // char, so the folded view never grows.
+        val origin = IntArray(text.length)
+        var foldedLength = 0
+        for (i in text.indices) {
+            val mapped =
+                foldInviteLabelChar(text[i]) ?: continue
+            folded.append(mapped)
+            origin[foldedLength++] = i
+        }
+        val matches = INVITE_CODE_LABEL_IN_NAME
+            .findAll(folded.toString()).toList()
+        if (matches.isEmpty()) return null
+        val out = StringBuilder(text.length)
+        var cursor = 0
+        for (match in matches) {
+            val start = origin[match.range.first]
+            val end = origin[match.range.last] + 1
+            if (start < cursor) continue
+            out.append(text, cursor, start).append(' ')
+            cursor = end
+        }
+        out.append(text, cursor, text.length)
+        return out.toString()
+    }
+
+    /**
+     * Round 52 Area B F1: one char of the
+     * label-matching view. Dropped (null):
+     * airaab and kin — Mn marks of the Arabic /
+     * Hebrew / combining-diacritic blocks only,
+     * never Indic vowel signs (Punjabi ੋ and
+     * Telugu ో are Mn too, and dropping them
+     * would mangle ਕੋਡ / కోడ్) — tatweel, and
+     * format controls generally (ZWNJ, ZWJ,
+     * ZWSP and the rest of the Cf class).
+     * Folded: fullwidth ASCII letters/digits
+     * and the label/param punctuation
+     * (：＝？＃＆；／) to ASCII, and the
+     * Arabic-script spelling variants of the
+     * label letters to one form (ك/ڪ to ک,
+     * ڈ/ڊ/ډ to د, ي/ى to ی, ة/ھ/ه to ہ,
+     * أ/إ/آ to ا, ؤ to و), so کوڈ / كود /
+     * کوډ / ڪوڊ all read کود in the view.
+     * Case is preserved: the space-only
+     * guard still tells FAKE12 from fake12.
+     * Unicode dots are NOT folded — a 。 in
+     * a name stays a 。, never a dot segment.
+     */
+    private fun foldInviteLabelChar(ch: Char): Char? {
+        val code = ch.code
+        if (code == 0x0640) return null
+        if (ch.category == CharCategory.FORMAT) {
+            return null
+        }
+        if (ch.category ==
+            CharCategory.NON_SPACING_MARK &&
+            (code in 0x0300..0x036F ||
+                code in 0x0483..0x0489 ||
+                code in 0x0591..0x05BD ||
+                code == 0x05BF ||
+                code in 0x05C1..0x05C2 ||
+                code in 0x05C4..0x05C7 ||
+                code in 0x0610..0x061A ||
+                code in 0x064B..0x065F ||
+                code == 0x0670 ||
+                code in 0x06D6..0x06DC ||
+                code in 0x06DF..0x06E4 ||
+                code in 0x06E7..0x06E8 ||
+                code in 0x06EA..0x06ED ||
+                code == 0x0711 ||
+                code in 0x0730..0x074A ||
+                code in 0x07A6..0x07B0 ||
+                code in 0x07EB..0x07F3 ||
+                code in 0x0816..0x0819 ||
+                code in 0x081B..0x0823 ||
+                code in 0x0825..0x0827 ||
+                code in 0x0829..0x082D ||
+                code in 0x0859..0x085B ||
+                code in 0x08D3..0x08FF)
+        ) {
+            return null
+        }
+        if (code in 0xFF10..0xFF19 ||
+            code in 0xFF21..0xFF3A ||
+            code in 0xFF41..0xFF5A ||
+            code == 0xFF03 || code == 0xFF06 ||
+            code == 0xFF0F || code == 0xFF1A ||
+            code == 0xFF1B || code == 0xFF1D ||
+            code == 0xFF1F
+        ) {
+            return (code - 0xFEE0).toChar()
+        }
+        return when (ch) {
+            'ك', 'ڪ' -> 'ک'
+            'ڈ', 'ڊ', 'ډ' -> 'د'
+            'ي', 'ى' -> 'ی'
+            'ة', 'ھ', 'ه' -> 'ہ'
+            'أ', 'إ', 'آ' -> 'ا'
+            'ؤ' -> 'و'
+            else -> ch
+        }
     }
 
     // Round 46 Area B F4: an invite URL in a name —
@@ -883,16 +1020,50 @@ object GroupLogic {
     // normalize away, so the URL route does
     // not take them as a dot segment — the
     // segment must end at a slash or the
-    // query mark.
+    // query mark. A double-encoded dot
+    // ("%252e") is not a dot either, and a
+    // unicode dot (。) never is.
+    // Round 52 Area B F2: the dot segment
+    // also carries a matrix param —
+    // "join/%2e;/FAKE12", "join/%2e;param/
+    // FAKE12", "join/%2e%3b/FAKE12" — which
+    // matrix-stripping servers drop before
+    // routing, landing on the working fake.
+    // The matrix value ends at the next
+    // route separator or query mark.
     private val INVITE_DOT_SEGMENT =
-        """(?:\.|%2e){1,2}"""
+        """(?:\.|%2e){1,2}""" +
+            """(?:(?:;|%3b)[^/\s?#\\]*)?"""
+
+    // Round 52 Area B F2: a route separator
+    // rides percent-encoded too —
+    // "evil.com/join%2fFAKE12",
+    // "evil.com%2fjoin%2fFAKE12",
+    // "join%5cFAKE12" — wherever the literal
+    // "/" or "\" rides the route (before
+    // join, between join and code, around a
+    // dot segment, after the host). The
+    // query mark likewise takes its %3f
+    // (and fragment %23) form:
+    // "join%3fcode=FAKE12". Double-encoded
+    // forms ("%252f") match none of these
+    // and stay, as do non-join URLs.
+    private val INVITE_ROUTE_SEP =
+        """(?:/|\\|%2f|%5c)"""
+
+    private val INVITE_QUERY_MARK =
+        """(?:[?#]|%3f|%23)"""
 
     private val INVITE_SLASH_DOT =
-        """/+(?:""" + INVITE_DOT_SEGMENT + """/+)*"""
+        INVITE_ROUTE_SEP + """+(?:""" +
+            INVITE_DOT_SEGMENT +
+            INVITE_ROUTE_SEP + """+)*"""
 
     private val INVITE_QUERY_SLASH =
-        """(?:/+(?:""" + INVITE_DOT_SEGMENT +
-            """/+)*(?:""" + INVITE_DOT_SEGMENT +
+        """(?:""" + INVITE_ROUTE_SEP +
+            """+(?:""" + INVITE_DOT_SEGMENT +
+            INVITE_ROUTE_SEP + """+)*(?:""" +
+            INVITE_DOT_SEGMENT +
             """|\.*)?)?"""
 
     private val INVITE_JOIN_LABEL_PREFIX =
@@ -907,9 +1078,34 @@ object GroupLogic {
     private val INVITE_URL_ROUTE_QUERY =
         INVITE_SLASH_DOT + INVITE_JOIN_SEGMENT +
             INVITE_QUERY_SLASH +
-            """[?#](?:\S*?[&;])?""" + INVITE_CODE_PARAM +
+            INVITE_QUERY_MARK +
+            """(?:\S*?[&;])?""" + INVITE_CODE_PARAM +
             """=""" + INVITE_URL_CODE_TOKEN +
             """(?:\S*)?"""
+
+    // Round 52 Area B F2: the bare join route
+    // with no host ("join%5cFAKE12",
+    // "join%3fcode=FAKE12", "join/%2e;/FAKE12")
+    // — the label pattern caught the literal
+    // "join/FAKE12" / "join?code=FAKE12"
+    // forms, but an encoded separator broke
+    // its token shape. Same guards as the
+    // label: the path form takes exactly an
+    // [A-Z0-9]{6} token ("join/fake12" stays),
+    // the query form any-case like
+    // "join?code=fake12" always stripped,
+    // and a glued word ("joinery%2fFAKE12",
+    // "ajoin%2fFAKE12") is no route.
+    private val INVITE_BARE_JOIN_ROUTE =
+        """(?<![a-z0-9])""" + INVITE_JOIN_SEGMENT +
+            """(?:""" + INVITE_SLASH_DOT +
+            INVITE_UPPER_CODE_TOKEN +
+            """(?:\S*)?""" +
+            """|""" + INVITE_QUERY_SLASH +
+            INVITE_QUERY_MARK +
+            """(?:\S*?[&;])?""" + INVITE_CODE_PARAM +
+            """=""" + INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?)"""
 
     // Round 50 Area B F2: a bare host takes a
     // trailing dot ("evil.com./join/FAKE12")
@@ -922,7 +1118,8 @@ object GroupLogic {
             """(?:https?://|onecrore://)?""" +
             """(?:[a-z0-9-]+\.)*""" +
             """gen-lang-client-0318050933\.firebaseapp\.com\.?""" +
-            """(?:/\S*)?""" +
+            """(?:""" + INVITE_ROUTE_SEP +
+            """\S*)?""" +
             """|""" + INVITE_JOIN_LABEL_PREFIX +
             """(?:https?://|onecrore://)\S*?""" +
             """(?:""" +
@@ -933,15 +1130,18 @@ object GroupLogic {
             INVITE_URL_CODE_TOKEN + """(?:\S*)?""" +
             """|(?<=onecrore://)""" +
             INVITE_JOIN_SEGMENT + INVITE_QUERY_SLASH +
-            """[?#](?:\S*?[&;])?""" + INVITE_CODE_PARAM +
+            INVITE_QUERY_MARK +
+            """(?:\S*?[&;])?""" + INVITE_CODE_PARAM +
             """=""" + INVITE_URL_CODE_TOKEN +
             """(?:\S*)?)""" +
             """|""" + INVITE_JOIN_LABEL_PREFIX +
             """\S+\.[a-z]{2,}\.?(?::\d+)?""" +
-            """(?:/\S*?)?""" +
+            """(?:""" + INVITE_ROUTE_SEP +
+            """\S*?)?""" +
             """(?:""" +
             INVITE_URL_ROUTE_PATH +
-            """|""" + INVITE_URL_ROUTE_QUERY + """)"""
+            """|""" + INVITE_URL_ROUTE_QUERY + """)""" +
+            """|""" + INVITE_BARE_JOIN_ROUTE
     )
 
     // Round 46 Area B F4: an "Invite Code" label
@@ -1033,23 +1233,72 @@ object GroupLogic {
     // ANY script (\p{L}/\p{N}), never the
     // English [^a-z0-9] run, which would
     // swallow the Urdu words after the label.
-    private val INVITE_URDU_CODE_LABEL =
-        """(?:(?:دعوت|انوائٹ|جوائن)""" +
+    // Round 52 Area B F1: this table is
+    // matched on the FOLDED view (see
+    // foldInviteLabelChar), so it is written
+    // in folded spellings only — کود covers
+    // کوڈ / كود / کوډ / ڪوڊ and every
+    // airaab / tatweel / ZWNJ disguise of
+    // them, دعوہ covers دعوة, and fullwidth
+    // Ｃｏｄｅ / ZWSP-split code read as the
+    // English code above. The table itself
+    // also grows past کوڈ: Roman kod (Kod:,
+    // Invite kod, Join kod:, Dawat kod,
+    // Group kod), passcode / pass code and
+    // PIN, the izafat and phrase forms
+    // کوڈِ دعوت / کوڈ برائے دعوت /
+    // كود الانضمام / رمز الدعوة /
+    // رمز الانضمام, and the Indic spellings
+    // कोड / ਕੋਡ / কোড / કોડ / କୋଡ /
+    // కోడ్ / ಕೋಡ್ / കോഡ് / கோட் — all
+    // under the SAME guard as the English
+    // bare code (punctuation delimiter or
+    // param-guarded tight "=", a ہے / hai /
+    // is / نمبر / number bridge, or
+    // space-only + exactly [A-Z0-9]{6}), so
+    // a label with no code token ("PIN
+    // Circle", "Kod Circle", "کوڈ سرکل"),
+    // a space-only lowercase token, a glued
+    // longer word ("کوڈنگ", "بارکوڈ") and
+    // a "?label=" param all stay. A PIN /
+    // kod word WITH a code-shaped token is
+    // the fake-label class and strips.
+    private val INVITE_FOLDED_CODE_LABEL =
+        """(?:(?:invite|join|group|dawat""" +
+            """|دعوت|انوائٹ|جوائن)""" +
             """[^\p{L}\p{N}]*""" +
-            """(?:کوڈ|کود|كوڈ|كود)""" +
+            """(?:kod|pass[^\p{L}\p{N}]*code""" +
+            """|pin|کود)s?""" +
             """|دعوت[^\p{L}\p{N}]+کا""" +
-            """[^\p{L}\p{N}]+(?:کوڈ|کود)""" +
-            """|دعوة[^\p{L}\p{N}]*كود""" +
-            """|كود[^\p{L}\p{N}]+الدعوة""" +
-            """|کوڈ|کود|كوڈ|كود)"""
+            """[^\p{L}\p{N}]+کود""" +
+            """|کود[^\p{L}\p{N}]+برائے""" +
+            """[^\p{L}\p{N}]+دعوت""" +
+            """|کود[^\p{L}\p{N}]+دعوت""" +
+            """|دعوہ[^\p{L}\p{N}]*کود""" +
+            """|کود[^\p{L}\p{N}]+الدعوہ""" +
+            """|کود[^\p{L}\p{N}]+الانضمام""" +
+            """|رمز[^\p{L}\p{N}]+""" +
+            """(?:الدعوہ|الانضمام)""" +
+            """|کود|kod""" +
+            """|pass[^\p{L}\p{N}]*code|pin""" +
+            """|कोड|ਕੋਡ|কোড|કોડ|କୋଡ""" +
+            """|కోడ్|ಕೋಡ್|കോഡ്|கோட்)"""
 
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
         """(?i)(?<![a-z0-9])(?:invite|join)""" +
             """[^a-z0-9]*codes?""" +
             """(?:[^a-z0-9]*\bis\b)?[^a-z0-9]*""" +
             INVITE_LABEL_CODE_TOKEN +
+            // Round 52 Area B F2: the bare
+            // invite/join delimiter run may not
+            // carry a unicode dot — a path like
+            // "evil.com/join/。/FAKE12" is an
+            // ordinary intermediate segment
+            // browsers do not normalize, not a
+            // label, and stays whole.
             """|(?<![a-z0-9])(?:invite|join)""" +
-            """(?:[^a-z0-9]*\bis\b)?[^a-z0-9]+""" +
+            """(?:[^a-z0-9]*\bis\b)?""" +
+            """[^a-z0-9。․．｡]+""" +
             INVITE_UPPER_CODE_TOKEN +
             """|(?<![a-z0-9])codes?""" +
             """[^a-z0-9]*\bis\b[^a-z0-9]*""" +
@@ -1063,27 +1312,29 @@ object GroupLogic {
             """|(?<![a-z0-9])codes?\s+""" +
             INVITE_UPPER_CODE_TOKEN +
             """|(?<![\p{L}\p{N}])""" +
-            INVITE_URDU_CODE_LABEL +
+            INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])[^\p{L}\p{N}]*""" +
-            """(?:(?:یہ[^\p{L}\p{N}]+)?ہے""" +
-            """|is(?![a-z0-9])""" +
-            """|نمبر(?:[^\p{L}\p{N}]*""" +
-            """(?:ہے|is(?![a-z0-9])))?)""" +
+            """(?:(?:یہ[^\p{L}\p{N}]+)?ہے|है""" +
+            """|(?:is|hai)(?![a-z0-9])""" +
+            """|(?:نمبر|number(?![a-z0-9]))""" +
+            """(?:[^\p{L}\p{N}]*""" +
+            """(?:ہے|है""" +
+            """|(?:is|hai)(?![a-z0-9])))?)""" +
             """(?![\p{L}\p{N}])[^\p{L}\p{N}]*""" +
             INVITE_LABEL_CODE_TOKEN +
             """|(?<![\p{L}\p{N}?&#;/])""" +
-            INVITE_URDU_CODE_LABEL +
+            INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])=[^\p{L}\p{N}]*""" +
             INVITE_LABEL_CODE_TOKEN +
             """|(?<![\p{L}\p{N}])""" +
-            INVITE_URDU_CODE_LABEL +
+            INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])""" +
             """(?:\s*[^\s\p{L}\p{N}=]""" +
             """[^\p{L}\p{N}]*""" +
             """|\s+=[^\p{L}\p{N}]*)""" +
             INVITE_LABEL_CODE_TOKEN +
             """|(?<![\p{L}\p{N}])""" +
-            INVITE_URDU_CODE_LABEL +
+            INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])\s+""" +
             INVITE_UPPER_CODE_TOKEN
     )
