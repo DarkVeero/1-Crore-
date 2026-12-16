@@ -1403,14 +1403,14 @@ object LocalDataSync {
         // would REPLACE-overwrite that Q&A, and the next durood
         // delete-by-category would take it with it. Reject the file.
         val existingQaIds = db.localQaDao().getByCategory(DUROOD_CATEGORY)
-            .map { it.id.trim() }.toSet()
+            .map { canonicalIdTrim(it.id) }.toSet()
         // Round 66 Area C (P3): trimmed compare via
         // hasIdCollision — exact getById missed a legacy
         // padded starter id " x ", the durood row landed,
         // and every later starter update then rejected on
         // the starter-side trimmed guard forever.
         val candidateIds = durood.map { it.id }
-            .filter { it.trim() !in existingQaIds }
+            .filter { canonicalIdTrim(it) !in existingQaIds }
         if (hasIdCollision(
                 candidateIds,
                 db.localQaDao().getIdsExcludingCategory(DUROOD_CATEGORY)
@@ -2339,7 +2339,7 @@ object LocalDataSync {
         rows: List<LocalQaEntity>
     ): List<LocalQaEntity> = rows.map { row ->
         row.copy(
-            id = row.id.trim(),
+            id = canonicalIdTrim(row.id),
             category = canonicalImportCategory(
                 row.category
             ),
@@ -2351,7 +2351,7 @@ object LocalDataSync {
         rows: List<LocalBookEntity>
     ): List<LocalBookEntity> = rows.map { row ->
         row.copy(
-            id = row.id.trim(),
+            id = canonicalIdTrim(row.id),
             type = canonicalImportType(row.type),
             source = boundedEnumField(row.source, "drive"),
             darja = canonicalImportDarja(row.darja),
@@ -2380,14 +2380,23 @@ object LocalDataSync {
         dao.replaceAll(canonicalPreservedBookRows(nonNotes) + newNotes)
     }
 
+    // Round 66 Area C: id trim with the SAME padding
+    // definition as import (boundedTrimmedSpan: NBSP/Cf/
+    // invisibles), not plain trim() — a legacy NBSP/Cf-
+    // padded id must collide with its clean twin.
+    internal fun canonicalIdTrim(id: String): String =
+        com.example.data.BackupCodec
+            .boundedTrimmedSpan(id, MAX_IMPORT_ID_CHARS)
+            ?: id.trim()
+
     // Round 2 Area C: true when the two files claim a shared id.
     internal fun hasIdCollision(first: Collection<String>, second: Collection<String>): Boolean {
         if (first.isEmpty() || second.isEmpty()) return false
         // Round 66 Area C (P3): preserved legacy rows are
         // id-trimmed before REPLACE reinsert, so compare
         // trimmed on both sides — " x " vs "x" is a collision.
-        val secondIds = second.map { it.trim() }.toSet()
-        return first.any { it.trim() in secondIds }
+        val secondIds = second.map { canonicalIdTrim(it) }.toSet()
+        return first.any { canonicalIdTrim(it) in secondIds }
     }
 
     private fun fetchManifest(): Manifest? {

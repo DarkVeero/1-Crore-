@@ -14,6 +14,7 @@ class AreaCRound66Test {
     fun paddedIdCollisionIsDetected() {
         assertTrue(LocalDataSync.hasIdCollision(listOf("x"), listOf(" x ")))
         assertTrue(LocalDataSync.hasIdCollision(listOf(" x "), listOf("x")))
+        assertTrue(LocalDataSync.hasIdCollision(listOf("x"), listOf("\u00A0x\u200B")))
         assertFalse(LocalDataSync.hasIdCollision(listOf("x"), listOf("y")))
         assertFalse(LocalDataSync.hasIdCollision(emptyList(), listOf("x")))
     }

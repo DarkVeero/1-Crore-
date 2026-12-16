@@ -102,7 +102,7 @@ fun buildTokenQueryForType(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = ? AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = ? AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -139,7 +139,7 @@ fun buildTokenQueryForCategory(
     }
     args.add(limit)
     return SimpleSQLiteQuery(
-        "SELECT * FROM $table WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = LOWER(TRIM(?, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) AND ($where)$excludeClause LIMIT ?",
+        "SELECT * FROM $table WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = LOWER(TRIM(?, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) AND ($where)$excludeClause LIMIT ?",
         args.toTypedArray()
     )
 }
@@ -165,7 +165,7 @@ fun buildAudienceDarjaQuery(
     val trimChars =
         "char(9,10,11,12,13,28,29,30,31,32,160,5760," +
             "8192,8193,8194,8195,8196,8197,8198,8199," +
-            "8200,8201,8202,8232,8233,8239,8287,12288)"
+            "8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)"
     val args = mutableListOf<Any>(darja)
     val typeClause = if (type == null) "" else {
         args.add(type)
@@ -398,8 +398,8 @@ interface LocalBookDao {
     // " Notes ", and the exact equality fetch missed them
     // until the next data file landed.
     @Query(
-        "SELECT * FROM local_books WHERE TRIM(darja, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) = :darja " +
-            "AND (:type IS NULL OR LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = :type) " +
+        "SELECT * FROM local_books WHERE TRIM(darja, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)) = :darja " +
+            "AND (:type IS NULL OR LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = :type) " +
             // Round 14 Area C (P3-5): an out-of-window stored
             // stamp (Long.MAX_VALUE from a broken file, imported
             // before the import clamp) sorts as "no date", not
@@ -429,13 +429,13 @@ interface LocalBookDao {
     // Fix 303: the books file holds every non-notes book; the notes
     // live in the starter file. The merge keeps the starter's notes
     // and swaps the rest (see LocalDataSync.mergeBooks).
-    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = :type")
+    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = :type")
     suspend fun getByType(type: String): List<LocalBookEntity>
 
     // Fix 303 (bundled starter, owner spec 15:06): the starter import
     // must NOT wipe the books catalog — it keeps every non-notes book
     // and swaps only the notes (see LocalDataSync.mergeNotes).
-    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) != 'notes'")
+    @Query("SELECT * FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) != 'notes'")
     suspend fun getNonNotes(): List<LocalBookEntity>
 
     @Query("SELECT COUNT(*) FROM local_books")
@@ -443,10 +443,10 @@ interface LocalBookDao {
 
     // Round 2 Area C: per-category readiness counts — a table with
     // only notes (or only books) is not a complete catalog.
-    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = :type")
+    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = :type")
     suspend fun countByType(type: String): Int
 
-    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) != 'notes'")
+    @Query("SELECT COUNT(*) FROM local_books WHERE LOWER(TRIM(type, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) != 'notes'")
     suspend fun countNonNotes(): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -483,7 +483,7 @@ interface LocalQaDao {
     // name, so its topic list came back empty.
     @Query(
         "SELECT * FROM local_qa " +
-            "WHERE LOWER(TRIM(bookName, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = LOWER(TRIM(:bookName, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) " +
+            "WHERE LOWER(TRIM(bookName, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = LOWER(TRIM(:bookName, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) " +
             "ORDER BY id"
     )
     suspend fun getByBookName(bookName: String): List<LocalQaEntity>
@@ -503,13 +503,13 @@ interface LocalQaDao {
     // already compares category ignoreCase.
     @Query(
         "SELECT * FROM local_qa " +
-            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)))"
     )
     suspend fun getByCategory(category: String): List<LocalQaEntity>
 
     @Query(
         "DELETE FROM local_qa " +
-            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)))"
     )
     suspend fun deleteByCategory(category: String)
 
@@ -521,7 +521,7 @@ interface LocalQaDao {
 
     @Query(
         "SELECT COUNT(*) FROM local_qa " +
-            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) = LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) = LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)))"
     )
     suspend fun countByCategory(category: String): Int
 
@@ -529,7 +529,7 @@ interface LocalQaDao {
     // share this table — durood alone must not read as starter-ready.
     @Query(
         "SELECT COUNT(*) FROM local_qa " +
-            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) != LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) != LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)))"
     )
     suspend fun countExcludingCategory(category: String): Int
 
@@ -537,7 +537,7 @@ interface LocalQaDao {
     // cross-file collision guard in importDuroodData.
     @Query(
         "SELECT id FROM local_qa " +
-            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) != LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279))) != LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,173,8203,8204,8205,8288,65279)))"
     )
     suspend fun getIdsExcludingCategory(category: String): List<String>
 
