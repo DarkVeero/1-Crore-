@@ -3968,7 +3968,7 @@ class MainViewModel(
                     when {
                         // Round 16 Area A P1-2: bounded mutex
                         // wait — sync landing unknown, retry.
-                        error is DuroodRepository
+                        error is DuroodRepository.Companion
                             .SyncLandingUnknownException ->
                             error.message
                                 ?: "Sync is still finishing — please retry restore in a moment."
@@ -9667,7 +9667,7 @@ class MainViewModel(
                         error?.localizedMessage
                             ?: "Delete failed. Please try again.",
                         landingUnknown =
-                            error is DuroodRepository.DeleteLandingUnknownException
+                            error is DuroodRepository.Companion.DeleteLandingUnknownException
                     )
                     return@launch
                 }
@@ -9728,7 +9728,7 @@ class MainViewModel(
                     restoreAfterDeleteFailure(
                         e.localizedMessage ?: "Delete failed. Please try again.",
                         landingUnknown =
-                            e is DuroodRepository.DeleteLandingUnknownException
+                            e is DuroodRepository.Companion.DeleteLandingUnknownException
                     )
                 }
             } finally {

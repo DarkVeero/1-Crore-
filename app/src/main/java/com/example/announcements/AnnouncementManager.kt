@@ -2583,7 +2583,7 @@ internal fun isInvisibleFormatCodePoint(
     cp: Int
 ): Boolean {
     val type = Character.getType(cp)
-    return // Round 53 Area C (F10): a lone
+    // Round 53 Area C (F10): a lone
         // surrogate (Cs) is invisible in the
         // display and percent-encodes to a
         // replacement in the destination —
@@ -2592,7 +2592,7 @@ internal fun isInvisibleFormatCodePoint(
         // it, linkify stops before it. A
         // valid pair judges as its code
         // point, never Cs.
-        type == Character.SURROGATE.toInt() ||
+    return type == Character.SURROGATE.toInt() ||
         type == Character.FORMAT.toInt() ||
         // Round 54 Area A (F1): ANY unassigned
         // (Cn) code point, not only the tag
@@ -7270,7 +7270,7 @@ object AnnouncementScheduleStore {
             prefs.preserveCorruptRaw(KEY_ITEMS, raw)
             return emptyList()
         }
-        val parsed = try {
+        val parsed: List<AnnouncementItem> = try {
             val arr = JSONArray(raw)
             if (arr.length() > 500) {
                 prefs.preserveCorruptRaw(KEY_ITEMS, raw)
@@ -7367,7 +7367,7 @@ object AnnouncementScheduleStore {
                     .thenByDescending { it.first().updated }
                     .thenBy { it.first().index }
             )
-            buildList {
+            buildList<AnnouncementItem> {
                 for (copies in primaries) {
                     if (size >= 500) break
                     for (candidate in copies) {
@@ -7390,7 +7390,7 @@ object AnnouncementScheduleStore {
             prefs.preserveCorruptRaw(KEY_ITEMS, raw)
             return emptyList()
         }
-        val deduped = buildList {
+        val deduped = buildList<AnnouncementItem> {
             val indexById = mutableMapOf<String, Int>()
             parsed.forEach { item ->
                 val existingIndex = indexById[item.id]

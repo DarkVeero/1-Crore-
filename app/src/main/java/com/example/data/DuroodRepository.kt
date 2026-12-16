@@ -4521,8 +4521,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                 snap.get("dailyTarget")
                             val cloudTargetValid =
                                 (cloudTargetRaw as? Long)
-                                    ?.let { it in 1L..10_000_000L }
-                                    == true
+                                    ?.let { it in 1L..10_000_000L } == true
                             if (day.metadataPendingSync ||
                                 !cloudTargetValid
                             ) {
@@ -4781,8 +4780,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     snap.get("dailyTarget")
                                 val cloudTargetValid =
                                     (cloudTargetRaw as? Long)
-                                        ?.let { it in 1L..10_000_000L }
-                                        == true
+                                        ?.let { it in 1L..10_000_000L } == true
                                 if (day.metadataPendingSync ||
                                     !cloudTargetValid
                                 ) {
@@ -4840,8 +4838,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                                     snap.get("dailyTarget")
                                 val cloudTargetValid =
                                     (cloudTargetRaw as? Long)
-                                        ?.let { it in 1L..10_000_000L }
-                                        == true
+                                        ?.let { it in 1L..10_000_000L } == true
                                 val metadataPayload =
                                     if ((day.metadataPendingSync &&
                                             healedTarget > 0 &&

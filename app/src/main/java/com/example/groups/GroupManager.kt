@@ -13268,8 +13268,7 @@ object GroupRepository {
                     // with a non-creator member and shared).
                     val groupSnap = tx.get(groupRef)
                     if (!groupSnap.exists()) {
-                        return@runTransaction
-                            invitePublishMissingGroupResult(
+                        return@runTransaction invitePublishMissingGroupResult(
                                 hasPendingForGroup(
                                     readStringSet(
                                         context,
@@ -13326,8 +13325,7 @@ object GroupRepository {
                         // transaction would still deny), then
                         // republish as the healed creator.
                         creatorHealSnapshot.set(cloudGroup)
-                        return@runTransaction
-                            InvitePublishResult.CreatorHealNeeded
+                        return@runTransaction InvitePublishResult.CreatorHealNeeded
                     }
                     val existing = tx.get(docRef)
                     val existingGroupId =
@@ -15530,7 +15528,7 @@ object GroupRepository {
             if (!isValidFirestoreId(uid) || uid in exclude) continue
             seenNewestFirst += uid
         }
-        return seenNewestFirst.reversed()
+        return seenNewestFirst.toList().reversed()
     }
 
     /**
@@ -18055,7 +18053,7 @@ object GroupRepository {
                         }
                         i--
                     }
-                    keptNewestFirst.reversed()
+                    keptNewestFirst.toList().reversed()
                 } ?: emptyList()
         )
     }

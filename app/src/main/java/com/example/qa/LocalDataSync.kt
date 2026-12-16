@@ -1662,7 +1662,8 @@ object LocalDataSync {
                 .filter { it.first == open }
                 .map { it.second }
                 .toSet()
-                .ifEmpty { setOf('}') }        fun isOpeningBracket(c: Char): Boolean =
+                .ifEmpty { setOf('}') }
+        fun isOpeningBracket(c: Char): Boolean =
             SHARED_BRACKET_PAIRS.any { it.first == c }
         var valueStart = skipSpacing(0)
         val wrapping = mutableListOf<Char>()

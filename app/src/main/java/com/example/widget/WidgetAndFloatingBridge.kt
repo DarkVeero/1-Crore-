@@ -613,7 +613,7 @@ object WidgetAndFloatingBridge {
      * result used to be ignored here too.
      */
     fun endAccountDeletion(context: Context, userId: String): Boolean {
-        synchronized(deletionGuardLock) {
+        return synchronized(deletionGuardLock) {
             // P3-7: padded uid clears its own guard.
             val cleanUserId = boundedUidOrNull(userId).orEmpty()
             if (boundedUidOrNull(pendingDeletionUserId) ==

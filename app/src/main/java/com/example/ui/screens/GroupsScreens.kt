@@ -903,6 +903,17 @@ fun GroupDetailScreen(
         }
     }
 
+    // Round 40 Area B: one bounded display name
+    // (80 + ellipsis) for the header and every
+    // dialog below — a corrupt mega name never
+    // renders/speaks whole. Raw group.name stays
+    // the identity for actions; the rename seed
+    // is bounded separately so saving heals it.
+    // Hoisted out of the Box below: the dialogs
+    // compose after it, outside its scope.
+    val displayGroupName =
+        boundedNameForDisplay(group?.name, "Group")
+
     Box(modifier = Modifier.fillMaxSize()) {
         FaintGridBackground()
 
@@ -971,14 +982,6 @@ fun GroupDetailScreen(
 
         val todayKey = currentDate.toString()
         val isOwner = group.isOwner(currentUserId)
-        // Round 40 Area B: one bounded display name
-        // (80 + ellipsis) for the header and every
-        // dialog below — a corrupt mega name never
-        // renders/speaks whole. Raw group.name stays
-        // the identity for actions; the rename seed
-        // is bounded separately so saving heals it.
-        val displayGroupName =
-            boundedNameForDisplay(group.name, "Group")
         // Round 41 Area B F1: exact-or-bounded code
         // for the chip text + TalkBack below; the
         // copy action still prepares / rechecks the

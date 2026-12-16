@@ -1570,11 +1570,14 @@ internal fun MainTabScaffold(
                                 }
                             },
                             onJoinByCode = { code ->
-                                viewModel.onJoinGroupByCode(code) { joined ->
-                                    navController.navigate("group_detail/${joined.id}") {
-                                        launchSingleTop = true
+                                viewModel.onJoinGroupByCode(
+                                    code,
+                                    onJoined = { joined ->
+                                        navController.navigate("group_detail/${joined.id}") {
+                                            launchSingleTop = true
+                                        }
                                     }
-                                }
+                                )
                             }
                         )
                     }

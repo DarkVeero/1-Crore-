@@ -887,7 +887,7 @@ fun AskQuestionDialog(
     // Round 18 Area C (P3-8): honest copy result — a null
     // clipboard (or a throwing setPrimaryClip) used to
     // still toast "Copied".
-    private fun copyToClipboard(label: String, text: String) {
+    fun copyToClipboard(label: String, text: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val copied = clipboard != null && runCatching {
             clipboard.setPrimaryClip(ClipData.newPlainText(label, text))

@@ -20,7 +20,7 @@ import kotlinx.coroutines.flow.Flow
  * zero-move at the cap writes nothing and must
  * not. [added] -1 (custom only) = counter gone.
  */
-internal data class IncrementResult(
+data class IncrementResult(
     val added: Long,
     val wrotePending: Boolean
 )

@@ -186,7 +186,7 @@ fun rankClosedWeekTopThreeByMember(
  * case); a moved aggregate re-sanitizes exactly
  * that member. Bounded by a clear past 1,024 docs.
  */
-internal class Top3WeekTotalCache {
+class Top3WeekTotalCache {
     private val byDays =
         java.util.IdentityHashMap<
             Map<String, Long>,
