@@ -125,10 +125,28 @@ object WidgetAndFloatingBridge {
      * (null) — a mega value is never a real uid, so
      * the deletion guard's meaning for real uids is
      * unchanged. Pure for tests.
+     * Round 49 Area A F1: length + non-blank was
+     * not the uid shape — a separator / NUL /
+     * control value ("a|b", "a/b", "a\u0000b")
+     * within the cap passed as a phantom counting
+     * identity: widget taps counted under a uid no
+     * account owns and were lost, and
+     * setActiveUserId took its signed-in branch for
+     * it instead of the signed-out branch. The
+     * trimmed value must now be the uid shape
+     * itself (1..128 of [A-Za-z0-9_-], the same
+     * shape the Firestore id judge uses; the
+     * fallback id fits it too); a real uid, padded
+     * or not, is kept trimmed exactly as before.
      */
     internal fun boundedUidOrNull(raw: String?): String? {
         if (raw == null || raw.length > 128) return null
-        return raw.trim().takeIf { it.isNotBlank() }
+        return raw.trim().takeIf { trimmed ->
+            trimmed.isNotEmpty() && trimmed.all {
+                it in 'a'..'z' || it in 'A'..'Z' ||
+                    it in '0'..'9' || it == '_' || it == '-'
+            }
+        }
     }
 
     /**

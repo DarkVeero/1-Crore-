@@ -393,7 +393,22 @@ class DriveVersionJsonUpdateSource(
             }
             return try {
                 val obj = JSONObject(jsonText)
-                val versionCode = (obj.opt("versionCode") as? Number)?.toInt() ?: obj.optString("versionCode").toIntOrNull() ?: -1
+                // Round 49 Area A F2: exact integral
+                // only, via the BackupCodec sibling
+                // judges. Number.toInt() truncated a
+                // fractional 149.9 to 149 (an update
+                // the release never published) and
+                // saturated 1e20 to Int.MAX (a forced
+                // update no build can ever reach);
+                // a wrapped 4294967297 read as 1.
+                // Fractional / saturating / wrapping
+                // values now read absent and the
+                // parse fails like any invalid
+                // version.json. An exact integral
+                // (149, 149.0, "149") is unchanged.
+                val versionCode = BackupCodec.boundedInt(
+                    obj, "versionCode", 1..Int.MAX_VALUE
+                ) ?: -1
                 // Round 35 Area A F1: capped display
                 // fields (see MAX_VERSION_NAME_CHARS).
                 val versionName = capUpdateText(
@@ -424,13 +439,35 @@ class DriveVersionJsonUpdateSource(
                     obj.optString("apkSha256", "")
                 }.trim().lowercase(Locale.US)
                     .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
-                val sizeBytes = when (val raw = obj.opt("sizeBytes").let {
-                    if (it == null || it == JSONObject.NULL) obj.opt("apkSizeBytes") else it
-                }) {
-                    is Number -> raw.toLong()
-                    is String -> raw.toLongOrNull()
-                    else -> null
-                }?.takeIf { it > 0L }
+                // Round 49 Area A F2: same exact
+                // judge for the optional size — a
+                // fractional 1.9 truncated to 1 and
+                // a saturating 1e20 became Long.MAX,
+                // so matchesExpectedRelease could
+                // never pass and validation looped
+                // on every download. A malformed
+                // size now drops to null (like a
+                // malformed sha256 above) and
+                // validation falls back to package +
+                // signature; the apkSizeBytes
+                // fallback key is still read only
+                // when sizeBytes is absent/null,
+                // exactly as before. The range top
+                // stays far under the saturate point
+                // (mirroring BackupCodec's version
+                // range), so no value can saturate
+                // into range.
+                val sizeBytesKey = obj.opt("sizeBytes").let {
+                    if (it == null || it == JSONObject.NULL) {
+                        "apkSizeBytes"
+                    } else {
+                        "sizeBytes"
+                    }
+                }
+                val sizeBytes = BackupCodec.boundedLong(
+                    obj, sizeBytesKey,
+                    1L..Long.MAX_VALUE / 4
+                )
 
                 if (versionCode <= 0 || versionName.isEmpty() ||
                     !isUsableDownloadUrl(downloadUrl)

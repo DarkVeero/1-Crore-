@@ -237,10 +237,28 @@ internal fun parseConfigLanguages(
 ): List<String> {
     val raw = data["languages"] as? List<*>
         ?: return listOf("ur", "en", "ar")
-    val strings = raw.asSequence().take(20)
+    // Round 49 Area A F3: the span cap was 16, but
+    // the first-token alias judge (Round 48) made
+    // full region names valid config values —
+    // "English (United States)" (23) and
+    // "Arabic (Saudi Arabia)" (21) were dropped by
+    // the span judge before the alias judge ever
+    // saw them, and as the sole entry left the
+    // picker empty, while the import side (span
+    // 512) accepted both. The cap is now
+    // MAX_CONFIG_LANGUAGE_LENGTH (64): every real
+    // language-plus-region name fits, a mega value
+    // is still span-judged before any
+    // trim/lowercase/split copy, and a sole
+    // over-cap / unrecognised entry still fails
+    // closed (empty), never re-enables all three.
+    val strings = raw.asSequence()
+        .take(MAX_CONFIG_LANGUAGES)
         .mapNotNull { it as? String }
         .mapNotNull {
-            boundedConfigSpanOrNull(it, 16)
+            boundedConfigSpanOrNull(
+                it, MAX_CONFIG_LANGUAGE_LENGTH
+            )
         }.toList()
     if (strings.isEmpty()) {
         return if (raw.isEmpty()) {
@@ -327,7 +345,10 @@ internal const val MAX_CONFIG_DISPLAY_LENGTH = 500
 internal const val MAX_CONFIG_LABEL_LENGTH = 100
 internal const val MAX_CONFIG_URL_LENGTH = 2_048
 internal const val MAX_CONFIG_LANGUAGES = 20
-internal const val MAX_CONFIG_LANGUAGE_LENGTH = 16
+// Round 49 Area A F3: 16 -> 64 (see
+// parseConfigLanguages) — full region names
+// like "English (United States)" are 23 chars.
+internal const val MAX_CONFIG_LANGUAGE_LENGTH = 64
 
 internal fun boundedConfigString(raw: String?, default: String, maxLength: Int): String =
     // Round 31 Area C (P4): trim at parse, like the
