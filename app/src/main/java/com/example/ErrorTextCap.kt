@@ -282,36 +282,88 @@ internal fun firstSpeakableNameIndex(
 internal fun stripInvisibleNameChars(text: String): String {
     if (firstSpeakableNameIndex(text) < 0) return ""
     val out = StringBuilder(text.length)
+    // Round 59 Area A F5: positions of spaces
+    // CONVERTED from whitespace controls /
+    // Zl/Zp, so runs collapse and converted
+    // edge space trims — while a plain typed
+    // space (padding included) rides verbatim
+    // exactly as before.
+    val converted = mutableSetOf<Int>()
     var i = 0
     while (i < text.length) {
         val cp = Character.codePointAt(text, i)
         val len = Character.charCount(cp)
-        if (cp == 0x2028 || cp == 0x2029) {
+        if (cp == 0x2028 || cp == 0x2029 ||
+            cp == 0x0009 || cp == 0x000A ||
+            cp == 0x000B || cp == 0x000C ||
+            cp == 0x000D || cp == 0x0085 ||
+            cp in 0x001C..0x001F
+        ) {
             // Round 58 Area A F3: Zl/Zp line /
             // paragraph separators space-convert
             // (owner-decision strip-vs-space:
             // space chosen — it preserves the
             // word boundary, "Ali\u2028Rza" reads
             // "Ali Rza", never "AliRza").
+            // Round 59 Area A F5: the whitespace
+            // CONTROLS (tab / LF / VT / FF / CR /
+            // NEL) join them — they stripped as
+            // Cc and joined the words
+            // ("Ali\nRza" read "AliRza"), and a
+            // trailing separator left a trailing
+            // space in the display name.
+            converted += out.length
             out.append(' ')
         } else if (!isInvisibleNameCodePoint(cp)) {
             out.append(text, i, i + len)
         }
         i += len
     }
+    // Collapse any space run that contains a
+    // converted space to one space; trim a
+    // converted run at either edge whole.
+    // Pure typed-space runs are untouched.
+    val collapsed = StringBuilder(out.length)
+    var j = 0
+    while (j < out.length) {
+        if (out[j] != ' ') {
+            collapsed.append(out[j])
+            j++
+            continue
+        }
+        var runEnd = j
+        var hasConverted = false
+        while (runEnd < out.length &&
+            out[runEnd] == ' '
+        ) {
+            if (runEnd in converted) {
+                hasConverted = true
+            }
+            runEnd++
+        }
+        when {
+            !hasConverted ->
+                collapsed.append(out, j, runEnd)
+            j == 0 || runEnd == out.length -> Unit
+            else -> collapsed.append(' ')
+        }
+        j = runEnd
+    }
     var start = 0
-    var end = out.length
+    var end = collapsed.length
     while (start < end &&
-        (out[start] == '\u200C' || out[start] == '\u200D')
+        (collapsed[start] == '\u200C' ||
+            collapsed[start] == '\u200D')
     ) {
         start++
     }
     while (end > start &&
-        (out[end - 1] == '\u200C' || out[end - 1] == '\u200D')
+        (collapsed[end - 1] == '\u200C' ||
+            collapsed[end - 1] == '\u200D')
     ) {
         end--
     }
-    return out.substring(start, end)
+    return collapsed.substring(start, end)
 }
 
 /**

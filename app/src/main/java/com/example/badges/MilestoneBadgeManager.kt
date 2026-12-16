@@ -168,14 +168,23 @@ object MilestoneBadgeManager {
     internal const val BADGE_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS =
         7L * 24L * 60L * 60L * 1000L
 
+    // Round 59 Area A F6: plausible ceiling
+    // 2100-01-01, like the heal bound — a
+    // Long.MAX wall made Long.MAX plausible.
+    internal const val MAX_BADGE_TIMESTAMP_MILLIS =
+        4_102_444_800_000L
+
     internal fun isPlausibleBadgeTimestamp(
         millis: Long,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean =
         millis >= MIN_BADGE_TIMESTAMP_MILLIS &&
-            millis <= saturatingAddLong(
-                nowMillis,
-                BADGE_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
+            millis <= minOf(
+                saturatingAddLong(
+                    nowMillis,
+                    BADGE_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
+                ),
+                MAX_BADGE_TIMESTAMP_MILLIS
             )
 
     /** The stamp a heal lands: a legit caller
@@ -191,8 +200,12 @@ object MilestoneBadgeManager {
     ) {
         nowMillis
     } else {
-        wallMillis.coerceAtLeast(
-            MIN_BADGE_TIMESTAMP_MILLIS
+        // Round 59 Area A F6: wall fallback
+        // caps at the ceiling (a MAX wall
+        // landed a Long.MAX badge stamp).
+        wallMillis.coerceIn(
+            MIN_BADGE_TIMESTAMP_MILLIS,
+            MAX_BADGE_TIMESTAMP_MILLIS
         )
     }
 
@@ -210,8 +223,13 @@ object MilestoneBadgeManager {
         raw.split(';').forEach { entry ->
             val parts = entry.split(':')
             if (parts.size == 2) {
-                val tier = parts[0].toIntOrNull()
-                val millis = parts[1].toLongOrNull()
+                // Round 59 Area A F6: padded
+                // parts trim — "1: 1767... "
+                // rejected at parse and sync
+                // overwrote the real earned
+                // stamp with now.
+                val tier = parts[0].trim().toIntOrNull()
+                val millis = parts[1].trim().toLongOrNull()
                 if (tier != null &&
                     tier in 1..TOTAL_BADGES &&
                     millis != null &&

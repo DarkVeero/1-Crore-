@@ -205,6 +205,43 @@ object BackupCodec {
     }
 
     /**
+     * Round 59 Area A F2: ONE Nd-digit normalise
+     * for every numeric judge (global total,
+     * backup boundedLong, cloud salvage,
+     * milestone false). Code-point loop, Nd
+     * (DECIMAL_DIGIT_NUMBER) ONLY — a No
+     * superscript (\u00B2 / \u2070) is NOT a
+     * count digit and rides through unchanged
+     * for the ASCII parse to reject, exactly
+     * like a letter. The Arabic decimal
+     * separator U+066B folds to '.' and the
+     * Arabic thousands separator U+066C to
+     * ',' so each judge's existing ASCII
+     * separator / fractional handling applies
+     * identically. Callers span-cap first.
+     * Pure for tests.
+     */
+    internal fun normalizeNdDigits(text: String): String {
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            when {
+                Character.getType(cp) ==
+                    Character.DECIMAL_DIGIT_NUMBER.toInt() ->
+                    out.append(
+                        '0' + Character.digit(cp, 10)
+                    )
+                cp == 0x066B -> out.append('.')
+                cp == 0x066C -> out.append(',')
+                else -> out.appendCodePoint(cp)
+            }
+            i += Character.charCount(cp)
+        }
+        return out.toString()
+    }
+
+    /**
      * Round 55 Area A F2: backup NAME span. The
      * plain span accepted a Cn/Cf/RLO-only name as
      * a real profile/counter name (non-blank,
@@ -927,9 +964,20 @@ object BackupCodec {
             // F5: span-judge before parsing — mega
             // digits / mega padding never reach
             // trim()/toLongOrNull whole.
+            // Round 59 Area A F2: Nd digits and
+            // the thousands separators (ASCII
+            // comma / U+066C) read like the
+            // global-total judge — an Nd or
+            // grouped backup count was dropped
+            // whole. Fractional (either decimal
+            // separator) still rejects.
             is String -> boundedTrimmedSpan(
                 raw, MAX_NUMERIC_SPAN_CHARS
-            )?.toLongOrNull() ?: return null
+            )?.let {
+                normalizeNdDigits(it)
+                    .replace(",", "")
+                    .toLongOrNull()
+            } ?: return null
             else -> return null
         }
         return value.takeIf { it in range }
@@ -956,8 +1004,14 @@ object BackupCodec {
                 val span = boundedTrimmedSpan(
                     raw, MAX_NUMERIC_SPAN_CHARS
                 ) ?: return true
-                span.toLongOrNull() == null &&
-                    span.toDoubleOrNull()
+                // Round 59 Area A F2: judge the
+                // Nd/separator-normalised form, so
+                // an Nd fractional rejects its
+                // entry like the ASCII twin.
+                val normalized = normalizeNdDigits(span)
+                    .replace(",", "")
+                normalized.toLongOrNull() == null &&
+                    normalized.toDoubleOrNull()
                         ?.let {
                             !it.isFinite() || it % 1.0 != 0.0
                         } == true

@@ -141,7 +141,16 @@ object GlobalStatsCache {
                 if (raw.length > MAX_RAW_NUMERIC_CHARS) {
                     return null
                 }
-                val cleaned = raw.trim().replace(",", "")
+                // Round 59 Area A F2: Nd digits
+                // (and U+066C thousands) normalise
+                // like the milestone judge — an
+                // Nd totalCount/userCount rejected
+                // the whole stats doc. ASCII
+                // comma / 1e5 / fractional / NaN /
+                // caps unchanged.
+                val cleaned = BackupCodec
+                    .normalizeNdDigits(raw.trim())
+                    .replace(",", "")
                 cleaned.toLongOrNull() ?: cleaned.toDoubleOrNull()
                     ?.takeIf { it.isFinite() && it % 1.0 == 0.0 }
                     ?.toLong()
@@ -229,18 +238,23 @@ object GlobalStatsCache {
     private fun asciiNdDigitsOrNull(
         text: String
     ): String? {
-        val out = StringBuilder(text.length)
+        // Round 59 Area A F2: Nd ONLY, via the
+        // shared normalise — Character.digit
+        // also values No superscripts, so a
+        // superscript segment read as a real
+        // milestone. Anything the normalise
+        // leaves non-ASCII-digit rejects.
+        val normalized = BackupCodec
+            .normalizeNdDigits(text)
         // A leading '+' is the ASCII parse's
         // accepted sign — keep it accepted.
-        var i = if (text.startsWith("+")) 1 else 0
-        while (i < text.length) {
-            val cp = Character.codePointAt(text, i)
-            val digit = Character.digit(cp, 10)
-            if (digit < 0) return null
-            out.append('0' + digit)
-            i += Character.charCount(cp)
+        val digits = normalized.removePrefix("+")
+        if (digits.isEmpty() ||
+            digits.any { it !in '0'..'9' }
+        ) {
+            return null
         }
-        return out.toString()
+        return normalized
     }
 
     /**
@@ -410,7 +424,19 @@ object GlobalStatsCache {
                 // copying the mega value.
                 false
             } else {
+                // Round 59 Area A F4: trim Cf
+                // format controls (ZWSP/ZWNJ/BOM)
+                // and edge punctuation first —
+                // "\u200Bfalse", "false." and
+                // "(false)" read as SENT. Internal
+                // punctuation ("n/a", "-0", "0.0")
+                // is untouched.
                 val normalized = span.lowercase()
+                    .trim { ch ->
+                        Character.getType(ch) ==
+                            Character.FORMAT.toInt() ||
+                            ch in "()[]{}<>.,;:!?\"'\u00AB\u00BB"
+                    }
                 // Round 58 Area A F2: "off" /
                 // "disabled" / "pending" / "none"
                 // are explicit not-sent forms too,
@@ -419,24 +445,32 @@ object GlobalStatsCache {
                 // (Arabic decimal separator too)
                 // before the numeric judge, which
                 // is ASCII-only.
-                val digitNormalized = buildString(
-                    normalized.length
-                ) {
-                    for (ch in normalized) {
-                        val digit =
-                            Character.digit(ch, 10)
-                        when {
-                            digit >= 0 ->
-                                append('0' + digit)
-                            ch == '\u066B' -> append('.')
-                            else -> append(ch)
-                        }
-                    }
-                }
+                // Round 59 Area A F4: code-point
+                // Nd-only normalise (shared) — a
+                // surrogate Nd zero (U+1D7CE /
+                // U+104A0) was missed by the Char
+                // loop and read as sent; a No
+                // superscript zero is not zero.
+                // Thousands separators drop like
+                // every other numeric judge.
+                val digitNormalized = BackupCodec
+                    .normalizeNdDigits(normalized)
+                    .replace(",", "")
                 normalized in setOf(
                     "", "false", "no", "nan",
                     "off", "disabled", "pending",
                     "none",
+                    // Round 59 Area A F4: status
+                    // forms align with the 58C
+                    // manifest judge, plus the
+                    // milestone spellings.
+                    "hidden", "void", "revoked",
+                    "expired", "suspended",
+                    "frozen", "inactive",
+                    "on_hold", "on-hold", "on hold",
+                    "disable", "unsent",
+                    "not sent", "not_sent",
+                    "not-sent", "null", "n/a",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"

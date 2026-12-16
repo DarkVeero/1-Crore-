@@ -84,15 +84,28 @@ internal fun healedDailyTarget(
 internal const val HEAL_MIN_MILLIS = 946_684_800_000L
 internal const val HEAL_FUTURE_ALLOWANCE_MILLIS =
     7L * 24L * 60L * 60L * 1000L
+// Round 59 Area A F6: plausible ceiling
+// 2100-01-01 (the announcement/book bound).
+// A wall clock at Long.MAX stretched every
+// now+7d bound to Long.MAX, so poison stamps
+// read plausible and healed stamps landed
+// at Long.MAX. The bound now caps here; a
+// legit now / ancient stamp is unchanged.
+internal const val HEAL_MAX_MILLIS = 4_102_444_800_000L
+
+internal fun healBoundMillis(nowMillis: Long): Long =
+    minOf(
+        saturatingAddLong(
+            nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
+        ),
+        HEAL_MAX_MILLIS
+    )
 
 internal fun stampNeedsHeal(
     stamp: Long,
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean = stamp != 0L &&
-    stamp !in HEAL_MIN_MILLIS..
-        (saturatingAddLong(
-            nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
-        ))
+    stamp !in HEAL_MIN_MILLIS..healBoundMillis(nowMillis)
 
 /** The stamp a heal/write lands: a legit
  *  [nowMillis] passes through byte-identically;
@@ -103,13 +116,14 @@ internal fun healedWriteStamp(
     nowMillis: Long,
     wallMillis: Long = System.currentTimeMillis()
 ): Long = if (nowMillis in HEAL_MIN_MILLIS..
-        (saturatingAddLong(
-            wallMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
-        ))
+        healBoundMillis(wallMillis)
 ) {
     nowMillis
 } else {
-    wallMillis.coerceAtLeast(HEAL_MIN_MILLIS)
+    // Round 59 Area A F6: the wall fallback
+    // caps at the ceiling too — a MAX wall
+    // landed a Long.MAX heal stamp.
+    wallMillis.coerceIn(HEAL_MIN_MILLIS, HEAL_MAX_MILLIS)
 }
 
 /** Bounded profile-stamp heal, mirroring
@@ -126,9 +140,9 @@ internal fun healedBoundedMillis(
     // plausible floor (now=0 / Long.MIN) reads
     // unknown (0), never a pre-2000/negative
     // "time".
-    val capMillis = saturatingAddLong(
-        nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
-    )
+    // Round 59 Area A F6: ceiling-capped
+    // bound (see HEAL_MAX_MILLIS).
+    val capMillis = healBoundMillis(nowMillis)
     return when {
         stamp < HEAL_MIN_MILLIS -> 0L
         capMillis < HEAL_MIN_MILLIS -> 0L

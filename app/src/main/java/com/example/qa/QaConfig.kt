@@ -179,7 +179,17 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         // name the same switch (first
         // present wins, malformed still
         // fails closed).
-        "enableAi", "ai", "geminiEnabled"
+        "enableAi",
+        // Round 59 Area A F1: the snake/kebab
+        // twins of enableAi / geminiEnabled —
+        // an explicit OFF written enable_ai /
+        // gemini-enabled was ignored and AI
+        // failed OPEN. First present wins,
+        // canonical first, malformed still
+        // fails closed.
+        "enable_ai", "enable-ai",
+        "ai", "geminiEnabled",
+        "gemini_enabled", "gemini-enabled"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -630,6 +640,22 @@ internal fun parseConfigLanguages(
         }
     }
     if (!present) return listOf("ur", "en", "ar")
+    // Round 59 Area A F3: ONE separator class
+    // for the string form AND each list entry —
+    // a joined list entry (["ur,en"]) read as
+    // one entry whose first token was ur,
+    // silently dropping en. Backslash, bullet,
+    // middot, ~ = # @ * and ZWSP/ZWNJ join the
+    // class. Hyphen stays OUT ("roman-urdu" is
+    // one language); "English (US)" still reads
+    // en (the region piece judges null).
+    val separator = Regex(
+        "[,;|/\\\\\\s\\u060C\\u061B:+_&." +
+            "\\u00A0\\u202F\\u3000" +
+            "\\uFF0C\\uFF1B\\u3001" +
+            "\\u2022\\u00B7~=#@*" +
+            "\\u200B\\u200C]+"
+    )
     val entries: List<*> = when (raw) {
         is List<*> -> raw
         is String -> {
@@ -652,19 +678,10 @@ internal fun parseConfigLanguages(
             // fullwidth comma/semicolon, the
             // ideographic comma and the other
             // Unicode spaces join the class.
-            // Hyphen stays OUT ("roman-urdu" is
-            // one language), list entries and
-            // "English (US)" read as before.
             // Round 58 Area C (F11): & and .
             // separate too (ur&en / ur.en,
             // beside ur+en / ur:en above).
-            raw.split(
-                Regex(
-                    "[,;|/\\s\\u060C\\u061B:+_&." +
-                        "\\u00A0\\u202F\\u3000" +
-                        "\\uFF0C\\uFF1B\\u3001]+"
-                )
-            )
+            raw.split(separator)
                 .filter { it.isNotEmpty() }
         }
         // Present but neither list nor string
@@ -687,6 +704,13 @@ internal fun parseConfigLanguages(
     // trim/lowercase/split copy, and a sole
     // over-cap / unrecognised entry still fails
     // closed (empty), never re-enables all three.
+    // Round 59 Area A F3: each entry is
+    // span-judged at 64 FIRST (the Round 49
+    // boundary — a sole over-cap entry still
+    // fails closed, a mega entry is never
+    // split whole), then split on the shared
+    // separators so a joined entry reads
+    // every language it names.
     val strings = entries.asSequence()
         .take(MAX_CONFIG_LANGUAGES)
         .mapNotNull { it as? String }
@@ -694,7 +718,11 @@ internal fun parseConfigLanguages(
             boundedConfigSpanOrNull(
                 it, MAX_CONFIG_LANGUAGE_LENGTH
             )
-        }.toList()
+        }
+        .flatMap { it.split(separator) }
+        .filter { it.isNotEmpty() }
+        .take(MAX_CONFIG_LANGUAGES)
+        .toList()
     if (strings.isEmpty()) {
         return if (entries.isEmpty()) {
             listOf("ur", "en", "ar")

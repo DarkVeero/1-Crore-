@@ -9392,8 +9392,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // digit/padding string was trim-copied and
             // parsed whole on every sync. Padded-valid
             // values (span <= 32) still salvage.
+            // Round 59 Area A F2: Nd digits /
+            // thousands separators salvage like
+            // the other numeric judges (shared
+            // normalise); fractional and No
+            // superscripts still reject.
             is String -> BackupCodec.boundedTrimmedSpan(raw, 32)
-                ?.toLongOrNull()
+                ?.let {
+                    BackupCodec.normalizeNdDigits(it)
+                        .replace(",", "")
+                        .toLongOrNull()
+                }
             else -> null
         }
 
@@ -10469,9 +10478,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // bound below the plausible floor
             // reads unknown (0), like the stamp
             // itself would.
-            val capMillis = saturatingAddLong(
-                nowMillis,
-                7L * 24L * 60L * 60L * 1000L
+            // Round 59 Area A F6: plausible
+            // ceiling 2100-01-01 — a wall clock
+            // at Long.MAX made the cap Long.MAX
+            // and poison stamps passed whole.
+            val capMillis = minOf(
+                saturatingAddLong(
+                    nowMillis,
+                    7L * 24L * 60L * 60L * 1000L
+                ),
+                4_102_444_800_000L
             )
             if (capMillis < 946_684_800_000L) {
                 return 0L

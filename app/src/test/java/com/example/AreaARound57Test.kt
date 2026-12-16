@@ -568,9 +568,12 @@ class AreaARound57Test {
         assertTrue(
             BackupCodec.isAllowedMillis(stamp, nearMax)
         )
-        assertFalse(stampNeedsHeal(stamp, nearMax))
+        // Round 59 Area A F6: the heal family
+        // caps at the 2100 ceiling — a MAX wall
+        // no longer makes a MAX stamp plausible.
+        assertTrue(stampNeedsHeal(stamp, nearMax))
         assertEquals(
-            Long.MAX_VALUE,
+            4_102_444_800_000L,
             healedBoundedMillis(Long.MAX_VALUE, nearMax)
         )
         assertEquals(
@@ -578,12 +581,12 @@ class AreaARound57Test {
         )
         assertTrue(isPlausibleSyncMillis(stamp, nearMax))
         assertEquals(
-            Long.MAX_VALUE,
+            4_102_444_800_000L,
             DuroodRepository.boundedCloudMillis(
                 Long.MAX_VALUE, nearMax
             )
         )
-        assertTrue(
+        assertFalse(
             MilestoneBadgeManager
                 .isPlausibleBadgeTimestamp(stamp, nearMax)
         )
