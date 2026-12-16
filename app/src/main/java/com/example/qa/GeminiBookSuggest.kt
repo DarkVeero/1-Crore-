@@ -249,16 +249,116 @@ object GeminiBookSuggest {
         }
     }
 
+
+    // Round 52 Area C (fresh hunt): the FIRST
+    // VALID array/object span in the reply, not
+    // first-'[' to last-']' — '["item_1"] note
+    // [see]' spanned both brackets, failed to
+    // parse whole, and returned nothing. Each
+    // opening bracket (bounded attempts) scans
+    // to its matching closer respecting quoted
+    // strings, and the span must actually parse
+    // as JSON; the first span that does wins.
+    internal fun firstValidJsonSpan(
+        reply: String,
+        open: Char,
+        close: Char,
+        prefer: (String) -> Boolean = { true }
+    ): String? {
+        var attempts = 0
+        var firstValid: String? = null
+        var from = 0
+        while (attempts < 16) {
+            val start = reply.indexOf(open, from)
+            if (start < 0) break
+            attempts++
+            from = start + 1
+            var depth = 0
+            var quote: Char? = null
+            var escaped = false
+            var lastSignificant: Char? = null
+            var end = -1
+            var i = start
+            while (i < reply.length) {
+                val c = reply[i]
+                val active = quote
+                if (active != null) {
+                    when {
+                        escaped -> escaped = false
+                        c == '\\' -> escaped = true
+                        c == active -> {
+                            quote = null
+                            lastSignificant = active
+                        }
+                    }
+                } else when {
+                    // A quote opens a string only
+                    // where a key/value can start —
+                    // an apostrophe inside an
+                    // unquoted literal (don't) is
+                    // content, never a string.
+                    (c == '"' || c == '\'') &&
+                        (lastSignificant == null ||
+                            lastSignificant in
+                            "{[(,:=;") -> quote = c
+                    c == open -> {
+                        depth++
+                        lastSignificant = c
+                    }
+                    c == close -> {
+                        depth--
+                        if (depth == 0) {
+                            end = i
+                            break
+                        }
+                        lastSignificant = c
+                    }
+                    c == ' ' || c == '\t' ||
+                        c == '\n' || c == '\r' -> Unit
+                    else -> lastSignificant = c
+                }
+                i++
+            }
+            if (end <= start) continue
+            val span = reply.substring(start, end + 1)
+            val parses = try {
+                if (open == '[') {
+                    org.json.JSONArray(span)
+                } else {
+                    JSONObject(span)
+                }
+                true
+            } catch (e: Exception) {
+                false
+            } catch (e: StackOverflowError) {
+                false
+            }
+            if (!parses) continue
+            if (prefer(span)) return span
+            if (firstValid == null) firstValid = span
+        }
+        return firstValid
+    }
+
     // Pulls the {"terms": [...], "ids": [...]} object out of Gemini's
     // reply (it sometimes adds fences or a short line around it). Ids are
     // filtered to the given items — an invented id never survives.
     internal fun parseUnderstood(reply: String, knownIds: Set<String>): UnderstoodQuery {
         if (reply.length > 262_144) return UnderstoodQuery()
-        val start = reply.indexOf('{')
-        val end = reply.lastIndexOf('}')
-        if (start < 0 || end <= start) return UnderstoodQuery()
+        // First valid object span, preferring one
+        // that actually carries terms/ids.
+        val span = firstValidJsonSpan(
+            reply, '{', '}'
+        ) { candidate ->
+            try {
+                val obj = JSONObject(candidate)
+                obj.has("terms") || obj.has("ids")
+            } catch (e: Exception) {
+                false
+            }
+        } ?: return UnderstoodQuery()
         return try {
-            val obj = JSONObject(reply.substring(start, end + 1))
+            val obj = JSONObject(span)
             // Round 3 Area C: JSON null elements read as the
             // literal "null" via optString — skip them, and cap
             // term length.
@@ -412,10 +512,8 @@ object GeminiBookSuggest {
     // fences or a short line around the array) and returns the titles.
     internal fun parseTitles(reply: String, maxItems: Int = MAX_SUGGESTED_TITLES): List<String> {
         if (reply.length > 262_144) return emptyList()
-        val start = reply.indexOf('[')
-        val end = reply.lastIndexOf(']')
-        if (start < 0 || end <= start) return emptyList()
-        val raw = reply.substring(start, end + 1)
+        val raw = firstValidJsonSpan(reply, '[', ']')
+            ?: return emptyList()
         return try {
             val array = org.json.JSONArray(raw)
             (0 until minOf(array.length(), 100))

@@ -28,6 +28,7 @@ import com.example.data.local.buildTokenQuery
 import com.example.data.local.calendarYearKeywordParts
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.normalizeUrduDigits
+import com.example.data.local.normalizeVolumeDigits
 import com.example.data.local.ordinalBookVolumeNumber
 import com.example.data.local.ordinalPairBookVolumeNumbers
 import com.example.data.local.splitGluedCalendarYearToken
@@ -490,7 +491,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // is still no filler.
                 "educational", "sex", "sexes",
                 "either", "sabhi", "logon", "log",
-                "people"
+                "people",
+                // Round 52 Area C (F2): filler for
+                // co-education, sab/sabhi/tamam
+                // log, سب لوگ, ہر کوئی / har koi.
+                // A content word ("general
+                // knowledge", "har teacher",
+                // "sab teacher") is still no
+                // filler and stays raw.
+                "education", "koi",
+                "لوگ", "کوای"
             )
             // Round 49 Area C: natural both-forms
             // with NO both-word — a quantifier
@@ -532,7 +542,28 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                             it in setOf(
                                 "gender", "genders",
                                 "audience", "ke",
-                                "liye", "کے", "لیے"
+                                "liye", "کے", "لیے",
+                                // Round 52 Area C
+                                // (F2): either/any/
+                                // every sex, and a
+                                // quantifier over
+                                // people — sab/
+                                // sabhi/tamam log,
+                                // سب لوگ, ہر کوئی /
+                                // har koi — are both
+                                // audiences. The
+                                // quantifier is
+                                // still required:
+                                // bare log/sex names
+                                // nothing, and a
+                                // content word
+                                // ("sab teacher")
+                                // keeps the form raw
+                                // via the filler rule.
+                                "sex", "sexes",
+                                "log", "logon",
+                                "people", "koi",
+                                "لوگ", "کوای"
                             )
                         }) ||
                         (tokens.any {
@@ -560,7 +591,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         (tokens.any { it == "co" } &&
                             tokens.any {
                                 it == "ed" ||
-                                    it == "educational"
+                                    it == "educational" ||
+                                    // Round 52 Area C
+                                    // (F2): co-education
+                                    // beside co-ed /
+                                    // co-educational.
+                                    it == "education"
                             }) ||
                         (tokens.any {
                             it == "gender" ||
@@ -637,7 +673,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 51 Area C (F2): oblique
             // plurals, symmetric with the
             // girls forms below.
-            "ladkon", "larkon"
+            "ladkon", "larkon",
+            // Round 52 Area C (F2): males plural
+            // (the word boundary blocks male
+            // inside it) and Roman talib beside
+            // طالب/talaba. men/women deliberately
+            // NOT added — owner decision pending
+            // (adult audience naming).
+            "males", "talib"
         )
         internal val GIRLS_AUDIENCE_WORDS = listOf(
             "girls", "girl", "female", "لڑکیوں",
@@ -650,7 +693,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // blocks ladki inside it), so
             // "ladke aur ladkiyan" read
             // boys-only. Oblique plurals too.
-            "ladkiyan", "ladkiyon", "larkiyon"
+            "ladkiyan", "ladkiyon", "larkiyon",
+            // Round 52 Area C (F2): females
+            // plural and Roman taliba beside
+            // طالبہ/talibat (boundary keeps
+            // talib out of taliba).
+            "females", "taliba"
         )
 
         // Round 43 Area C: audience words match
@@ -2947,7 +2995,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // map was fullwidth-blind, so "Bahar Jild ２"
         // never stripped its volume and dedup missed.
         val digitsNormalised =
-            normalizeUrduDigits(entry.title.lowercase(Locale.ROOT))
+            normalizeVolumeDigits(entry.title.lowercase(Locale.ROOT))
         // Round 33 Area C (P4-1): the base folds through
         // the shared normalization (airaab/hamza variants
         // are one title — رسائل folds the same on the
@@ -2978,7 +3026,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         // تک postposition strips
                         // with its range, never
                         // stranded in the base.
-                        "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?"
+                        "(?:\\s*(?:تک|tak)(?![a-z\\u0600-\\u06FF]))?"
                 ),
                 ""
             ).replace(
@@ -3001,7 +3049,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         // reversed تک postposition
                         // ("3 سے 5 تک جلد") strips
                         // with its range too.
-                        "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?" +
+                        "(?:\\s*(?:تک|tak)(?![a-z\\u0600-\\u06FF]))?" +
                         "[\\s\\-_:]*" +
                         "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
                         "(?![a-z\\u0600-\\u06FF])"
@@ -3059,10 +3107,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 51 Area C (F5): 、/。 live
             // in the ONE shared table now, no
             // private ordinal extra set.
-            (SHARED_LABEL_SEPARATOR_CHARS +
-                "\u2212\u2010\u2011\u2012\u2015" +
-                "\uFE63\uFF0D\u2043" +
-                "\u301C\u2053\u223C")
+            // Round 52 Area C (F5): the minus/
+            // tilde private extra is gone too —
+            // SHARED_LABEL_SEPARATOR_CHARS
+            // carries the whole family now.
+            SHARED_LABEL_SEPARATOR_CHARS
                 .map { c ->
                     if (c in "\\]^-") "\\$c"
                     else c.toString()
@@ -3114,9 +3163,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // until/thru/through range — and
             // the trailing تک postposition
             // rides in the list span.
+            // Round 52 Area C (F1): strip the
+            // separators the parse now reads —
+            // tak / إلى/حتى (folded الی/حتی in
+            // this folded base) / up to / upto.
             val ordinalSepWords =
-                "(?:اور|و|تا|سے|تک|wa|and|aur|" +
-                    "ta|to|se|till|until|through|thru)"
+                "(?:اور|و|تا|سے|تک|الی|حتی|wa|and|aur|" +
+                    "ta|to|se|till|until|through|thru|" +
+                    "tak|up\\s+to|upto)"
             val ordinalSep =
                 "(?:\\s*(?:[$ordinalSepChars]\\s*)+" +
                     "(?:$ordinalSepWords" +
@@ -3131,7 +3185,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                     "(?:$ordinalSep" +
                     "(?:$BOOK_VOLUME_ORDINAL_PATTERN))*" +
-                    "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?"
+                    "(?:\\s*(?:تک|tak)(?![a-z\\u0600-\\u06FF]))?"
             // Round 46 Area C: a parenthesised
             // ordinal list strips whole too —
             // "part (first and second)" /
@@ -3362,7 +3416,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         if (ordinalPairBookVolumeNumbers(query)
                 .isNotEmpty()
         ) return null
-        val normalized = normalizeUrduDigits(query)
+        val normalized = normalizeVolumeDigits(query)
         // Round 29 Area C (P3): capture a decimal whole,
         // like the Round 28 stored side — "Jild 2.5" used
         // to truncate to volume 2. A fractional request is
@@ -3627,7 +3681,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 it in setOf("dono", "both", "دونوں")
             }
         ) return 2
-        val normalized = normalizeUrduDigits(query)
+        val normalized = normalizeVolumeDigits(query)
         // Round 29 Area C (P3): decimal captured whole —
         // "pehli 2.5 jild" truncated to first 2; a
         // fractional count is unparseable (null = all
@@ -3744,7 +3798,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // label like "Hissa Awwal" and falls back to
             // the title instead of blocking it.
             val normalizedVolume =
-                normalizeUrduDigits(entry.volume.trim())
+                normalizeVolumeDigits(entry.volume.trim())
             val invalidNumeric =
                 normalizedVolume.matches(Regex("-?\\d+(\\.\\d+)?")) ||
                     // Round 32 Area C (P3-1): حصہ/hissa/part
@@ -3793,7 +3847,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         if (ordinalPairBookVolumeNumbers(entry.title)
                 .isNotEmpty()
         ) return null
-        val normalized = normalizeUrduDigits(entry.title)
+        val normalized = normalizeVolumeDigits(entry.title)
         // Round 28 Area C (P3): a title "… Jild 2.5" must not
         // sort as Jild 2 either — capture the decimal whole
         // and accept only an integral volume, exactly like
@@ -3874,7 +3928,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         volumeNumber(entry)?.let { return setOf(it) }
         val field = entry.volume?.trim().orEmpty()
         if (field.isNotEmpty()) {
-            val normalizedField = normalizeUrduDigits(field)
+            val normalizedField = normalizeVolumeDigits(field)
             val blocksTitle =
                 // Round 36 Area C (C2): an unsafe
                 // combined field blocks the title

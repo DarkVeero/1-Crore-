@@ -186,27 +186,89 @@ object LocalDataSync {
             .boundedTrimmedSpan(raw, MAX_IMPORT_ID_CHARS)
             ?.takeIf { it.isNotEmpty() }
 
-    /** F15: nesting depth judged before JSONObject. */
+    /** F15: nesting depth judged before JSONObject.
+     * Round 52 Area C (fresh hunt): single-quoted
+     * strings and //, /* */ and # comments hide
+     * their brackets like double-quoted strings
+     * do — a manifest/data file org.json parses
+     * ({'a':'[[[...'} or a comment carrying
+     * brackets) read depth-overflow here and
+     * rejected whole, and a " inside a
+     * single-quoted string opened a phantom
+     * string that hid the real nesting. A quote
+     * starts a string only where a key/value can
+     * start (after {[(,:=; or at the start), so
+     * an apostrophe inside an unquoted literal
+     * (don't) never hides nesting either. */
     internal fun jsonDepthAcceptable(
         text: String,
         maxDepth: Int = 100
     ): Boolean {
         var depth = 0
-        var inString = false
+        var quote: Char? = null
         var escaped = false
-        for (c in text) {
-            if (inString) {
+        var lastSignificant: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            val activeQuote = quote
+            if (activeQuote != null) {
                 when {
                     escaped -> escaped = false
                     c == '\\' -> escaped = true
-                    c == '"' -> inString = false
+                    c == activeQuote -> {
+                        quote = null
+                        lastSignificant = activeQuote
+                    }
                 }
-            } else when (c) {
-                '"' -> inString = true
-                '{', '[' -> if (++depth > maxDepth) {
-                    return false
+                i++
+                continue
+            }
+            when {
+                c == '/' && i + 1 < text.length &&
+                    text[i + 1] == '/' -> {
+                    while (i < text.length &&
+                        text[i] != '\n'
+                    ) i++
                 }
-                '}', ']' -> depth--
+                c == '#' -> {
+                    while (i < text.length &&
+                        text[i] != '\n'
+                    ) i++
+                }
+                c == '/' && i + 1 < text.length &&
+                    text[i + 1] == '*' -> {
+                    i += 2
+                    while (i + 1 < text.length &&
+                        !(text[i] == '*' &&
+                            text[i + 1] == '/')
+                    ) i++
+                    i = minOf(i + 2, text.length)
+                }
+                (c == '"' || c == '\'') &&
+                    (lastSignificant == null ||
+                        lastSignificant in "{[(,:=;") -> {
+                    quote = c
+                    i++
+                }
+                c == '{' || c == '[' -> {
+                    if (++depth > maxDepth) {
+                        return false
+                    }
+                    lastSignificant = c
+                    i++
+                }
+                c == '}' || c == ']' -> {
+                    depth--
+                    lastSignificant = c
+                    i++
+                }
+                c == ' ' || c == '\t' ||
+                    c == '\n' || c == '\r' -> i++
+                else -> {
+                    lastSignificant = c
+                    i++
+                }
             }
         }
         return true
@@ -1411,9 +1473,22 @@ object LocalDataSync {
             }
             val codePoint =
                 Character.codePointAt(raw, at)
+            // Round 52 Area C (F5): supplementary
+            // Mn/Mc/Me marks skip whole too, the
+            // shared fold predicate's classes —
+            // حوال<U+1D165>ہ: (U+1D165, Mc) kept
+            // its label while the fold dropped
+            // the mark.
+            val type = Character.getType(codePoint)
             return if (codePoint > 0xFFFF &&
-                (Character.getType(codePoint) ==
-                    Character.FORMAT.toInt() ||
+                (type == Character.FORMAT.toInt() ||
+                    type ==
+                    Character.NON_SPACING_MARK.toInt() ||
+                    type ==
+                    Character.COMBINING_SPACING_MARK
+                        .toInt() ||
+                    type ==
+                    Character.ENCLOSING_MARK.toInt() ||
                     codePoint in 0xE0100..0xE01EF)
             ) {
                 2
@@ -1852,13 +1927,63 @@ object LocalDataSync {
         return parseManifest(text, requireHttpsUrls = true)
     }
 
+    // Round 52 Area C (fresh hunt): manifest
+    // numbers judge exact-integral, like Area
+    // A's judges — optInt TRUNCATED a fractional
+    // version/bytes/count (12.9 read version 12,
+    // bytes 100.9 read 100, qa 2220.9 read 2220)
+    // and the truncated value then governed the
+    // download/count checks. A present
+    // fractional or out-of-Int-range number (or
+    // numeric string) rejects; an integral
+    // number/string reads as before; absent /
+    // non-numeric keeps the optInt default.
+    internal fun exactManifestInt(
+        obj: JSONObject,
+        key: String,
+        default: Int
+    ): Int? {
+        if (!obj.has(key) || obj.isNull(key)) {
+            return default
+        }
+        return when (val value = obj.opt(key)) {
+            is Number -> {
+                val d = value.toDouble()
+                if (d.isFinite() &&
+                    d == d.toLong().toDouble() &&
+                    d >= Int.MIN_VALUE.toDouble() &&
+                    d <= Int.MAX_VALUE.toDouble()
+                ) {
+                    d.toInt()
+                } else {
+                    null
+                }
+            }
+            is String -> {
+                val d = value.trim().toDoubleOrNull()
+                when {
+                    d == null -> default
+                    d.isFinite() &&
+                        d == d.toLong().toDouble() &&
+                        d >= Int.MIN_VALUE.toDouble() &&
+                        d <= Int.MAX_VALUE.toDouble() ->
+                        d.toInt()
+                    else -> null
+                }
+            }
+            else -> default
+        }
+    }
+
     internal fun parseManifest(
         text: String,
         requireHttpsUrls: Boolean = false
     ): Manifest? {
         if (!jsonDepthAcceptable(text)) return null
         val root = JSONObject(text)
-        val version = root.optInt("version", 0)
+        val version = exactManifestInt(
+            root, "version", 0
+        ) ?: return null
         if (version <= 0) return null
         val files = root.optJSONObject("files") ?: return null
         val rejected = mutableSetOf<String>()
@@ -1897,7 +2022,9 @@ object LocalDataSync {
             // Round 1 Area C: a manifest entry with no/oversized byte
             // count or a malformed hash is not downloadable — reject
             // the entry instead of trusting it as a size bound.
-            val declaredBytes = obj.optInt("bytes", 0)
+            val declaredBytes = exactManifestInt(
+                obj, "bytes", 0
+            ) ?: return reject()
             val declaredSha = obj.strOr("sha256", "")
             if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return reject()
             if (!declaredSha.matches(Regex("[0-9a-fA-F]{64}"))) return reject()
@@ -1906,14 +2033,27 @@ object LocalDataSync {
             // "version 0" and then never updated), and entry
             // counts must not be negative (a negative count
             // skipped every count check).
-            val fileVersion = obj.optInt("version", version)
+            val fileVersion = exactManifestInt(
+                obj, "version", version
+            ) ?: return reject()
             if (fileVersion <= 0) return reject()
             val counts = listOf(
-                entries?.optInt("qa", 0) ?: 0,
-                entries?.optInt("notes", 0) ?: 0,
-                entries?.optInt("books", 0) ?: 0,
-                entries?.optInt("durood", 0) ?: 0
+                entries?.let {
+                    exactManifestInt(it, "qa", 0)
+                } ?: if (entries == null) 0 else -1,
+                entries?.let {
+                    exactManifestInt(it, "notes", 0)
+                } ?: if (entries == null) 0 else -1,
+                entries?.let {
+                    exactManifestInt(it, "books", 0)
+                } ?: if (entries == null) 0 else -1,
+                entries?.let {
+                    exactManifestInt(it, "durood", 0)
+                } ?: if (entries == null) 0 else -1
             )
+            // A fractional count reads as the -1
+            // sentinel and rejects here, like a
+            // negative count.
             if (counts.any { it < 0 }) return reject()
             // Round 42 Area C (F4): zero counts reject
             // per file kind at the manifest too.
@@ -1929,14 +2069,14 @@ object LocalDataSync {
             return ManifestFile(
                 url = url,
                 sha256 = obj.strOr("sha256", ""),
-                bytes = obj.optInt("bytes", 0),
+                bytes = declaredBytes,
                 // Per-file version when the manifest carries one,
                 // otherwise the manifest's own version.
                 version = fileVersion,
-                qaCount = entries?.optInt("qa", 0) ?: 0,
-                notesCount = entries?.optInt("notes", 0) ?: 0,
-                booksCount = entries?.optInt("books", 0) ?: 0,
-                duroodCount = entries?.optInt("durood", 0) ?: 0
+                qaCount = counts[0],
+                notesCount = counts[1],
+                booksCount = counts[2],
+                duroodCount = counts[3]
             )
         }
         val starter = parseFile(KEY_STARTER)

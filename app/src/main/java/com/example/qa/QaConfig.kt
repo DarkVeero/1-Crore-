@@ -216,7 +216,36 @@ internal fun canonicalLanguageCode(raw: String): String? {
     // on import, and زبان اردو likewise,
     // while اردو زبان already read ur. The
     // prefix drops and the next token judges.
+    // Round 52 Area C (F3): "medium roman urdu"
+    // / "in roman urdu" (three tokens) and
+    // "medium of instruction urdu" name the
+    // language like the two-token forms — but
+    // ONLY these exact shapes: "in urdu class"
+    // (content after the language) still reads
+    // null, the Round 51 guard.
+    if (tokens.size == 3 &&
+        tokens[0] in setOf("medium", "in") &&
+        ((tokens[1] == "roman" &&
+            tokens[2] == "urdu") ||
+            (tokens[1] == "\u0631\u0648\u0645\u0646" &&
+                tokens[2] == "\u0627\u0631\u062f\u0648"))
+    ) {
+        return "ur"
+    }
     val effective = when {
+        // Round 52 Area C (F3): medium of
+        // instruction <language> — the exact
+        // three-word prefix drops, the language
+        // after it judges (roman urdu included
+        // via the pair check below).
+        (tokens.size == 4 ||
+            (tokens.size == 5 &&
+                tokens[3] == "roman" &&
+                tokens[4] == "urdu")) &&
+            tokens[0] == "medium" &&
+            tokens[1] == "of" &&
+            tokens[2] == "instruction" ->
+            tokens.drop(3)
         // Round 51 Area C (F3): zuban-e-urdu
         // — the izafat e drops with zuban
         // (judged before the bare prefix).
@@ -234,6 +263,11 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 // read null).
                 "\u0644\u0633\u0627\u0646",
                 "\u0627\u0644\u0644\u0633\u0627\u0646",
+                // Round 52 Area C (F3): ژبه
+                // (Pashto "language", folded
+                // ژبہ) names the language after
+                // it — ژبه پښتو read null.
+                "\u0698\u0628\u06c1",
                 "language", "lang",
                 "zuban", "zabaan"
             ) -> tokens.drop(1)
@@ -277,7 +311,12 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // العربية already read ar.
         "\u0627\u0644\u0627\u0631\u062f\u06cc\u06c1",
         "\u0627\u0631\u062f\u06cc\u06c1",
-        "\u0627\u0644\u0627\u0631\u062f\u0648" -> "ur"
+        "\u0627\u0644\u0627\u0631\u062f\u0648",
+        // Round 52 Area C (F3): masculine
+        // اللغة الأردي / bare أردي (folded
+        // الاردی / اردی) beside the feminine.
+        "\u0627\u0644\u0627\u0631\u062f\u06cc",
+        "\u0627\u0631\u062f\u06cc" -> "ur"
         "en", "eng", "english",
         // Round 49 Area C: angrezi spelling.
         "angrezi", "angreezi",
@@ -286,7 +325,12 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // الإنجليزية (folded الانجلیزیہ,
         // with ج) and bare إنجليزية.
         "\u0627\u0644\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc\u06c1",
-        "\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc\u06c1" -> "en"
+        "\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc\u06c1",
+        // Round 52 Area C (F3): masculine
+        // اللغة الإنجليزي / bare إنجليزي
+        // (folded الانجلیزی / انجلیزی).
+        "\u0627\u0644\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc",
+        "\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc" -> "en"
         "ar", "ara", "arabic",
         "\u0639\u0631\u0628\u06cc",
         // Round 49 Area C: العربية (folded
@@ -311,7 +355,10 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // adjective الفارسية / فارسية,
         // like the en/ur/ar forms.
         "\u0627\u0644\u0641\u0627\u0631\u0633\u06cc\u06c1",
-        "\u0641\u0627\u0631\u0633\u06cc\u06c1" -> "fa"
+        "\u0641\u0627\u0631\u0633\u06cc\u06c1",
+        // Round 52 Area C (F3): masculine
+        // الفارسي, same class as en/ur above.
+        "\u0627\u0644\u0641\u0627\u0631\u0633\u06cc" -> "fa"
         else -> null
     }
 }

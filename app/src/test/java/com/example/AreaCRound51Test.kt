@@ -430,10 +430,11 @@ class AreaCRound51Test {
                 now
             )
         )
-        // Raw LF/CR still malformed whole.
+        // Round 52: raw LF/CR in a string is
+        // org.json-accepted, ranks fresh.
         for (bad in listOf("\n", "\r")) {
             assertEquals(
-                0L,
+                now,
                 AnnouncementHistoryStore
                     .cheapHistorySlotRecency(
                         "[{\"announcement\":" +

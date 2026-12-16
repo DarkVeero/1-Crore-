@@ -65,7 +65,13 @@ internal fun fcmRetractKind(
                 "announcement_deleted",
                 "announcement_delete", "delete_announcement",
                 "deleted", "delete", "retract",
-                "announcement_retracted"
+                "announcement_retracted",
+                // Round 52 Area C (fresh hunt):
+                // sender-variant retract names —
+                // the announcement must disappear
+                // under every one of them.
+                "deleted_announcement", "retracted",
+                "announcement_removed", "unpublished"
             )
         } -> "deleted"
         forms.any {
@@ -89,7 +95,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
     listOf("sync", "syncRequested", "requestSync")
         .any { key ->
             data[key]?.trim()?.lowercase() in
-                setOf("true", "1", "yes", "on")
+                // Round 52 Area C (fresh hunt):
+                // enabled/y sync flags beside
+                // true/1/yes/on.
+                setOf(
+                    "true", "1", "yes", "on",
+                    "enabled", "y"
+                )
         }
 
 /**

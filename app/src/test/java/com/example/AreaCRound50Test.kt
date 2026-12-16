@@ -536,10 +536,11 @@ class AreaCRound50Test {
         )
     }
 
-    // F7 (P3): raw control chars in a string
-    // rank the slot 0 (JSONArray throws whole);
-    // org.json-lenient forms rank fresh like
-    // the real parse.
+    // F7 (P3): org.json-lenient forms rank
+    // fresh like the real parse. (Round 52:
+    // raw LF/CR/controls in a string and any
+    // escape are org.json-accepted — the old
+    // malformed premise was wrong.)
     @Test
     fun malformedSlotControlAndLenientForms() {
         assertEquals(
@@ -550,17 +551,10 @@ class AreaCRound50Test {
                 )
         )
         val malformed = listOf(
-            // Raw newline inside the title string.
+            // Bad unicode escape still malformed.
             "[{\"announcement\":{\"id\":\"fresh1\"," +
-                "\"title\":\"T\nX\",\"body\":\"B\"}," +
-                "\"recordedAtMillis\":$now}]",
-            // Raw CR inside the title string.
-            "[{\"announcement\":{\"id\":\"fresh1\"," +
-                "\"title\":\"T\rX\",\"body\":\"B\"}," +
-                "\"recordedAtMillis\":$now}]",
-            // Invalid escape still malformed.
-            "[{\"announcement\":{\"id\":\"fresh1\"," +
-                "\"title\":\"T\\x\",\"body\":\"B\"}," +
+                "\"title\":\"T\\uZZZZ\"," +
+                "\"body\":\"B\"}," +
                 "\"recordedAtMillis\":$now}]"
         )
         for (raw in malformed) {
@@ -571,6 +565,17 @@ class AreaCRound50Test {
             )
         }
         val lenient = listOf(
+            // Raw LF/CR inside the title string.
+            "[{\"announcement\":{\"id\":\"fresh1\"," +
+                "\"title\":\"T\nX\",\"body\":\"B\"}," +
+                "\"recordedAtMillis\":$now}]",
+            "[{\"announcement\":{\"id\":\"fresh1\"," +
+                "\"title\":\"T\rX\",\"body\":\"B\"}," +
+                "\"recordedAtMillis\":$now}]",
+            // Any escape accepted (\x -> x).
+            "[{\"announcement\":{\"id\":\"fresh1\"," +
+                "\"title\":\"T\\x\",\"body\":\"B\"}," +
+                "\"recordedAtMillis\":$now}]",
             // Unquoted keys and values.
             "[{announcement:{id:fresh1,title:T," +
                 "body:B},recordedAtMillis:$now}]",

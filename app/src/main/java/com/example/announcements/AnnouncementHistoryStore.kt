@@ -343,8 +343,18 @@ object AnnouncementHistoryStore {
             while (index < limit) {
                 val c = raw[index]
                 when {
-                    c.isWhitespace() ||
-                        c == '\uFEFF' -> index++
+                    // Round 52 Area C (F4): org.json
+                    // whitespace is tab/space/LF/CR
+                    // only (+ comments); BOM is
+                    // leading-only (handled before
+                    // the first skip). NBSP/U+2028
+                    // between tokens is malformed
+                    // there — isWhitespace skipped
+                    // both and ranked such a slot
+                    // fresh while JSONArray threw.
+                    c == ' ' || c == '\t' ||
+                        c == '\n' || c == '\r' ->
+                        index++
                     c == '#' ||
                         (c == '/' &&
                             index + 1 < limit &&
@@ -402,26 +412,16 @@ object AnnouncementHistoryStore {
                         index++
                         return true
                     }
-                    // Round 50 Area C (F7): a raw
-                    // control char (newline/CR
-                    // above all) inside a string
-                    // throws "Unterminated string"
-                    // in JSONArray — the whole slot
-                    // yields zero ids — while this
-                    // scan accepted it and ranked
-                    // the slot fresh.
-                    // Round 51 Area C (F4): org.json
-                    // throws ONLY on raw LF/CR in a
-                    // string — a raw tab or other
-                    // control (U+0001) parses and
-                    // yields ids, while this scan
-                    // ranked such a genuine slot
-                    // 0. Only LF/CR are malformed.
-                    c == '\n' || c == '\r' -> {
-                        malformed = true
-                        onChar(c)
-                        index++
-                    }
+                    // Round 52 Area C (F4): raw
+                    // LF/CR/tab/controls inside a
+                    // string are ACCEPTED by
+                    // Android org.json (nextString
+                    // reads to the closing quote) —
+                    // the Round 50/51 reject was the
+                    // divergence: such a genuine
+                    // slot ranked 0 while JSONArray
+                    // yielded its ids. They fall
+                    // through to the else branch.
                     c == '\\' -> {
                         if (index + 1 >= limit) {
                             index = limit
@@ -444,12 +444,14 @@ object AnnouncementHistoryStore {
                             )
                             index += 6
                         } else {
-                            // Round 50 Area C (F7):
-                            // \' is an org.json-
-                            // lenient escape.
-                            if (e !in "\"\\/bfnrt'") {
-                                malformed = true
-                            }
+                            // Round 52 Area C (F4):
+                            // ANY escape is accepted
+                            // and yields the escaped
+                            // char itself (\x -> x,
+                            // \a -> a, \0 -> 0,
+                            // \<space> -> space);
+                            // only a bad \u hex still
+                            // throws there.
                             onChar(
                                 when (e) {
                                     'n' -> '\n'
@@ -490,8 +492,12 @@ object AnnouncementHistoryStore {
             var any = false
             while (index < limit) {
                 val c = raw[index]
-                if (c.isWhitespace() ||
-                    c in ",:}] /\\[{#;="
+                // Round 52 Area C (F4): an
+                // unquoted literal ends ONLY at
+                // {}[]/\\:,=;# space tab FF LF
+                // CR — a\u00A0b is one whole id,
+                // U+2028 likewise rides inside.
+                if (c in "{}[]/\\:,=;# \t\u000C\n\r"
                 ) {
                     break
                 }
@@ -526,7 +532,11 @@ object AnnouncementHistoryStore {
                     return null
                 }
                 if (!tooLong &&
-                    sb.toString() in setOf(
+                    // Round 52 Area C (F4):
+                    // stringToValue judges
+                    // true/false/null
+                    // case-insensitively.
+                    sb.toString().lowercase() in setOf(
                         "true", "false", "null"
                     )
                 ) {
@@ -642,34 +652,37 @@ object AnnouncementHistoryStore {
                 }
                 '[' -> {
                     index++
-                    skipWs()
-                    if (index < limit &&
-                        raw[index] == ']'
-                    ) {
-                        index++
-                        return
-                    }
+                    // Round 52 Area C (F4): array
+                    // separators are UNNECESSARY in
+                    // org.json — [1;], [1,,2] and
+                    // [,1] all parse (extra
+                    // separators yield NULLs), while
+                    // an object trailing separator
+                    // ({a:1;}) still throws. Skip
+                    // separator runs around every
+                    // element; a missing separator
+                    // ([1 2]) stays malformed.
                     while (index < limit &&
                         !malformed
                     ) {
+                        skipWs()
+                        while (index < limit &&
+                            raw[index] in ",;"
+                        ) {
+                            index++
+                            skipWs()
+                        }
+                        if (index >= limit) return
+                        if (raw[index] == ']') {
+                            index++
+                            return
+                        }
                         skipValue(depth + 1)
                         if (malformed) return
                         skipWs()
                         if (index >= limit) return
                         when (raw[index]) {
-                            // Round 51 Area C (F4):
-                            // ';' separates array
-                            // entries like ','.
-                            ',', ';' -> {
-                                index++
-                                skipWs()
-                                if (index < limit &&
-                                    raw[index] == ']'
-                                ) {
-                                    malformed = true
-                                    return
-                                }
-                            }
+                            ',', ';' -> Unit
                             ']' -> {
                                 index++
                                 return
@@ -729,7 +742,7 @@ object AnnouncementHistoryStore {
                     OrderedIdListStore
                         .parseBoundedStampSpan(
                             raw, start, index, false,
-                            allowHex = true
+                            allowBareLiteral = true
                         ) ?: 0L
                 }
                 else -> {
@@ -769,14 +782,24 @@ object AnnouncementHistoryStore {
             }
             if (overlong) return null
             val text = sb.toString()
-            if (text in setOf("true", "false", "null") ||
+            if (text.lowercase() in
+                setOf("true", "false", "null") ||
                 // Round 51 Area C (F4): a bare
                 // 0x<hex> literal is a Long in
                 // org.json, no String id/title.
-                OrderedIdListStore
-                    .parseBoundedStampText(
-                        text, allowHex = true
-                    ) != null
+                // Round 52 Area C (F4): -0x10 is
+                // a String id there (hex unsigned
+                // only — the judge now agrees),
+                // +123 likewise (a leading '+'
+                // never starts a number literal),
+                // and a bare octal 010 is a Long.
+                ((text[0] in '0'..'9' ||
+                    text[0] == '-') &&
+                    OrderedIdListStore
+                        .parseBoundedStampText(
+                            text,
+                            allowBareLiteral = true
+                        ) != null)
             ) {
                 return null
             }
@@ -902,22 +925,33 @@ object AnnouncementHistoryStore {
             best = stamp
         }
 
+        // Round 52 Area C (F4): BOM leading only.
+        if (index < limit && raw[index] == '\uFEFF') {
+            index++
+        }
         skipWs()
         if (index >= limit || raw[index] != '[') {
             return 0L
         }
         index++
-        skipWs()
-        if (index < limit && raw[index] == ']') {
-            return 0L
-        }
-        // Strict top-level grammar (Round 49):
-        // entry, then comma or ']' — a missing
-        // comma between entries or a trailing
-        // comma is malformed like JSONArray.
+        // Round 52 Area C (F4): array separators
+        // are unnecessary in org.json — [entry;],
+        // [entry,,entry] and [,entry] parse and
+        // yield ids; this scan ranked them
+        // malformed/0. A missing separator
+        // between entries stays malformed, and
+        // an object trailing separator ({a:1;})
+        // still throws in scanObjectFields.
         while (index < limit && !malformed) {
             skipWs()
+            while (index < limit &&
+                raw[index] in ",;"
+            ) {
+                index++
+                skipWs()
+            }
             if (index >= limit) break
+            if (raw[index] == ']') break
             if (raw[index] == '{') {
                 evaluate(parseEntry())
             } else {
@@ -927,17 +961,7 @@ object AnnouncementHistoryStore {
             skipWs()
             if (index >= limit) break
             when (raw[index]) {
-                // Round 51 Area C (F4): ';'
-                // separates entries like ','.
-                ',', ';' -> {
-                    index++
-                    skipWs()
-                    if (index < limit &&
-                        raw[index] == ']'
-                    ) {
-                        malformed = true
-                    }
-                }
+                ',', ';' -> Unit
                 ']' -> break
                 else -> malformed = true
             }

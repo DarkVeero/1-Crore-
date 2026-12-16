@@ -329,6 +329,14 @@ fun buildAudienceDarjaQuery(
             "coeducation", "coeducational",
             "anyone", "anybody", "sabhi",
             "either"
+            // Round 52 Area C (F2): either/any/
+            // every sex ride either/any/every,
+            // co-education rides the coeducation
+            // sequence, sab/sabhi/tamam log ride
+            // sab/sabhi/tamam, سب لوگ rides سب
+            // and ہر کوئی rides ہر — no new
+            // pattern needed, the exact judge
+            // after the fetch decides.
         )
     )
     val genderClause = sequenceClause(listOf(audience))

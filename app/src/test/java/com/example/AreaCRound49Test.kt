@@ -615,7 +615,10 @@ class AreaCRound49Test {
     }
 
     // P3: a malformed history slot (missing
-    // comma/colon, invalid escape) ranks 0 —
+    // comma/colon, bad unicode escape) ranks
+    // 0 — (Round 52: an invalid escape like
+    // \x and a trailing array comma are
+    // org.json-accepted, no longer malformed)
     // JSONArray throws whole on it, zero ids
     // — so 500 such slots never process
     // ahead of a genuine fresh slot.
@@ -639,19 +642,13 @@ class AreaCRound49Test {
             "[{\"announcement\":{\"id\":\"fresh1\"," +
                 "\"title\":\"T\",\"body\":\"B\"}," +
                 "\"recordedAtMillis\" $now}]",
-            // Invalid escape in the title.
-            "[{\"announcement\":{\"id\":\"fresh1\"," +
-                "\"title\":\"T\\x\",\"body\":\"B\"}," +
-                "\"recordedAtMillis\":$now}]",
             // Invalid unicode escape.
             "[{\"announcement\":{\"id\":\"fresh1\"," +
                 "\"title\":\"T\\uZZZZ\"," +
                 "\"body\":\"B\"}," +
                 "\"recordedAtMillis\":$now}]",
             // Missing comma between entries.
-            "[$entry $entry]",
-            // Trailing comma.
-            "[$entry,]"
+            "[$entry $entry]"
         )
         for (raw in malformed) {
             assertEquals(
