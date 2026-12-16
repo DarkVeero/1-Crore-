@@ -261,7 +261,22 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "gemini_toggle", "gemini-toggle",
         "ai_enable", "ai-enable",
         "geminiAllowed", "gemini_allowed",
-        "gemini-allowed", "AiEnabled"
+        "gemini-allowed", "AiEnabled",
+        // Round 64 Area A F3: aiFeature /
+        // aiMode / aiStatus / showAi /
+        // askAi / aiAsk name the same
+        // switch (snake/kebab twins
+        // too) — an explicit OFF under
+        // any of them failed OPEN.
+        // Canonical still wins first;
+        // malformed still fails closed.
+        "aiFeature", "ai_feature",
+        "ai-feature", "aiMode", "ai_mode",
+        "ai-mode", "aiStatus", "ai_status",
+        "ai-status", "showAi", "show_ai",
+        "show-ai", "askAi", "ask_ai",
+        "ask-ai", "aiAsk", "ai_ask",
+        "ai-ask"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -287,7 +302,30 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "gemini-disabled", "aiOff",
         "ai_off", "ai-off",
         "geminiOff", "gemini_off",
-        "gemini-off"
+        "gemini-off",
+        // Round 64 Area A F3: disable /
+        // blocked / hidden / no /
+        // suspended / paused / stopped
+        // inverse twins (snake/kebab
+        // too): true is OFF, false is
+        // ON, malformed fails closed;
+        // canonical positive above
+        // still wins.
+        "disableAi", "disable_ai",
+        "disable-ai", "disableGemini",
+        "disable_gemini",
+        "disable-gemini", "aiBlocked",
+        "ai_blocked", "ai-blocked",
+        "geminiBlocked", "gemini_blocked",
+        "gemini-blocked", "aiHidden",
+        "ai_hidden", "ai-hidden",
+        "hideAi", "hide_ai", "hide-ai",
+        "noAi", "no_ai", "no-ai",
+        "aiSuspended", "ai_suspended",
+        "ai-suspended", "aiPaused",
+        "ai_paused", "ai-paused",
+        "aiStopped", "ai_stopped",
+        "ai-stopped"
     )) {
         if (data.containsKey(key) &&
             data[key] != null
@@ -1003,7 +1041,28 @@ internal fun parseConfigLanguages(
         "active-locales",
         "localeOptions",
         "locale_options",
-        "locale-options"
+        "locale-options",
+        // Round 64 Area A F4: shown /
+        // offered languages, language
+        // choices, localeList and the
+        // singular enabledLocale read
+        // too (twins too, first present
+        // wins, unrecognised fails
+        // closed). Bare "shown" /
+        // "offered" / "choices" stay
+        // OUT, like bare "display".
+        "shownLanguages",
+        "shown_languages",
+        "shown-languages",
+        "offeredLanguages",
+        "offered_languages",
+        "offered-languages",
+        "languageChoices",
+        "language_choices",
+        "language-choices", "localeList",
+        "locale_list", "locale-list",
+        "enabledLocale", "enabled_locale",
+        "enabled-locale"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -1094,7 +1153,19 @@ internal fun parseConfigLanguages(
             "\\u05C3\\uFE55" +
             "\\uFE59-\\uFE5E\\u3014-\\u301B" +
             "\\uFF62\\uFF63\\u27E6-\\u27EB" +
-            "\\u2985\\u2986]+"
+            "\\u2985\\u2986" +
+            // Round 64 Area A F4: triangle
+            // bullet / hyphen bullet /
+            // Greek ano teleia / one-dot
+            // leader / small full stop /
+            // fullwidth apostrophe /
+            // curly quotes / modifier
+            // colon / broken bar / double
+            // vertical line separate too.
+            "\\u2023\\u2043\\u0387" +
+            "\\u2024\\uFE52\\uFF07" +
+            "\\u201C\\u201D\\u02D0" +
+            "\\u00A6\\u2016]+"
     )
     val entries: List<*> = when (raw) {
         is List<*> -> raw

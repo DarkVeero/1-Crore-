@@ -2685,6 +2685,65 @@ internal fun normalizeYearsInputOrNull(
             codePoint == 0x29F5 ||
             codePoint == 0x29F6 ||
             codePoint == 0x2571 ||
+            // Round 64 Area A F9: brackets,
+            // quotes, underscore, tilde,
+            // $ @ # ? ! =, degree, bullet,
+            // ellipsis, dash twins (small
+            // forms included), guillemets
+            // and arrows refuse whole like
+            // the operator class — each
+            // dropped silently and
+            // invented a plan ("(1.5)" /
+            // "1_5" / "1~2" / "50\u00B0" /
+            // "1\u20262" / "1\u20132" /
+            // "1\u21922" all landed as a
+            // number the user never typed).
+            codePoint in 0x28..0x29 ||
+            codePoint in 0x5B..0x5D ||
+            codePoint in 0x7B..0x7D ||
+            codePoint in 0xFF08..0xFF09 ||
+            codePoint in 0xFF3B..0xFF3D ||
+            codePoint in 0xFF5B..0xFF5D ||
+            codePoint in 0xFE59..0xFE5E ||
+            codePoint in 0x3014..0x301B ||
+            codePoint == '"'.code ||
+            codePoint == 0xFF02 ||
+            codePoint == 0x2018 ||
+            codePoint == 0x201C ||
+            codePoint == 0x201D ||
+            codePoint == 0x201E ||
+            codePoint == 0x201F ||
+            codePoint == '_'.code ||
+            codePoint == 0xFF3F ||
+            codePoint == '~'.code ||
+            codePoint == 0xFF5E ||
+            codePoint == '$'.code ||
+            codePoint == 0xFF04 ||
+            codePoint == '@'.code ||
+            codePoint == 0xFF20 ||
+            codePoint == '#'.code ||
+            codePoint == 0xFF03 ||
+            codePoint == '?'.code ||
+            codePoint == 0xFF1F ||
+            codePoint == 0x061F ||
+            codePoint == '!'.code ||
+            codePoint == 0xFF01 ||
+            codePoint == '='.code ||
+            codePoint == 0xFF1D ||
+            codePoint == 0x00B0 ||
+            codePoint == 0x2022 ||
+            codePoint == 0x2026 ||
+            codePoint in 0x2010..0x2015 ||
+            codePoint == 0xFE58 ||
+            codePoint == 0xFE63 ||
+            codePoint == 0x00AB ||
+            codePoint == 0x00BB ||
+            codePoint == 0x2039 ||
+            codePoint == 0x203A ||
+            codePoint in 0x2190..0x2194 ||
+            codePoint in 0x21D0..0x21D4 ||
+            codePoint == 0x27A1 ||
+            codePoint == 0x2B05 ||
             Character.isLetter(codePoint)
         ) {
             return null
@@ -2711,7 +2770,19 @@ internal fun normalizeYearsInputOrNull(
             codePoint == 0xFF0C ||
             codePoint == 0x2024 ||
             codePoint == 0x3002 ||
-            codePoint == 0x06D4
+            codePoint == 0x06D4 ||
+            // Round 64 Area A F9: small
+            // full stop / Greek ano
+            // teleia / Mongolian full
+            // stop / two-dot leader /
+            // small comma are decimal
+            // separators like the dot
+            // twins above.
+            codePoint == 0xFE52 ||
+            codePoint == 0x0387 ||
+            codePoint == 0x1803 ||
+            codePoint == 0x2025 ||
+            codePoint == 0xFE50
         ) {
             survivors.appendCodePoint(codePoint)
             survivorCount++
@@ -2724,7 +2795,10 @@ internal fun normalizeYearsInputOrNull(
             ch == '\uFF0E' || ch == '\u060C' ||
             ch == '\u00B7' || ch == '\uFF0C' ||
             ch == '\u2024' || ch == '\u3002' ||
-            ch == '\u06D4'
+            ch == '\u06D4' ||
+            ch == '\uFE52' || ch == '\u0387' ||
+            ch == '\u1803' || ch == '\u2025' ||
+            ch == '\uFE50'
         ) {
             '.'
         } else {

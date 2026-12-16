@@ -80,13 +80,47 @@ sealed interface HistoryListItem {
  * dateKey does not parse fall through to the trailing flat rows.
  * Same grouping HistoryScreen has used since Fix 243.
  */
+/**
+ * Round 64 Area A F13: duplicate
+ * (userId, dateKey) rows dedup to ONE
+ * day — the copy with the highest
+ * clamped count wins, ties keep the
+ * latest updatedAtMillis. A duplicated
+ * row (merged / re-synced list) fed
+ * header totals, day counts and the
+ * Stats active/average twice. Order
+ * of first appearance is preserved.
+ * Pure.
+ */
+internal fun dedupHistoryDays(
+    days: List<DailyCountEntity>
+): List<DailyCountEntity> {
+    val best = linkedMapOf<Pair<String, String>,
+        DailyCountEntity>()
+    for (day in days) {
+        val key = day.userId to day.dateKey
+        val previous = best[key]
+        if (previous == null ||
+            boundedDisplayCount(day.count) >
+            boundedDisplayCount(previous.count) ||
+            (boundedDisplayCount(day.count) ==
+                boundedDisplayCount(previous.count) &&
+                day.updatedAtMillis >
+                previous.updatedAtMillis)
+        ) {
+            best[key] = day
+        }
+    }
+    return best.values.toList()
+}
+
 fun groupHistoryDays(
     days: List<DailyCountEntity>,
     today: LocalDate = LocalDate.now()
 ): Pair<LinkedHashMap<YearMonth, MutableList<DailyCountEntity>>, List<DailyCountEntity>> {
     val months = linkedMapOf<YearMonth, MutableList<DailyCountEntity>>()
     val ungrouped = mutableListOf<DailyCountEntity>()
-    for (day in days) {
+    for (day in dedupHistoryDays(days)) {
         // Round 42 Area A F3: length-10 judge before
         // parse; mega keys fall to the flat rows.
         // Round 63 Area A F10: the stats
@@ -141,13 +175,23 @@ fun buildHistoryListItems(
     expandedWeeks: Set<HistoryWeekKey>,
     currentYear: Int
 ): List<HistoryListItem> {
+    // Round 64 Area A F13: dedup here
+    // too — a caller handing a raw
+    // (ungrouped-by-groupHistoryDays)
+    // map must not double-count a
+    // duplicate dateKey in headers.
+    val dedupedMonths = monthsMap.mapValues {
+        (_, monthDays) -> dedupHistoryDays(monthDays)
+    }
+    val dedupedUngrouped =
+        dedupHistoryDays(ungroupedDays)
     return buildList {
-        val yearsDesc = monthsMap.keys.map { it.year }.distinct().sortedDescending()
+        val yearsDesc = dedupedMonths.keys.map { it.year }.distinct().sortedDescending()
         for (year in yearsDesc) {
-            val monthsInYear = monthsMap.keys.filter { it.year == year }.sortedDescending()
+            val monthsInYear = dedupedMonths.keys.filter { it.year == year }.sortedDescending()
             if (year == currentYear) {
                 for (yearMonth in monthsInYear) {
-                    addMonth(yearMonth, monthsMap.getValue(yearMonth), expandedMonths, expandedWeeks)
+                    addMonth(yearMonth, dedupedMonths.getValue(yearMonth), expandedMonths, expandedWeeks)
                 }
             } else {
                 // Round 41 Area A F4: header sums use
@@ -158,7 +202,7 @@ fun buildHistoryListItems(
                     saturatingAddLong(
                         acc,
                         historyHeaderTotal(
-                            monthsMap.getValue(yearMonth)
+                            dedupedMonths.getValue(yearMonth)
                         )
                     )
                 }
@@ -166,12 +210,12 @@ fun buildHistoryListItems(
                 add(HistoryListItem.YearHeader(year, yearTotal, monthsInYear.size, expanded))
                 if (expanded) {
                     for (yearMonth in monthsInYear) {
-                        addMonth(yearMonth, monthsMap.getValue(yearMonth), expandedMonths, expandedWeeks)
+                        addMonth(yearMonth, dedupedMonths.getValue(yearMonth), expandedMonths, expandedWeeks)
                     }
                 }
             }
         }
-        ungroupedDays.forEach { add(HistoryListItem.Day(it)) }
+        dedupedUngrouped.forEach { add(HistoryListItem.Day(it)) }
     }
 }
 

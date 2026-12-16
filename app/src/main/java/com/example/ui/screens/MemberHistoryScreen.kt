@@ -76,7 +76,11 @@ fun MemberHistoryScreen(
 
     val currentYearMonth = remember(currentDate) { YearMonth.from(currentDate) }
     val sortedDays = remember(days) { days.sortedByDescending { it.dateKey } }
-    val (monthsMap, ungroupedDays) = remember(sortedDays) { groupHistoryDays(sortedDays) }
+    // Round 64 Area A F13: same-date
+    // grouping as the year level.
+    val (monthsMap, ungroupedDays) = remember(sortedDays, currentDate) {
+        groupHistoryDays(sortedDays, currentDate)
+    }
 
     var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
     var expandedYears by remember { mutableStateOf(setOf<Int>()) }

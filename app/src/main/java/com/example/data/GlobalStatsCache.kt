@@ -696,6 +696,31 @@ object GlobalStatsCache {
                     "delivery-failed", "returned",
                     "refused", "superseded",
                     "wiped",
+                    // Round 64 Area A F2: the
+                    // remaining not-sent words
+                    // (snake/kebab twins where
+                    // the phrase has one) — each
+                    // read as SENT and could
+                    // suppress a real announce.
+                    "not yet delivered",
+                    "not_yet_delivered",
+                    "not-yet-delivered",
+                    "yet to send", "yet_to_send",
+                    "yet-to-send", "to be sent",
+                    "to_be_sent", "to-be-sent",
+                    "awaiting delivery",
+                    "awaiting_delivery",
+                    "awaiting-delivery",
+                    "pending delivery",
+                    "pending_delivery",
+                    "pending-delivery",
+                    "in queue", "in_queue",
+                    "in-queue", "deactivated",
+                    "offline", "unavailable",
+                    "skipped", "dropped", "lost",
+                    "stale", "invalid", "error",
+                    "unknown", "coming soon",
+                    "coming_soon", "coming-soon",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"
@@ -776,7 +801,13 @@ object GlobalStatsCache {
             "announcedMilestones",
             "announced_milestones",
             "announced-milestones",
-            "sent_milestone", "sent-milestone"
+            "sent_milestone", "sent-milestone",
+            // Round 64 Area A F1: singular
+            // camel twins name the same set.
+            "sentMilestone",
+            "announcedMilestone",
+            "announced_milestone",
+            "announced-milestone"
         )) {
             val raw = data[key] ?: continue
             // Round 56 Area A F7: a string/number
@@ -887,7 +918,17 @@ object GlobalStatsCache {
         // shadowed a good twin beside it.
         val totalCount = listOf(
             "totalCount", "total_count",
-            "total-count"
+            "total-count",
+            // Round 64 Area A F1: grand /
+            // global / Durood total twins
+            // (snake/kebab too), first
+            // VALID wins like canonical.
+            "grandTotal", "grand_total",
+            "grand-total", "globalTotal",
+            "global_total", "global-total",
+            "totalDurood", "total_durood",
+            "total-durood", "duroodCount",
+            "durood_count", "durood-count"
         ).firstNotNullOfOrNull { key ->
             parseNonNegativeLong(
                 data[key], MAX_GLOBAL_TOTAL_COUNT
@@ -899,7 +940,15 @@ object GlobalStatsCache {
             // Round 63 Area A F1: totalUsers
             // names the same count.
             "totalUsers", "total_users",
-            "total-users"
+            "total-users",
+            // Round 64 Area A F1: users /
+            // total-user / member count
+            // twins (snake/kebab too).
+            "usersCount", "users_count",
+            "users-count", "totalUserCount",
+            "total_user_count",
+            "total-user-count", "memberCount",
+            "member_count", "member-count"
         ).firstNotNullOfOrNull { key ->
             parseNonNegativeLong(
                 data[key], MAX_GLOBAL_USER_COUNT
@@ -934,9 +983,25 @@ object GlobalStatsCache {
             "updatedAtMillis",
             "updated_at_millis",
             "updated-at-millis",
-            "updated_at", "updated-at"
+            "updated_at", "updated-at",
+            // Round 64 Area A F1: updatedAt /
+            // lastUpdatedAt / updated name
+            // the same stamp (snake/kebab
+            // twins too); a Firestore
+            // Timestamp / Date value reads
+            // as its millis, bounded-valid
+            // first like canonical.
+            "updatedAt", "lastUpdatedAt",
+            "last_updated_at",
+            "last-updated-at", "updated"
         ).firstNotNullOfOrNull { key ->
-            parseNonNegativeLong(data[key])?.let {
+            val rawStamp = when (val raw = data[key]) {
+                is com.google.firebase.Timestamp ->
+                    raw.toDate().time
+                is Date -> raw.time
+                else -> parseNonNegativeLong(raw)
+            }
+            rawStamp?.let {
                 boundedServerUpdatedAtMillis(
                     it, updatedBoundBase
                 )

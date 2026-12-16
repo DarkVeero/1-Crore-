@@ -285,6 +285,24 @@ object MilestoneBadgeManager {
                 .replace('\u2219', ';')
                 .replace('\u22C5', ';')
                 .replace('\u2043', ';')
+                // Round 64 Area A F10: the
+                // remaining colon twins
+                // (modifier letter / two-dot
+                // punctuation / runic single
+                // punctuation / Syriac
+                // supralinear colon) parse
+                // like ':'.
+                .replace('\u02D1', ':')
+                .replace('\u205A', ':')
+                .replace('\u16EC', ':')
+                .replace('\u0703', ':')
+                // Arrow entry separators are
+                // unambiguous, like ';'.
+                .replace('\u2192', ';')
+                .replace('\u2190', ';')
+                .replace('\u2194', ';')
+                .replace('\u21D2', ';')
+                .replace('\u27A1', ';')
                 // Unicode-space padding (NBSP /
                 // em / ogham / ideographic and
                 // kin — trim() misses NBSP)
@@ -317,6 +335,29 @@ object MilestoneBadgeManager {
                         // the same tier-label
                         // lookahead.
                         "[,\\uFF0C\\u060C\\u3001 ]" +
+                            "(?=\\s*[0-9]{1,3}\\s*:)"
+                    ),
+                    ";"
+                )
+                // Round 64 Area A F10: slash /
+                // underscore / hyphen / dot /
+                // tab and the dot-leader /
+                // small-full-stop /
+                // ideographic-full-stop /
+                // Urdu-full-stop entry
+                // separators separate ONLY
+                // under the same tier-label
+                // lookahead — inside the
+                // millis, dot/underscore are
+                // grouping (the grouped judge
+                // preserves the stamp, a
+                // decimal shape still
+                // rejects there).
+                .replace(
+                    Regex(
+                        "[/_\\-.\\t\\u2024" +
+                            "\\uFE52\\u3002" +
+                            "\\u06D4]" +
                             "(?=\\s*[0-9]{1,3}\\s*:)"
                     ),
                     ";"

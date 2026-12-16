@@ -536,7 +536,15 @@ private fun computeCurrentStreak(
         profile?.dailyTarget
             ?: DuroodRepository.DEFAULT_DAILY_TARGET
     ).toLong()
-    val byDate = days.associateBy { it.dateKey }
+    // Round 64 Area A F12: duplicate
+    // dateKey rows judge as ONE day
+    // (highest clamped count, latest
+    // stamp on a tie — the History
+    // dedup), never last-copy-wins by
+    // list order.
+    val byDate = com.example.ui.screens
+        .dedupHistoryDays(days)
+        .associateBy { it.dateKey }
     // Round 2 Area A P3-11: judge each day by the target recorded
     // FOR THAT DAY (R4-C9), like History — raising today's target
     // used to retroactively break a streak earned at the old
@@ -763,11 +771,18 @@ data class MainUiState(
     // consistent with backup/cloud/heal judges).
     private val validStatsDays:
         List<DailyCountEntity> by lazy {
-            allDays.filter {
-                BackupCodec.isValidDateKey(
-                    it.dateKey, currentDate
-                )
-            }
+            // Round 64 Area A F12:
+            // duplicate dateKey rows count
+            // ONCE in active/best/average
+            // (the History dedup: highest
+            // clamped count wins).
+            com.example.ui.screens
+                .dedupHistoryDays(allDays)
+                .filter {
+                    BackupCodec.isValidDateKey(
+                        it.dateKey, currentDate
+                    )
+                }
         }
     val activeDaysCount: Int by lazy {
         validStatsDays.count {
@@ -787,10 +802,19 @@ data class MainUiState(
         // Long.MAX day poisoned the average raw.
         if (activeDaysCount == 0) 0L
         else boundedDisplayCount(
-            (validStatsDays.sumOf {
-                boundedDisplayCount(it.count)
-            } +
-                activeDaysCount / 2) / activeDaysCount
+            // Round 64 Area A F12: the
+            // clamped-day sum saturates —
+            // a duplicate/corrupt-heavy
+            // list wrapped sumOf past
+            // Long.MAX and the average
+            // went negative before the
+            // display clamp.
+            (validStatsDays.fold(0L) { acc, day ->
+                saturatingAddLong(
+                    acc, boundedDisplayCount(day.count)
+                )
+            } + activeDaysCount / 2) /
+                activeDaysCount
         )
     }
     val currentStreak: Int by lazy { computeCurrentStreak(allDays, profile, currentDate) }

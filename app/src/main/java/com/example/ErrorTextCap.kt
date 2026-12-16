@@ -395,13 +395,51 @@ internal fun stripInvisibleNameChars(text: String): String {
             }
             result
         }
+        // Round 64 Area A F11: the NEXT
+        // base judges past any combining
+        // marks (airaab) and further
+        // boundary invisibles riding
+        // before it, like the previous
+        // base above — "Ali<invisible>
+        // <airaab>Rza" joined the words
+        // because the immediate next
+        // code point was a mark, not a
+        // letter. A mark/invisible run
+        // with no letter/digit after it
+        // (edge / space next) still
+        // strips plain.
+        val nextBaseIsLetterOrDigit = run {
+            var idx = i + len
+            var result = false
+            while (idx < text.length) {
+                val nextCp =
+                    Character.codePointAt(text, idx)
+                val nextType =
+                    Character.getType(nextCp)
+                if (nextType == Character
+                        .NON_SPACING_MARK.toInt() ||
+                    nextType == Character
+                        .ENCLOSING_MARK.toInt() ||
+                    nextType == Character
+                        .COMBINING_SPACING_MARK
+                        .toInt() ||
+                    isBoundaryInvisibleNameCodePoint(
+                        nextCp
+                    )
+                ) {
+                    idx += Character.charCount(nextCp)
+                    continue
+                }
+                result = Character
+                    .isLetterOrDigit(nextCp)
+                break
+            }
+            result
+        }
         if (isBoundaryInvisibleNameCodePoint(cp) &&
             out.isNotEmpty() &&
             prevBaseIsLetterOrDigit &&
-            i + len < text.length &&
-            Character.isLetterOrDigit(
-                Character.codePointAt(text, i + len)
-            )
+            nextBaseIsLetterOrDigit
         ) {
             // Round 62 Area A F8: boundary
             // space-convert (see the predicate).

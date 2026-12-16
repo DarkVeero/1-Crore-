@@ -487,7 +487,17 @@ class DriveVersionJsonUpdateSource(
                     // buildNumber names the same
                     // code (snake/kebab twins).
                     "buildNumber", "build_number",
-                    "build-number"
+                    "build-number",
+                    // Round 64 Area A F5:
+                    // buildCode / appVersionCode
+                    // / releaseCode name the
+                    // same code (twins too).
+                    "buildCode", "build_code",
+                    "build-code", "appVersionCode",
+                    "app_version_code",
+                    "app-version-code",
+                    "releaseCode", "release_code",
+                    "release-code"
                 ).firstNotNullOfOrNull { key ->
                     BackupCodec.boundedInt(
                         obj, key, 1..Int.MAX_VALUE
@@ -519,7 +529,14 @@ class DriveVersionJsonUpdateSource(
                 // the whole update.
                 val versionName = listOf(
                     "versionName", "version_name",
-                    "version-name"
+                    "version-name",
+                    // Round 64 Area A F5:
+                    // appVersion / releaseName
+                    // name the same label
+                    // (twins too, first valid).
+                    "appVersion", "app_version",
+                    "app-version", "releaseName",
+                    "release_name", "release-name"
                 ).firstNotNullOfOrNull { key ->
                     capUpdateText(
                         singleLineDisplayText(
@@ -550,7 +567,19 @@ class DriveVersionJsonUpdateSource(
                     // Round 62 Area A F10: kebab
                     // twins, same first-valid judge.
                     "apk-url", "download-url",
-                    "apk-download-url"
+                    "apk-download-url",
+                    // Round 64 Area A F5: link /
+                    // file / release / update
+                    // URL twins (snake/kebab
+                    // too, first valid wins).
+                    "apkLink", "apk_link",
+                    "apk-link", "downloadLink",
+                    "download_link",
+                    "download-link", "fileUrl",
+                    "file_url", "file-url",
+                    "releaseUrl", "release_url",
+                    "release-url", "updateUrl",
+                    "update_url", "update-url"
                 ).firstNotNullOfOrNull { key ->
                     boundedTrimmedDownloadUrl(
                         obj.optString(key, "")
@@ -572,7 +601,14 @@ class DriveVersionJsonUpdateSource(
                     "whatsNew", "whats_new",
                     "whats-new", "changeLog",
                     "change_log", "change-log",
-                    "notes"
+                    "notes",
+                    // Round 64 Area A F5:
+                    // updateNotes / changes /
+                    // description name the same
+                    // text (twins too).
+                    "updateNotes", "update_notes",
+                    "update-notes", "changes",
+                    "description"
                 ).firstNotNullOfOrNull { key ->
                     capUpdateText(
                         stripUrlFormatControls(
@@ -604,7 +640,16 @@ class DriveVersionJsonUpdateSource(
                             setOf(
                                 "true", "yes", "1",
                                 "forced", "mandatory",
-                                "critical"
+                                "critical",
+                                // Round 64 Area A
+                                // F5: required /
+                                // must / y / on /
+                                // enabled / force /
+                                // urgent values
+                                // force too.
+                                "required", "must",
+                                "y", "on", "enabled",
+                                "force", "urgent"
                             )
                         is JSONObject -> listOf(
                             "value", "enabled",
@@ -627,7 +672,19 @@ class DriveVersionJsonUpdateSource(
                     "isCritical", "is-critical",
                     "critical_update",
                     "criticalUpdate",
-                    "critical-update"
+                    "critical-update",
+                    // Round 64 Area A F5:
+                    // mustUpdate / updateRequired
+                    // / isRequired / compulsory
+                    // name the same flag
+                    // (twins too).
+                    "mustUpdate", "must_update",
+                    "must-update",
+                    "updateRequired",
+                    "update_required",
+                    "update-required",
+                    "isRequired", "is_required",
+                    "is-required", "compulsory"
                 ).any { forcedFlag(obj.opt(it)) }
                 // Round 1 U-P2-3: expected release fingerprint. A malformed
                 // value is ignored (null) instead of failing the whole check,
@@ -655,7 +712,19 @@ class DriveVersionJsonUpdateSource(
                     "certificateSha256",
                     "certificate_sha256",
                     "certificate-sha256",
-                    "certificate_sha_256"
+                    "certificate_sha_256",
+                    // Round 64 Area A F5: sha /
+                    // checksum / hash / apkHash
+                    // / digest / fileSha256
+                    // name the same digest
+                    // (twins too, first valid).
+                    "sha", "checksum", "hash",
+                    "apkHash", "apk_hash",
+                    "apk-hash", "digest",
+                    "fileSha256", "file_sha256",
+                    "file-sha256",
+                    "file_sha_256",
+                    "file-sha-256"
                 ).firstNotNullOfOrNull { key ->
                     // Round 62 Area A F10: format
                     // controls (an RLO riding the
@@ -741,14 +810,32 @@ class DriveVersionJsonUpdateSource(
                                         "[0-9a-f]{2}" +
                                             "([_." +
                                             "\u00A0\t" +
-                                            "\u3000\uFF1A]" +
+                                            "\u3000\uFF1A" +
+                                            // Round 64
+                                            // Area A F6:
+                                            // slash /
+                                            // pipe /
+                                            // semi /
+                                            // comma /
+                                            // middot /
+                                            // en-dash
+                                            // pair
+                                            // separators
+                                            // (exact
+                                            // 32-pair
+                                            // shape
+                                            // only).
+                                            "/|;,\u00B7" +
+                                            "\u2013]" +
                                             "[0-9a-f]{2}){31}"
                                     )
                                 ) -> candidate.replace(
                                     Regex(
                                         "[_." +
                                             "\u00A0\t" +
-                                            "\u3000\uFF1A]"
+                                            "\u3000\uFF1A" +
+                                            "/|;,\u00B7" +
+                                            "\u2013]"
                                     ),
                                     ""
                                 )
@@ -756,13 +843,36 @@ class DriveVersionJsonUpdateSource(
                                     Regex(
                                         "[0-9a-f]{8}" +
                                             "([:_." +
-                                            " \u00A0\t-]" +
+                                            " \u00A0\t-" +
+                                            // Round 64
+                                            // Area A F6:
+                                            // the same
+                                            // separators
+                                            // in the
+                                            // 8-group
+                                            // print,
+                                            // plus the
+                                            // fullwidth
+                                            // colon
+                                            // (folded
+                                            // to ':'
+                                            // above) and
+                                            // ideographic
+                                            // space.
+                                            "/|;,\u00B7" +
+                                            "\u2013" +
+                                            "\uFF1A" +
+                                            "\u3000]" +
                                             "[0-9a-f]{8}){7}"
                                     )
                                 ) -> candidate.replace(
                                     Regex(
                                         "[:_." +
-                                            " \u00A0\t-]"
+                                            " \u00A0\t-" +
+                                            "/|;,\u00B7" +
+                                            "\u2013" +
+                                            "\uFF1A" +
+                                            "\u3000]"
                                     ),
                                     ""
                                 )
@@ -808,7 +918,20 @@ class DriveVersionJsonUpdateSource(
                     "apkSize", "apk_size", "apk-size",
                     "fileSizeBytes",
                     "file_size_bytes",
-                    "file-size-bytes"
+                    "file-size-bytes",
+                    // Round 64 Area A F5: size /
+                    // fileSize / downloadSize /
+                    // contentLength name the
+                    // same size (twins too,
+                    // first valid wins).
+                    "size", "fileSize",
+                    "file_size", "file-size",
+                    "downloadSize",
+                    "download_size",
+                    "download-size",
+                    "contentLength",
+                    "content_length",
+                    "content-length"
                 ).firstNotNullOfOrNull { key ->
                     BackupCodec.boundedLong(
                         obj, key,

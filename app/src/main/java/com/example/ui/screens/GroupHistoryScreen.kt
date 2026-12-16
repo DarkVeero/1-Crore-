@@ -568,7 +568,11 @@ fun GroupHistoryScreen(
             !date.isBefore(tabStart) && !date.isAfter(tabEnd)
         }
     }
-    val (monthsMap, ungroupedDays) = remember(visibleDays) { groupHistoryDays(visibleDays) }
+    // Round 64 Area A F13: same-date
+    // grouping as the year level.
+    val (monthsMap, ungroupedDays) = remember(visibleDays, currentDate) {
+        groupHistoryDays(visibleDays, currentDate)
+    }
 
     var expandedMonths by remember { mutableStateOf(setOf(currentYearMonth)) }
     var expandedYears by remember { mutableStateOf(setOf<Int>()) }

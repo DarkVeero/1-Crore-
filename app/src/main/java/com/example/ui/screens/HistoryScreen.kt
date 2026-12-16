@@ -151,7 +151,16 @@ fun HistoryScreen(
     val currentYearMonth = remember(uiState.currentDate) { YearMonth.from(uiState.currentDate) }
     // Fix 313: grouping lives in HistoryGrouping.kt now (shared with the
     // group member history screen) — Year → Month → Week → Day.
-    val (monthsMap, ungroupedDays) = remember(sortedDays) { groupHistoryDays(sortedDays) }
+    // Round 64 Area A F13: grouping
+    // judges the SAME currentDate the
+    // year level below uses — the
+    // LocalDate.now() default could
+    // disagree at a midnight / clock
+    // boundary and group a day the
+    // current-year level then hid.
+    val (monthsMap, ungroupedDays) = remember(sortedDays, uiState.currentDate) {
+        groupHistoryDays(sortedDays, uiState.currentDate)
+    }
 
     // Fix 243: only the current month stays open; past months collapse to
     // one row each. Fix 313 adds the year level (past years collapse to

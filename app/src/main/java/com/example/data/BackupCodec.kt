@@ -214,23 +214,73 @@ object BackupCodec {
         // rejected whole (the date/id/tag
         // judges and the grouped-integer
         // parse all read this span).
-        fun isPadding(ch: Char): Boolean =
-            ch.isWhitespace() ||
-                ch == '\u00A0' || ch == '\u202F' ||
-                ch == '\u3000' || ch == '\uFEFF'
+        // Round 64 Area A F7: figure
+        // space (U+2007, non-breaking so
+        // Char.isWhitespace misses it)
+        // plus Cf / Mn / tag invisibles
+        // pad like NBSP — a date / id /
+        // app tag / integer padded with
+        // them kept the padding in the
+        // span and rejected whole. The
+        // scan is code-point based so a
+        // tag surrogate pair crosses
+        // whole; internal marks (airaab
+        // on a base inside the span) are
+        // untouched.
+        fun isPadding(cp: Int): Boolean {
+            val type = Character.getType(cp)
+            return Character.isWhitespace(cp) ||
+                Character.isSpaceChar(cp) ||
+                type == Character.FORMAT.toInt() ||
+                type ==
+                Character.NON_SPACING_MARK.toInt() ||
+                cp in 0xE0000..0xE0FFF
+        }
         var first = 0
-        while (first < raw.length &&
-            isPadding(raw[first])
-        ) {
-            first++
+        while (first < raw.length) {
+            val cp = Character.codePointAt(raw, first)
+            if (!isPadding(cp)) break
+            first += Character.charCount(cp)
         }
         if (first >= raw.length) return ""
-        var last = raw.length - 1
-        while (last > first && isPadding(raw[last])) {
-            last--
+        var last = raw.length
+        while (last > first) {
+            val cp = Character.codePointBefore(raw, last)
+            if (!isPadding(cp)) break
+            // A trailing Mn run riding a
+            // real base is airaab, not
+            // padding — never strip it
+            // (an Arabic word ending in
+            // tanwin keeps its mark).
+            // Only an orphan Mn run (no
+            // letter/digit before it)
+            // crosses as padding.
+            if (Character.getType(cp) ==
+                Character.NON_SPACING_MARK.toInt()
+            ) {
+                var before = last -
+                    Character.charCount(cp)
+                var ridesBase = false
+                while (before > first) {
+                    val prevCp = Character
+                        .codePointBefore(raw, before)
+                    if (Character.getType(prevCp) !=
+                        Character
+                            .NON_SPACING_MARK.toInt()
+                    ) {
+                        ridesBase = Character
+                            .isLetterOrDigit(prevCp)
+                        break
+                    }
+                    before -= Character
+                        .charCount(prevCp)
+                }
+                if (ridesBase) break
+            }
+            last -= Character.charCount(cp)
         }
-        if (last - first + 1 > maxSpanChars) return null
-        return raw.substring(first, last + 1)
+        if (last - first > maxSpanChars) return null
+        return raw.substring(first, last)
     }
 
     /**
@@ -365,6 +415,20 @@ object BackupCodec {
                     ch == '\u02BC' || ch == '\u2018' ||
                     ch == '\uFF3F' || ch == '\u2032' ||
                     ch == '\u02B9' ||
+                    // Round 64 Area A F7: dot /
+                    // middot / bullet / double
+                    // prime / low line / wavy
+                    // low line group like the
+                    // comma — "1.000" / "1\u00B7000"
+                    // rejected whole. Group-
+                    // size validation still
+                    // refuses a decimal shape
+                    // ("1.5" / "1\u00B75").
+                    ch == '.' || ch == '\u00B7' ||
+                    ch == '\u2022' ||
+                    ch == '\u2033' ||
+                    ch == '\u2017' ||
+                    ch == '\uFE4D' ||
                     ch == '\u1680' ||
                     ch in '\u2000'..'\u200A' ||
                     ch == '\u205F' ||
@@ -1750,8 +1814,27 @@ object BackupCodec {
             // and recognised structure means a
             // NON-NULL section (or the app
             // tag) from here on.
-            if (root.has("dailyCounts") &&
-                root.isNull("dailyCounts")
+            // Round 64 Area A F8: the same
+            // present-but-NULL corruption
+            // in any other section the
+            // encoder writes (profile /
+            // customCounters / groups /
+            // groupDailyLedger / app /
+            // version) fails the gate too
+            // — decode read each as absent
+            // and a valid dailyCounts
+            // beside it passed an empty /
+            // partial restore as success.
+            // Encode never writes a null
+            // section (absent instead).
+            if (listOf(
+                    "dailyCounts", "profile",
+                    "customCounters", "groups",
+                    "groupDailyLedger", "app",
+                    "version"
+                ).any { key ->
+                    root.has(key) && root.isNull(key)
+                }
             ) {
                 return Result.failure(
                     IllegalArgumentException(
