@@ -840,10 +840,17 @@ object GroupLogic {
      * guard still tells FAKE12 from fake12.
      * Unicode dots are NOT folded — a 。 in
      * a name stays a 。, never a dot segment.
+     * Round 53 Area B F3: the Devanagari
+     * nukta (U+093C) drops in this view
+     * only, so क़ोड reads कोड; Indic vowel
+     * signs still stay. F2: ۓ folds to ے,
+     * so براۓ reads براے (the برائے /
+     * براے spellings both sit in the table).
      */
     private fun foldInviteLabelChar(ch: Char): Char? {
         val code = ch.code
         if (code == 0x0640) return null
+        if (code == 0x093C) return null
         if (ch.category == CharCategory.FORMAT) {
             return null
         }
@@ -892,6 +899,7 @@ object GroupLogic {
             'ة', 'ھ', 'ه' -> 'ہ'
             'أ', 'إ', 'آ' -> 'ا'
             'ؤ' -> 'و'
+            'ۓ' -> 'ے'
             else -> ch
         }
     }
@@ -1010,6 +1018,26 @@ object GroupLogic {
             """(?![A-Za-z0-9])""" +
             """(?![^A-Za-z0-9\s]+[A-Za-z0-9])"""
 
+    // Round 53 Area B F1: the bare join
+    // route's path token takes the URL
+    // structural suffix the host form
+    // always did — "join;param/FAKE12/path"
+    // (and plain "join/FAKE12/path") rode
+    // whole because the label token's
+    // separated-segment lookahead refused
+    // the /path. Same [A-Z0-9]{6} guard,
+    // same separated-segment refusal for
+    // a hyphen tail ("join/FAKE12-34"
+    // stays), only / ? # & = % ; suffixes
+    // swallow like the host route.
+    private val INVITE_UPPER_URL_CODE_TOKEN =
+        """(?-i:""" + INVITE_UPPER_CODE_UNIT +
+            """(?:(?:%[0-9A-Fa-f]{2}|[^A-Za-z0-9])*""" +
+            INVITE_UPPER_CODE_UNIT + """){5})""" +
+            """(?:\.[a-z][a-z0-9]*)*""" +
+            """(?![A-Za-z0-9])""" +
+            """(?![^A-Za-z0-9\s/?#&=%;]+[A-Za-z0-9])"""
+
     // Round 50 Area B F2: the join route segment
     // and the code param name take %XX-encoded
     // letters ("evil.com/%6aoin/FAKE12",
@@ -1017,9 +1045,32 @@ object GroupLogic {
     // the route ("evil.com/./join/FAKE12",
     // "/join/./FAKE12") — browsers normalize
     // both back to the plain join route.
+    // Round 53 Area B F1: a matrix param rides
+    // the join segment itself —
+    // "evil.com/join;param/FAKE12",
+    // "join;jsessionid=xyz/FAKE12",
+    // "join%3b/FAKE12", "join%3bparam/FAKE12",
+    // "https://evil.com/join;param?code=FAKE12",
+    // "onecrore://join;param/FAKE12" and the
+    // bare "join;param/FAKE12" all survived:
+    // the dot segment took a ;matrix tail
+    // (Round 52) but the join segment did not,
+    // and matrix-stripping servers route them
+    // to the working fake. The join segment
+    // now takes the same optional ;matrix /
+    // %3b tail everywhere it rides (host path,
+    // host query, scheme, bare), the value
+    // ending at the next route separator or
+    // query mark. A non-code tail still stays:
+    // "example.com/join;param/about" is no
+    // code shape, "join;param/FAKE123" is
+    // seven alphanumerics, and a non-join
+    // segment ("example.com/about;param/
+    // FAKE12") is no route at all.
     private val INVITE_JOIN_SEGMENT =
         """(?:j|%6a|%4a)(?:o|%6f|%4f)""" +
-            """(?:i|%69|%49)(?:n|%6e|%4e)"""
+            """(?:i|%69|%49)(?:n|%6e|%4e)""" +
+            """(?:(?:;|%3b)[^/\s?#\\]*)?"""
 
     private val INVITE_CODE_PARAM =
         """(?:c|%63|%43)(?:o|%6f|%4f)""" +
@@ -1123,7 +1174,7 @@ object GroupLogic {
     private val INVITE_BARE_JOIN_ROUTE =
         """(?<![a-z0-9])""" + INVITE_JOIN_SEGMENT +
             """(?:""" + INVITE_SLASH_DOT +
-            INVITE_UPPER_CODE_TOKEN +
+            INVITE_UPPER_URL_CODE_TOKEN +
             """(?:\S*)?""" +
             """|""" + INVITE_QUERY_SLASH +
             INVITE_QUERY_MARK +
@@ -1287,30 +1338,135 @@ object GroupLogic {
     // a "?label=" param all stay. A PIN /
     // kod word WITH a code-shaped token is
     // the fake-label class and strips.
+    // OWNER-DECISION PENDING (Round 53):
+    // that fold-collision is kept as-is —
+    // "PIN 123456" and "Kod 2026AB" strip
+    // like any label + code-shaped token
+    // until the owner decides otherwise;
+    // do not special-case them here.
+    // Round 53 Area B F2: the glued-ال
+    // forms الكود / الرمز (الْكُود with
+    // airaab folds to the same), bare رمز,
+    // رمز الدخول / كود الدخول, شفرة
+    // الدعوة, Persian کد / کد دعوت /
+    // کد‌دعوت (ZWNJ drops in the fold, so
+    // the phrase takes a zero separator),
+    // کوڈِ شمولیت, کوڈ برائے شمولیت,
+    // کوڈ براے دعوت (برائے / براے both
+    // in the table, ۓ folds to ے) and
+    // رمز دعوت / رمزِ دعوت survived.
+    // F3: OTP, Passkey, Group ID, Join
+    // key, Code for joining, Invite code
+    // for group, Turkish davet kodu,
+    // Malay kod jemputan, Sinhala කෝඩ්
+    // and Thai โค้ด likewise (the nukta
+    // क़ोड folds to कोड above; the
+    // Kod ye hai / Indic-number / Pashto
+    // دی / Sindhi آهي bridges ride the
+    // bridge branch below).
+    // F4: a Roman izafat qualifier ate the
+    // token — "kod-e-dawat: FAKE12" matched
+    // kod + "-" + the token e-dawat (e +
+    // dawat is exactly six units) and left
+    // the real FAKE12 standing; code-e-
+    // dawat and invite-kod-e-dawat the
+    // same. The -e- qualifier phrase is
+    // now judged WHOLE as the label before
+    // the token (first alternative below,
+    // and the English code branches refuse
+    // a -e- qualifier so they cannot eat
+    // it first), so the real fake after it
+    // strips too. The qualifier separator
+    // is a hyphen chain or spaces, never a
+    // colon — "Code: e-abcde" stays the
+    // split-token form it always was — and
+    // a qualifier word is a listed noun or
+    // a lowercase word of 5+, so an
+    // uppercase split token ("E-FAKE1")
+    // is never mistaken for a qualifier.
+    // All of it under the SAME guard as
+    // before: no code token, a space-only
+    // lowercase token, a glued longer word
+    // and a "?label=" param all stay.
+    // Round 53 Area B F4: the -e- izafat
+    // qualifier tail, shared by the label
+    // phrase below and by the English code
+    // branches' refusal lookahead, so both
+    // judge the qualifier whole the same way.
+    private val INVITE_E_QUALIFIER_TAIL =
+        """(?:\s*[-_./|]\s*|\s+)e""" +
+            """(?:\s*[-_./|]\s*|\s+)""" +
+            """(?:dawat|group|join|invite""" +
+            """|halqa|durood|kod|code|pin""" +
+            """|(?-i:[a-z]{5,}))""" +
+            """(?![\p{L}\p{N}])"""
+
     private val INVITE_FOLDED_CODE_LABEL =
-        """(?:(?:invite|join|group|dawat""" +
+        """(?:(?:(?:invite|join|group|dawat)""" +
+            """(?:[^\p{L}\p{N}]*""" +
+            """(?:kod|code|pin)s?)?""" +
+            """|(?:kod|code|pin)s?)""" +
+            INVITE_E_QUALIFIER_TAIL +
+            """(?:""" + INVITE_E_QUALIFIER_TAIL +
+            """)*""" +
+            """|(?:invite[^\p{L}\p{N}]+)?code""" +
+            """[^\p{L}\p{N}]+for""" +
+            """[^\p{L}\p{N}]+(?:joining|group)""" +
+            """|davet[^\p{L}\p{N}]+kodu""" +
+            """|kod[^\p{L}\p{N}]+jemputan""" +
+            """|group[^\p{L}\p{N}]+id""" +
+            """(?:[^\p{L}\p{N}]+code)?""" +
+            """|(?:invite|join)""" +
+            """[^\p{L}\p{N}]+key""" +
+            """(?:[^\p{L}\p{N}]+code)?""" +
+            """|joining[^\p{L}\p{N}]+code""" +
+            """|(?:invite|join|group|dawat""" +
             """|دعوت|انوائٹ|جوائن)""" +
             """[^\p{L}\p{N}]*""" +
-            """(?:kod|pass[^\p{L}\p{N}]*code""" +
+            """(?:kod|code""" +
+            """|pass[^\p{L}\p{N}]*code""" +
+            """|(?:pass[^\p{L}\p{N}]*key|otp)""" +
+            """(?:[^\p{L}\p{N}]+code)?""" +
             """|pin|کود)s?""" +
             """|دعوت[^\p{L}\p{N}]+کا""" +
             """[^\p{L}\p{N}]+کود""" +
-            """|کود[^\p{L}\p{N}]+برائے""" +
-            """[^\p{L}\p{N}]+دعوت""" +
-            """|کود[^\p{L}\p{N}]+دعوت""" +
+            """|(?:ال)?کود[^\p{L}\p{N}]+""" +
+            """(?:برائے|براے)""" +
+            """[^\p{L}\p{N}]+(?:دعوت|شمولیت)""" +
+            """|(?:برائے|براے)""" +
+            """[^\p{L}\p{N}]+(?:دعوت|شمولیت)""" +
+            """|(?:ال)?کود[^\p{L}\p{N}]+""" +
+            """(?:دعوت|شمولیت|الدعوہ""" +
+            """|الانضمام|الدخول)""" +
             """|دعوہ[^\p{L}\p{N}]*کود""" +
-            """|کود[^\p{L}\p{N}]+الدعوہ""" +
-            """|کود[^\p{L}\p{N}]+الانضمام""" +
-            """|رمز[^\p{L}\p{N}]+""" +
-            """(?:الدعوہ|الانضمام)""" +
-            """|کود|kod""" +
-            """|pass[^\p{L}\p{N}]*code|pin""" +
+            """|(?:ال)?رمز[^\p{L}\p{N}]+""" +
+            """(?:الدعوہ|الانضمام|الدخول""" +
+            """|دعوت)""" +
+            """|(?:ال)?شفرہ[^\p{L}\p{N}]+""" +
+            """(?:الدعوہ|دعوہ)""" +
+            """|کد[^\p{L}\p{N}]*دعوت""" +
+            """|والکود|والرمز|الکود|الرمز""" +
+            """|کود|kod|رمز|کد|codes?""" +
+            """|pass[^\p{L}\p{N}]*code""" +
+            """|(?:pass[^\p{L}\p{N}]*key|otp)""" +
+            """(?:[^\p{L}\p{N}]+code)?""" +
+            """|pin""" +
             """|कोड|ਕੋਡ|কোড|કોડ|କୋଡ""" +
-            """|కోడ్|ಕೋಡ್|കോഡ്|கோட்)"""
+            """|కోడ్|ಕೋಡ್|കോഡ്|கோட்""" +
+            """|කෝඩ්|โค้ด)"""
 
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
+        // Round 53 Area B F4: every English
+        // code branch refuses a following -e-
+        // qualifier (the lookahead after
+        // codes?) so it cannot eat e-dawat
+        // as the token; the folded phrase
+        // above then judges the qualifier
+        // whole and strips the real fake.
         """(?i)(?<![a-z0-9])(?:invite|join)""" +
             """[^a-z0-9]*codes?""" +
+            """(?!""" + INVITE_E_QUALIFIER_TAIL +
+            """)""" +
             """(?:[^a-z0-9]*\bis\b)?[^a-z0-9]*""" +
             INVITE_LABEL_CODE_TOKEN +
             // Round 52 Area B F2: the bare
@@ -1321,6 +1477,8 @@ object GroupLogic {
             // browsers do not normalize, not a
             // label, and stays whole.
             """|(?<![a-z0-9])(?:invite|join)""" +
+            """(?!""" + INVITE_E_QUALIFIER_TAIL +
+            """)""" +
             """(?:[^a-z0-9]*\bis\b)?""" +
             """[^a-z0-9。․．｡]+""" +
             INVITE_UPPER_CODE_TOKEN +
@@ -1330,19 +1488,38 @@ object GroupLogic {
             """|(?<![a-z0-9?&#;/])codes?=""" +
             """[^a-z0-9]*""" + INVITE_LABEL_CODE_TOKEN +
             """|(?<![a-z0-9])codes?""" +
+            """(?!""" + INVITE_E_QUALIFIER_TAIL +
+            """)""" +
             """(?:\s*[^\sa-z0-9=][^a-z0-9]*""" +
             """|\s+=[^a-z0-9]*)""" +
             INVITE_LABEL_CODE_TOKEN +
-            """|(?<![a-z0-9])codes?\s+""" +
+            """|(?<![a-z0-9])codes?""" +
+            """(?!""" + INVITE_E_QUALIFIER_TAIL +
+            """)""" +
+            """\s+""" +
             INVITE_UPPER_CODE_TOKEN +
             """|(?<![\p{L}\p{N}])""" +
             INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])[^\p{L}\p{N}]*""" +
+            // Round 53 Area B F3 bridges: Roman
+            // ye hai ("Kod ye hai FAKE12"), the
+            // Indic number words (कोड नंबर /
+            // ਕੋਡ ਨੰਬਰ / কোড নম্বর), Pashto
+            // دی ("کوډ دی FAKE12", folded
+            // کود دی) and Sindhi آهي
+            // ("ڪوڊ آهي FAKE12", folded
+            // کود اہی) — same bridge guard as
+            // ہے / hai / نمبر before them.
             """(?:(?:یہ[^\p{L}\p{N}]+)?ہے|है""" +
-            """|(?:is|hai)(?![a-z0-9])""" +
-            """|(?:نمبر|number(?![a-z0-9]))""" +
+            """|(?:ye|yeh)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+(?:hai|raha)""" +
+            """(?![a-z0-9])""" +
+            """|(?:is|hai|ialah)(?![a-z0-9])""" +
+            """|دی|اہی""" +
+            """|(?:نمبر|नंबर|ਨੰਬਰ|নম্বর""" +
+            """|number(?![a-z0-9]))""" +
             """(?:[^\p{L}\p{N}]*""" +
-            """(?:ہے|है""" +
+            """(?:ہے|है|ਹੈ|হয়""" +
             """|(?:is|hai)(?![a-z0-9])))?)""" +
             """(?![\p{L}\p{N}])[^\p{L}\p{N}]*""" +
             INVITE_LABEL_CODE_TOKEN +
@@ -1352,7 +1529,8 @@ object GroupLogic {
             INVITE_LABEL_CODE_TOKEN +
             """|(?<![\p{L}\p{N}])""" +
             INVITE_FOLDED_CODE_LABEL +
-            """(?![\p{L}\p{N}])""" +
+            """(?![\p{L}\p{N}])(?!""" +
+            INVITE_E_QUALIFIER_TAIL + """)""" +
             """(?:\s*[^\s\p{L}\p{N}=]""" +
             """[^\p{L}\p{N}]*""" +
             """|\s+=[^\p{L}\p{N}]*)""" +
