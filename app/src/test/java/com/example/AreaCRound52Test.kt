@@ -739,8 +739,12 @@ class AreaCRound52Test {
             )
         }
         // Unassigned supplementary in a URL
-        // rejects; in a label it is preserved
-        // (only the invisible class strips).
+        // rejects. Round 54 Area A (F1): in a
+        // label it now strips too — Cn generally,
+        // one predicate for strip and judge (the
+        // preserved reading let a Cn-only alias
+        // shadow its real alias). Assigned
+        // emoji below still stays.
         val unassigned = "\uD87F\uDFFE" // U+2FFFE
         assertFalse(
             isValidHttpUrlWithHost(
@@ -748,7 +752,7 @@ class AreaCRound52Test {
             )
         )
         assertEquals(
-            "label${unassigned}x",
+            "labelx",
             stripUrlFormatControls(
                 "label${unassigned}x"
             )

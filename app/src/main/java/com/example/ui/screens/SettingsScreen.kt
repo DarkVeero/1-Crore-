@@ -3074,7 +3074,15 @@ fun DeleteAccountConfirmDialog(
                     text = if (isVerifying) "Verifying..." else "Delete",
                     enabled = !isVerifying,
                     onClick = {
-                        if (!isGoogleOnly && password.isBlank()) {
+                        // Round 54 Area A (F3): isEmpty,
+                        // not isBlank — signup accepts
+                        // any >=6-char password, spaces
+                        // included, and Change Password
+                        // already judges its current
+                        // password with isEmpty. A
+                        // spaces-only password could
+                        // never confirm deletion here.
+                        if (!isGoogleOnly && password.isEmpty()) {
                             passwordError = "Enter your password to confirm account deletion"
                             return@BlackPillButton
                         }

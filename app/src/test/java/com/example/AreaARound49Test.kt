@@ -287,9 +287,10 @@ class AreaARound49Test {
     // F2: a fractional / saturating size drops to
     // null (validation falls back, never loops on
     // a size no file can match); the update itself
-    // still parses. A present-but-malformed
-    // sizeBytes does not fall back to apkSizeBytes,
-    // exactly as before.
+    // still parses. Round 54 Area A (F2): a
+    // present-but-malformed sizeBytes now falls
+    // back to a valid apkSizeBytes (first-valid
+    // alias, like apkUrl/sha256).
     @Test
     fun sizeBytesFractionalOrSaturatingDropped() {
         for (extra in listOf(
@@ -299,8 +300,7 @@ class AreaARound49Test {
             ""","sizeBytes":"1.9"""",
             ""","sizeBytes":0""",
             ""","sizeBytes":-5""",
-            ""","apkSizeBytes":1.9""",
-            ""","sizeBytes":1.9,"apkSizeBytes":999"""
+            ""","apkSizeBytes":1.9"""
         )) {
             val parsed = DriveVersionJsonUpdateSource
                 .parseVersionJson(
@@ -309,6 +309,15 @@ class AreaARound49Test {
             assertEquals(extra, 149, parsed?.versionCode)
             assertNull(extra, parsed?.sizeBytes)
         }
+        assertEquals(
+            999L,
+            DriveVersionJsonUpdateSource.parseVersionJson(
+                versionJson(
+                    "149",
+                    ""","sizeBytes":1.9,"apkSizeBytes":999"""
+                )
+            )?.sizeBytes
+        )
     }
 
     // F3: full region names reach the alias judge

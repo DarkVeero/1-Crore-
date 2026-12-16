@@ -539,25 +539,29 @@ class DriveVersionJsonUpdateSource(
                 // size now drops to null (like a
                 // malformed sha256 above) and
                 // validation falls back to package +
-                // signature; the apkSizeBytes
-                // fallback key is still read only
-                // when sizeBytes is absent/null,
-                // exactly as before. The range top
-                // stays far under the saturate point
-                // (mirroring BackupCodec's version
-                // range), so no value can saturate
-                // into range.
-                val sizeBytesKey = obj.opt("sizeBytes").let {
-                    if (it == null || it == JSONObject.NULL) {
-                        "apkSizeBytes"
-                    } else {
-                        "sizeBytes"
-                    }
+                // signature. The range top stays far
+                // under the saturate point (mirroring
+                // BackupCodec's version range), so no
+                // value can saturate into range.
+                // Round 54 Area A (F2): first VALID
+                // size alias wins, like apkUrl/sha256
+                // above — a present-but-malformed
+                // sizeBytes (fractional, 0, negative,
+                // saturating, non-numeric) shadowed a
+                // good apkSizeBytes beside it because
+                // the fallback key was read only when
+                // sizeBytes was absent/null, silently
+                // dropping size validation. No valid
+                // alias still drops to null exactly
+                // as before.
+                val sizeBytes = listOf(
+                    "sizeBytes", "apkSizeBytes"
+                ).firstNotNullOfOrNull { key ->
+                    BackupCodec.boundedLong(
+                        obj, key,
+                        1L..Long.MAX_VALUE / 4
+                    )
                 }
-                val sizeBytes = BackupCodec.boundedLong(
-                    obj, sizeBytesKey,
-                    1L..Long.MAX_VALUE / 4
-                )
 
                 if (versionCode <= 0 || versionName.isEmpty() ||
                     !isUsableDownloadUrl(downloadUrl)
@@ -2241,10 +2245,18 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
     }
 
     fun formatDownloadProgressText(bytesDownloaded: Long, totalBytes: Long): String {
-        val downloadedMb = String.format(Locale.US, "%.1f MB", bytesDownloaded / (1024.0 * 1024.0))
+        // Round 54 Area A (F4): a negative byte
+        // count (DownloadManager's -1 unknown
+        // sentinel reaching the formatter) read
+        // "-1.0 MB" / "-0.0 MB" while the percent
+        // already clamped to 0. Clamp the count
+        // itself at format; legit counts are
+        // byte-identical.
+        val safeDownloaded = bytesDownloaded.coerceAtLeast(0L)
+        val downloadedMb = String.format(Locale.US, "%.1f MB", safeDownloaded / (1024.0 * 1024.0))
         return if (totalBytes > 0L) {
             val totalMb = String.format(Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0))
-            val pct = ((bytesDownloaded.toDouble() / totalBytes.toDouble()) * 100.0)
+            val pct = ((safeDownloaded.toDouble() / totalBytes.toDouble()) * 100.0)
                 .toInt()
                 .coerceIn(0, 100)
             "Downloading $downloadedMb / $totalMb ($pct%)"

@@ -1972,20 +1972,40 @@ internal fun percentEncodeNonAsciiUrlSuffix(
  */
 internal fun isInvisibleFormatCodePoint(
     cp: Int
-): Boolean =
-    // Round 53 Area C (F10): a lone
-    // surrogate (Cs) is invisible in the
-    // display and percent-encodes to a
-    // replacement in the destination —
-    // displayed != destination. The
-    // validator rejects it, labels strip
-    // it, linkify stops before it. A
-    // valid pair judges as its code
-    // point, never Cs.
-    Character.getType(cp) ==
-        Character.SURROGATE.toInt() ||
-    Character.getType(cp) ==
-        Character.FORMAT.toInt() ||
+): Boolean {
+    val type = Character.getType(cp)
+    return // Round 53 Area C (F10): a lone
+        // surrogate (Cs) is invisible in the
+        // display and percent-encodes to a
+        // replacement in the destination —
+        // displayed != destination. The
+        // validator rejects it, labels strip
+        // it, linkify stops before it. A
+        // valid pair judges as its code
+        // point, never Cs.
+        type == Character.SURROGATE.toInt() ||
+        type == Character.FORMAT.toInt() ||
+        // Round 54 Area A (F1): ANY unassigned
+        // (Cn) code point, not only the tag
+        // plane. The URL judge already refused
+        // Cn generally (Round 52), but the
+        // label strip kept it: a Cn-only alias
+        // (U+0378) survived firstClean as
+        // "non-empty" and shadowed the real
+        // heading / button label / tray text /
+        // versionName / emptyState beside it,
+        // rendering as an invisible label.
+        // ONE predicate now decides both the
+        // strip and every judge built on it.
+        // Assigned supplementary letters and
+        // emoji stay (their type is assigned);
+        // the judged tradeoff is that a code
+        // point assigned only in a NEWER
+        // Unicode than this runtime knows also
+        // strips from cloud labels — an
+        // invisible-on-this-phone glyph is
+        // never a real label here.
+        type == Character.UNASSIGNED.toInt() ||
         cp == 0x034F || cp == 0x115F ||
         cp == 0x1160 || cp == 0x3164 ||
         cp == 0xFFA0 || cp == 0x2065 ||
@@ -1996,14 +2016,13 @@ internal fun isInvisibleFormatCodePoint(
         cp in 0xE0100..0xE01EF ||
         // Round 52 Area C (F7): the whole tag
         // plane U+E0000-U+E0FFF — the assigned
-        // tag chars are Cf (above), but the
-        // unassigned Cn kin (U+E0000,
-        // U+E0002-U+E001F, U+E0080+) rode a URL
-        // path / label exactly like them.
-        // Labels strip the plane; legit
-        // supplementary letters/emoji (assigned,
-        // outside the plane) are untouched.
+        // tag chars are Cf (above) and the
+        // unassigned kin are Cn (above); the
+        // plane stays named so no future
+        // assigned tag-plane char rides a URL
+        // path / label like them.
         cp in 0xE0000..0xE0FFF
+}
 
 internal fun containsUrlBidiControl(url: String): Boolean {
     // Round 42 Area C (F6): the WHOLE invisible /
@@ -2017,22 +2036,15 @@ internal fun containsUrlBidiControl(url: String): Boolean {
     // One predicate for announcement, Ask,
     // preservable-http and linkify surfaces:
     // reject, never encode.
+    // Round 54 Area A (F1): the judge is the ONE
+    // predicate alone — Cn included there, so the
+    // URL reject and the label strip below can
+    // never drift apart again (the gate saw Cn
+    // while the strip loop kept it).
     var i = 0
     while (i < url.length) {
         val cp = Character.codePointAt(url, i)
-        if (isInvisibleFormatCodePoint(cp) ||
-            // Round 52 Area C (F7): a URL rejects
-            // ANY unassigned (Cn) code point, not
-            // only the tag plane — an unassigned
-            // supplementary char percent-encodes
-            // into a path no display can show.
-            // Broader than the label strip on
-            // purpose: labels keep assigned
-            // supplementary letters/emoji and
-            // strip only the invisible class.
-            Character.getType(cp) ==
-            Character.UNASSIGNED.toInt()
-        ) {
+        if (isInvisibleFormatCodePoint(cp)) {
             return true
         }
         i += Character.charCount(cp)
@@ -2041,8 +2053,16 @@ internal fun containsUrlBidiControl(url: String): Boolean {
 }
 
 /** Display-label twin of the URL predicate: strip
- * the same invisible/format class from short
- * config/Gemini labels instead of rejecting. */
+ * the same invisible/format/unassigned class from
+ * short config/Gemini/announcement/update labels
+ * instead of rejecting. Every label surface
+ * (announcement title/body/button/author, tray
+ * and launch extras, milestone button, history
+ * borrow-body, update versionName/changelog,
+ * QaConfig emptyState/share/website/instructions,
+ * Gemini terms/titles/ids) routes through here
+ * or firstClean*, so a Cn-only value cleans to
+ * empty and its fallback/alias/default wins. */
 internal fun stripUrlFormatControls(text: String): String {
     if (!containsUrlBidiControl(text)) return text
     val out = StringBuilder(text.length)
@@ -2542,6 +2562,10 @@ internal fun firstNonBlankString(vararg values: Any?): String? =
  * the first alias still non-empty after its
  * clean wins. A legit alias is byte-identical
  * to the old select-then-clean result.
+ * Round 54 Area A (F1): the strip now removes
+ * Cn generally (see isInvisibleFormatCodePoint),
+ * so a Cn-only alias cleans to empty here too
+ * instead of shadowing its real alias.
  */
 internal fun firstCleanSingleLineString(
     vararg values: Any?
