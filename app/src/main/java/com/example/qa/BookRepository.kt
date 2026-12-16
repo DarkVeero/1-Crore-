@@ -435,7 +435,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // whole. A content word beside
                 // them ("dono jild") still
                 // stays raw via the filler rule.
-                "dono", "donon", "دونوں"
+                "dono", "donon", "دونوں",
+                // Round 54 Area C (F2):
+                // donoon / دونو spellings.
+                "donoon", "دونو"
             )
             val hasBoth = tokens.any { it in bothWords }
             val boys = audienceWordsMatch(
@@ -696,7 +699,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // beside ladkon/larkon — a
             // "ladko ke liye" query parsed
             // no audience.
-            "baneen", "banin", "ladko", "larko"
+            "baneen", "banin", "ladko", "larko",
+            // Round 54 Area C (F2): larke
+            // (beside ladke/larkay) and
+            // talibeen (طالبین Roman).
+            "larke", "talibeen", "talibin"
         )
         internal val GIRLS_AUDIENCE_WORDS = listOf(
             "girls", "girl", "female", "لڑکیوں",
@@ -719,7 +726,10 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // banat beside بنات, and the
             // short oblique ladkiyo/larkiyo
             // beside ladkiyon/larkiyon.
-            "banat", "ladkiyo", "larkiyo"
+            "banat", "ladkiyo", "larkiyo",
+            // Round 54 Area C (F2): banaat
+            // and ladkiyaan/larkiyaan.
+            "banaat", "ladkiyaan", "larkiyaan"
         )
 
         // Round 43 Area C: audience words match
@@ -1229,30 +1239,39 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // parsed no darja while پہلا سال /
                 // سال اول did.
                 "pehla saal", "pehle saal",
-                "saal awwal", "saal awal"),
+                "saal awwal", "saal awal",
+                // Round 54 Area C (F10):
+                // feminine pehli saal / پہلی سال.
+                "pehli saal", "پہلی سال"),
             "عامہ دوم" to listOf("عامہ دوم", "aama doum", "aama dom", "درجہ ثانیہ", "سال دوم", "دوسرے سال", "دوسرا سال",
                 "dusra saal", "dusre saal",
                 "doosra saal", "doosre saal",
-                "saal doum", "saal dom", "saal doam"),
+                "saal doum", "saal dom", "saal doam",
+                "dusri saal", "doosri saal",
+                "دوسری سال"),
             "خاصہ اول" to listOf("خاصہ اول", "khasa awwal", "khasa awal", "درجہ ثالثہ", "ثالثہ", "salisa", "سال سوم", "تیسرے سال", "تیسرا سال", "teesre saal", "teesra saal",
-                "saal soum", "saal soom"),
+                "saal soum", "saal soom",
+                "teesri saal", "تیسری سال"),
             "خاصہ دوم" to listOf("خاصہ دوم", "khasa doum", "khasa dom", "درجہ رابعہ", "سال چہارم", "چوتھے سال", "چوتھا سال",
                 "chautha saal", "chauthe saal",
-                "saal chaharam", "saal chaharum"),
+                "saal chaharam", "saal chaharum",
+                "chauthi saal", "چوتھی سال"),
             "عالیہ اول" to listOf("عالیہ اول", "aaliya awwal", "aaliya awal", "درجہ خامسہ", "خامسہ", "khamisa", "سال پنجم", "پانچویں سال", "پانچواں سال",
                 "panchwa saal", "panchwe saal",
                 "panchwan saal", "saal panjam",
-                "saal panjum"),
+                "saal panjum", "panchvi saal"),
             "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم", "چھٹے سال", "چھٹا سال",
                 "chhata saal", "chhate saal",
                 "chhatay saal", "saal shasham",
-                "saal shashum"),
+                "saal shashum", "chhati saal",
+                "chhathi saal", "چھٹی سال"),
             "عالمیہ اول" to listOf("عالمیہ اول", "aalmiya awwal", "aalmiya awal", "درجہ سابعہ", "سابعہ", "sabia", "سال ہفتم", "ساتویں سال", "ساتواں سال",
                 "satwa saal", "satwe saal",
-                "saatwa saal", "saal haftum"),
+                "saatwa saal", "saal haftum",
+                "satvi saal", "saatvi saal"),
             "عالمیہ دوم" to listOf("عالمیہ دوم", "aalmiya doum", "aalmiya dom", "درجہ ثامنہ", "سال ہشتم", "آٹھویں سال", "آٹھواں سال",
                 "aathwa saal", "aathwe saal",
-                "saal hashtum"),
+                "saal hashtum", "aathvi saal"),
             "تخصص فی الفقہ" to listOf("تخصص فی الفقہ", "تخصص فی الفقه", "تخصص", "takhassus", "takhasus", "specialization", "specialisation")
         )
         private val DARJA_CONTEXT_TRIGGERS: List<Pair<String, List<String>>> = listOf(
@@ -1270,6 +1289,20 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // "darja-3" / "year-3" named no darja before.
         private val YEAR_NUM_REGEX = Regex("\\byear[\\s-]*([1-8])\\b")
         private val DARJA_NUM_REGEX = Regex("\\bdarja[\\s-]*([1-8])\\b")
+        // Round 54 Area C (F10): numeric saal
+        // forms — "saal 3" / "saal-3" / "3rd
+        // saal" / سال ۳ (digits folded first)
+        // named no darja while "darja 3" /
+        // "year 3" did.
+        private val SAAL_NUM_REGEX =
+            Regex("\\bsaal[\\s-]*([1-8])\\b")
+        private val ORDINAL_SAAL_REGEX = Regex(
+            "\\b([1-8])(?:st|nd|rd|th)[\\s-]*saal\\b"
+        )
+        private val URDU_SAAL_NUM_REGEX = Regex(
+            "(?<![\\p{L}\\p{N}])سال[\\s-]*([1-8])" +
+                "(?![0-9])"
+        )
         private val ENGLISH_ORDINAL_TO_LABEL = mapOf(
             "first" to "عامہ اول", "second" to "عامہ دوم",
             "third" to "خاصہ اول", "fourth" to "خاصہ دوم",
@@ -1395,6 +1428,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "chaharum", "panjam", "panjum",
             "shasham", "shashum", "haftum",
             "hashtum",
+            // Round 54 Area C (F10): feminine
+            // saal ordinals are darja words.
+            "pehli", "dusri", "doosri", "teesri",
+            "chauthi", "panchvi", "chhati",
+            "chhathi", "satvi", "saatvi", "aathvi",
+            "پہلی", "دوسری", "تیسری", "چوتھی",
+            "چھٹی",
             // Round 40 Area C (NEW1): shipped Roman
             // synonym spellings are darja words too.
             "aamma", "doam",
@@ -1876,6 +1916,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "7" -> "seventh"; else -> "eighth"
                 }
             ]
+        }
+        // Round 54 Area C (F10): numeric saal.
+        for (regex in listOf(
+            SAAL_NUM_REGEX, ORDINAL_SAAL_REGEX,
+            URDU_SAAL_NUM_REGEX
+        )) {
+            regex.find(normalized)?.let {
+                return ENGLISH_ORDINAL_TO_LABEL[
+                    when (it.groupValues[1]) {
+                        "1" -> "first"; "2" -> "second"
+                        "3" -> "third"; "4" -> "fourth"
+                        "5" -> "fifth"; "6" -> "sixth"
+                        "7" -> "seventh"; else -> "eighth"
+                    }
+                ]
+            }
         }
         for ((label, triggers) in DARJA_ALWAYS_TRIGGERS) {
             if (triggers.any { containsWordTrigger(normalized, it) }) return label
@@ -3233,9 +3289,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 53 Area C (F1): the
                 // se-le-kar phrase strips whole,
                 // longest first before سے/se.
-                "(?:سے\\s+لے\\s*کر|لے\\s*کر|لیکر|" +
+                "(?:سے\\s+لے\\s*کر|سے\\s+لیکر|" +
+                    "سے\\s+لے\\s+کے|لے\\s*کر|" +
+                    "لے\\s+کے|لیکر|" +
                     "اور|و|تا|سے|تک|الی|حتی|wa|and|aur|" +
-                    "se\\s+le\\s*kar|le\\s*kar|lekar|" +
+                    "se\\s+le\\s*kar|se\\s+leke|" +
+                    "se\\s+le\\s+kr|se\\s+lay\\s+kar|" +
+                    "le\\s*kar|leke|le\\s+kr|" +
+                    "lay\\s+kar|lekar|" +
                     "ta|to|se|till|until|through|thru|" +
                     "tak|up\\s+to|upto)"
             val ordinalSep =
@@ -3529,15 +3590,21 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
                 "(-?\\d+(?:\\.\\d+)?)"
         ).find(normalized)
+            // Round 54 Area C (F8): a spaced
+            // minus signs the reversed form
+            // too — "- 2 jild" captured the
+            // bare 2 while "-2 jild" is no
+            // volume. The capture carries
+            // the sign, spaced or glued.
             ?: Regex(
-                "(?i)\\(\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\)" +
+                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*\\)" +
                     "[\\s\\-_:]*" +
                     "($BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-zےیوں])"
             ).find(normalized)
-            ?: Regex("(?i)(-?\\d+(?:\\.\\d+)?)[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(-?\\d+(?:\\.\\d+)?)(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+|\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -3614,7 +3681,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 29 Area C (P3): a trailing decimal is
         // captured whole — "Bahar-e-Shariat 2.5" matched
         // the bare 5 and filtered to volume 5.
-        val match = Regex("""(?:^|\s)(-?\d{1,4}(?:\.\d+)?)\s*$""")
+        // Round 54 Area C (F8): "bahar - 2"
+        // is a signed trailing number, no
+        // volume, like "bahar -2" — the
+        // bare capture took the 2 alone.
+        val match = Regex(
+            """(?:^|\s)(-\s*\d{1,4}(?:\.\d+)?|\d{1,4}(?:\.\d+)?)\s*$"""
+        )
             .find(normalizedQuery.trim()) ?: return null
         val namePart = normalizedQuery.trim().substring(0, match.range.first)
         if (namePart.none { it.isLetter() }) return null
@@ -3634,12 +3707,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 group.isNotEmpty() &&
                     group.all {
                         c -> c.isDigit() || c == '.' ||
-                            c == '-'
+                            c == '-' || c.isWhitespace()
                     } &&
                     group.any { c -> c.isDigit() }
             } ?: return null
-        val number = digits.toLongOrNull()
-            ?: digits.toDoubleOrNull()
+        val compact = digits.filter {
+            !it.isWhitespace()
+        }
+        val number = compact.toLongOrNull()
+            ?: compact.toDoubleOrNull()
                 ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
                 ?.toLong()
         return number
@@ -3941,14 +4017,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
                 "(-?\\d+(?:\\.\\d+)?)"
         ).find(normalized)
+            // Round 54 Area C (F8): spaced
+            // minus signs the reversed title
+            // form like the query form.
             ?: Regex(
-                "(?i)\\(\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\)" +
+                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*\\)" +
                     "[\\s\\-_:]*" +
                     "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-z\\u0600-\\u06FF])"
             ).find(normalized)
             ?: Regex(
-                "(?i)(?<![\\d.])(-?\\d+(?:\\.\\d+)?)" +
+                "(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)" +
                     "[\\s\\-_:]+" +
                     "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-z\\u0600-\\u06FF])"
@@ -3957,7 +4036,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             ?.takeIf { group ->
                 group.any { it.isDigit() }
             } ?: match?.groupValues?.getOrNull(1)
-        val number = prefixed?.toLongOrNull() ?: prefixed?.toDoubleOrNull()
+        val compactPrefixed = prefixed?.filter {
+            !it.isWhitespace()
+        }
+        val number = compactPrefixed?.toLongOrNull()
+            ?: compactPrefixed?.toDoubleOrNull()
             ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
             ?.toLong()
         // Round 33 Area C (P4-1): a title ordinal volume

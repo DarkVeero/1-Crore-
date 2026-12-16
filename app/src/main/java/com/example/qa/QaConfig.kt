@@ -281,6 +281,34 @@ internal fun canonicalLanguageCode(raw: String): String? {
             tokens[0] == "medium" &&
             tokens[1] == "language" ->
             tokens.drop(2)
+        // Round 54 Area C (F3): teaching
+        // language / language medium (the
+        // reversed medium language), and
+        // the Urdu/Arabic medium-of-
+        // instruction prefixes ذریعہ تعلیم /
+        // لغة التعليم (folded ذریعہ تعلیم /
+        // لغہ التعلیم) drop exactly, like
+        // the forms above — content after
+        // the language still reads null.
+        (tokens.size == 3 ||
+            (tokens.size == 4 &&
+                tokens[2] == "roman" &&
+                tokens[3] == "urdu")) &&
+            ((tokens[0] == "teaching" &&
+                tokens[1] == "language") ||
+                (tokens[0] == "language" &&
+                    tokens[1] == "medium")) ->
+            tokens.drop(2)
+        tokens.size == 3 &&
+            ((tokens[0] ==
+                "\u0630\u0631\u06cc\u0639\u06c1" &&
+                tokens[1] ==
+                "\u062a\u0639\u0644\u06cc\u0645") ||
+                (tokens[0] ==
+                    "\u0644\u063a\u06c1" &&
+                    tokens[1] ==
+                    "\u0627\u0644\u062a\u0639\u0644\u06cc\u0645")) ->
+            tokens.drop(2)
         // Round 51 Area C (F3): zuban-e-urdu
         // — the izafat e drops with zuban
         // (judged before the bare prefix).

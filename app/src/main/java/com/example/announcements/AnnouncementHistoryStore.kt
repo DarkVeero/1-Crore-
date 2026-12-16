@@ -378,9 +378,12 @@ object AnnouncementHistoryStore {
                     // both ranked a genuine slot
                     // malformed/0 while JSONArray
                     // parsed it whole.
-                    c == ' ' || c == '\t' ||
-                        c == '\n' || c == '\r' ||
-                        c == '\u000C' ->
+                    // Round 54 Area C (F5):
+                    // org.json whitespace is
+                    // every char <= ' ' (VT/BS/
+                    // BEL included), not the
+                    // enumerated set.
+                    c <= ' ' ->
                         index++
                     c == '#' ||
                         (c == '/' &&
@@ -525,7 +528,11 @@ object AnnouncementHistoryStore {
                 // {}[]/\\:,=;# space tab FF LF
                 // CR — a\u00A0b is one whole id,
                 // U+2028 likewise rides inside.
-                if (c in "{}[]/\\:,=;# \t\u000C\n\r"
+                // Round 54 Area C (F5): a
+                // literal ends at c <= ' '
+                // too (delimiter parity).
+                if (c <= ' ' ||
+                    c in "{}[]/\\:,=;#"
                 ) {
                     break
                 }
@@ -757,7 +764,14 @@ object AnnouncementHistoryStore {
                             contentEnd, true
                         ) ?: 0L
                 }
-                raw[index] in "+-.0123456789" -> {
+                // Round 54 Area C (F4): a bare
+                // literal stamp judges whole
+                // whatever it starts with —
+                // Nd-led ranked 0 here while
+                // the parser reads it fresh;
+                // ＋<now> / .<now> judge 0
+                // like the parser.
+                raw[index] !in "{[,}]" -> {
                     val start = index
                     scanLiteral { }
                     // Round 51 Area C (F4): a bare

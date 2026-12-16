@@ -50,15 +50,33 @@ internal fun fcmRetractAnnouncementId(data: Map<String, String>): String =
  * type/event/action, hyphen/space/case variants.
  * Only explicit retract words match; a button
  * action (link/share/update) never retracts. */
+// Round 54 Area C (F15): ONE FCM type
+// normalisation — camelCase and dot
+// forms ("announcementDeleted",
+// "announcement.deleted",
+// "pausedAnnouncement") name the same
+// event as the snake_case form.
+internal fun normalizeFcmTypeForm(
+    raw: String
+): String = raw.trim()
+    .replace(
+        Regex("(?<=[a-z0-9])(?=[A-Z])"), "_"
+    )
+    .replace(
+        Regex("(?<=[A-Z])(?=[A-Z][a-z])"), "_"
+    )
+    .lowercase()
+    .replace('-', '_').replace(' ', '_')
+    .replace('.', '_').replace('/', '_')
+    .replace(Regex("_+"), "_")
+    .trim('_')
+
 internal fun fcmRetractKind(
     data: Map<String, String>
 ): String? {
     val forms = listOf("type", "event", "action")
         .mapNotNull { data[it] }
-        .map {
-            it.trim().lowercase()
-                .replace('-', '_').replace(' ', '_')
-        }
+        .map { normalizeFcmTypeForm(it) }
     return when {
         forms.any {
             it in setOf(
@@ -71,14 +89,24 @@ internal fun fcmRetractKind(
                 // the announcement must disappear
                 // under every one of them.
                 "deleted_announcement", "retracted",
-                "announcement_removed", "unpublished"
+                "announcement_removed", "unpublished",
+                // Round 54 Area C (F15): remove /
+                // unpublish / withdrawn /
+                // retract_announcement forms.
+                "remove", "announcement_remove",
+                "remove_announcement", "unpublish",
+                "withdrawn", "announcement_withdrawn",
+                "withdraw_announcement",
+                "retract_announcement"
             )
         } -> "deleted"
         forms.any {
             it in setOf(
                 "announcement_paused",
                 "announcement_pause", "pause_announcement",
-                "paused", "pause"
+                "paused", "pause",
+                // Round 54 Area C (F15).
+                "paused_announcement"
             )
         } -> "paused"
         else -> null
@@ -92,7 +120,21 @@ internal fun fcmRetractKind(
  * from a sender variant silently skipped the sync wake.
  */
 internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
-    listOf("sync", "syncRequested", "requestSync")
+    // Round 54 Area C (F15): sync_now /
+    // sync_requested flag keys, and a
+    // sync type/event/action form.
+    listOf("type", "event", "action")
+        .mapNotNull { data[it] }
+        .any {
+            normalizeFcmTypeForm(it) in setOf(
+                "sync_now", "sync_requested",
+                "sync"
+            )
+        } ||
+    listOf(
+        "sync", "syncRequested", "requestSync",
+        "sync_now", "sync_requested", "syncNow"
+    )
         .any { key ->
             data[key]?.trim()?.lowercase() in
                 // Round 52 Area C (fresh hunt):
@@ -120,7 +162,11 @@ internal fun fcmPauseVersionMillis(data: Map<String, String>): Long =
             "versionMillis", "pushSentVersion",
             "version", "pausedAtMillis", "pausedAt",
             "pauseVersionMillis", "updated_at",
-            "updated_at_millis"
+            "updated_at_millis",
+            // Round 54 Area C (F15):
+            // paused_at / pause_version.
+            "paused_at", "paused_at_millis",
+            "pause_version", "pause_version_millis"
         ).map { data[it] },
         defaultMillis = 0L
     ).coerceAtLeast(0L)

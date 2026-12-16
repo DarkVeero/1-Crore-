@@ -255,7 +255,11 @@ internal val SHARED_BRACKET_PAIRS:
         '\uFE5D' to '\uFE5E',
         '\u2985' to '\u2986',
         '\u2768' to '\u2769',
-        '\u27EC' to '\u27ED'
+        '\u27EC' to '\u27ED',
+        // Round 54 Area C (F7): ⦃⦄ (U+2983/4)
+        // and ❪❫ (U+276A/B) wrap like the rest.
+        '\u2983' to '\u2984',
+        '\u276A' to '\u276B'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -301,7 +305,14 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // separators ﹐ (U+FE50), ﹔ (U+FE54),
         // ﹖ (U+FE56) and ﹗ (U+FE57) separate
         // like their full-size twins.
-        "\uFE50\uFE54\uFE56\uFE57"
+        "\uFE50\uFE54\uFE56\uFE57" +
+        // Round 54 Area C (F7): the remaining
+        // small-form separators ﹑﹘﹟﹠﹡﹢﹦﹨﹪﹫
+        // (U+FE51/FE58/FE5F/FE60/FE61/FE62/
+        // FE66/FE68/FE6A/FE6B) separate like
+        // their full-size twins.
+        "\uFE51\uFE58\uFE5F\uFE60\uFE61" +
+        "\uFE62\uFE66\uFE68\uFE6A\uFE6B"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -979,9 +990,15 @@ internal const val BOOK_VOLUME_REVERSED_WORD_PATTERN =
 // volume 2. The old [\\s\\-:_]* gap ate
 // the sign whole and captured 2.
 internal const val BOOK_VOLUME_WORD_NUMBER_GAP =
-    "(?:-\\s*|\\s*[:_]\\s*|\\s+-\\s+|\\s+)?" +
+    // Round 54 Area C (F8): a spaced minus
+    // ("jild - 2") is a SIGN like "jild -2",
+    // never a separator — the old \\s+-\\s+
+    // alternative ate it and captured 2.
+    // The glued "jild-2" / "jild- 2"
+    // separator forms stay volume 2.
+    "(?:-\\s*|\\s*[:_]\\s*|\\s+)?" +
         "(?:(?:نمبر|number|no)\\.?" +
-        "(?:-\\s*|\\s*[:_]\\s*|\\s+-\\s+|\\s+)?)?"
+        "(?:-\\s*|\\s*[:_]\\s*|\\s+)?)?"
 
 // Round 39 Area C (F6): the reversed single-volume
 // phrase — number before the word, colon-joined
@@ -1301,10 +1318,15 @@ internal fun ordinalPairBookVolumeNumbers(
                 // ranges like se; reversed, the
                 // collect meets kar first and
                 // jumps the whole phrase.
+                // Round 54 Area C (F1): the
+                // se-le-kar spellings — se leke /
+                // سے لیکر, se le kr, se lay kar,
+                // سے لے کے — range like se le kar
+                // on the ordinal side too.
                 (word == "kar" || word == "کر") &&
                     step < 0 && values.isNotEmpty() &&
                     words.getOrNull(i - 1) in
-                    setOf("le", "لے") -> {
+                    setOf("le", "لے", "lay") -> {
                     rangePending = true
                     i -= if (words.getOrNull(i - 2) in
                         setOf("se", "سے")
@@ -1323,14 +1345,29 @@ internal fun ordinalPairBookVolumeNumbers(
                     rangePending = true
                     i += 3
                 }
-                word in setOf("le", "لے") &&
+                word in setOf("le", "لے", "lay") &&
                     step > 0 && values.isNotEmpty() &&
                     words.getOrNull(i + 1) in
-                    setOf("kar", "کر") -> {
+                    setOf("kar", "کر", "kr", "کے") -> {
                     rangePending = true
                     i += 2
                 }
-                word in setOf("lekar", "لیکر") &&
+                (word == "kr" || word == "کے") &&
+                    step < 0 && values.isNotEmpty() &&
+                    words.getOrNull(i - 1) in
+                    setOf("le", "لے") -> {
+                    rangePending = true
+                    i -= if (words.getOrNull(i - 2) in
+                        setOf("se", "سے")
+                    ) {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                word in setOf(
+                    "lekar", "لیکر", "leke"
+                ) &&
                     values.isNotEmpty() -> {
                     rangePending = true
                     i += step
@@ -1485,7 +1522,15 @@ internal fun normalizeVolumeDigits(raw: String): String =
                 // volume. Judged whole now.
                 codePoint == 0x2024 ||
                     codePoint == 0x3002 ||
-                    codePoint == 0x00B7 ->
+                    codePoint == 0x00B7 ||
+                    // Round 54 Area C (F8):
+                    // ﹒ (U+FE52), ｡ (U+FF61)
+                    // and ・ (U+30FB) are decimal
+                    // dots in volume context —
+                    // جلد 2﹒5 truncated to 2.
+                    codePoint == 0xFE52 ||
+                    codePoint == 0xFF61 ||
+                    codePoint == 0x30FB ->
                     append('.')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -1579,7 +1624,10 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // must still follow the separator.
         "\\uFE63|\\uFF0D|\\u2043|" +
         "سے\\s+لے\\s*کر|سے\\s+لي\\s*كر|" +
-        "لے\\s*کر|لیکر|تا|سے|تک|" +
+        // Round 54 Area C (F1): سے لیکر /
+        // سے لے کے beside سے لے کر.
+        "سے\\s+لیکر|سے\\s+لے\\s+کے|" +
+        "لے\\s*کر|لے\\s+کے|لیکر|تا|سے|تک|" +
         // Round 52 Area C (F1): Arabic إلى/حتى
         // (raw + folded الى/حتی spellings) and
         // Roman tak / up to / upto range like
@@ -1590,7 +1638,12 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // takleef 5": tak is followed by leef,
         // never a digit, so no range forms).
         "إلى|الى|حتى|حتی|" +
-        "(?i:se\\s+le\\s*kar|le\\s*kar|lekar|" +
+        // Round 54 Area C (F1): se leke /
+        // se le kr / se lay kar spellings.
+        "(?i:se\\s+le\\s*kar|se\\s+leke|" +
+        "se\\s+le\\s+kr|se\\s+lay\\s+kar|" +
+        "le\\s*kar|leke|le\\s+kr|" +
+        "lay\\s+kar|lekar|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =

@@ -1027,10 +1027,20 @@ internal object OrderedIdListStore {
         // the digit prefix fresh. The shared
         // stamp judge rejects the trailing
         // letters whole.
+        // Round 54 Area C (F5): org.json
+        // whitespace is EVERY char <= ' '
+        // (VT/BS/BEL/NUL controls
+        // included), and a bare literal
+        // ends at the same class — the
+        // enumerated space/tab/FF/LF/CR set
+        // ranked a genuine slot malformed
+        // while JSONArray parsed it whole.
+        fun isLiteralDelimiter(c: Char): Boolean =
+            c <= ' ' || c in "{}[]/\\:,=;#"
         fun numericTokenEnd(start: Int): Int {
             var e = start
             while (e < limit &&
-                raw[e] !in "{}[]/\\:,=;# \t\u000C\n\r"
+                !isLiteralDelimiter(raw[e])
             ) e++
             return e
         }
@@ -1152,9 +1162,10 @@ internal object OrderedIdListStore {
                     // ranked a genuine slot
                     // malformed/stale here while
                     // JSONArray parsed it whole.
-                    c == ' ' || c == '\t' ||
-                        c == '\n' || c == '\r' ||
-                        c == '\u000C' -> j++
+                    // Round 54 Area C (F5):
+                    // c <= ' ' is org.json
+                    // whitespace (see above).
+                    c <= ' ' -> j++
                     c == '#' ||
                         (c == '/' && j + 1 < limit &&
                             raw[j + 1] == '/') -> {
@@ -1192,7 +1203,7 @@ internal object OrderedIdListStore {
         ): Pair<String?, Int> {
             var j = start
             while (j < limit &&
-                raw[j] !in "{}[]/\\:,=;# \t\u000C\n\r"
+                !isLiteralDelimiter(raw[j])
             ) j++
             val token = if (j - start in 1..64) {
                 raw.substring(start, j)
@@ -1220,7 +1231,7 @@ internal object OrderedIdListStore {
                     // ({recordedAtMillis:123})
                     // records like the quoted form.
                     (depth == fieldDepth &&
-                        c !in "{}[]/\\:,=;# \t\u000C\n\r") -> {
+                        !isLiteralDelimiter(c)) -> {
                     val (token, end) =
                         if (c == '"' || c == '\'') {
                             val (t, e, _) =
@@ -1359,31 +1370,50 @@ internal object OrderedIdListStore {
                                                     arrayDepth--
                                                     k++
                                                 }
-                                                // Round 53
+                                                // Round 54
                                                 // Area C
                                                 // (F4): a
-                                                // +literal
+                                                // bare
                                                 // element
-                                                // is no
-                                                // stamp —
-                                                // consume
-                                                // it whole
-                                                // so its
+                                                // judges
+                                                // WHOLE —
+                                                // ＋<now>
+                                                // and
+                                                // .<now>
+                                                // ranked
+                                                // fresh
+                                                // here
+                                                // (the
+                                                // sign/dot
+                                                // skipped,
                                                 // digits
-                                                // never
-                                                // parse.
-                                                raw[k] ==
-                                                    '+' &&
-                                                    arrayDepth ==
-                                                    1 ->
-                                                    k =
-                                                        numericTokenEnd(k)
-                                                (raw[k] in
-                                                    '0'..'9' ||
-                                                    raw[k] ==
-                                                    '-') &&
-                                                    arrayDepth ==
-                                                    1 -> {
+                                                // parsed)
+                                                // while
+                                                // the
+                                                // parser
+                                                // reads
+                                                // 0, and
+                                                // an
+                                                // Nd-led
+                                                // element
+                                                // ranked
+                                                // 0 while
+                                                // the
+                                                // parser
+                                                // reads
+                                                // it
+                                                // fresh.
+                                                // One
+                                                // whole-
+                                                // token
+                                                // judge,
+                                                // both
+                                                // ways.
+                                                arrayDepth ==
+                                                    1 &&
+                                                    !isLiteralDelimiter(
+                                                        raw[k]
+                                                    ) -> {
                                                     val e =
                                                         numericTokenEnd(k)
                                                     parseStampSpan(
@@ -1405,8 +1435,23 @@ internal object OrderedIdListStore {
                                         record(token, arrayBest)
                                         i = k
                                     }
-                                    (raw[j] in '0'..'9' ||
-                                        raw[j] == '-') &&
+                                    // Round 54
+                                    // Area C (F4):
+                                    // a bare scalar
+                                    // judges whole
+                                    // whatever it
+                                    // starts with —
+                                    // an Nd-led
+                                    // stamp ranked
+                                    // 0 here while
+                                    // the parser
+                                    // reads it
+                                    // fresh.
+                                    !isLiteralDelimiter(
+                                        raw[j]
+                                    ) &&
+                                        raw[j] != '[' &&
+                                        raw[j] != '{' &&
                                         token !in
                                         arrayStampFields -> {
                                         val e =
@@ -2044,7 +2089,17 @@ internal fun containsUrlBidiControl(url: String): Boolean {
     var i = 0
     while (i < url.length) {
         val cp = Character.codePointAt(url, i)
-        if (isInvisibleFormatCodePoint(cp)) {
+        // Round 54 Area C (F9): private-use
+        // (Co) rejects in a URL — it renders
+        // as an arbitrary/invisible glyph
+        // while the destination percent-
+        // encodes it, displayed != opened.
+        // Labels keep Co (icon fonts); only
+        // the URL judge refuses it.
+        if (isInvisibleFormatCodePoint(cp) ||
+            Character.getType(cp) ==
+            Character.PRIVATE_USE.toInt()
+        ) {
             return true
         }
         i += Character.charCount(cp)
@@ -4624,13 +4679,41 @@ object AnnouncementParser {
             return null
         }
         val clean = raw.trim()
+        // Round 54 Area C (F12): the cap
+        // string folds like the stamp judge
+        // — every Nd digit (supplementary
+        // included), fullwidth ＋－．ｅＥ and
+        // the Arabic decimal ٫ — "۲" / "２"
+        // / "2٫0" took the default while
+        // their ASCII twins read 2.
         var i = 0
+        fun peek(): Char? {
+            if (i >= clean.length) return null
+            val cp = Character.codePointAt(clean, i)
+            return when {
+                Character.getType(cp) ==
+                    Character.DECIMAL_DIGIT_NUMBER
+                        .toInt() ->
+                    '0' + Character.digit(cp, 10)
+                cp == 0xFF0B -> '+'
+                cp == 0xFF0D || cp == 0x2212 -> '-'
+                cp == 0xFF0E || cp == 0x066B -> '.'
+                cp == 0xFF45 -> 'e'
+                cp == 0xFF25 -> 'E'
+                cp > 0xFFFF -> '\u0000'
+                else -> cp.toChar()
+            }
+        }
+        fun advance() {
+            i += Character.charCount(
+                Character.codePointAt(clean, i)
+            )
+        }
         var negative = false
-        if (i < clean.length &&
-            (clean[i] == '+' || clean[i] == '-')
-        ) {
-            negative = clean[i] == '-'
-            i++
+        val sign = peek()
+        if (sign == '+' || sign == '-') {
+            negative = sign == '-'
+            advance()
         }
         // Mantissa digits (integer + fraction)
         // stream: significant count, trailing
@@ -4654,48 +4737,62 @@ object AnnouncementParser {
                 headDigits++
             }
         }
-        while (i < clean.length &&
-            clean[i] in '0'..'9'
-        ) {
-            mantissaDigit(clean[i])
+        while (true) {
+            val c = peek() ?: break
+            if (c !in '0'..'9') break
+            mantissaDigit(c)
             intDigits++
-            i++
+            advance()
         }
-        if (i < clean.length && clean[i] == '.') {
-            i++
-            while (i < clean.length &&
-                clean[i] in '0'..'9'
-            ) {
-                mantissaDigit(clean[i])
+        if (peek() == '.') {
+            advance()
+            while (true) {
+                val c = peek() ?: break
+                if (c !in '0'..'9') break
+                mantissaDigit(c)
                 fracDigits++
-                i++
+                advance()
             }
         }
         if (intDigits == 0 && fracDigits == 0L) {
             return null
         }
         var expValue = 0L
-        if (i < clean.length &&
-            (clean[i] == 'e' || clean[i] == 'E')
-        ) {
-            i++
+        val expMark = peek()
+        if (expMark == 'e' || expMark == 'E') {
+            advance()
             var expNegative = false
-            if (i < clean.length &&
-                (clean[i] == '+' || clean[i] == '-')
-            ) {
-                expNegative = clean[i] == '-'
-                i++
+            val expSign = peek()
+            if (expSign == '+' || expSign == '-') {
+                expNegative = expSign == '-'
+                advance()
             }
             var expDigits = 0
             var exp = 0L
-            while (i < clean.length &&
-                clean[i] in '0'..'9'
-            ) {
-                if (exp < 1_000_000L) {
-                    exp = exp * 10 + (clean[i] - '0')
+            // Round 54 Area C (F12): the
+            // exponent saturates at a bound
+            // past anything the mantissa can
+            // cancel (its length + 64), never
+            // at a fixed 1e6 — a mega
+            // exponent over a mega trailing-
+            // zero mantissa judged integral
+            // at the capped exponent while
+            // the true value is fractional.
+            // Bounded and exact: past the
+            // bound the sign alone decides
+            // (saturate / fractional-null).
+            val expCap = clean.length + 64L
+            while (true) {
+                val c = peek() ?: break
+                if (c !in '0'..'9') break
+                if (exp <= expCap) {
+                    exp = minOf(
+                        exp * 10 + (c - '0'),
+                        expCap + 1
+                    )
                 }
                 expDigits++
-                i++
+                advance()
             }
             if (expDigits == 0) return null
             expValue = if (expNegative) -exp else exp
@@ -6812,10 +6909,25 @@ object AnnouncementFrequencyStore {
             // / dailyTarget and a future last-active
             // stamp straight into the eligibility judge.
             AnnouncementAudienceContext(
-                todayCount = obj.optLong("todayCount", 0L)
-                    .coerceIn(0L, 1_000_000_000L),
-                dailyTarget = obj.optInt("dailyTarget", 2600)
-                    .coerceIn(1, 1_000_000_000),
+                // Round 54 Area C (F12): exact-
+                // integral like the caps — a
+                // fractional cached count/target
+                // floored through optLong/optInt
+                // into a value never stated.
+                todayCount = AnnouncementParser
+                    .parseBoundedInt(
+                        obj.opt("todayCount"),
+                        minVal = 0,
+                        maxVal = 1_000_000_000,
+                        defaultVal = 0
+                    ).toLong(),
+                dailyTarget = AnnouncementParser
+                    .parseBoundedInt(
+                        obj.opt("dailyTarget"),
+                        minVal = 1,
+                        maxVal = 1_000_000_000,
+                        defaultVal = 2600
+                    ),
                 lastActiveAtMillis =
                     OrderedIdListStore.stampValueOrZero(
                         obj.opt("lastActiveAtMillis")

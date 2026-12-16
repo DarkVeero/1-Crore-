@@ -333,7 +333,10 @@ fun buildAudienceDarjaQuery(
             // donon ke liye and دونوں کے لیے
             // canonicalise to students — they
             // must reach the fetch too.
-            "dono", "donon", "دونوں"
+            "dono", "donon", "دونوں",
+            // Round 54 Area C (F2): donoon /
+            // دونو reach the fetch too.
+            "donoon", "دونو"
             // Round 52 Area C (F2): either/any/
             // every sex ride either/any/every,
             // co-education rides the coeducation

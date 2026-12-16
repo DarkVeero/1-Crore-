@@ -162,8 +162,16 @@ import com.example.ui.theme.PureBlack
 // the WHOLE link, while its tag twin
 // linked the clean prefix. Displayed
 // text is the destination, always.
+// Round 54 Area C (F9): Cc controls
+// (BEL/BS/DEL/C1 — \s covers only
+// tab/LF/VT/FF/CR) and private-use Co
+// stop the match too — a Cc rode inside
+// and the validator refused the whole
+// link instead of linking the clean
+// prefix, and a Co percent-encoded into
+// a destination the display never showed.
 private val URL_REGEX = Regex(
-    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\uFFF0-\uFFFC\u0600-\u0605\u0610-\u0615\u06DD\u070F\u0890\u0891\u08E2\u180B-\u180D\u2065\x{110BD}\x{110CD}\x{13430}-\x{1343F}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}\x{E0100}-\x{E01EF}\p{Cn}\p{Cs}]+""",
+    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\uFFF0-\uFFFC\u0600-\u0605\u0610-\u0615\u06DD\u070F\u0890\u0891\u08E2\u180B-\u180D\u2065\x{110BD}\x{110CD}\x{13430}-\x{1343F}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}\x{E0100}-\x{E01EF}\p{Cn}\p{Cs}\p{Cc}\p{Co}]+""",
     RegexOption.IGNORE_CASE
 )
 

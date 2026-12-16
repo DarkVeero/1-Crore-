@@ -599,10 +599,20 @@ class AreaCRound51Test {
             )
         )
         // Fullwidth operators and exponent, ٫.
+        // Round 54 Area C (F6): the leading
+        // fullwidth plus is no stamp (Round
+        // 53 F4 supersedes this reading);
+        // the fullwidth digits/dot twin
+        // without the plus still reads.
+        assertNull(
+            OrderedIdListStore.parseBoundedStampText(
+                "＋１７６７．５"
+            )
+        )
         assertEquals(
             1767L,
             OrderedIdListStore.parseBoundedStampText(
-                "＋１７６７．５"
+                "１７６７．５"
             )
         )
         assertEquals(

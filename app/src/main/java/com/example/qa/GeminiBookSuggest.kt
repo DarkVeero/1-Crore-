@@ -313,9 +313,12 @@ object GeminiBookSuggest {
                         }
                         lastSignificant = c
                     }
-                    c == ' ' || c == '\t' ||
-                        c == '\n' || c == '\r' ||
-                        c == '\u000C' -> Unit
+                    // Round 54 Area C (F5):
+                    // org.json whitespace is
+                    // every char <= ' ' — a VT
+                    // before a quote hid the
+                    // string from this scan.
+                    c <= ' ' -> Unit
                     else -> lastSignificant = c
                 }
                 i++
@@ -357,8 +360,21 @@ object GeminiBookSuggest {
                 // object actually carrying a
                 // terms/ids ARRAY wins over a
                 // prose object before it.
-                obj.optJSONArray("terms") != null ||
-                    obj.optJSONArray("ids") != null
+                // Round 54 Area C (F14): an
+                // EMPTY terms/ids object does
+                // not win over a later object
+                // carrying real terms/ids —
+                // presence alone preferred the
+                // empty shell.
+                listOf("terms", "ids").any { key ->
+                    val array = obj.optJSONArray(key)
+                    array != null &&
+                        (0 until array.length()).any {
+                            !array.isNull(it) &&
+                                array.optString(it)
+                                    .isNotBlank()
+                        }
+                }
             } catch (e: Exception) {
                 false
             }
@@ -530,7 +546,13 @@ object GeminiBookSuggest {
         val raw = firstValidJsonSpan(
             reply, '[', ']'
         ) { candidate ->
-            candidate.contains('"')
+            // Round 54 Area C (F14): a
+            // single-quoted string array is
+            // preferred over an unquoted
+            // literal one, like the
+            // double-quoted form.
+            candidate.contains('"') ||
+                candidate.contains('\'')
         } ?: return emptyList()
         return try {
             val array = org.json.JSONArray(raw)
