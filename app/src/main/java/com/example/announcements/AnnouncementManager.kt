@@ -3436,10 +3436,36 @@ object AnnouncementParser {
                 1_000_000L)
     }
 
+    // Round 49 Area C: a Firestore seconds /
+    // nanoseconds value as a STRING
+    // ({"seconds":"1767225600"}, the REST /
+    // export shape) parses like the numeric
+    // twin — Number-only reading took the
+    // fail-closed default and a future endsAt
+    // reloaded expired. The cheap bounded
+    // stamp judge reads it in place (leading
+    // zeros past the 64-char string cap
+    // included); scan capped, a mega string
+    // is no seconds value.
+    private fun firestoreSecondsValue(
+        raw: Any?
+    ): Long? = when (raw) {
+        is Number -> raw.toDouble()
+            .takeIf { it.isFinite() }?.toLong()
+        is String -> if (raw.length <= 8_192) {
+            OrderedIdListStore
+                .parseBoundedStampText(raw)
+        } else {
+            null
+        }
+        else -> null
+    }
+
     internal fun parseTimestampMillis(
         raw: Any?,
         defaultMillis: Long,
-        preserveOpenEnded: Boolean = false
+        preserveOpenEnded: Boolean = false,
+        depth: Int = 0
     ): Long {
         if (raw == null) return defaultMillis
         var usedDefault = false
@@ -3468,17 +3494,41 @@ object AnnouncementParser {
             }
             is Map<*, *> -> {
                 val parsedMap = firestoreSecondsMillis(
-                    (raw["seconds"] as? Number)?.toLong()
-                        ?: (raw["_seconds"] as? Number)
-                            ?.toLong(),
-                    (raw["nanoseconds"] as? Number)
-                        ?.toLong()
-                        ?: (raw["_nanoseconds"] as? Number)
-                            ?.toLong()
-                        ?: 0L
+                    firestoreSecondsValue(raw["seconds"])
+                        ?: firestoreSecondsValue(
+                            raw["_seconds"]
+                        ),
+                    firestoreSecondsValue(
+                        raw["nanoseconds"]
+                    ) ?: firestoreSecondsValue(
+                        raw["_nanoseconds"]
+                    ) ?: 0L
                 )
+                // Round 49 Area C: the Firestore
+                // REST shape {"timestampValue":
+                // "<ISO>"} (or a nested seconds
+                // map) parses like the bare value;
+                // depth-bounded, sentinel default
+                // so a malformed inner value still
+                // fails closed to the caller's
+                // default.
+                val wrapped = if (parsedMap == null &&
+                    depth < 2 &&
+                    raw.containsKey("timestampValue")
+                ) {
+                    parseTimestampMillis(
+                        raw["timestampValue"],
+                        Long.MIN_VALUE,
+                        preserveOpenEnded,
+                        depth + 1
+                    ).takeIf { it != Long.MIN_VALUE }
+                } else {
+                    null
+                }
                 if (parsedMap != null) {
                     parsedMap
+                } else if (wrapped != null) {
+                    wrapped
                 } else {
                     usedDefault = true
                     defaultMillis
@@ -3495,18 +3545,34 @@ object AnnouncementParser {
             // seconds/nanoseconds judge.
             is JSONObject -> {
                 val parsedObject = firestoreSecondsMillis(
-                    (raw.opt("seconds") as? Number)
-                        ?.toLong()
-                        ?: (raw.opt("_seconds") as? Number)
-                            ?.toLong(),
-                    (raw.opt("nanoseconds") as? Number)
-                        ?.toLong()
-                        ?: (raw.opt("_nanoseconds")
-                            as? Number)?.toLong()
-                        ?: 0L
+                    firestoreSecondsValue(
+                        raw.opt("seconds")
+                    ) ?: firestoreSecondsValue(
+                        raw.opt("_seconds")
+                    ),
+                    firestoreSecondsValue(
+                        raw.opt("nanoseconds")
+                    ) ?: firestoreSecondsValue(
+                        raw.opt("_nanoseconds")
+                    ) ?: 0L
                 )
+                val wrapped = if (parsedObject == null &&
+                    depth < 2 &&
+                    raw.has("timestampValue")
+                ) {
+                    parseTimestampMillis(
+                        raw.opt("timestampValue"),
+                        Long.MIN_VALUE,
+                        preserveOpenEnded,
+                        depth + 1
+                    ).takeIf { it != Long.MIN_VALUE }
+                } else {
+                    null
+                }
                 if (parsedObject != null) {
                     parsedObject
+                } else if (wrapped != null) {
+                    wrapped
                 } else {
                     usedDefault = true
                     defaultMillis
@@ -3518,7 +3584,45 @@ object AnnouncementParser {
                 // zero, micros/nanos and space-separated
                 // ISO forms read like their canonical
                 // twins.
-                if (raw.length > 64) return defaultMillis
+                if (raw.length > 64) {
+                    // Round 49 Area C: past the
+                    // 64-char cap the cheap bounded
+                    // stamp judge still reads a
+                    // numeric stamp whose length is
+                    // only leading / fraction zeros
+                    // (000...0<millis>,
+                    // 0.<zeros><millis>e53) — the
+                    // length cap alone took the
+                    // default and a future endsAt
+                    // reloaded expired, while the
+                    // cheap slot judge read the
+                    // millis. Scan capped at 8,192;
+                    // anything else past the cap
+                    // keeps the default.
+                    val cheap = if (raw.length <= 8_192) {
+                        OrderedIdListStore
+                            .parseBoundedStampText(raw)
+                    } else {
+                        null
+                    } ?: return defaultMillis
+                    return clampTimestampMillis(
+                        when {
+                            cheap in
+                                1_000_000_000L..
+                                9_999_999_999L ->
+                                cheap * 1000L
+                            cheap in
+                                100_000_000_000_000L..
+                                9_999_999_999_999_999L ->
+                                cheap / 1_000L
+                            cheap >=
+                                100_000_000_000_000_000L ->
+                                cheap / 1_000_000L
+                            else -> cheap
+                        },
+                        preserveOpenEnded
+                    )
+                }
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) return defaultMillis
                 val numericText = trimmed.removePrefix("+")

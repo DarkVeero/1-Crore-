@@ -295,6 +295,19 @@ object AnnouncementHistoryStore {
     // duplicate key wins like org.json, and a
     // scan truncated inside an entry still
     // counts the fields already proven.
+    // Round 49 Area C: structural validity is
+    // judged cheaply in the same pass — a
+    // missing comma/colon or an invalid
+    // string escape made JSONArray(raw) throw
+    // whole (zero ids from the slot) while
+    // this scan still ranked the slot fresh,
+    // so malformed slots processed ahead of
+    // genuine fresh ones. A malformation
+    // proven inside the scan limit ranks the
+    // slot 0 (the real parse yields nothing
+    // from it); a scan truncated before any
+    // malformation still counts proven fields
+    // (partial/unknown tiers, as before).
     internal fun cheapHistorySlotRecency(
         raw: String,
         nowMillis: Long,
@@ -306,6 +319,7 @@ object AnnouncementHistoryStore {
         )
         var index = 0
         var best = 0L
+        var malformed = false
 
         class EntryState {
             var stamp: Long? = null
@@ -351,11 +365,17 @@ object AnnouncementHistoryStore {
                             val code = raw.substring(
                                 index + 2, index + 6
                             ).toIntOrNull(16)
+                            if (code == null) {
+                                malformed = true
+                            }
                             onChar(
                                 code?.toChar() ?: '\u0000'
                             )
                             index += 6
                         } else {
+                            if (e !in "\"\\/bfnrt") {
+                                malformed = true
+                            }
                             onChar(
                                 when (e) {
                                     'n' -> '\n'
@@ -374,6 +394,12 @@ object AnnouncementHistoryStore {
                         index++
                     }
                 }
+            }
+            // Unterminated string with the whole
+            // raw scanned is malformed; truncated
+            // by the allowance is merely unknown.
+            if (limit >= raw.length) {
+                malformed = true
             }
             return false
         }
@@ -394,31 +420,136 @@ object AnnouncementHistoryStore {
             return if (tooLong) null else sb.toString()
         }
 
-        // Skip one JSON value structurally.
-        fun skipValue() {
+        // Object body loop shared by the entry
+        // and announcement objects: [onField]
+        // consumes each value. Strict grammar
+        // (Round 49): key, colon, value, then
+        // comma or closing brace — a missing
+        // comma/colon or a trailing comma is
+        // malformed, exactly where JSONArray
+        // throws. Truncation at the scan limit
+        // is unknown, never malformed.
+        fun scanObjectFields(
+            onField: (String?) -> Unit
+        ) {
+            index++ // '{'
             skipWs()
-            if (index >= limit) return
+            if (index < limit && raw[index] == '}') {
+                index++
+                return
+            }
+            while (index < limit && !malformed) {
+                skipWs()
+                if (index >= limit) return
+                if (raw[index] != '"') {
+                    malformed = true
+                    return
+                }
+                val key = scanKey()
+                skipWs()
+                if (index >= limit) return
+                if (raw[index] != ':') {
+                    malformed = true
+                    return
+                }
+                index++
+                onField(key)
+                if (malformed) return
+                skipWs()
+                if (index >= limit) return
+                when (raw[index]) {
+                    ',' -> {
+                        index++
+                        skipWs()
+                        if (index < limit &&
+                            raw[index] == '}'
+                        ) {
+                            malformed = true
+                            return
+                        }
+                    }
+                    '}' -> {
+                        index++
+                        return
+                    }
+                    else -> {
+                        malformed = true
+                        return
+                    }
+                }
+            }
+        }
+
+        // Skip one JSON value structurally,
+        // validating its grammar (Round 49):
+        // nested objects/arrays judge comma/
+        // colon/bracket matching like the
+        // entry level, strings judge escapes
+        // via scanString. Depth-bounded — a
+        // mega-nested value is malformed for
+        // ranking (the real parse stack-
+        // overflows on it), never a cheap-scan
+        // crash. Bare literals stay lenient
+        // (org.json reads them as strings);
+        // the comma/brace after them is still
+        // judged by the enclosing grammar.
+        fun skipValue(depth: Int = 0) {
+            skipWs()
+            if (index >= limit || malformed) return
+            if (depth > 128) {
+                malformed = true
+                return
+            }
             when (raw[index]) {
                 '"' -> scanString { }
-                '{', '[' -> {
-                    var depth = 0
-                    while (index < limit) {
+                '{' -> scanObjectFields {
+                    skipValue(depth + 1)
+                }
+                '[' -> {
+                    index++
+                    skipWs()
+                    if (index < limit &&
+                        raw[index] == ']'
+                    ) {
+                        index++
+                        return
+                    }
+                    while (index < limit &&
+                        !malformed
+                    ) {
+                        skipValue(depth + 1)
+                        if (malformed) return
+                        skipWs()
+                        if (index >= limit) return
                         when (raw[index]) {
-                            '"' -> scanString { }
-                            '{', '[' -> {
-                                depth++
+                            ',' -> {
                                 index++
+                                skipWs()
+                                if (index < limit &&
+                                    raw[index] == ']'
+                                ) {
+                                    malformed = true
+                                    return
+                                }
                             }
-                            '}', ']' -> {
-                                depth--
+                            ']' -> {
                                 index++
-                                if (depth == 0) return
+                                return
                             }
-                            else -> index++
+                            else -> {
+                                malformed = true
+                                return
+                            }
                         }
                     }
                 }
                 else -> {
+                    // No value at all ({"a":}) is
+                    // malformed, not an empty literal.
+                    if (raw[index] in ",}]") {
+                        malformed = true
+                        return
+                    }
                     while (index < limit &&
                         raw[index] !in ",}]" &&
                         !raw[index].isWhitespace()
@@ -523,37 +654,6 @@ object AnnouncementHistoryStore {
             return nonBlank
         }
 
-        // Object body loop shared by the entry
-        // and announcement objects: [onField]
-        // consumes each value.
-        fun scanObjectFields(
-            onField: (String?) -> Unit
-        ) {
-            index++ // '{'
-            while (index < limit) {
-                skipWs()
-                if (index >= limit) return
-                when (raw[index]) {
-                    '}' -> {
-                        index++
-                        return
-                    }
-                    ',' -> index++
-                    '"' -> {
-                        val key = scanKey()
-                        skipWs()
-                        if (index < limit &&
-                            raw[index] == ':'
-                        ) {
-                            index++
-                        }
-                        onField(key)
-                    }
-                    else -> index++
-                }
-            }
-        }
-
         fun parseEntry(): EntryState {
             val entry = EntryState()
             scanObjectFields { key ->
@@ -617,16 +717,40 @@ object AnnouncementHistoryStore {
             return 0L
         }
         index++
-        while (index < limit) {
+        skipWs()
+        if (index < limit && raw[index] == ']') {
+            return 0L
+        }
+        // Strict top-level grammar (Round 49):
+        // entry, then comma or ']' — a missing
+        // comma between entries or a trailing
+        // comma is malformed like JSONArray.
+        while (index < limit && !malformed) {
+            skipWs()
+            if (index >= limit) break
+            if (raw[index] == '{') {
+                evaluate(parseEntry())
+            } else {
+                skipValue()
+            }
+            if (malformed) break
             skipWs()
             if (index >= limit) break
             when (raw[index]) {
+                ',' -> {
+                    index++
+                    skipWs()
+                    if (index < limit &&
+                        raw[index] == ']'
+                    ) {
+                        malformed = true
+                    }
+                }
                 ']' -> break
-                ',' -> index++
-                '{' -> evaluate(parseEntry())
-                else -> skipValue()
+                else -> malformed = true
             }
         }
+        if (malformed) return 0L
         return boundedRecordedAtMillis(best, nowMillis)
     }
 

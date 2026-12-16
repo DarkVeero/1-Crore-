@@ -264,6 +264,11 @@ internal fun stripArabicDiacritics(text: String): String =
                     ch.code == 0x0640 || // tatweel (kashida)
                     ch.code in 0x06D6..0x06DC || // Quranic marks
                     ch.code in 0x06DF..0x06E4 ||
+                    // Round 49 Area C: U+06E5/U+06E6
+                    // (small waw/yeh) were the gap in
+                    // the Quranic-mark ranges above.
+                    ch.code == 0x06E5 ||
+                    ch.code == 0x06E6 ||
                     ch.code in 0x06E7..0x06E8 ||
                     ch.code in 0x06EA..0x06ED ||
                     ch.code == 0x200C || // ZWNJ (Round 28)
@@ -272,6 +277,10 @@ internal fun stripArabicDiacritics(text: String): String =
                     // (U+0610-U+0615), bidi marks/controls/
                     // isolates, variation selectors.
                     ch.code in 0x0610..0x0615 ||
+                    // Round 49 Area C: U+0616-U+061A
+                    // (small high ligature marks) are
+                    // the same family, one block on.
+                    ch.code in 0x0616..0x061A ||
                     // Round 45 Area C: invisible format
                     // controls join like ZWNJ/ZWJ — a
                     // word joiner / BOM / soft hyphen /
@@ -292,6 +301,30 @@ internal fun stripArabicDiacritics(text: String): String =
                     // missed guide and ش\uFE00رح
                     // imported non-canonical.
                     ch.code in 0xFE00..0xFE0F ||
+                    // Round 49 Area C: combining half
+                    // marks (U+FE20-U+FE2F) and the
+                    // symbol combining block
+                    // (U+20D0-U+20FF) split a segment
+                    // exactly like a variation
+                    // selector — طالب\uFE20ہ read boys
+                    // (طالب alone), م\uFE20حل read
+                    // guide (حل alone), ش\uFE20رح
+                    // imported non-canonical. The
+                    // object replacement character
+                    // U+FFFC and non-whitespace
+                    // control chars (Cc: NUL, BEL,
+                    // DEL, NEL) inside a word did the
+                    // same; whitespace Cc (tab/LF/VT/
+                    // FF/CR, FS-GS-RS-US) stays a
+                    // separator, never glue.
+                    ch.code in 0xFE20..0xFE2F ||
+                    ch.code in 0x20D0..0x20FF ||
+                    ch.code == 0xFFFC ||
+                    (ch.code < 0x20 &&
+                        ch.code !in 9..13 &&
+                        ch.code !in 28..31) ||
+                    ch.code == 0x7F ||
+                    ch.code == 0x85 ||
                     ch.code == 0x0621 || // ء bare hamza
                     // Round 31 Area C (P4): high hamza ٴ
                     // drops like ء; Latin combining marks
@@ -1055,7 +1088,20 @@ internal fun ordinalPairBookVolumeNumbers(
                                     // Round 48 Area C:
                                     // U+2043 hyphen bullet
                                     // is a range too.
-                                    it == '\u2043'
+                                    it == '\u2043' ||
+                                    // Round 49 Area C:
+                                    // the tilde family —
+                                    // fullwidth U+FF5E,
+                                    // wave dash U+301C,
+                                    // swung dash U+2053,
+                                    // tilde operator
+                                    // U+223C — ranges
+                                    // like '~' (first～
+                                    // third read {1,3}).
+                                    it == '\uFF5E' ||
+                                    it == '\u301C' ||
+                                    it == '\u2053' ||
+                                    it == '\u223C'
                             }
                     if ((rangePending || hyphenRange) &&
                         values.isNotEmpty()
@@ -1147,6 +1193,23 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 // = exactly those; one hyphen/تا range = every
 // volume between). Anything else (mixed separators,
 // decimals, out-of-range) is an unnumbered label.
+//
+// Round 49 Area C: ONE digit range-separator set —
+// the hyphen family the ordinal parse already reads
+// (U+2212 minus, U+2010/U+2011/U+2012/U+2015,
+// U+FE63, fullwidth U+FF0D, U+2043) and the tilde
+// family ('~', fullwidth U+FF5E, wave U+301C, swung
+// U+2053, tilde operator U+223C) beside -/–/—/تا.
+// جلد 3~5 and جلد 3−5 read as the single volume 3
+// (the prefix capture) while جلد 3-5 read {3,4,5}.
+// Every digit combined judge (safe / like / equal /
+// unsafe key / phrase extractor / dedup strip)
+// reads this one pattern, so they cannot drift.
+internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
+    "-|–|—|~|\\uFF5E|\\u301C|\\u2053|\\u223C|" +
+        "\\u2212|\\u2010|\\u2011|\\u2012|\\u2015|" +
+        "\\uFE63|\\uFF0D|\\u2043|تا"
+
 private fun combinedVolumeBody(clean: String): String {
     var body = clean.replace(
         // Round 39 Area C (F6): جلد نمبر 3/4 strips
@@ -1185,7 +1248,11 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return emptySet()
     val body = combinedVolumeBody(normalizeUrduDigits(clean))
     if (!body.matches(
-            Regex("^\\d+(?:\\s*(?:/|-|–|—|تا)\\s*\\d+)+$")
+            Regex(
+                "^\\d+(?:\\s*(?:/|" +
+                    BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                    ")\\s*\\d+)+$"
+            )
         )
     ) return emptySet()
     val values = Regex("\\d+").findAll(body)
@@ -1193,7 +1260,9 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     if (values.size < 2 ||
         values.any { it !in 1..MAX_BOOK_VOLUME }
     ) return emptySet()
-    val separators = Regex("/|-|–|—|تا").findAll(body)
+    val separators = Regex(
+        "/|" + BOOK_VOLUME_RANGE_SEPARATOR_PATTERN
+    ).findAll(body)
         .map { it.value }.toList()
     return when {
         separators.all { it == "/" } ->
@@ -1231,7 +1300,9 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
 // are UNSAFE combined labels, never safe sets.
 private val COMBINED_LIKE_BODY = Regex(
     "^\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|-|–|—|,|،|تا)\\s*-?\\d+(?:\\.\\d+)?)+\\)?$"
+        "(?:\\s*(?:/|" +
+        BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+        "|,|،)\\s*-?\\d+(?:\\.\\d+)?)+\\)?$"
 )
 
 internal fun isCombinedLikeBookVolume(raw: String?): Boolean {
@@ -1250,7 +1321,11 @@ private fun equalCombinedVolumeNumber(raw: String?): Int? {
     val clean = cleanNullTextOrNull(raw)?.trim() ?: return null
     val body = combinedVolumeBody(normalizeUrduDigits(clean))
     if (!body.matches(
-            Regex("^\\d+(?:\\s*(?:/|-|–|—|,|،|تا)\\s*\\d+)+$")
+            Regex(
+                "^\\d+(?:\\s*(?:/|" +
+                    BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                    "|,|،)\\s*\\d+)+$"
+            )
         )
     ) return null
     val values = Regex("\\d+").findAll(body)
@@ -1275,12 +1350,16 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
     // تا as hyphen, Arabic comma as ASCII, leading
     // zeros and integral decimals (03 / 3.0) as the
     // plain number.
+    // Round 49 Area C: the whole range-separator
+    // family keys as hyphen (3~5/7 == 3-5/7).
     val body = combinedVolumeBody(
         normalizeUrduDigits(clean)
     ).replace(Regex("\\s+"), "")
         .replace('،', ',')
-        .replace('–', '-').replace('—', '-')
-        .replace("تا", "-")
+        .replace(
+            Regex(BOOK_VOLUME_RANGE_SEPARATOR_PATTERN),
+            "-"
+        )
     return Regex("-?\\d+(?:\\.\\d+)?")
         .replace(body) { match ->
             val text = match.value
@@ -1313,7 +1392,9 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     val clean = cleanNullTextOrNull(text)?.trim() ?: return null
     val normalized = normalizeUrduDigits(clean)
     val body = "-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|-|–|—|,|،|تا)\\s*-?\\d+(?:\\.\\d+)?)+"
+        "(?:\\s*(?:/|" +
+        BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+        "|,|،)\\s*-?\\d+(?:\\.\\d+)?)+"
     Regex(
         // Round 39 Area C (F6): جلد نمبر 3/4 extracts
         // like جلد 3/4 (paren stays in the capture).

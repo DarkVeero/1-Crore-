@@ -215,30 +215,75 @@ fun buildAudienceDarjaQuery(
     // Arabic-typed stored form reaches too;
     // Latin words also fetch their fullwidth
     // spelling.
-    fun sequencePatterns(word: String): List<String> {
+    // Round 49 Area C: ONE GLOB pattern per
+    // word, character classes carrying every
+    // spelling the shared fold unifies. The
+    // LIKE patterns missed the forms SQLite
+    // LOWER cannot fold (it is ASCII-only):
+    // fullwidth UPPER (ＧＩＲＬＳ / ＧＥＮＥＲＡＬ —
+    // only the fullwidth-lower pattern
+    // existed), accented Latin (gïrls, bóys,
+    // talibāt, général — the fold strips the
+    // accent, the literal pattern never met
+    // it), and ؤ for و (خؤاتین / بؤائز — ؤ
+    // folds to و, the pattern demanded a
+    // literal و). A class per letter is
+    // bounded (one pattern, however many
+    // accents the stored form carries) and
+    // tighter than wildcarding the letter.
+    // GLOB classes hold no '-' / ']' / '[' /
+    // leading '^', so no range or negation
+    // can form; folded letters/digits only,
+    // so no '*' / '?' can leak in either.
+    fun sequencePattern(word: String): String? {
         val folded = stripArabicDiacritics(
             word.lowercase(java.util.Locale.ROOT)
         ).filter { it.isLetterOrDigit() }
-        if (folded.isEmpty()) return emptyList()
-        val variantLetters = "ہیےکاآأإٱئؤ"
-        val pattern = "%" + folded.map { c ->
-            if (c in variantLetters) "%" else c.toString()
-        }.joinToString("%") + "%"
-        val patterns = mutableListOf(pattern)
-        if (folded.all { it in 'a'..'z' }) {
-            patterns += "%" + folded.map { c ->
-                ('\uFF41' + (c - 'a')).toString()
-            }.joinToString("%") + "%"
-        }
-        return patterns
+        if (folded.isEmpty()) return null
+        val variantLetters = "ہیےکاآأإٱئ"
+        // Accent twins of the shared fold's
+        // Latin table (stripArabicDiacritics),
+        // both cases — LOWER folds neither.
+        val accents = mapOf(
+            'a' to "āáàâäãåĀÁÀÂÄÃÅ",
+            'e' to "ēéèêëĒÉÈÊË",
+            'i' to "īíìîïĪÍÌÎÏı",
+            'o' to "ōóòôöõŌÓÒÔÖÕ",
+            'u' to "ūúùûüŪÚÙÛÜ",
+            's' to "ṣṢşŞ",
+            't' to "ṭṬ",
+            'd' to "ḍḌ",
+            'h' to "ḥḤ",
+            'z' to "ẓẒ",
+            'n' to "ñÑ",
+            'c' to "çÇ",
+            'g' to "ğĞ"
+        )
+        return "*" + folded.map { c ->
+            when {
+                c in variantLetters -> "*"
+                // ؤ / ٶ fold to و.
+                c == 'و' -> "[وؤٶ]"
+                c in 'a'..'z' -> "[" + c +
+                    ('A' + (c - 'a')) +
+                    ('\uFF41' + (c - 'a')) +
+                    ('\uFF21' + (c - 'a')) +
+                    accents[c].orEmpty() + "]"
+                c in '0'..'9' -> "[" + c +
+                    ('\uFF10' + (c - '0')) +
+                    ('\u06F0' + (c - '0')) +
+                    ('\u0660' + (c - '0')) + "]"
+                else -> c.toString()
+            }
+        }.joinToString("*") + "*"
     }
     fun sequenceClause(words: List<String>): String {
         val clauses = mutableListOf<String>()
         for (word in words) {
-            for (pattern in sequencePatterns(word)) {
-                args.add(pattern)
-                clauses += "LOWER(audience) LIKE ?"
-            }
+            val pattern = sequencePattern(word)
+                ?: continue
+            args.add(pattern)
+            clauses += "LOWER(audience) GLOB ?"
         }
         return if (clauses.isEmpty()) {
             "1 = 0"
@@ -249,7 +294,16 @@ fun buildAudienceDarjaQuery(
     val bothClause = sequenceClause(
         listOf(
             "general", "students", "student", "all",
-            "everyone", "everybody", "both"
+            "everyone", "everybody", "both",
+            // Round 49 Area C: the natural
+            // both-forms canonicalAudienceValue
+            // now accepts must reach the fetch
+            // (mixed audience, every/any
+            // gender, public/open audience,
+            // sab/tamam/سب/تمام ke liye).
+            "mixed", "every", "any", "sab",
+            "tamam", "public", "open",
+            "سب", "تمام"
         )
     )
     val genderClause = sequenceClause(listOf(audience))

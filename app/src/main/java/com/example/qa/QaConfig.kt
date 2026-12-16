@@ -203,19 +203,44 @@ internal fun canonicalLanguageCode(raw: String): String? {
     // \u0627\u0646\u06af\u0631\u06cc\u0632\u06cc /
     // \u0639\u0631\u0628\u06cc), airaab folded
     // like every other search-side judge.
-    val base = com.example.data.local
+    val tokens = com.example.data.local
         .stripArabicDiacritics(
             raw.trim().lowercase(Locale.ROOT)
         ).split(Regex("[^\\p{L}\\p{N}]+"))
-        .firstOrNull { it.isNotEmpty() } ?: return null
+        .filter { it.isNotEmpty() }
+    val base = tokens.firstOrNull() ?: return null
+    // Round 49 Area C: "Roman Urdu" /
+    // رومن اردو is Urdu in Latin script — the
+    // first token alone ("roman" / رومن) named
+    // no language and dropped whole on config
+    // and stored non-canonical on import.
+    if (tokens.size >= 2 &&
+        ((tokens[0] == "roman" &&
+            tokens[1] == "urdu") ||
+            (tokens[0] == "\u0631\u0648\u0645\u0646" &&
+                tokens[1] ==
+                "\u0627\u0631\u062f\u0648"))
+    ) {
+        return "ur"
+    }
     return when (base) {
-        "ur", "urd", "urdu", "\u0627\u0631\u062f\u0648" -> "ur"
+        "ur", "urd", "urdu", "romanurdu",
+        "\u0627\u0631\u062f\u0648" -> "ur"
         "en", "eng", "english",
+        // Round 49 Area C: angrezi spelling.
+        "angrezi", "angreezi",
         "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc" -> "en"
         "ar", "ara", "arabic",
-        "\u0639\u0631\u0628\u06cc" -> "ar"
+        "\u0639\u0631\u0628\u06cc",
+        // Round 49 Area C: العربية (folded
+        // العربیہ), with or without a region
+        // tail ("العربية (Arabic)").
+        "\u0627\u0644\u0639\u0631\u0628\u06cc\u06c1" -> "ar"
         "ps", "pashto", "pushto",
-        "\u067e\u0634\u062a\u0648" -> "ps"
+        "\u067e\u0634\u062a\u0648",
+        // Round 49 Area C: پښتو, Pashto in its
+        // own script (ښ, not ش).
+        "\u067e\u069a\u062a\u0648" -> "ps"
         "fa", "farsi", "persian",
         "\u0641\u0627\u0631\u0633\u06cc" -> "fa"
         else -> null

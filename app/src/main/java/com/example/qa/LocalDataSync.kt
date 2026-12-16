@@ -1394,6 +1394,12 @@ object LocalDataSync {
         // a surrogate pair — spacing/mark scans
         // skip it whole, like stripArabic-
         // Diacritics' code-point loop.
+        // Round 49 Area C: supplementary
+        // variation selectors (U+E0100-U+E01EF)
+        // skip whole too — a label carrying one
+        // (حوالہ<VS> / حوالۂ<VS>) never stripped,
+        // and one trailing the value survived
+        // the end trim.
         fun supplementaryCfWidth(at: Int): Int {
             if (at + 1 >= raw.length ||
                 !raw[at].isHighSurrogate()
@@ -1403,8 +1409,9 @@ object LocalDataSync {
             val codePoint =
                 Character.codePointAt(raw, at)
             return if (codePoint > 0xFFFF &&
-                Character.getType(codePoint) ==
-                Character.FORMAT.toInt()
+                (Character.getType(codePoint) ==
+                    Character.FORMAT.toInt() ||
+                    codePoint in 0xE0100..0xE01EF)
             ) {
                 2
             } else {
@@ -1437,6 +1444,22 @@ object LocalDataSync {
                 // like airaab (see stripArabic-
                 // Diacritics FE00-FE0F).
                 c.code in 0xFE00..0xFE0F ||
+                // Round 49 Area C: the mark family
+                // the shared fold now drops —
+                // half marks FE20-FE2F, symbol
+                // combining 20D0-20FF, small
+                // waw/yeh 06E5/06E6, ligature
+                // marks 0616-061A, U+FFFC and
+                // non-whitespace Cc — inside the
+                // label folds like airaab.
+                c.code in 0xFE20..0xFE2F ||
+                c.code in 0x20D0..0x20FF ||
+                c.code == 0x06E5 || c.code == 0x06E6 ||
+                c.code in 0x0616..0x061A ||
+                c.code == 0xFFFC ||
+                (c.code < 0x20 && c.code !in 9..13 &&
+                    c.code !in 28..31) ||
+                c.code == 0x7F || c.code == 0x85 ||
                 isSpacing(c)
         // Match [word] at [from], letters with any
         // marks/format controls between them,
@@ -1460,7 +1483,13 @@ object LocalDataSync {
                         (matched == word.lastIndex &&
                             word == "حوالہ" &&
                             (c == 'ه' || c == 'ة' ||
-                                c == 'ۃ')) -> {
+                                c == 'ۃ' ||
+                                // Round 49 Area C:
+                                // ۂ / ۀ final forms
+                                // (حوالۂ / حوالۀ) are
+                                // the same label.
+                                c == '\u06C2' ||
+                                c == '\u06C0')) -> {
                         matched++
                         i++
                     }
@@ -1492,13 +1521,23 @@ object LocalDataSync {
         // kept the label whole. Fullwidth
         // brackets and guillemets wrap like
         // ()/[]/{} with matching closers.
+        // Round 49 Area C: equals, pipe and
+        // tilde (and fullwidth twins) separate
+        // like the colon — "حوالہ = کتاب" kept
+        // the label whole.
         fun isSeparator(c: Char): Boolean =
             c == ':' || c == '：' || c == '﹕' ||
                 c == '۔' || c == '.' || c == '-' ||
                 c == '–' || c == '—' ||
                 c == '؛' || c == ';' || c == '；' ||
                 c == '\u060C' || c == ',' ||
-                c == '\uFF0C'
+                c == '\uFF0C' ||
+                c == '=' || c == '\uFF1D' ||
+                c == '|' || c == '\uFF5C' ||
+                c == '~' || c == '\uFF5E'
+        // Round 49 Area C: angle, double-angle,
+        // corner, tortoise-shell and single
+        // guillemet pairs wrap like the rest.
         fun closingFor(open: Char): Char = when (open) {
             '(' -> ')'
             '[' -> ']'
@@ -1507,12 +1546,20 @@ object LocalDataSync {
             '\u00AB' -> '\u00BB'
             '\uFF3B' -> '\uFF3D'
             '\uFF5B' -> '\uFF5D'
+            '\u3008' -> '\u3009'
+            '\u300A' -> '\u300B'
+            '\u300C' -> '\u300D'
+            '\u3014' -> '\u3015'
+            '\u2039' -> '\u203A'
             else -> '}'
         }
         fun isOpeningBracket(c: Char): Boolean =
             c in "([{" || c == '\uFF08' ||
                 c == '\u3010' || c == '\u00AB' ||
-                c == '\uFF3B' || c == '\uFF5B'
+                c == '\uFF3B' || c == '\uFF5B' ||
+                c == '\u3008' || c == '\u300A' ||
+                c == '\u300C' || c == '\u3014' ||
+                c == '\u2039'
         var valueStart = skipSpacing(0)
         val wrapping = mutableListOf<Char>()
         var labelsStripped = 0
