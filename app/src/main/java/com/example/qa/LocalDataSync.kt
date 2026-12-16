@@ -1062,7 +1062,15 @@ object LocalDataSync {
                     return true
                 }
                 val storedSha = storedSha256(context, key)
-                if (storedSha == null &&
+                // Round 66 Area C (P2): KEY_BOOKS meta can come
+                // from the starter import/backfill, which never
+                // imported a separate books file and stored no
+                // books SHA. Seeding the manifest SHA there
+                // marked a same-version separate books file as
+                // landed forever. For books, a missing SHA must
+                // download + verify once; rememberSha256 after
+                // import then makes later syncs no-ops.
+                if (storedSha == null && key != KEY_BOOKS &&
                     !hasCorruptStoredSha256(context, key)
                 ) {
                     rememberSha256(context, key, file.sha256)
@@ -2369,8 +2377,11 @@ object LocalDataSync {
     // Round 2 Area C: true when the two files claim a shared id.
     internal fun hasIdCollision(first: Collection<String>, second: Collection<String>): Boolean {
         if (first.isEmpty() || second.isEmpty()) return false
-        val secondIds = second.toSet()
-        return first.any { it in secondIds }
+        // Round 66 Area C (P3): preserved legacy rows are
+        // id-trimmed before REPLACE reinsert, so compare
+        // trimmed on both sides — " x " vs "x" is a collision.
+        val secondIds = second.map { it.trim() }.toSet()
+        return first.any { it.trim() in secondIds }
     }
 
     private fun fetchManifest(): Manifest? {
@@ -3702,8 +3713,18 @@ object LocalDataSync {
             out.add(
                 LocalQaEntity(
                     id = qaId,
-                    question = question,
-                    answer = answer,
+                    // Round 66 Area C (P3): scorer/topic drop
+                    // blank question/answer, so an Urdu/English-
+                    // only row accepted here was unfindable.
+                    // Fall back to the first non-blank variant.
+                    question = question.ifBlank {
+                        listOf(questionUr, questionEn, questionAr, title, titleEn, titleAr)
+                            .firstOrNull { it.isNotBlank() } ?: ""
+                    },
+                    answer = answer.ifBlank {
+                        listOf(answerEn, answerAr, duroodTextAr)
+                            .firstOrNull { it.isNotBlank() } ?: ""
+                    },
                     answerEn = answerEn,
                     answerAr = answerAr,
                     questionEn = questionEn,
