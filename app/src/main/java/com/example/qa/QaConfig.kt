@@ -209,7 +209,17 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "gemini-on", "enableGemini",
         "enable_gemini", "enable-gemini",
         "ai_switch", "aiSwitch",
-        "ai-switch"
+        "ai-switch",
+        // Round 61 Area A F7: useGemini /
+        // aiActive / AIEnabled name the same
+        // switch (snake/kebab twins too) —
+        // an explicit OFF under any of them
+        // was ignored and AI failed OPEN.
+        "useGemini", "use_gemini",
+        "use-gemini", "aiActive",
+        "ai_active", "ai-active",
+        "AIEnabled", "geminiActive",
+        "gemini_active", "gemini-active"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -779,7 +789,25 @@ internal fun parseConfigLanguages(
         "supported-language",
         "availableLocales",
         "available_locales",
-        "available-locales"
+        "available-locales",
+        // Round 61 Area A F7:
+        // allowedLanguages /
+        // activeLanguages / enabled_langs /
+        // availableLangs read too (twins
+        // too, first present wins,
+        // unrecognised fails closed). The
+        // bare "allowed" / "active" keys
+        // stay OUT — a boolean active flag
+        // elsewhere in the doc must not
+        // fail the picker closed.
+        "allowedLanguages",
+        "allowed_languages",
+        "allowed-languages",
+        "activeLanguages",
+        "active_languages",
+        "active-languages",
+        "enabled_langs", "enabled-langs",
+        "availableLangs", "available-langs"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -804,6 +832,18 @@ internal fun parseConfigLanguages(
     // was ur, silently dropping en.
     // "English (US)" still reads en (the
     // region piece judges null).
+    // Round 61 Area A F7: dash/minus twins
+    // (en/em dash, U+2212 minus, hyphen
+    // variants — ASCII hyphen stays OUT for
+    // roman-urdu / en-US), the remaining
+    // Unicode spaces, fullwidth punctuation
+    // twins, the katakana middle dot
+    // (U+30FB / halfwidth U+FF65) and the
+    // Urdu/Arabic separators (U+061F
+    // question mark, U+06D4 full stop,
+    // U+066A percent, U+066D star) separate
+    // too — "ur–en" / "ur・en" / "ur۔en"
+    // read as one entry and dropped en.
     val separator = Regex(
         "[,;|/\\\\\\s\\u060C\\u061B:+_&." +
             "\\u00A0\\u202F\\u3000" +
@@ -811,7 +851,19 @@ internal fun parseConfigLanguages(
             "\\u2022\\u00B7~=#@*" +
             "\\u200B\\u200C" +
             "^\\$%!?'\"()\\[\\]{}<>`" +
-            "\\u200D\\uFEFF\\u00AD]+"
+            "\\u200D\\uFEFF\\u00AD" +
+            "\\u2010\\u2011\\u2012\\u2013" +
+            "\\u2014\\u2015\\u2212\\uFF0D" +
+            "\\uFE58\\uFE63" +
+            "\\u1680\\u2000\\u2001\\u2002" +
+            "\\u2003\\u2004\\u2005\\u2006" +
+            "\\u2007\\u2008\\u2009\\u200A" +
+            "\\u205F" +
+            "\\uFF1A\\uFF5C\\uFF0F\\uFF0B" +
+            "\\uFF06\\uFF0E\\uFF3F\\uFF1D" +
+            "\\uFF5E\\uFF03\\uFF20\\uFF0A" +
+            "\\u30FB\\uFF65" +
+            "\\u061F\\u06D4\\u066A\\u066D]+"
     )
     val entries: List<*> = when (raw) {
         is List<*> -> raw

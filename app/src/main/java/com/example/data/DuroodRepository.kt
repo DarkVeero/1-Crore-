@@ -9853,9 +9853,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         ): Boolean {
             val millis = (raw as? Timestamp)
                 ?.toDate()?.time ?: return true
-            return millis > saturatingAddLong(
-                nowMillis,
-                CLOUD_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
+            // Round 61 Area A F1: cap the repair
+            // bound at the 2100 ceiling like every
+            // sibling judge — a wall near Long.MAX
+            // saturated the bound to Long.MAX, so
+            // a Long.MAX createdAt/updatedAt read
+            // as needing no repair and the rules-
+            // invalid doc stayed poisoned forever.
+            return millis > minOf(
+                saturatingAddLong(
+                    nowMillis,
+                    CLOUD_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
+                ),
+                BackupCodec.MAX_PLAUSIBLE_MILLIS
             )
         }
 
@@ -9873,11 +9883,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 ?: return boundedCloudMillis(
                     salvageCloudLong(raw) ?: 0L, nowMillis
                 )
+            // Round 61 Area A F1: the shared
+            // maxAllowedMillis bound (now+7d
+            // capped at the 2100 ceiling) — a
+            // Long.MAX stamp under a Long.MAX
+            // wall passed as valid and never
+            // repaired; it now heals to the
+            // bounded ceiling value.
             return if (value < 0L ||
-                value > saturatingAddLong(
-                    nowMillis,
-                    BackupCodec.FUTURE_MILLIS_ALLOWANCE
-                )
+                value > BackupCodec
+                    .maxAllowedMillis(nowMillis)
             ) {
                 boundedCloudMillis(value, nowMillis)
             } else {

@@ -473,9 +473,18 @@ class DriveVersionJsonUpdateSource(
                 // parse fails like any invalid
                 // version.json. An exact integral
                 // (149, 149.0, "149") is unchanged.
-                val versionCode = BackupCodec.boundedInt(
-                    obj, "versionCode", 1..Int.MAX_VALUE
-                ) ?: -1
+                // Round 61 Area A F9: snake_case
+                // version_code reads too, first
+                // VALID wins — a malformed
+                // canonical no longer shadows a
+                // good snake twin beside it.
+                val versionCode = listOf(
+                    "versionCode", "version_code"
+                ).firstNotNullOfOrNull { key ->
+                    BackupCodec.boundedInt(
+                        obj, key, 1..Int.MAX_VALUE
+                    )
+                } ?: -1
                 // Round 35 Area A F1: capped display
                 // fields (see MAX_VERSION_NAME_CHARS).
                 // Round 52 Area A (P4): both fields
@@ -495,7 +504,15 @@ class DriveVersionJsonUpdateSource(
                 val versionName = capUpdateText(
                     singleLineDisplayText(
                         stripUrlFormatControls(
+                            // Round 61 Area A F9: the
+                            // snake version_name twin
+                            // of a snake_case doc.
                             obj.optString("versionName", "")
+                                .ifBlank {
+                                    obj.optString(
+                                        "version_name", ""
+                                    )
+                                }
                                 .trim()
                         )
                     ),
@@ -510,7 +527,13 @@ class DriveVersionJsonUpdateSource(
                 // below fires exactly as before.
                 val downloadUrl = listOf(
                     "apkUrl", "downloadUrl",
-                    "apkDownloadUrl", "url"
+                    "apkDownloadUrl", "url",
+                    // Round 61 Area A F9:
+                    // snake_case apk_url /
+                    // download_url twins, same
+                    // first-valid judge.
+                    "apk_url", "download_url",
+                    "apk_download_url"
                 ).firstNotNullOfOrNull { key ->
                     boundedTrimmedDownloadUrl(
                         obj.optString(key, "")
@@ -534,16 +557,45 @@ class DriveVersionJsonUpdateSource(
                 // malformed sha256 shadowed a good
                 // apkSha256 and silently dropped
                 // fingerprint validation.
-                val sha256 = listOf("sha256", "apkSha256")
-                    .firstNotNullOfOrNull { key ->
-                        obj.optString(key, "").trim()
-                            .lowercase(Locale.US)
-                            .takeIf {
-                                it.matches(
+                val sha256 = listOf(
+                    "sha256", "apkSha256",
+                    // Round 61 Area A F9:
+                    // snake_case sha_256 /
+                    // apk_sha256 twins, same
+                    // first-valid judge.
+                    "sha_256", "apk_sha256"
+                ).firstNotNullOfOrNull { key ->
+                    obj.optString(key, "").trim()
+                        .lowercase(Locale.US)
+                        .let { candidate ->
+                            // Round 61 Area A F9:
+                            // a colon-separated
+                            // fingerprint
+                            // ("ab:cd:…", the
+                            // keytool / apksigner
+                            // print form) reads as
+                            // the plain hex it
+                            // names instead of
+                            // dropping fingerprint
+                            // validation whole.
+                            // Exactly 32 hex pairs;
+                            // any other colon shape
+                            // still drops to null.
+                            when {
+                                candidate.matches(
                                     Regex("[0-9a-f]{64}")
-                                )
+                                ) -> candidate
+                                candidate.matches(
+                                    Regex(
+                                        "[0-9a-f]{2}" +
+                                            "(:[0-9a-f]{2}){31}"
+                                    )
+                                ) -> candidate
+                                    .replace(":", "")
+                                else -> null
                             }
-                    }
+                        }
+                }
                 // Round 49 Area A F2: same exact
                 // judge for the optional size — a
                 // fractional 1.9 truncated to 1 and

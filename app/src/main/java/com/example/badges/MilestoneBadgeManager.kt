@@ -226,11 +226,32 @@ object MilestoneBadgeManager {
         // "١:١٧٦٧…؛٢:…" rejected whole and
         // sync overwrote the real earned
         // stamps with now.
+        // Round 61 Area A F5: the Arabic
+        // semicolon (U+061B), pipe, newline
+        // and comma separate entries too, and
+        // a GROUPED millis ("1:1,767,225,600,000")
+        // preserves its stamp instead of
+        // rejecting at toLongOrNull and being
+        // overwritten with now. A comma is an
+        // entry separator only when a tier
+        // label follows it ("…,2:…"); inside
+        // the millis it is grouping, judged
+        // by the shared grouped judge (a
+        // decimal-comma millis still rejects).
         val normalized =
             com.example.data.BackupCodec
                 .normalizeNdDigits(raw)
                 .replace('\uFF1A', ':')
                 .replace('\uFF1B', ';')
+                .replace('\u061B', ';')
+                .replace('|', ';')
+                .replace('\uFF5C', ';')
+                .replace('\n', ';')
+                .replace('\r', ';')
+                .replace(
+                    Regex(",(?=\\s*[0-9]{1,3}\\s*:)"),
+                    ";"
+                )
         normalized.split(';').forEach { entry ->
             val parts = entry.split(':')
             if (parts.size == 2) {
@@ -240,7 +261,11 @@ object MilestoneBadgeManager {
                 // overwrote the real earned
                 // stamp with now.
                 val tier = parts[0].trim().toIntOrNull()
-                val millis = parts[1].trim().toLongOrNull()
+                val millis = com.example.data
+                    .BackupCodec
+                    .parseGroupedLongOrNull(
+                        parts[1].trim()
+                    )
                 if (tier != null &&
                     tier in 1..TOTAL_BADGES &&
                     millis != null &&

@@ -191,7 +191,7 @@ class AreaARound58Test {
     fun namePrivateUseAndLineSeparators() {
         assertNull(boundedCleanedNameOrNull("\uE000"))
         assertEquals(
-            "AliRza",
+            "Ali Rza",
             boundedCleanedNameOrNull("Ali\uE000Rza")
         )
         assertEquals(

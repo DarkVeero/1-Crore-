@@ -2529,14 +2529,34 @@ internal fun editPlanYearsInputInvalid(
  */
 internal const val MAX_YEARS_INPUT_CHARS = 12
 
-internal fun normalizeYearsInput(raw: String): String {
+internal fun normalizeYearsInput(raw: String): String =
+    normalizeYearsInputOrNull(raw) ?: ""
+
+/**
+ * Round 61 Area A F3: the refusing twin the
+ * fields actually use. A sign, a letter or a
+ * slash in the paste refuses the edit WHOLE
+ * (null — the caller keeps the previous value),
+ * like the integer-field judge: "-1.5" landed
+ * as 1.5 years, "1e5" as 15 and "1/2" as 12 —
+ * invented plans the user never typed. The
+ * one-dot leader (U+2024), ideographic full
+ * stop (U+3002) and Urdu full stop (U+06D4)
+ * fold to the decimal dot like the Round 60
+ * separators instead of dropping to 15 years.
+ * The refuse scan stops at the survivor cap,
+ * exactly like the collect scan, so a mega
+ * paste is still never walked whole. Pure.
+ */
+internal fun normalizeYearsInputOrNull(
+    raw: String
+): String? {
     // Round 37 Area A F2: collect-then-stop instead
     // of map/filter/join over the WHOLE raw paste
     // before take(12) — the output only ever depends
     // on the first MAX_YEARS_INPUT_CHARS surviving
     // chars, so scanning past them was pure waste
     // (and copied the mega-paste several times).
-    // Output is byte-identical for every input.
     // Callers additionally raw-cap growth at
     // MAX_NUMERIC_INPUT_RAW_CHARS before calling, so
     // a paste of pure non-survivors is refused whole
@@ -2563,6 +2583,25 @@ internal fun normalizeYearsInput(raw: String): String {
     ) {
         val codePoint = Character.codePointAt(raw, index)
         index += Character.charCount(codePoint)
+        // Round 61 Area A F3: sign / letter /
+        // slash refuse whole (see above).
+        // Fullwidth sign and slash twins and
+        // the fraction/division slashes count;
+        // a letter is any script's (the "e" of
+        // 1e5, a pasted unit word).
+        if (codePoint == '+'.code ||
+            codePoint == '-'.code ||
+            codePoint == 0x2212 ||
+            codePoint == 0xFF0B ||
+            codePoint == 0xFF0D ||
+            codePoint == '/'.code ||
+            codePoint == 0xFF0F ||
+            codePoint == 0x2044 ||
+            codePoint == 0x2215 ||
+            Character.isLetter(codePoint)
+        ) {
+            return null
+        }
         // Round 60 Area A F8: fullwidth dot
         // (U+FF0E), Arabic comma (U+060C)
         // and middle dot (U+00B7) are decimal
@@ -2570,6 +2609,10 @@ internal fun normalizeYearsInput(raw: String): String {
         // "1\uFF0E5" dropped the dot and read
         // 15 years. Fullwidth comma (the
         // comma twin) folds too.
+        // Round 61 Area A F3: one-dot leader
+        // (U+2024), ideographic full stop
+        // (U+3002) and Urdu full stop
+        // (U+06D4) fold the same way.
         if (Character.getType(codePoint) ==
             Character.DECIMAL_DIGIT_NUMBER.toInt() ||
             codePoint == '.'.code ||
@@ -2578,7 +2621,10 @@ internal fun normalizeYearsInput(raw: String): String {
             codePoint == 0xFF0E ||
             codePoint == 0x060C ||
             codePoint == 0x00B7 ||
-            codePoint == 0xFF0C
+            codePoint == 0xFF0C ||
+            codePoint == 0x2024 ||
+            codePoint == 0x3002 ||
+            codePoint == 0x06D4
         ) {
             survivors.appendCodePoint(codePoint)
             survivorCount++
@@ -2589,7 +2635,9 @@ internal fun normalizeYearsInput(raw: String): String {
     ).map { ch ->
         if (ch == ',' || ch == '\u066B' ||
             ch == '\uFF0E' || ch == '\u060C' ||
-            ch == '\u00B7' || ch == '\uFF0C'
+            ch == '\u00B7' || ch == '\uFF0C' ||
+            ch == '\u2024' || ch == '\u3002' ||
+            ch == '\u06D4'
         ) {
             '.'
         } else {
@@ -2790,7 +2838,13 @@ private fun EditPlanDialog(
                         ) {
                             return@OutlinedTextField
                         }
-                        val filtered = normalizeYearsInput(raw)
+                        // Round 61 Area A F3: sign /
+                        // letter / slash paste refuses
+                        // whole — previous value and
+                        // error state stay as shown.
+                        val filtered =
+                            normalizeYearsInputOrNull(raw)
+                                ?: return@OutlinedTextField
                         if (filtered.count { it == '.' } <= 1) {
                             yearsInput = filtered
                             if (!editPlanYearsInputInvalid(

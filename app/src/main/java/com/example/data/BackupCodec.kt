@@ -276,6 +276,21 @@ object BackupCodec {
      * the sign+digits text, or null when the
      * grouping is malformed or any other
      * character rides along. Pure.
+     *
+     * Round 61 Area A F4: group SIZES judge
+     * too — "1,5" / "12,34" (a decimal comma
+     * paste) read as the invented counts 15 /
+     * 1234 because any singly-between-digits
+     * separator dropped. A grouped value now
+     * reads only as western grouping (first
+     * group 1-3, every later group exactly 3)
+     * or lakh grouping (last group 3, middle
+     * groups exactly 2, first 1-2 — "1,00,000"
+     * / "1,00,00,000" stay real). Thin space
+     * (U+2009), tab and the Arabic thousands
+     * separator U+066C itself (the integer
+     * FIELD path never folds it) join the
+     * separator class.
      */
     internal fun stripGroupingSeparatorsOrNull(
         normalized: String
@@ -290,18 +305,28 @@ object BackupCodec {
         }
         var prevDigit = false
         var prevSeparator = false
+        // Round 61 Area A F4: digit-run lengths
+        // per group, judged at the end (western
+        // or lakh shape, see above). A plain
+        // ungrouped number is one run of any
+        // length and always reads.
+        val groupLengths = mutableListOf<Int>()
+        var runLength = 0
         while (i < normalized.length) {
             val ch = normalized[i]
             when {
                 ch in '0'..'9' -> {
                     out.append(ch)
+                    runLength++
                     prevDigit = true
                     prevSeparator = false
                 }
                 ch == ',' || ch == '\'' ||
                     ch == '\u2019' || ch == ' ' ||
                     ch == '\u00A0' || ch == '\u202F' ||
-                    ch == '_' || ch == '\uFF0C' -> {
+                    ch == '_' || ch == '\uFF0C' ||
+                    ch == '\t' || ch == '\u2009' ||
+                    ch == '\u066C' -> {
                     // Singly between digits only:
                     // a leading / trailing / doubled
                     // separator, or one right after
@@ -309,6 +334,8 @@ object BackupCodec {
                     if (!prevDigit || prevSeparator) {
                         return null
                     }
+                    groupLengths += runLength
+                    runLength = 0
                     prevDigit = false
                     prevSeparator = true
                 }
@@ -317,6 +344,19 @@ object BackupCodec {
             i++
         }
         if (prevSeparator || !prevDigit) return null
+        if (groupLengths.isNotEmpty()) {
+            groupLengths += runLength
+            val western =
+                groupLengths.first() in 1..3 &&
+                    groupLengths.drop(1)
+                        .all { it == 3 }
+            val lakh =
+                groupLengths.first() in 1..2 &&
+                    groupLengths.last() == 3 &&
+                    groupLengths.drop(1).dropLast(1)
+                        .all { it == 2 }
+            if (!western && !lakh) return null
+        }
         return out.toString()
     }
 
@@ -1114,7 +1154,7 @@ object BackupCodec {
                     ) ?: ndNormalized.replace(
                         Regex(
                             "(?<=[0-9])[, '\u2019" +
-                                "\u00A0\u202F_\uFF0C]" +
+                                "\u00A0\u202F_\uFF0C\t\u2009]" +
                                 "(?=[0-9])"
                         ),
                         ""

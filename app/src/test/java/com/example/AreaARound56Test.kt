@@ -78,7 +78,7 @@ class AreaARound56Test {
             GroupRepository.canonicalGroupName("\u064B", "")
         )
         assertEquals(
-            "Rzaevil",
+            "Rza evil",
             GroupRepository.canonicalGroupName(
                 "Rza\u202Eevil", "Friend"
             )

@@ -397,7 +397,12 @@ fun SetupScreen(
                             ) {
                                 return@OutlinedTextField
                             }
-                            val filtered = normalizeYearsInput(raw)
+                            // Round 61 Area A F3: sign /
+                            // letter / slash paste refuses
+                            // whole, like Edit Plan.
+                            val filtered =
+                                normalizeYearsInputOrNull(raw)
+                                    ?: return@OutlinedTextField
                             if (filtered.count { it == '.' } <= 1) {
                                 yearsInput = filtered
                                 val yrs = filtered.toDoubleOrNull()

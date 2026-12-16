@@ -307,9 +307,33 @@ internal fun stripInvisibleNameChars(text: String): String {
         // range) stripped and JOINED the
         // words ("Ali\u0007Rza" read
         // "AliRza").
+        // Round 61 Area A F8: the embedded
+        // invisible class space-converts the
+        // same way — Cf (ZWSP, BOM, soft
+        // hyphen, word joiner, RLO and kin;
+        // ZWNJ/ZWJ are not invisible here and
+        // stay), private-use (Co) and
+        // unassigned (Cn) stripped and JOINED
+        // the words ("Ali\u200BRza" /
+        // "Ali\u202ERza" / "Ali\uE000Rza" all
+        // read "AliRza"). The converted-space
+        // collapse below trims edge runs and
+        // folds runs to one space, so an
+        // edge or doubled invisible leaves no
+        // padding. Marks on a real base
+        // (airaab, variation selectors,
+        // honorifics — Mn, not in this class)
+        // still strip/ride exactly as before.
         if (cp == 0x2028 || cp == 0x2029 ||
             Character.getType(cp) ==
-                Character.CONTROL.toInt()
+                Character.CONTROL.toInt() ||
+            (cp != 0x200C && cp != 0x200D &&
+                Character.getType(cp) ==
+                Character.FORMAT.toInt()) ||
+            Character.getType(cp) ==
+                Character.PRIVATE_USE.toInt() ||
+            Character.getType(cp) ==
+                Character.UNASSIGNED.toInt()
         ) {
             // Round 58 Area A F3: Zl/Zp line /
             // paragraph separators space-convert

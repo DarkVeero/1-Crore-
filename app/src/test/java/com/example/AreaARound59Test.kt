@@ -379,11 +379,11 @@ class AreaARound59Test {
             airaab, boundedCleanedNameOrNull(airaab)
         )
         assertEquals(
-            "AliRza",
+            "Ali Rza",
             boundedCleanedNameOrNull("Ali\uE000Rza")
         )
         assertEquals(
-            "AliRza",
+            "Ali Rza",
             boundedCleanedNameOrNull("Ali\u202ERza")
         )
     }

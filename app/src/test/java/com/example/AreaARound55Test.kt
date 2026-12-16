@@ -206,7 +206,7 @@ class AreaARound55Test {
             )
         )
         assertEquals(
-            "Rzaevil",
+            "Rza evil",
             boundedNameForDisplay("Rza\u202Eevil", "Friend")
         )
         assertEquals(

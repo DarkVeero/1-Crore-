@@ -123,7 +123,19 @@ object GlobalStatsCache {
         rawMillis: Long,
         fetchedAtMillis: Long
     ): Long = rawMillis.takeIf {
-        it > 0L && it <= minOf(
+        // Round 61 Area A F2: floor at 2000
+        // like the fetchedAt judge — a raw
+        // server stamp of 1 (or any pre-2000 /
+        // below-zero value that slipped the
+        // old > 0 test's neighbours) pinned
+        // the subtitle age at decades and
+        // read as a real aggregate write.
+        // Below the floor reads unknown (0),
+        // so the subtitle falls back to
+        // fetchedAt exactly as for a missing
+        // stamp.
+        it >= MIN_PLAUSIBLE_FETCHED_AT_MILLIS &&
+            it <= minOf(
             saturatingAddLong(
                 fetchedAtMillis,
                 MAX_SERVER_UPDATED_AHEAD_MILLIS
@@ -484,6 +496,15 @@ object GlobalStatsCache {
                             Character.FORMAT.toInt()
                     }
                     .lowercase(Locale.ROOT)
+                    // Round 61 Area A F6: collapse
+                    // whitespace runs — "never  sent"
+                    // / "not\tsent" / "on  hold"
+                    // (double-space paste) matched
+                    // no phrase in the set below
+                    // and read as SENT. A grouped
+                    // number's single spaces ride
+                    // through the collapse intact.
+                    .replace(Regex("\\s+"), " ")
                     .trim { ch ->
                         ch in "()[]{}<>.,;:!?\"'\u00AB\u00BB"
                     }
@@ -516,7 +537,7 @@ object GlobalStatsCache {
                         ) ?: ndNormalized.replace(
                             Regex(
                                 "(?<=[0-9])[, '\u2019" +
-                                    "\u00A0\u202F_\uFF0C]" +
+                                    "\u00A0\u202F_\uFF0C\t\u2009]" +
                                     "(?=[0-9])"
                             ),
                             ""
@@ -548,6 +569,18 @@ object GlobalStatsCache {
                     "never sent", "never_sent",
                     "never-sent", "un-sent",
                     "un_sent",
+                    // Round 61 Area A F6: the
+                    // remaining not-sent status
+                    // words — each read as SENT
+                    // and could suppress a real
+                    // re-announce judgement.
+                    "withdrawn", "annulled",
+                    "voided", "suppressed",
+                    "muted", "stopped", "halted",
+                    "terminated", "trashed",
+                    "retired", "deprecated",
+                    "obsolete", "shelved",
+                    "parked", "locked", "banned",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"
